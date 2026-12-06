@@ -13,6 +13,7 @@ from .base import item, parse_ts_ms, text, image_blocks
 from .i18n import lang_code, tr
 from .metrics import grok_context, grok_usage
 from .media import display_content, display_object, display_tool_output, is_json_fallback_output
+from .task_plan import build_task_plan, parse_acp_plan, parse_todo_write
 from .transport import Rejected, RpcRejected, spawn_process
 from .native_owner import NativeOwner, grok_lock_leader, non_mcp_background_child_alive, process_start
 
@@ -127,13 +128,15 @@ class GrokSession(AcpSession):
     def exited(self, error):
         if self.data.get("lifecycle", {}).get("phase") != "blocked": self.fail(error, "transport")
         self.diagnostic("observer-disconnected", error)
-        getattr(self, "autonomous_prompts", set()).clear()
-        getattr(self, "observed_prompts", set()).clear()
-        self.last_task_completed_at = None
-        fields = {"connected": False, "requests": []}
-        if getattr(self, "current_submission", None) is None and self.data.get("running"):
-            fields["running"] = False
-        self.update(**fields)
+        with self.lock:
+            getattr(self, "autonomous_prompts", set()).clear()
+            getattr(self, "observed_prompts", set()).clear()
+            self.pending_requests.clear()
+            self.last_task_completed_at = None
+            fields = {"connected": False, "requests": []}
+            if getattr(self, "current_submission", None) is None and self.data.get("running"):
+                fields["running"] = False
+            self.update(**fields)
 
     def release_mode(self):
         if self.config.get("pendingInterjections"): return None
@@ -194,30 +197,71 @@ class GrokSession(AcpSession):
                 env = os.environ.copy()
                 env["LUMA_LANG"] = lang_code()
                 if env_overrides: env.update(env_overrides)
-                leader = spawn_process([binary, "--no-auto-update", "agent", "--leader-socket", self.owner.socket,
-                    "leader", "--no-exit-on-disconnect", "--relay-on-demand"], cwd=self.config["cwd"], env=env,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
-                diagnostic = bytearray()
-                def drain():
-                    while True:
-                        block = leader.stderr.read1(2048)
-                        if not block: break
-                        diagnostic.extend(block); del diagnostic[:-8192]
-                threading.Thread(target=drain, daemon=True, name="LumaGrokLeaderDiagnostic").start()
+                owner_dir = Path(self.owner.directory)
+                owner_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                stderr_log = owner_dir / "leader.stderr.log"
+                stderr_fd = os.open(str(stderr_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    os.fchmod(stderr_fd, 0o600)
+                    leader = spawn_process([binary, "--no-auto-update", "agent", "--leader-socket", self.owner.socket,
+                        "leader", "--no-exit-on-disconnect", "--relay-on-demand"], cwd=self.config["cwd"], env=env,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_fd, start_new_session=True)
+                finally:
+                    os.close(stderr_fd)
                 self.owner.handle.update(kind="grok-leader", pid=leader.pid, processStart=process_start(leader.pid), binary=binary)
-                self.save()
                 self._launched_owner = True
+                try:
+                    self.save()
+                except Exception:
+                    if not self.config.get("creationUnknown"):
+                        try:
+                            self.owner.stop(force=True)
+                        except Exception:
+                            pass
+                        try:
+                            leader.wait(timeout=1)
+                        except Exception:
+                            pass
+                        self._launched_owner = False
+                    raise
                 end = time.monotonic() + 15
                 while time.monotonic() < end and not Path(self.owner.socket).exists() and leader.poll() is None: time.sleep(.05)
                 locked = grok_lock_leader(self.owner.socket)
                 if locked:
                     self.owner.handle.update(pid=locked[0], processStart=locked[1])
-                    self.save()
+                    try:
+                        self.save()
+                    except Exception:
+                        if not self.config.get("creationUnknown"):
+                            try:
+                                self.owner.stop(force=True)
+                            except Exception:
+                                pass
+                            try:
+                                leader.wait(timeout=1)
+                            except Exception:
+                                pass
+                            self._launched_owner = False
+                        raise
                 if (leader.poll() is not None and not locked) or not Path(self.owner.socket).exists():
+                    diagnostic = b""
+                    try:
+                        read_fd = os.open(str(stderr_log), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        with os.fdopen(read_fd, "rb") as log_in:
+                            log_in.seek(0, os.SEEK_END)
+                            size = log_in.tell()
+                            log_in.seek(max(0, size - 8192))
+                            diagnostic = log_in.read(8192)
+                    except OSError:
+                        diagnostic = b""
                     if not self.config.get("creationUnknown"):
                         try:
                             self.owner.stop(force=True)
                             self.save()
+                        except Exception:
+                            pass
+                        try:
+                            leader.wait(timeout=1)
                         except Exception:
                             pass
                         self._launched_owner = False
@@ -227,6 +271,7 @@ class GrokSession(AcpSession):
                         tr("；请在普通终端检查 Grok 原生配置", "; verify native Grok config in a regular terminal")
                     )
                     raise Rejected(tr("Grok 私有 leader 未启动", "Grok private leader failed to start") + reason)
+                threading.Thread(target=leader.wait, daemon=True, name="LumaGrokLeaderReap").start()
             elif not self.owner.alive():
                 raise Rejected(tr("Grok 私有 leader 已退出，不能自动建立替代执行进程", "Grok private leader has exited; cannot automatically spawn a replacement process"))
             argv = [binary, "--no-auto-update", "agent", "--leader", "--leader-socket", self.owner.socket, "stdio"]
@@ -302,8 +347,9 @@ class GrokSession(AcpSession):
                     unfinished_prompt = pid
                     break
         self.flush_replay()
-        self.finish_chunk()
-        self.chunk_id = self.chunk_kind = None
+        with self.lock:
+            self.finish_chunk()
+            self.chunk_id = self.chunk_kind = self.chunk_prompt = None
         self.update(historyReady=True, capabilities={**self.data["capabilities"],
                     "steer": self.is_grok, "queue": False, "skills": False, "compact": False})
         if hasattr(self, "owner"): self.update(canOpenTui=True, ownerInstanceId=self.owner.handle["instanceId"])
@@ -607,7 +653,7 @@ class GrokSession(AcpSession):
 
     def prompt(self, payload):
         ident = payload["submissionId"]
-        blocks = ([{"type": "text", "text": payload["text"]}] if payload["text"] else []) + image_blocks(payload.get("images", []))
+        blocks = ([{"type": "text", "text": payload["text"]}] if payload["text"] else []) + image_blocks(payload.get("images") or [])
         if payload.get("steer"):
             def interject():
                 try:
@@ -624,22 +670,34 @@ class GrokSession(AcpSession):
             threading.Thread(target=interject, daemon=True, name="LumaGrokInterject").start()
             return False
         turn = {"event": threading.Event(), "result": None}
-        self.turns[ident] = turn
-        self.current_submission = ident
-        self.chunk_kind = None
-        self.update(running=True)
-        self.row(item(ident, "user", payload["text"], turnId=ident, origin="local"))
+        with self.lock:
+            self.turns[ident] = turn
+            self.current_submission = ident
+            self.chunk_id = self.chunk_kind = self.chunk_prompt = None
+            self.update(running=True)
+            self.row(item(ident, "user", payload["text"], turnId=ident, origin="local"))
+        peer = self.peer
         def execute():
             key = str(uuid.uuid4())
             waiter = queue.Queue(maxsize=1)
-            with self.peer.lock: self.peer.pending[key] = waiter
+            registered = False
             try:
-                self.peer.send({"jsonrpc": "2.0", "id": key, "method": "session/prompt", "params": {
+                if peer is None or getattr(peer, "closed", False):
+                    raise ConnectionError(tr("Grok 原生连接已断开，请重连", "Grok native connection dropped; please reconnect"))
+                with peer.lock:
+                    if getattr(peer, "closed", False):
+                        raise ConnectionError(tr("Grok 原生连接已断开，请重连", "Grok native connection dropped; please reconnect"))
+                    peer.pending[key] = waiter
+                    registered = True
+                peer.send({"jsonrpc": "2.0", "id": key, "method": "session/prompt", "params": {
                     "sessionId": self.data["nativeId"], "prompt": blocks,
                     "_meta": {"promptId": ident, "requestId": ident}}})
                 while not turn["event"].is_set():
                     try: response = waiter.get(timeout=.25)
-                    except queue.Empty: continue
+                    except queue.Empty:
+                        if getattr(peer, "closed", False):
+                            raise ConnectionError(tr("Grok 原生连接已断开，请重连", "Grok native connection dropped; please reconnect"))
+                        continue
                     if isinstance(response, Exception): raise response
                     if "error" in response:
                         error = response["error"]
@@ -651,6 +709,7 @@ class GrokSession(AcpSession):
                         if self.current_submission == ident:
                             self.receipt(ident, "rejected")
                             self.finish_chunk("unknown")
+                            self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                             self.current_submission = None
                             self.update(running=False)
                             self.fail(exc)
@@ -659,11 +718,13 @@ class GrokSession(AcpSession):
                     with self.lock:
                         if self.current_submission == ident:
                             self.finish_chunk("unknown")
+                            self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                             self.current_submission = None
                             self.update(running=False)
                             self.fail(exc)
             finally:
-                with self.peer.lock: self.peer.pending.pop(key, None)
+                if registered and peer is not None:
+                    with peer.lock: peer.pending.pop(key, None)
                 self.turns.pop(ident, None)
         threading.Thread(target=execute, daemon=True, name="LumaGrokPrompt").start()
         return False
@@ -702,6 +763,37 @@ class GrokSession(AcpSession):
             if getattr(self, "current_submission", None) is None and not self.data.get("running"):
                 self.update(running=True)
 
+    def _clear_pending_requests_locked(self, *, session_ids=None, include_inactive_children=False, clear_all=False):
+        active_statuses = {"running", "pending", "in_progress"}
+        for key, raw in list(self.pending_requests.items()):
+            if clear_all:
+                self.answered(key)
+                continue
+            raw_sid = raw.get("params", {}).get("sessionId")
+            if session_ids is not None and raw_sid in session_ids:
+                self.answered(key)
+                continue
+            if include_inactive_children and raw_sid and raw_sid != self.data.get("nativeId"):
+                sub_id = self.child_sessions.get(raw_sid)
+                sub_status = self.subagents.get(sub_id, {}).get("status") if sub_id else None
+                if sub_status not in active_statuses:
+                    self.answered(key)
+
+    def _cancel_pending_requests(self, session_ids=None):
+        with self.answer_lock:
+            with self.lock:
+                targets = [
+                    (key, raw)
+                    for key, raw in list(self.pending_requests.items())
+                    if session_ids is None or raw.get("params", {}).get("sessionId") in session_ids
+                ]
+            for key, raw in targets:
+                choice = raw.get("_cancelChoice", "cancel")
+                try:
+                    self.answer({"id": key, "choice": choice, "answers": {}})
+                except Exception:
+                    self.answered(key)
+
     def complete_turn(self, ident, result, replay=False):
         if not ident: return
         if replay:
@@ -720,8 +812,13 @@ class GrokSession(AcpSession):
                 self.last_task_completed_at = None
                 if self.chunk_prompt == ident:
                     self.finish_chunk(status)
-                    self.chunk_id = self.chunk_kind = None
+                    self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                 if getattr(self, "current_submission", None) is None and not prompts and not getattr(self, "observed_prompts", None) and (was_tracked or self.data.get("running")):
+                    self._clear_pending_requests_locked(
+                        session_ids={self.data["nativeId"], None, ""},
+                        include_inactive_children=True,
+                        clear_all=stop in ("cancelled", "error"),
+                    )
                     self._flush_interjections(force=True)
                     self.update(running=False)
                     settled_auto = True
@@ -745,13 +842,18 @@ class GrokSession(AcpSession):
                     observed.discard(ident)
                 if self.chunk_prompt == ident:
                     self.finish_chunk(status)
-                    self.chunk_id = self.chunk_kind = None
+                    self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                 if stop in ("cancelled", "error"):
                     background = set(self.background_tools.values())
                     for key, row in list(self.rows.items()):
                         if key not in background and row.get("turnId") == ident and row.get("status") in ("running", "in_progress", "pending"):
                             self.row({**row, "status": "cancelled" if stop == "cancelled" else "unknown"})
                 if getattr(self, "current_submission", None) is None and not observed and not getattr(self, "autonomous_prompts", None) and self.data.get("running"):
+                    self._clear_pending_requests_locked(
+                        session_ids={self.data["nativeId"], None, ""},
+                        include_inactive_children=True,
+                        clear_all=stop in ("cancelled", "error"),
+                    )
                     self._flush_interjections(force=True)
                     self.update(running=False)
                     settled_observed = True
@@ -764,14 +866,19 @@ class GrokSession(AcpSession):
         stop = result.get("stopReason", result.get("stop_reason", "end_turn"))
         status = "cancelled" if stop == "cancelled" else "failed" if stop == "error" else "completed"
         with self.lock:
-            if self.chunk_prompt == ident: self.finish_chunk(status)
+            if self.chunk_prompt == ident:
+                self.finish_chunk(status)
+                self.chunk_id = self.chunk_kind = self.chunk_prompt = None
             if stop in ("cancelled", "error"):
                 background = set(self.background_tools.values())
                 for key, row in list(self.rows.items()):
                     if key not in background and row.get("turnId") == ident and row.get("status") in ("running", "in_progress", "pending"):
                         self.row({**row, "status": "cancelled" if stop == "cancelled" else "unknown"})
-            for key, raw in list(self.pending_requests.items()):
-                if raw.get("params", {}).get("sessionId") == self.data["nativeId"]: self.answered(key)
+            self._clear_pending_requests_locked(
+                session_ids={self.data["nativeId"], None, ""},
+                include_inactive_children=True,
+                clear_all=stop in ("cancelled", "error"),
+            )
             self._flush_interjections(force=True)
             self.current_submission = None
             self.update(running=False)
@@ -779,31 +886,38 @@ class GrokSession(AcpSession):
                 self.fail(Rejected(safe_reason(result.get("agent_result") or result.get("agentResult") or tr("Grok 执行失败", "Grok execution failed"))))
         threading.Thread(target=self.refresh_metrics, daemon=True, name="LumaGrokUsage").start()
 
-    def fold_user_echo(self, prompt, body, content, replay, ts=0):
-        ident = prompt or self.current_submission
-        if not ident or ident not in self.config.get("receipts", {}): return False
-        old = self.rows.get(ident)
-        if not old or old.get("role") != "user": return False
-        merged = old.get("text") or ""
-        if body and merged and body != merged and not merged.startswith(body) and not body.startswith(merged):
-            return False
-        if not merged or (body.startswith(merged) and body != merged): merged = body
-        self.finish_chunk()
-        self.chunk_id = ident
-        self.chunk_kind = "user_message_chunk"
-        self.chunk_prompt = prompt or ident
-        shown = {**old, "text": merged, "media": old.get("media", []) + self.media(content), "turnId": old.get("turnId") or ident}
-        if ts and not old.get("timestampMs"): shown["timestampMs"] = ts
-        if replay: shown["status"] = "completed"
-        self.row(shown)
-        if prompt and (prompt == self.current_submission or (replay and prompt in self.config.get("receipts", {}))):
+    def fold_user_echo(self, prompt, body, content, replay, ts=0, media_items=None):
+        if media_items is None:
+            media_items = self.media(content)
+        with self.lock:
+            ident = prompt or self.current_submission
+            if not ident or ident not in self.config.get("receipts", {}): return False
+            old = self.rows.get(ident)
+            if not old or old.get("role") != "user": return False
+            merged = old.get("text") or ""
+            if body and merged and body != merged and not merged.startswith(body) and not body.startswith(merged):
+                return False
+            if not merged or (body.startswith(merged) and body != merged): merged = body
+            self.finish_chunk()
+            self.chunk_id = ident
+            self.chunk_kind = "user_message_chunk"
+            self.chunk_prompt = prompt or ident
+            shown = {**old, "text": merged, "media": old.get("media", []) + media_items, "turnId": old.get("turnId") or ident}
+            if ts and not old.get("timestampMs"): shown["timestampMs"] = ts
+            if replay: shown["status"] = "completed"
+            self.row(shown)
+            should_accept = bool(prompt and (prompt == self.current_submission or (replay and prompt in self.config.get("receipts", {}))))
+        if should_accept:
             self.receipt(prompt, "accepted")
             self.consumed(prompt)
         return True
 
     def stop(self):
-        self.peer.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {
-            "sessionId": self.data["nativeId"], "_meta": {"cancelTrigger": "ctrl_c"}}})
+        peer = self.peer
+        if peer is not None:
+            peer.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {
+                "sessionId": self.data["nativeId"], "_meta": {"cancelTrigger": "ctrl_c"}}})
+        self._cancel_pending_requests()
         return {}
 
     def event(self, frame):
@@ -827,7 +941,9 @@ class GrokSession(AcpSession):
                 return
         if self.loading and not self.processing_replay and params.get("_meta", {}).get("isReplay") and (method == "session/update" or method in EXT_UPDATES):
             if not self.replay_started:
-                with self.lock: self.rows.clear()
+                with self.lock:
+                    self.rows.clear()
+                    self.set_task_plan(None)
                 self.replay_started = True
             self.replay_frames.append(frame)
             if params.get("update", {}).get("sessionUpdate") == "turn_completed": self.flush_replay()
@@ -845,17 +961,19 @@ class GrokSession(AcpSession):
                 self.grok_context_tokens = meta["totalTokens"]; self.render_metrics()
             if kind == "turn_completed":
                 if meta.get("isReplay"):
-                    self.finish_chunk()
-                    self.chunk_id = self.chunk_kind = None
+                    with self.lock:
+                        self.finish_chunk()
+                        self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                 if ts:
                     turn_prompt_id = update.get("prompt_id") or update.get("promptId")
-                    for row in reversed(list(self.rows.values())):
-                        if turn_prompt_id and row.get("turnId") != turn_prompt_id:
-                            continue
-                        if row.get("role") in ("tool", "reasoning") or row.get("kind") == "reasoning":
-                            if (row.get("completedAtMs") or 0) < ts:
-                                self.row({**row, "completedAtMs": ts})
-                        break
+                    with self.lock:
+                        for row in reversed(list(self.rows.values())):
+                            if turn_prompt_id and row.get("turnId") != turn_prompt_id:
+                                continue
+                            if row.get("role") in ("tool", "reasoning") or row.get("kind") == "reasoning":
+                                if (row.get("completedAtMs") or 0) < ts:
+                                    self.row({**row, "completedAtMs": ts})
+                            break
                 if isinstance(update.get("usage"), dict): self.grok_last_usage = update["usage"]
                 self.complete_turn(update.get("prompt_id") or update.get("promptId"), update, replay=bool(meta.get("isReplay")))
                 return
@@ -892,7 +1010,7 @@ class GrokSession(AcpSession):
                 if not meta.get("isReplay"):
                     with self.lock:
                         self.finish_chunk()
-                        self.chunk_id = self.chunk_kind = None
+                        self.chunk_id = self.chunk_kind = self.chunk_prompt = None
                         self._flush_interjections()
                         for entry in self.config.get("pendingInterjections", []):
                             entry["armed"] = True
@@ -907,38 +1025,49 @@ class GrokSession(AcpSession):
                 if update.get("_meta", {}).get("hideFromScrollback") is True: return
                 content = update.get("content", {})
                 body = content.get("_meta", {}).get("displayText") or text(content)
-                if not body and not self.media(content): return
-                if kind == "user_message_chunk" and self.fold_user_echo(prompt, body, content, bool(meta.get("isReplay")), ts=ts):
+                media_items = self.media(content)
+                if not body and not media_items: return
+                if kind == "user_message_chunk" and self.fold_user_echo(prompt, body, content, bool(meta.get("isReplay")), ts=ts, media_items=media_items):
                     return
                 if kind != "user_message_chunk" and not meta.get("isReplay"):
                     if isinstance(prompt, str) and prompt.startswith("interject-fallback-") and not self.current_submission:
                         self._flush_interjections(force=True)
-                        self.current_submission = prompt
-                        self.update(running=True)
+                        with self.lock:
+                            self.current_submission = prompt
+                            self.update(running=True)
                     else:
                         self._flush_interjections()
                         self._note_observed_prompt(prompt)
                 discrete = kind == "user_message_chunk"
-                reuse_prompt = (
-                    kind == "user_message_chunk"
-                    and bool(prompt)
-                    and prompt in self.config.get("receipts", {})
-                    and prompt not in self.rows
-                )
-                if self.chunk_kind != kind or self.chunk_prompt != prompt or discrete:
-                    self.finish_chunk()
-                    self.chunk_id = prompt if reuse_prompt else "grok:" + (str(event_id) if event_id else str(uuid.uuid4()))
-                    self.chunk_kind = kind
-                    self.chunk_prompt = prompt
-                    self.row(item(self.chunk_id, CONTENT[kind], "", turnId=prompt or "", kind="reasoning" if kind == "agent_thought_chunk" else "", timestampMs=ts))
-                old = self.rows[self.chunk_id]
-                chunk_updates = {"text": old["text"] + body, "media": old.get("media", []) + self.media(content), "status": "completed" if meta.get("isReplay") else "running"}
-                if not old.get("timestampMs") and ts:
-                    chunk_updates["timestampMs"] = ts
-                if kind == "agent_thought_chunk" and ts:
-                    chunk_updates["completedAtMs"] = ts
-                self.row({**old, **chunk_updates})
-                if prompt and (prompt == self.current_submission or (meta.get("isReplay") and prompt in self.config.get("receipts", {}))) and (kind != "user_message_chunk" or self.chunk_id == prompt):
+                with self.lock:
+                    reuse_prompt = (
+                        kind == "user_message_chunk"
+                        and bool(prompt)
+                        and prompt in self.config.get("receipts", {})
+                        and prompt not in self.rows
+                    )
+                    if self.chunk_kind != kind or self.chunk_prompt != prompt or discrete or not self.chunk_id or self.chunk_id not in self.rows:
+                        self.finish_chunk()
+                        self.chunk_id = prompt if reuse_prompt else "grok:" + (str(event_id) if event_id else str(uuid.uuid4()))
+                        self.chunk_kind = kind
+                        self.chunk_prompt = prompt
+                        self.row(item(self.chunk_id, CONTENT[kind], "", turnId=prompt or "", kind="reasoning" if kind == "agent_thought_chunk" else "", timestampMs=ts))
+                    chunk_id = self.chunk_id
+                    old = self.rows.get(chunk_id)
+                    if old is None:
+                        old = item(chunk_id, CONTENT[kind], "", turnId=prompt or "", kind="reasoning" if kind == "agent_thought_chunk" else "", timestampMs=ts)
+                    chunk_updates = {"text": old.get("text", "") + body, "media": old.get("media", []) + media_items, "status": "completed" if meta.get("isReplay") else "running"}
+                    if not old.get("timestampMs") and ts:
+                        chunk_updates["timestampMs"] = ts
+                    if kind == "agent_thought_chunk" and ts:
+                        chunk_updates["completedAtMs"] = ts
+                    self.row({**old, **chunk_updates})
+                    should_accept = bool(
+                        prompt
+                        and (prompt == self.current_submission or (meta.get("isReplay") and prompt in self.config.get("receipts", {})))
+                        and (kind != "user_message_chunk" or chunk_id == prompt)
+                    )
+                if should_accept:
                     self.receipt(prompt, "accepted")
                     self.consumed(prompt)
                 return
@@ -946,8 +1075,9 @@ class GrokSession(AcpSession):
                 if not meta.get("isReplay"):
                     if isinstance(prompt, str) and prompt.startswith("interject-fallback-") and not self.current_submission:
                         self._flush_interjections(force=True)
-                        self.current_submission = prompt
-                        self.update(running=True)
+                        with self.lock:
+                            self.current_submission = prompt
+                            self.update(running=True)
                     else:
                         self._flush_interjections()
                         self._note_observed_prompt(prompt)
@@ -955,40 +1085,80 @@ class GrokSession(AcpSession):
                     self.receipt(prompt, "accepted")
                     self.consumed(prompt)
             if kind in ("tool_call", "tool_call_update"):
-                self.finish_chunk()
-                self.chunk_id = self.chunk_kind = None
-                ident = "tool-" + update["toolCallId"]
-                old = self.rows.get(ident, item(ident, "tool", tr("工具", "Tool"), kind="tool"))
-                fields = {"turnId": prompt} if prompt else {}
-                for source, target in (("title", "text"), ("kind", "toolKind"), ("status", "status")):
-                    if source in update: fields[target] = update[source]
-                if fields.get("status") == "completed" and old.get("status") == "running" and ident in self.background_tools.values():
-                    fields.pop("status")
-                if "rawInput" in update: fields["input"] = json.dumps(update["rawInput"], ensure_ascii=False)
-                if "content" in update or "rawOutput" in update:
-                    has_content = "content" in update
-                    has_raw = "rawOutput" in update
-                    if has_content:
-                        fields["media"] = self.media(update["content"])
-                    if has_content and has_raw:
-                        fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
-                    elif has_content:
-                        fields["outcome"] = display_tool_output(update["content"], None)
+                tool_media = self.media(update["content"]) if "content" in update else None
+                with self.lock:
+                    self.finish_chunk()
+                    self.chunk_id = self.chunk_kind = self.chunk_prompt = None
+                    ident = "tool-" + update["toolCallId"]
+                    old = self.rows.get(ident, item(ident, "tool", tr("工具", "Tool"), kind="tool"))
+                    fields = {"turnId": prompt} if prompt else {}
+                    for source, target in (("title", "text"), ("kind", "toolKind"), ("status", "status")):
+                        if source in update: fields[target] = update[source]
+                    if fields.get("status") == "completed" and old.get("status") == "running" and ident in self.background_tools.values():
+                        fields.pop("status")
+                    if "rawInput" in update: fields["input"] = json.dumps(update["rawInput"], ensure_ascii=False)
+                    if "content" in update or "rawOutput" in update:
+                        has_content = "content" in update
+                        has_raw = "rawOutput" in update
+                        if has_content:
+                            fields["media"] = tool_media
+                        if has_content and has_raw:
+                            fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
+                        elif has_content:
+                            fields["outcome"] = display_tool_output(update["content"], None)
+                        else:
+                            raw_text = display_tool_output(None, update["rawOutput"])
+                            prev_out = old.get("outcome", "")
+                            if raw_text and (not prev_out or not is_json_fallback_output(update["rawOutput"], raw_text)):
+                                fields["outcome"] = raw_text
+                    adjust = self.native_tool(update, old)
+                    if adjust.pop("dropKind", False): fields.pop("toolKind", None)
+                    fields.update(adjust)
+                    if not old.get("timestampMs") and ts:
+                        fields["timestampMs"] = ts
+                    effective_status = fields.get("status", old.get("status", ""))
+                    if ts and effective_status not in ("running", "in_progress", "pending", ""):
+                        fields["completedAtMs"] = ts
+                    merged_row = {**old, **fields}
+                    tname = merged_row.get("toolName") or update.get("name") or update.get("title") or ""
+                    if tname in ("TodoWrite", "todowrite", "todo_write"):
+                        if effective_status == "failed":
+                            if merged_row.get("kind") == "task_plan":
+                                merged_row["kind"] = "tool"
+                        else:
+                            raw_in = update.get("rawInput") if "rawInput" in update else merged_row.get("input")
+                            cur_plan = self.data.get("taskPlan")
+                            prev_entries = cur_plan.get("entries") if isinstance(cur_plan, dict) else None
+                            ok_todo, todo_entries = parse_todo_write(raw_in, allow_description=True, existing_entries=prev_entries)
+                            if ok_todo:
+                                merged_row["kind"] = "task_plan"
+                                self.row(merged_row)
+                                self.set_task_plan(
+                                    build_task_plan(
+                                        "grokTodo",
+                                        todo_entries,
+                                        self.current_user_turn_ordinal(),
+                                        turn_id=merged_row.get("turnId", ""),
+                                        source_item_id=ident,
+                                    )
+                                )
+                            else:
+                                self.row(merged_row)
                     else:
-                        raw_text = display_tool_output(None, update["rawOutput"])
-                        prev_out = old.get("outcome", "")
-                        if raw_text and (not prev_out or not is_json_fallback_output(update["rawOutput"], raw_text)):
-                            fields["outcome"] = raw_text
-                adjust = self.native_tool(update, old)
-                if adjust.pop("dropKind", False): fields.pop("toolKind", None)
-                fields.update(adjust)
-                if not old.get("timestampMs") and ts:
-                    fields["timestampMs"] = ts
-                effective_status = fields.get("status", old.get("status", ""))
-                if ts and effective_status not in ("running", "in_progress", "pending", ""):
-                    fields["completedAtMs"] = ts
-                self.row({**old, **fields})
+                        self.row(merged_row)
                 self.note_spawn(update)
+            elif kind == "plan":
+                ok_plan, plan_entries, explanation = parse_acp_plan(update)
+                if ok_plan:
+                    self.set_task_plan(
+                        build_task_plan(
+                            "acp",
+                            plan_entries,
+                            self.current_user_turn_ordinal(),
+                            turn_id=prompt or "",
+                            explanation=explanation,
+                        )
+                    )
             elif kind == "current_mode_update":
                 mode_id = update.get("currentModeId")
                 if mode_id in ("plan", "build"):
@@ -1039,13 +1209,13 @@ class GrokSession(AcpSession):
             return
         if method == "x.ai/ask_user_question" and "id" in frame:
             questions = params.get("questions", [])
-            self.request(str(frame["id"]), frame, "Answer", "", [{"id": "accept", "label": tr("确认", "Confirm")}, {"id": "cancel", "label": tr("取消", "Cancel")}],
+            self.request(str(frame["id"]), {**frame, "_cancelChoice": "cancel"}, "Answer", "", [{"id": "accept", "label": tr("确认", "Confirm")}, {"id": "cancel", "label": tr("取消", "Cancel")}],
                 [{"id": str(i), "header": q.get("header", ""), "prompt": q.get("question", ""),
                   "options": [o["label"] for o in q.get("options", [])], "multiple": bool(q.get("multiSelect"))} for i,q in enumerate(questions)],
                 submit_choice="accept", skip_choice="cancel")
             return
         if method == "x.ai/exit_plan_mode" and "id" in frame:
-            self.request(str(frame["id"]), frame, tr("计划", "Plan"), params.get("planContent") or "", [
+            self.request(str(frame["id"]), {**frame, "_cancelChoice": "cancelled"}, tr("计划", "Plan"), params.get("planContent") or "", [
                 {"id": "approved", "label": tr("执行", "Execute")}, {"id": "cancelled", "label": tr("取消", "Cancel")}, {"id": "abandoned", "label": tr("放弃", "Abandon")}]); return
         if method == "session/request_permission" and "id" in frame:
             tool = params.get("toolCall", {})
@@ -1192,14 +1362,12 @@ class GrokSession(AcpSession):
             messages.append(item(ident + ":user:" + str(len(messages)), "user", body, timestampMs=ts))
         elif kind == "agent_thought_chunk":
             if messages and messages[-1].get("kind") == "reasoning":
-                if messages[-1].get("text") == body: return
                 messages[-1]["text"] = (messages[-1].get("text") or "") + body
                 if ts and not messages[-1].get("timestampMs"): messages[-1]["timestampMs"] = ts
                 if ts: messages[-1]["completedAtMs"] = ts
             else:
                 messages.append(item(ident + ":thought:" + str(len(messages)), "tool", body, kind="reasoning", timestampMs=ts, completedAtMs=ts))
         elif messages and messages[-1].get("role") == "assistant":
-            if messages[-1].get("text") == body: return
             messages[-1]["text"] = (messages[-1].get("text") or "") + body
             if ts and not messages[-1].get("timestampMs"): messages[-1]["timestampMs"] = ts
         else:
@@ -1271,39 +1439,52 @@ class GrokSession(AcpSession):
                 description = update.get("description") if isinstance(update.get("description"), str) else ""
                 self.claim_spawn(ident, description)
             elif ident and kind == "subagent_finished":
+                child_sids = {sid for sid, mapped in self.child_sessions.items() if mapped == ident}
+                if child: child_sids.add(child)
+                child_sids.add(ident)
+                with self.lock:
+                    self._clear_pending_requests_locked(session_ids=child_sids)
                 output = update.get("output") if isinstance(update.get("output"), str) else ""
                 self.ensure_child_output(ident, output)
             return True
         if kind == "task_backgrounded":
             ident = "tool-" + update["tool_call_id"]
-            self.background_tools[update["task_id"]] = ident
-            self.row({**self.rows.get(ident, item(ident, "tool", update.get("command", ""), kind="tool")), "status": "running", "toolKind": "execute"}); return True
+            with self.lock:
+                self.background_tools[update["task_id"]] = ident
+                self.row({**self.rows.get(ident, item(ident, "tool", update.get("command", ""), kind="tool")), "status": "running", "toolKind": "execute"})
+            return True
         if kind == "task_completed":
             task = update.get("task_snapshot", {})
-            ident = self.background_tools.get(task.get("id") or task.get("task_id"))
-            if not getattr(self, "processing_replay", False) and not getattr(self, "loading", False):
-                self.last_task_completed_at = time.monotonic()
-            if ident and ident in self.rows:
-                self.row({**self.rows[ident], "status": "failed" if task.get("exit_code") not in (None, 0) or task.get("signal") else "completed", "outcome": text(task.get("output"))})
+            with self.lock:
+                ident = self.background_tools.get(task.get("id") or task.get("task_id"))
+                if not getattr(self, "processing_replay", False) and not getattr(self, "loading", False):
+                    self.last_task_completed_at = time.monotonic()
+                old = self.rows.get(ident) if ident else None
+                if old is not None:
+                    self.row({**old, "status": "failed" if task.get("exit_code") not in (None, 0) or task.get("signal") else "completed", "outcome": text(task.get("output"))})
             return True
         if kind == "background_tasks":
             present = set()
-            for task in update.get("tasks", []):
-                task_id = task.get("task_id")
-                if not task_id: continue
-                present.add(task_id)
-                ident = self.background_tools.setdefault(task_id, "grok-bg:" + task_id)
-                old = self.rows.get(ident, item(ident, "tool", task.get("display_command") or task.get("command", ""), kind="tool"))
-                self.row({**old, "status": task.get("status", "unknown"), "toolKind": "execute"})
-            if not update.get("truncated"):
-                for task_id, ident in self.background_tools.items():
-                    if task_id not in present and self.rows.get(ident, {}).get("status") in ("running", "in_progress", "pending"):
-                        self.row({**self.rows[ident], "status": "unknown"})
+            with self.lock:
+                for task in update.get("tasks", []):
+                    task_id = task.get("task_id")
+                    if not task_id: continue
+                    present.add(task_id)
+                    ident = self.background_tools.setdefault(task_id, "grok-bg:" + task_id)
+                    old = self.rows.get(ident, item(ident, "tool", task.get("display_command") or task.get("command", ""), kind="tool"))
+                    self.row({**old, "status": task.get("status", "unknown"), "toolKind": "execute"})
+                if not update.get("truncated"):
+                    for task_id, ident in list(self.background_tools.items()):
+                        old = self.rows.get(ident)
+                        if task_id not in present and old and old.get("status") in ("running", "in_progress", "pending"):
+                            self.row({**old, "status": "unknown"})
             return True
         if kind == "monitor_event":
-            ident = self.background_tools.get(update.get("task_id"))
-            if ident and ident in self.rows:
-                old = self.rows[ident]; self.row({**old, "outcome": old.get("outcome", "") + update.get("event_text", "") + "\n"})
+            with self.lock:
+                ident = self.background_tools.get(update.get("task_id"))
+                old = self.rows.get(ident) if ident else None
+                if old is not None:
+                    self.row({**old, "outcome": old.get("outcome", "") + update.get("event_text", "") + "\n"})
             return True
         return False
 

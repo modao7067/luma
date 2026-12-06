@@ -16,6 +16,7 @@ object CodexProjection {
     fun item(item: JSONObject, previous: ConversationItem? = null): ConversationItem {
         val type = item.optString("type")
         val id = item.optString("id")
+        val fileChanges = if (type == "fileChange") item.optJSONArray("changes")?.objects().orEmpty() else emptyList()
         val previousCommand = previous?.takeIf { it.id == id && it.kind == "commandExecution" && type == "commandExecution" }
         val command = if (type == "commandExecution") item.stringOrNull("command") ?: previousCommand?.input.orEmpty() else ""
         val projected = when (type) {
@@ -43,7 +44,7 @@ object CodexProjection {
             "plan" -> ConversationItem(id, "assistant", item.optString("text"))
             "commandExecution" -> ConversationItem(id, "tool", command.ifBlank { tr("命令", "Command") },
                 item.stringOrNull("aggregatedOutput") ?: previousCommand?.detail.orEmpty(), item.optString("status"))
-            "fileChange" -> ConversationItem(id, "tool", tr("文件变更", "File changes"), (item.optJSONArray("changes") ?: JSONArray()).objects().joinToString("\n\n") {
+            "fileChange" -> ConversationItem(id, "tool", tr("文件变更", "File changes"), fileChanges.joinToString("\n\n") {
                 it.optString("path") + "\n" + it.optString("diff")
             }, item.optString("status"))
             "mcpToolCall" -> ConversationItem(id, "tool", item.optString("server") + " · " + item.optString("tool"), mcpToolDetail(item), item.optString("status"))
@@ -70,7 +71,7 @@ object CodexProjection {
             "commandExecution" -> command
             "mcpToolCall", "dynamicToolCall" -> item.opt("arguments")?.toString().orEmpty()
             "webSearch" -> item.optString("query")
-            "fileChange" -> item.optJSONArray("changes")?.objects()?.joinToString("\n") { it.optString("path") }.orEmpty()
+            "fileChange" -> fileChanges.joinToString("\n") { it.optString("path") }
             "collabAgentToolCall" -> item.stringOrNull("prompt").orEmpty()
             else -> ""
         }
@@ -83,7 +84,23 @@ object CodexProjection {
         } else emptyList()
         return projected.copy(kind = type, input = input, outcome = outcome, toolName = toolName, media = MediaProjection.codex(item),
             commandActions = commandActions,
-            commandCwd = if (type == "commandExecution") item.stringOrNull("cwd") ?: previousCommand?.commandCwd.orEmpty() else "")
+            commandCwd = if (type == "commandExecution") item.stringOrNull("cwd") ?: previousCommand?.commandCwd.orEmpty() else "",
+            fileEdits = fileChanges.mapNotNull(::fileEdit))
+    }
+
+    private fun fileEdit(change: JSONObject): ConversationFileEdit? {
+        val kind = change.optJSONObject("kind")
+        val path = kind?.stringOrNull("move_path") ?: change.stringOrNull("path") ?: return null
+        val diff = change.optString("diff")
+        val added = kind?.optString("type") == "add"
+        val deleted = kind?.optString("type") == "delete"
+        if ((!added && !deleted) || diff.isEmpty()) return ConversationFileEdit(path, diff)
+        val lines = diff.removeSuffix("\n").lines()
+        val patch = buildString {
+            appendLine(if (added) "@@ -0,0 +1,${lines.size} @@" else "@@ -1,${lines.size} +0,0 @@")
+            for (line in lines) append(if (added) '+' else '-').appendLine(line)
+        }
+        return ConversationFileEdit(path, patch)
     }
 
     private fun mcpToolDetail(item: JSONObject): String {
@@ -122,6 +139,30 @@ object CodexProjection {
             else -> null
         }
     }.joinToString("\n")
+    fun taskPlan(params: JSONObject, turnOrdinal: Int, previous: TaskPlan? = null): TaskPlan? {
+        val rawPlan = params.optJSONArray("plan") ?: return null
+        if (rawPlan.length() == 0) return null
+        val entries = rawPlan.objects().mapNotNull { stepObj ->
+            val label = (stepObj.stringOrNull("step") ?: stepObj.stringOrNull("content") ?: stepObj.stringOrNull("title"))?.trim().orEmpty()
+            if (label.isEmpty()) null
+            else TaskPlanEntry(
+                text = label,
+                status = NativeCliProjection.parseTaskPlanStatus(stepObj.stringOrNull("status")),
+            )
+        }
+        if (entries.isEmpty()) return null
+        val fresh = TaskPlan(
+            source = "codexPlan",
+            explanation = params.stringOrNull("explanation")?.trim().orEmpty(),
+            entries = entries,
+            turnId = params.stringOrNull("turnId").orEmpty(),
+            turnOrdinal = turnOrdinal,
+            knownStatus = true,
+        )
+        return if (previous != null && previous == fresh) previous else fresh
+    }
+    fun taskPlanFromRollout(raw: JSONObject?, previous: TaskPlan? = null): TaskPlan? =
+        NativeCliProjection.projectTaskPlan(raw, previous)
     fun models(values: JSONArray) = values.objects().filterNot { it.optBoolean("hidden") }.map {
         ModelOption(it.optString("model", it.optString("id")), it.optString("displayName"),
             it.optJSONArray("supportedReasoningEfforts")?.objects()?.map { effort -> effort.optString("reasoningEffort") }.orEmpty(),

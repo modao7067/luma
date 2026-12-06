@@ -60,12 +60,16 @@ public final class BundledTerminalFonts {
     private static Font assetSource(Font shapedFont){return assetSources.get(sourceKey(shapedFont));}
     /** Android always appends system fallback; reject it before measuring or drawing. */
     static PositionedGlyphs shape(char[] text,int start,int count,Paint paint){
-        PositionedGlyphs glyphs=TextRunShaper.shapeTextRun(text,start,count,start,count,0,0,false,paint);
+        Paint activePaint=paint;
+        Typeface bundled=typeface;
+        if(bundled!=null && paint.getTypeface()!=bundled){
+            activePaint=new Paint(paint);
+            activePaint.setTypeface(bundled);
+        }
+        PositionedGlyphs glyphs=TextRunShaper.shapeTextRun(text,start,count,start,count,0,0,false,activePaint);
         for(int i=0;i<glyphs.glyphCount();i++){
             if(glyphs.getGlyphId(i)==0 || assetSource(glyphs.getFont(i))==null){
-                // Non-ASCII terminal cells are isolated by the renderer. A missing
-                // character or combining cluster gets our own replacement glyph.
-                return TextRunShaper.shapeTextRun(REPLACEMENT,0,1,0,1,0,0,false,paint);
+                return TextRunShaper.shapeTextRun(REPLACEMENT,0,1,0,1,0,0,false,activePaint);
             }
         }
         return glyphs;

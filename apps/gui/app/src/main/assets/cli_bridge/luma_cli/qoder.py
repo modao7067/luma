@@ -2,6 +2,7 @@ import shutil
 from .acp import AcpSession
 from .base import item, text
 from .i18n import tr
+from .task_plan import build_task_plan, parse_todo_write
 from .transport import Rejected
 
 class QoderSession(AcpSession):
@@ -86,3 +87,21 @@ class QoderSession(AcpSession):
                     self.replayed_rows.add(ident)
                     self.row(item(ident, role, "", kind="reasoning" if role == "reasoning" else ""))
         super().event(frame)
+        if frame.get("method") == "session/update":
+            update = params.get("update", {})
+            kind = update.get("sessionUpdate")
+            if kind in ("tool_call", "tool_call_update") and update.get("toolCallId"):
+                ident = "tool-" + update["toolCallId"]
+                row = self.rows.get(ident, {})
+                tname = row.get("toolName") or update.get("name") or update.get("title") or ""
+                if tname in ("TodoWrite", "todo_write", "todowrite"):
+                    if row.get("status") == "failed":
+                        if row.get("kind") == "task_plan":
+                            self.row({**row, "kind": "tool"})
+                    else:
+                        raw_in = update.get("rawInput") if "rawInput" in update else row.get("input")
+                        ok_todo, todo_entries = parse_todo_write(raw_in, allow_description=True)
+                        if ok_todo:
+                            if row.get("kind") != "task_plan":
+                                self.row({**row, "kind": "task_plan", "toolName": tname})
+                            self.set_task_plan(build_task_plan("qoderTodo", todo_entries, self.current_user_turn_ordinal(), source_item_id=ident))

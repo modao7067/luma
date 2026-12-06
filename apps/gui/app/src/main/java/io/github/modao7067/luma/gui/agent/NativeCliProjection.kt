@@ -28,7 +28,11 @@ object NativeCliProjection {
         return ConversationItem(getString("id"), role,
             body,
             detail = if (reasoning) optString("text") else stringOrNull("outcome")?.takeIf { it.isNotBlank() } ?: optString("detail"),
-            status = status, media = rows("media").map { media -> MediaResource(media.getString("source"), media.optString("name"), media.optString("mimeType"), sizeBytes = if (media.has("sizeBytes") && !media.isNull("sizeBytes")) media.optLong("sizeBytes").takeIf { it >= 0 } else null) }, kind = optString("kind"), input = optString("input"),
+            status = status, media = rows("media").mapNotNull { media ->
+                val source = media.optString("source")
+                if (source.isBlank() || !MediaProjection.isAllowedProjectedSource(source)) null
+                else MediaResource(source, media.optString("name"), media.optString("mimeType"), sizeBytes = if (media.has("sizeBytes") && !media.isNull("sizeBytes")) media.optLong("sizeBytes").takeIf { it >= 0 } else null)
+            }, kind = optString("kind"), input = optString("input"),
             delivery = if (optString("role") == "user") when (snapshot.optJSONObject("receipts")?.optString(optString("id"))) { "unknown" -> "pending"; "rejected" -> "rejected"; else -> "" } else "",
             turnId = optString("turnId"), toolName = stringOrNull("toolName").orEmpty(), toolKind = stringOrNull("toolKind").orEmpty(),
             nativeInputEvidence = snapshot.optInt("inputEvidenceProtocol") >= 1 && optString("origin") != "local" && snapshot.optJSONObject("receipts")?.optString(optString("id")) !in setOf("unknown", "pending", "rejected"),
@@ -78,6 +82,41 @@ object NativeCliProjection {
         }
         return if (same) previous else next
     }
+    internal fun parseTaskPlanStatus(raw: String?): TaskPlanEntryStatus = when (raw?.trim()?.lowercase()?.replace('-', '_')) {
+        "pending", "todo", "not_started", "queued" -> TaskPlanEntryStatus.Pending
+        "in_progress", "inprogress", "running", "active", "working" -> TaskPlanEntryStatus.InProgress
+        "completed", "done", "finished", "succeeded" -> TaskPlanEntryStatus.Completed
+        "skipped" -> TaskPlanEntryStatus.Skipped
+        "failed", "error" -> TaskPlanEntryStatus.Failed
+        "cancelled", "canceled", "aborted" -> TaskPlanEntryStatus.Cancelled
+        else -> TaskPlanEntryStatus.Unknown
+    }
+    internal fun projectTaskPlan(raw: JSONObject?, previous: TaskPlan?): TaskPlan? {
+        if (raw == null) return null
+        val entryRows = raw.optJSONArray("entries")?.objects().orEmpty()
+        if (entryRows.isEmpty()) return null
+        val entries = entryRows.mapNotNull { row ->
+            val label = row.stringOrNull("text")?.trim().orEmpty()
+            if (label.isEmpty()) null
+            else TaskPlanEntry(
+                text = label,
+                status = parseTaskPlanStatus(row.stringOrNull("status")),
+                priority = row.stringOrNull("priority").orEmpty(),
+                activeText = row.stringOrNull("activeText")?.trim().orEmpty(),
+            )
+        }
+        if (entries.isEmpty()) return null
+        val fresh = TaskPlan(
+            source = raw.stringOrNull("source").orEmpty(),
+            explanation = raw.stringOrNull("explanation")?.trim().orEmpty(),
+            entries = entries,
+            turnId = raw.stringOrNull("turnId").orEmpty(),
+            sourceItemId = raw.stringOrNull("sourceItemId").orEmpty(),
+            turnOrdinal = raw.optInt("turnOrdinal", 0),
+            knownStatus = raw.optBoolean("knownStatus", true),
+        )
+        return if (previous != null && previous == fresh) previous else fresh
+    }
     fun view(s: JSONObject, previous: SessionView): SessionView {
         val caps = s.optJSONObject("capabilities") ?: JSONObject()
         return previous.copy(connected = NativeCliStatePolicy.ready(s), loading = NativeCliStatePolicy.loading(s),
@@ -94,6 +133,7 @@ object NativeCliProjection {
             metrics = s.rows("metrics").map { Metric(it.getString("label"), it.getString("value")) },
             messages = projectMessages(s.rows("messages"), s, previous.messages),
             subAgents = projectSubAgents(s.rows("subAgents"), s, previous.subAgents),
+            taskPlan = projectTaskPlan(s.optJSONObject("taskPlan"), previous.taskPlan),
             queue = (s.rows("queue") + s.rows("hostQueue")).map { QueueEntry(it.getString("id"), stripPiImageHints(s.optString("cli"), it.getString("text")), it.optString("status", tr("待发", "Queued")),
                 canEdit = it.optBoolean("canEdit", false), canSteer = it.optBoolean("canSteer", false), canRemove = it.optBoolean("canRemove", false),
                 clientUserMessageId = it.stringOrNull("clientUserMessageId"), hostOwned = it.optBoolean("hostOwned")) },

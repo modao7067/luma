@@ -95,7 +95,7 @@ public final class ShellService extends Service {
         int index=sessions.indexOf(window.terminal);
         if(index<0)return;
         boolean wasDedicated=managedWorkspace()&&dedicated(window);
-        windows.remove(window.id);sessions.remove(window.terminal);window.terminal.detachExternalPty();
+        windows.remove(window.id);sessions.remove(window.terminal);foregroundSessions.values().removeIf(active->active==window.terminal);window.terminal.detachExternalPty();
         if(managedWorkspace())getSharedPreferences("root-managed-windows",MODE_PRIVATE).edit().remove(window.id).apply();
         getSharedPreferences("root-engines",MODE_PRIVATE).edit().remove(window.id).apply();
         if(window.modeStore!=null)window.modeStore.file.delete();
@@ -127,10 +127,27 @@ public final class ShellService extends Service {
         void onBackendError(String message);
     }
     private final java.util.IdentityHashMap<Object,Listener> listeners=new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<Object,TerminalSession> foregroundSessions=new java.util.IdentityHashMap<>();
     public void registerListener(Object owner,Listener subscriber){
         listeners.put(java.util.Objects.requireNonNull(owner),java.util.Objects.requireNonNull(subscriber));
     }
-    public void unregisterListener(Object owner){listeners.remove(owner);}
+    public void unregisterListener(Object owner){
+        listeners.remove(owner);
+        foregroundSessions.remove(owner);
+    }
+    public void setForegroundSession(Object owner,TerminalSession active){
+        java.util.Objects.requireNonNull(owner);
+        if(active==null)foregroundSessions.remove(owner);
+        else foregroundSessions.put(owner,active);
+    }
+    public void clearForegroundSession(Object owner){foregroundSessions.remove(owner);}
+    boolean canCopyToClipboard(TerminalSession source){
+        if(source==null || listeners.isEmpty() || !sessions.contains(source) || source!=session)return false;
+        for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
+            if(listeners.containsKey(entry.getKey()) && entry.getValue()==source)return true;
+        }
+        return false;
+    }
     private java.util.List<Listener> listenerSnapshot(){return new ArrayList<>(listeners.values());}
     private final Listener listener=new Listener(){
         public void onScreenChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onScreenChanged(session);}
@@ -542,6 +559,7 @@ public final class ShellService extends Service {
     }
     @Override public void onDestroy(){
         listeners.clear();
+        foregroundSessions.clear();
         if(backend!=null)backend.close();
         for(TerminalSession window:new ArrayList<>(sessions))window.detachExternalPty();
         windows.clear();pendingCloses.clear();pendingClaudeWindows.clear();checkingClaudeWindows.clear();
@@ -587,7 +605,7 @@ public final class ShellService extends Service {
         public Integer getTerminalCursorStyle(){return 0;}
         public void onBell(TerminalSession s){}
         public void onCopyTextToClipboard(TerminalSession s,String text){
-            if(text==null)return;
+            if(text==null || !canCopyToClipboard(s))return;
             ClipboardManager cm=getSystemService(ClipboardManager.class);
             if(cm==null)return;
             try{

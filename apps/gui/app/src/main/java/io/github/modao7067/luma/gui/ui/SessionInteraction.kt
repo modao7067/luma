@@ -44,8 +44,15 @@ internal class CurrentSessionActions(
     override fun referenceFile(path: String) = dispatch { referenceFile(path) }
     override fun referenceFiles(paths: List<String>) = dispatch { referenceFiles(paths) }
     override fun previewDiff() = dispatch { previewDiff() }
+    override fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource?) =
+        dispatch { previewDiffContent(title, displayPath, rawDiff, sourceResource) }
+    override fun previewTextContent(title: String, subtitle: String, text: String, languageHint: String) =
+        dispatch { previewTextContent(title, subtitle, text, languageHint) }
     override fun previewResource(resource: MediaResource) = dispatch { previewResource(resource) }
     override fun previewFile(path: String) = dispatch { previewFile(path) }
+    override fun previewFile(path: String, focusLine: Int?, focusEndLine: Int?, diffOverlay: String?) =
+        dispatch { previewFile(path, focusLine, focusEndLine, diffOverlay) }
+    override fun retryPreview() = dispatch { retryPreview() }
     override suspend fun inspectMedia(resource: MediaResource): MediaResource {
         check(isCurrent()) { tr("会话已切换", "Session switched") }; return target.inspectMedia(resource)
     }

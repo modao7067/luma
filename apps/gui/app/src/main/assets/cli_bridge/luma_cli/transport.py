@@ -190,6 +190,7 @@ class Peer:
             self.exited(error)
 
     def close(self):
+        self.closed = True
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -201,11 +202,24 @@ class Peer:
         for thread in (getattr(self, "reader_thread", None), self.stderr_thread):
             if thread and thread is not threading.current_thread(): thread.join(timeout=2)
         first_error = None
+        write_lock = getattr(self, "write_lock", None)
         if self.proc.stdin and not self.proc.stdin.closed:
-            try:
-                self.proc.stdin.close()
-            except OSError as exc:
-                first_error = exc
+            if write_lock is not None:
+                if write_lock.acquire(timeout=2):
+                    try:
+                        if not self.proc.stdin.closed:
+                            self.proc.stdin.close()
+                    except OSError as exc:
+                        first_error = exc
+                    finally:
+                        write_lock.release()
+                else:
+                    first_error = OSError(tr("CLI 输入写入线程尚未退出", "CLI stdin writer thread has not exited"))
+            else:
+                try:
+                    self.proc.stdin.close()
+                except OSError as exc:
+                    first_error = exc
         for stream, thread in ((self.proc.stdout, getattr(self, "reader_thread", None)), (self.proc.stderr, self.stderr_thread)):
             if stream and not stream.closed:
                 if thread and thread is not threading.current_thread() and thread.is_alive():

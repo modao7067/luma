@@ -1,5 +1,7 @@
 package io.github.modao7067.luma.gui.ui
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -10,25 +12,36 @@ import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import com.termux.view.LumaHapticsPrefs
+
+internal fun isLumaHapticsEnabled(context: Context): Boolean = LumaHapticsPrefs.isEnabled(context)
+
+internal fun setLumaHapticsEnabled(context: Context, enabled: Boolean) {
+    LumaHapticsPrefs.setEnabled(context, enabled)
+}
 
 internal class LumaHapticFeedback(private val view: View) : HapticFeedback {
     override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
-        view.performHapticFeedback(resolveConstant(hapticFeedbackType))
+        LumaHapticsPrefs.performIfEnabled(view, resolveConstant(hapticFeedbackType))
     }
 
     internal companion object {
-        internal fun resolveConstant(hapticFeedbackType: HapticFeedbackType): Int = when (hapticFeedbackType) {
+        @SuppressLint("InlinedApi")
+        internal fun resolveConstant(
+            hapticFeedbackType: HapticFeedbackType,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): Int = when (hapticFeedbackType) {
             HapticFeedbackType.LongPress -> HapticFeedbackConstants.LONG_PRESS
             HapticFeedbackType.VirtualKey,
             HapticFeedbackType.KeyboardTap,
             HapticFeedbackType.ToggleOn,
             HapticFeedbackType.ToggleOff -> HapticFeedbackConstants.VIRTUAL_KEY
-            HapticFeedbackType.ContextClick -> if (Build.VERSION.SDK_INT >= 23) HapticFeedbackConstants.CONTEXT_CLICK else HapticFeedbackConstants.CLOCK_TICK
-            HapticFeedbackType.Confirm -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
-            HapticFeedbackType.Reject -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+            HapticFeedbackType.ContextClick -> if (sdkInt >= 23) HapticFeedbackConstants.CONTEXT_CLICK else HapticFeedbackConstants.CLOCK_TICK
+            HapticFeedbackType.Confirm -> if (sdkInt >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+            HapticFeedbackType.Reject -> if (sdkInt >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+            HapticFeedbackType.SegmentFrequentTick -> if (sdkInt >= 34) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK else HapticFeedbackConstants.CLOCK_TICK
+            HapticFeedbackType.SegmentTick -> if (sdkInt >= 34) HapticFeedbackConstants.SEGMENT_TICK else HapticFeedbackConstants.CLOCK_TICK
             HapticFeedbackType.TextHandleMove,
-            HapticFeedbackType.SegmentTick,
-            HapticFeedbackType.SegmentFrequentTick,
             HapticFeedbackType.GestureThresholdActivate,
             HapticFeedbackType.GestureEnd -> HapticFeedbackConstants.CLOCK_TICK
             else -> HapticFeedbackConstants.CLOCK_TICK
@@ -41,6 +54,10 @@ internal fun HapticFeedback.tick() = performHapticFeedback(HapticFeedbackType.Te
 internal fun HapticFeedback.tap() = performHapticFeedback(HapticFeedbackType.VirtualKey)
 
 internal fun HapticFeedback.longPress() = performHapticFeedback(HapticFeedbackType.LongPress)
+
+internal fun HapticFeedback.sliderStep() = performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+
+internal fun HapticFeedback.sliderDetent() = performHapticFeedback(HapticFeedbackType.SegmentTick)
 
 @Composable
 internal fun ProvideLumaHaptics(content: @Composable () -> Unit) {

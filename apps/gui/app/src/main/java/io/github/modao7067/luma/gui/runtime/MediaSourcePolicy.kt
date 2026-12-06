@@ -125,6 +125,7 @@ internal object MediaSourcePolicy {
             if (brands.any { it in setOf("heic", "heix", "hevc", "hevx", "mif1") }) return "image/heif"
         }
         if (matchesAt(0, "%PDF-")) return "application/pdf"
+        if (begins(0x1F, 0x8B)) return "application/gzip"
         val head = bytes.take(4096).toByteArray().toString(Charsets.UTF_8)
         if (Regex("(?is)^\\s*(?:<\\?xml[^>]*>\\s*)?(?:<!--.*?-->\\s*)*<svg(?:\\s|>)").containsMatchIn(head)) return "image/svg+xml"
         return fallback.takeUnless { it.isBlank() || it == "image/*" } ?: "application/octet-stream"

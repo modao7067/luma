@@ -77,12 +77,13 @@ class MediaImmersiveInteractionTest {
         bars()
         val scroll = rule.onNodeWithTag("file-preview-scroll").fetchSemanticsNode().boundsInRoot
         assertEquals(0f, scroll.top, 1f)
-        val header = rule.onNodeWithContentDescription("保存原文件").fetchSemanticsNode().boundsInRoot
+        val header = rule.onNodeWithContentDescription("更多").fetchSemanticsNode().boundsInRoot
         rule.onNodeWithText("正文记录第1行").assertIsDisplayed()
         assertTrue(rule.onNodeWithText("正文记录第1行").fetchSemanticsNode().boundsInRoot.top > header.bottom)
         rule.onNodeWithTag("file-preview-scroll").performTouchInput { swipeUp() }
         val rows = rule.onAllNodes(hasText("正文记录第", substring = true)).fetchSemanticsNodes().map { it.boundsInRoot }
         assertTrue("Some actual text must pass behind chrome: $rows", rows.any { it.bottom > 0f && it.top < header.bottom })
-        rule.onNodeWithContentDescription("保存原文件").assertIsDisplayed().assertIsEnabled()
+        rule.onNodeWithContentDescription("更多").assertIsDisplayed().assertIsEnabled()
+        rule.onNodeWithContentDescription("返回来源").assertIsDisplayed().assertIsEnabled()
     }
 }

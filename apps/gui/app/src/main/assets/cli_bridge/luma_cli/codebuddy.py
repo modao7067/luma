@@ -10,6 +10,7 @@ from .i18n import tr
 from .transport import Rejected, Conflict
 from .metrics import acp_usage, cache_ratio, estimate_cost, number
 from .native_owner import non_mcp_background_child_alive
+from .task_plan import build_task_plan, parse_todo_write
 
 PROTOCOL = "codebuddy-http-acp"
 SEMANTIC = {"user_message_chunk": "user", "agent_message_chunk": "assistant", "agent_thought_chunk": "reasoning"}
@@ -23,6 +24,8 @@ class CodeBuddyProjection(AcpSession):
     input_evidence_protocol = 1
 
     def call(self, method, params=None, **kwargs):
+        if method == "_codebuddy.ai/resolveInterruption":
+            kwargs.setdefault("pause_for_user", False)
         submission = self.current_submission if method == "session/prompt" else None
         if submission:
             mapping = self.config.setdefault("codebuddyRequests",{})
@@ -48,22 +51,25 @@ class CodeBuddyProjection(AcpSession):
             self.peer.send({"jsonrpc":"2.0","id":rpc,"result":{"outcome":{"outcome":"cancelled"}}})
 
     def answer(self,payload):
-        raw=self.pending_requests.get(payload["id"])
+        with self.lock:
+            raw=self.pending_requests.get(payload["id"])
         if raw and (raw.get("_codebuddyAskPermission") or raw.get("_codebuddyInterruption")):
-            if raw.get("_answerDispatched"):raise Rejected(tr("此 CodeBuddy 答复已提交，结果待确认", "This CodeBuddy answer has already been submitted; awaiting confirmation"))
-            option=next((v for v in raw["params"].get("options",[]) if v["optionId"]==payload["choice"]),None)
-            allowed=option and option.get("kind") in ("allow_once","allow_always")
-            answers={}
-            if allowed:
-                for index,question in enumerate(raw["params"]["toolCall"].get("rawInput",{}).get("questions",[])):
-                    ident=question.get("id") or f"q_{index}"
-                    values=payload.get("answers",{}).get(ident,[])
-                    if not values or any(not isinstance(v,str) or not v.strip() for v in values):raise Rejected(tr("请回答：", "Please answer: ")+question.get("question",""))
-                    if not question.get("multiSelect") and len(values)!=1:raise Rejected(tr("此问题只能提交一个答案", "Only one answer can be submitted for this question"))
-                    answers[ident]=values
-            elif not option and payload["choice"]!=raw.get("_cancelChoice"):raise Rejected(tr("无效 CodeBuddy 答复选项", "Invalid CodeBuddy answer choice"))
-            raw["_answerDispatched"]=True
-            result=self.call("_codebuddy.ai/resolveInterruption",{"sessionId":self.data["nativeId"],"toolCallId":raw["params"]["toolCall"]["toolCallId"],
+            with self.lock:
+                if raw.get("_answerDispatched"):raise Rejected(tr("此 CodeBuddy 答复已提交，结果待确认", "This CodeBuddy answer has already been submitted; awaiting confirmation"))
+                option=next((v for v in raw["params"].get("options",[]) if v["optionId"]==payload["choice"]),None)
+                allowed=option and option.get("kind") in ("allow_once","allow_always")
+                answers={}
+                if allowed:
+                    for index,question in enumerate(raw["params"]["toolCall"].get("rawInput",{}).get("questions",[])):
+                        ident=question.get("id") or f"q_{index}"
+                        values=payload.get("answers",{}).get(ident,[])
+                        if not values or any(not isinstance(v,str) or not v.strip() for v in values):raise Rejected(tr("请回答：", "Please answer: ")+question.get("question",""))
+                        if not question.get("multiSelect") and len(values)!=1:raise Rejected(tr("此问题只能提交一个答案", "Only one answer can be submitted for this question"))
+                        answers[ident]=values
+                elif not option and payload["choice"]!=raw.get("_cancelChoice"):raise Rejected(tr("无效 CodeBuddy 答复选项", "Invalid CodeBuddy answer choice"))
+                raw["_answerDispatched"]=True
+                native_id=self.data["nativeId"]
+            result=self.call("_codebuddy.ai/resolveInterruption",{"sessionId":native_id,"toolCallId":raw["params"]["toolCall"]["toolCallId"],
                 "decision":option.get("_decision",("allowAll" if option.get("kind")=="allow_always" else "allow") if allowed else "deny") if option else "deny",**({"answers":answers} if allowed else {})})
             if result.get("resolved") is not True:raise Rejected(tr("CodeBuddy 问题已失效或尚未确认答复", "CodeBuddy question has expired or answer was not confirmed"))
             self.drain_permission(raw)
@@ -133,14 +139,20 @@ class CodeBuddyProjection(AcpSession):
 
     def apply_options(self, options):
         super().apply_options(options)
-        metadata = getattr(self,"model_metadata",{})
-        for model in self.data["models"]:
-            meta=metadata.get(model["id"],{})
-            model["supportsImages"]=meta.get("supportsImages",False)
-            if meta and not meta.get("supportsReasoning"): model["efforts"]=[]
+        metadata = getattr(self, "model_metadata", {})
+        with self.lock:
+            current_models = [dict(m) for m in self.data["models"]]
+        updated = []
+        for model in current_models:
+            meta = metadata.get(model["id"], {})
+            model["supportsImages"] = meta.get("supportsImages", False)
+            if meta and not meta.get("supportsReasoning"):
+                model["efforts"] = []
             elif meta:
-                available={v.get("value") for v in meta.get("effortOptions",[])}|{"disabled","enabled"}
-                model["efforts"]=[v for v in model["efforts"] if v in available]
+                available = {v.get("value") for v in meta.get("effortOptions", [])} | {"disabled", "enabled"}
+                model["efforts"] = [v for v in model.get("efforts", []) if v in available]
+            updated.append(model)
+        self.update(models=updated)
 
     def apply_usage(self,update):
         model=self.data.get("model") or self.config.get("model")
@@ -290,6 +302,19 @@ class CodeBuddyProjection(AcpSession):
                 tool_name=meta.get("codebuddy.ai/toolName") or update.get("toolName")
                 if tool_name and tool_ident in self.rows:
                     self.row({**self.rows[tool_ident],"toolName":tool_name})
+                row_cur=self.rows.get(tool_ident,{})
+                eff_name=tool_name or row_cur.get("toolName") or update.get("title") or ""
+                if eff_name in ("TodoWrite","todo_write","todowrite") and row_cur:
+                    if row_cur.get("status")=="failed":
+                        if row_cur.get("kind")=="task_plan":
+                            self.row({**row_cur,"kind":"tool"})
+                    else:
+                        raw_in=update.get("rawInput") if "rawInput" in update else row_cur.get("input")
+                        ok_todo,todo_entries=parse_todo_write(raw_in,allow_description=True)
+                        if ok_todo:
+                            if row_cur.get("kind")!="task_plan":
+                                self.row({**row_cur,"kind":"task_plan","toolName":eff_name})
+                            self.set_task_plan(build_task_plan("codebuddyTodo",todo_entries,self.current_user_turn_ordinal(),source_item_id=tool_ident))
                 task_ident="codebuddy-task:"+tc_id
                 if meta.get("codebuddy.ai/isSubagent") is True:
                     raw_input=update.get("rawInput")

@@ -15,6 +15,8 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
@@ -33,7 +35,10 @@ internal class CodexWebSocketTransport(
     private var socket: WebSocket? = null
     override fun connect(opened: () -> Unit, message: (String) -> Unit, failed: (Throwable) -> Unit) {
         val request = Request.Builder().url(url).apply {
-            if (!token.isNullOrEmpty()) header("Authorization", "Bearer $token")
+            if (!token.isNullOrEmpty()) {
+                require(isLoopbackUrl(url)) { tr("仅允许向本机 Codex 服务发送认证令牌", "Auth tokens are only allowed for loopback Codex endpoints") }
+                header("Authorization", "Bearer $token")
+            }
         }.build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = opened()
@@ -48,8 +53,20 @@ internal class CodexWebSocketTransport(
     override fun send(message: String) = socket?.send(message) == true
     override fun close() { socket?.close(1000, "Client detached") }
     companion object {
-        val defaultClient: OkHttpClient = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS).build()
+        private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "::1", "[::1]")
+        internal fun isLoopbackUrl(url: String): Boolean = runCatching {
+            val uri = URI(url)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            val host = uri.host?.lowercase(Locale.ROOT)
+            uri.userInfo == null && scheme in setOf("ws", "wss", "http", "https") && host in LOOPBACK_HOSTS
+        }.getOrDefault(false)
+        val defaultClient: OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .build()
     }
 }
 

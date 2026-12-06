@@ -79,4 +79,24 @@ class ManagedSessionPolicyTest {
         assertEquals("old-native", restored.first().threadId); assertTrue(restored[1].creationUnknown)
         assertNull(restored[2].threadId); assertTrue(restored[2].needsName)
     }
+    @Test fun initialPermissionOnlyAppliesToFreshAntigravityAgyAcpAndRoundtripsInStore() {
+        val freshYolo = ManagedSessionPolicy.newRecord("yolo", "Antigravity", "", "root", "/work", "", null, initialPermission = "always-proceed")
+        val freshEdit = ManagedSessionPolicy.newRecord("edit", "Antigravity", "", "root", "/work", "", null, initialPermission = " accept-edits ")
+        val freshPlan = ManagedSessionPolicy.newRecord("plan", "Antigravity", "", "root", "/work", "", null, initialPermission = "plan")
+        val attached = ManagedSessionPolicy.newRecord("attach", "Antigravity", "", "root", "/work", "", "native-1", "antigravity-agy-acp", initialPermission = "always-proceed")
+        val legacyAcp = ManagedSessionPolicy.newRecord("legacy", "Antigravity", "", "root", "/work", "", null, "antigravity-acp", initialPermission = "always-proceed")
+        val codex = ManagedSessionPolicy.newRecord("codex", "Codex", "", "root", "/work", "", null, initialPermission = "always-proceed")
+        assertEquals("always-proceed", freshYolo.initialPermission)
+        assertEquals("accept-edits", freshEdit.initialPermission)
+        assertEquals("", freshPlan.initialPermission)
+        assertEquals("", attached.initialPermission)
+        assertEquals("", legacyAcp.initialPermission)
+        assertEquals("", codex.initialPermission)
+
+        val encoded = encodeSessionIndex(listOf(freshYolo, freshEdit, attached))
+        assertEquals("always-proceed", encoded.getJSONArray("sessions").getJSONObject(0).getString("initialPermission"))
+        assertFalse(encoded.getJSONArray("sessions").getJSONObject(2).has("initialPermission"))
+        val restored = decodeSessionIndex(org.json.JSONObject(encoded.toString()))
+        assertEquals(listOf("always-proceed", "accept-edits", ""), restored.map { it.initialPermission })
+    }
 }

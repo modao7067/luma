@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import queue
+import socket
 import stat
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
@@ -18,20 +21,24 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps/gui/app/src/main/assets/cli_bridge"))
 
 from luma_cli.acp import AcpSession
-from luma_cli.antigravity_cli import AntigravityCliSession
+from luma_cli.antigravity_agy_acp import AntigravityAgyAcpSession
+from luma_cli.antigravity_cli import AntigravityCliSession, extract_agy_bg_log_path, read_agy_bg_log_tail
+from luma_cli import balances, global_usage, kimi
 from luma_cli.base import Session
-from luma_cli.claude_pty import ClaudePtySession
+from luma_cli.claude_pty import ClaudePtySession, _HOOK_RELAY_SCRIPT
 from luma_cli.codebuddy import CodeBuddyProjection, CodeBuddySession
 from luma_cli.codebuddy_http import CodeBuddyHttpPeer
 from luma_cli.codebuddy_owner import CodeBuddyOwner
+from luma_cli.dsh import DshSession
 from luma_cli.external_browser import BrowserRelay, valid_google_auth_url
 from luma_cli.grok import GrokSession
 from luma_cli.kimi_web import KimiWebSession
-from luma_cli.metrics import _kimi_wire_cost, cost, grok_usage
+from luma_cli.metrics import _kimi_wire_cost, claude_result, cost, estimate_cost, grok_usage
 from luma_cli.native_owner import NativeOwner
 from luma_cli.pi_native import PiNativeSession
-from luma_cli.server import _write_json_atomic
-from luma_cli.transport import Peer, Rejected
+from luma_cli.pty_tui import PtyTuiSession
+from luma_cli.server import Manager, _write_json_atomic
+from luma_cli.transport import Conflict, Peer, Rejected
 
 
 def wait_for(predicate, timeout=3.0):
@@ -451,6 +458,372 @@ class AuditFixesTest(unittest.TestCase):
             _write_json_atomic(target, {"ok": True})
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
             self.assertEqual(json.loads(target.read_text("utf-8")), {"ok": True})
+
+    def test_phase2_core_bridge_and_hook_hardening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records = pathlib.Path(tmp) / "records"
+            with Manager(records) as m1, Manager(records) as m2:
+                m1._acquire_observer_lock("lock-1")
+                with self.assertRaises(Conflict):
+                    m2._acquire_observer_lock("lock-1")
+                m1._release_observer_lock("lock-1")
+                m2._acquire_observer_lock("lock-1")
+                m2._release_observer_lock("lock-1")
+
+                class BrokenConnectSession(Session):
+                    def connect(self):
+                        self.peer = Mock(closed=False, proc=Mock(poll=Mock(return_value=None)), close=Mock(side_effect=OSError("stuck close")))
+                        raise RuntimeError("connect boom")
+
+                with patch("luma_cli.server.ADAPTERS", {"broken": BrokenConnectSession}):
+                    sess = m1.connect({"id": "broken-1", "cli": "broken", "cwd": tmp}, background=True)
+                    wait_for(lambda: not sess.data["connecting"])
+                    self.assertFalse(sess.data["connected"])
+                    self.assertIn("connect boom", sess.data["error"])
+
+                received = []
+                tok = "tok-" + ("a" * 28)
+                m1.register_hook("h1", tok, lambda body: (received.append(body), {"ok": True})[1])
+                probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe_sock.bind(("127.0.0.1", 0))
+                compat_port = probe_sock.getsockname()[1]
+                probe_sock.close()
+                self.assertTrue(m1.ensure_compat_hook_port("h1", compat_port))
+                compat_url = f"http://127.0.0.1:{compat_port}/hooks/h1"
+                endpoint_file = pathlib.Path(tmp) / "hook-endpoint.json"
+                endpoint_file.write_text(json.dumps({"url": compat_url}), encoding="utf-8")
+                relay_file = pathlib.Path(tmp) / "hook-relay.py"
+                relay_file.write_text(_HOOK_RELAY_SCRIPT, encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "http_proxy": "http://127.0.0.1:1",
+                    "ALL_PROXY": "http://127.0.0.1:1",
+                    "LUMA_HOOK_URL": "http://127.0.0.1:1/stale",
+                    "LUMA_HOOK_ENDPOINT_FILE": str(endpoint_file),
+                    "LUMA_HOOK_TOKEN": tok,
+                }
+                subprocess.run([sys.executable, "-I", str(relay_file)], input=b'{"hook_event_name":"SessionStart"}', env=env, check=True, timeout=5)
+                self.assertEqual(received, [{"hook_event_name": "SessionStart"}])
+
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                for bad_url, headers, expected in (
+                    (f"http://127.0.0.1:{compat_port}/hooks/a/b", {"Authorization": "Bearer " + tok}, 404),
+                    (compat_url, {"Authorization": "Bearer " + tok, "Content-Length": "99999999"}, 413),
+                ):
+                    req = urllib.request.Request(bad_url, data=b"{}", headers=headers, method="POST")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, expected)
+                    ctx.exception.close()
+
+                m1.unregister_hook("h1", tok)
+                self.assertEqual(m1._compat_hook_servers, {})
+
+            cfg = {"id": "pty-res", "cli": "Claude Code", "cwd": tmp, "ownerDirectory": str(pathlib.Path(tmp) / "own")}
+            s = Session(cfg, lambda: None)
+            owner = NativeOwner(s)
+            owner.handle.update(kind="tmux", tmuxCommand=["/usr/bin/tmux"], terminalSocket=owner.tmux_socket)
+            pathlib.Path(owner.tmux_socket).write_text("", encoding="utf-8")
+            owner.tmux = Mock(side_effect=subprocess.TimeoutExpired("tmux", 10))
+            self.assertTrue(owner.alive())
+            self.assertTrue(owner.has_attached_client())
+            owner.tmux = Mock(side_effect=OSError("gone"))
+            self.assertFalse(owner.alive())
+            self.assertFalse(owner.has_attached_client())
+
+            pty = PtyTuiSession(cfg, lambda: None)
+            calls = []
+            def flaky_paths():
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("transient tail error")
+                pty.tail_stop.set()
+                return []
+            pty.watched_transcript_paths = flaky_paths
+            pty._tail_loop()
+            self.assertEqual(len(calls), 2)
+
+    def test_phase2_adapters_and_pricing_hardening(self):
+        cfg = {"cli": "Kimi Code", "cwd": "/tmp", "nativeId": "n-stop", "receipts": {}, "deliveries": {}}
+        s = AcpSession(cfg, lambda: None)
+        s.peer = Mock(closed=False, pending={}, send=Mock())
+        s.update(connected=True, nativeId="n-stop")
+        s.request("req-1", {"kind": "perm"}, "Approve", "body", choices=[{"id": "allow", "label": "Allow"}])
+        lock_free_in_answer = []
+
+        def check_unlocked_answer(payload):
+            result = []
+            def probe():
+                got = s.lock.acquire(blocking=False)
+                if got:
+                    s.lock.release()
+                result.append(got)
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(2)
+            lock_free_in_answer.append(bool(result and result[0]))
+            s.answered(payload["id"])
+            return {}
+
+        s.answer = check_unlocked_answer
+        s.stop()
+        self.assertEqual(lock_free_in_answer, [True])
+
+        self.assertEqual(
+            global_usage._total_tokens({
+                "uncachedInputTokens": 10,
+                "outputTokens": 20,
+                "cachedInputTokens": 5,
+                "cacheCreationTokens": 3,
+                "reasoningTokens": 2,
+            }),
+            40,
+        )
+
+        self.assertTrue(balances._is_trusted_deepseek_origin("https://platform.deepseek.com"))
+        self.assertFalse(balances._is_trusted_deepseek_origin("https://evil.example"))
+        self.assertEqual(balances._validate_url("http://127.0.0.1:8080/a"), "http://127.0.0.1:8080/a")
+        for bad_url in (
+            "http://evil.example/api",
+            "https://user:pass@platform.deepseek.com/api",
+            "https://platform.deepseek.com/api?x=1",
+        ):
+            with self.assertRaises(ValueError):
+                balances._validate_url(bad_url)
+        self.assertEqual(global_usage._validate_http_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+        self.assertIsNone(global_usage._validate_http_url("http://evil.example"))
+
+        self.assertEqual(extract_agy_bg_log_path("Task logs are available at: file:///etc/passwd"), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_file = pathlib.Path(tmp) / "note.txt"
+            txt_file.write_text("hi", encoding="utf-8")
+            self.assertEqual(extract_agy_bg_log_path(f"Task logs are available at: file://{txt_file}"), "")
+            log_file = pathlib.Path(tmp) / "task.log"
+            log_file.write_text("line-1\n", encoding="utf-8")
+            self.assertEqual(extract_agy_bg_log_path(f"Task logs are available at: file://{log_file}"), str(log_file.resolve()))
+            sym_log = pathlib.Path(tmp) / "sym.log"
+            sym_log.symlink_to(log_file)
+            self.assertEqual(extract_agy_bg_log_path(f"Task logs are available at: file://{sym_log}"), "")
+            self.assertEqual(read_agy_bg_log_tail(str(sym_log)), (None, None))
+        self.assertFalse(kimi._valid_subagent_id("../etc"))
+        self.assertFalse(kimi._valid_subagent_id("main"))
+        self.assertTrue(kimi._valid_subagent_id("agent_1"))
+
+        self.assertEqual(estimate_cost("openrouter/qwen/qwen3-coder:free", uncached_input=100000, output=50000), [])
+        self.assertTrue(estimate_cost("claude-3.5-sonnet", uncached_input=1_000_000))
+        single = float(estimate_cost("gpt-6.2-sol", uncached_input=300_000, event_count=1)[0]["value"])
+        multi = float(estimate_cost("gpt-6.2-sol", uncached_input=300_000, event_count=5)[0]["value"])
+        unknown = float(estimate_cost("gpt-6.2-sol", uncached_input=300_000, event_count=None)[0]["value"])
+        self.assertGreater(single, multi)
+        self.assertEqual(multi, unknown)
+        res_metrics = claude_result({"total_cost_usd": 0, "modelUsage": {"claude-opus-4-6": {"inputTokens": 1000, "outputTokens": 500, "costUSD": 0.12}}})
+        self.assertTrue(any("USD" in m["label"] and abs(float(m["value"]) - 0.12) < 1e-6 for m in res_metrics))
+
+        agy = AntigravityAgyAcpSession({"cli": "Antigravity", "cwd": "/tmp", "nativeId": "ag-1", "receipts": {}, "deliveries": {}}, lambda: None)
+        agy.update(connected=True, nativeId="ag-1")
+        agy.call = Mock(side_effect=ConnectionError("transport broken"))
+        agy.prompt({"submissionId": "sub-err", "text": "hello"})
+        wait_for(lambda: not agy.data["running"])
+        self.assertEqual(agy.active_prompts, [])
+        self.assertIsNone(agy.current_submission)
+
+        self.assertTrue(DshSession.defer_connected)
+        dsh = DshSession({"cli": "DeepSeek Harness", "cwd": "/tmp", "nativeId": "d1"}, lambda: None)
+        dsh._handle_question_request({"requestId": "q1", "questions": [{"question": "Continue?", "options": [{"label": "Yes"}]}]})
+        self.assertEqual(dsh.data["requests"][0]["title"], "Answer")
+        self.assertEqual(dsh.pending_requests["q1"]["_cancelChoice"], "deny")
+
+    def test_peer_and_agy_close_never_block_on_stalled_writer_or_dead_standby(self):
+        from luma_cli.agy_stream import AgyPeer
+
+        writing = threading.Event()
+        unblock = threading.Event()
+        terminated = []
+
+        class BlockingStdin:
+            def __init__(self, release_on_terminate=True):
+                self.closed = False
+                self.release_on_terminate = release_on_terminate
+
+            def write(self, _data):
+                writing.set()
+                unblock.wait(5.0)
+                raise BrokenPipeError("broken pipe")
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        peer = Peer.__new__(Peer)
+        peer.lock = threading.RLock()
+        peer.write_lock = threading.Lock()
+        peer.closed = False
+        peer.reader_thread = None
+        peer.stderr_thread = None
+        state = {"rc": None}
+        stdin = BlockingStdin()
+
+        def fake_terminate():
+            terminated.append(1)
+            state["rc"] = -15
+            unblock.set()
+
+        peer.proc = Mock(
+            poll=lambda: state["rc"],
+            terminate=fake_terminate,
+            kill=Mock(),
+            wait=Mock(return_value=-15),
+            stdin=stdin,
+            stdout=None,
+            stderr=None,
+        )
+        writer = threading.Thread(target=lambda: self.assertRaises(BrokenPipeError, peer.send, {"x": 1}), daemon=True)
+        writer.start()
+        self.assertTrue(writing.wait(2.0))
+        t0 = time.monotonic()
+        peer.close()
+        elapsed = time.monotonic() - t0
+        writer.join(timeout=2.0)
+        self.assertEqual(len(terminated), 1)
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(stdin.closed)
+
+        stuck_writing = threading.Event()
+        stuck_release = threading.Event()
+        stuck_stdin = Mock(closed=False)
+        stuck_stdin.write = lambda _d: (stuck_writing.set(), stuck_release.wait(5.0))
+        stuck_stdin.flush = lambda: None
+        stuck_peer = Peer.__new__(Peer)
+        stuck_peer.lock = threading.RLock()
+        stuck_peer.write_lock = threading.Lock()
+        stuck_peer.closed = False
+        stuck_peer.reader_thread = None
+        stuck_peer.stderr_thread = None
+        stuck_term = []
+        stuck_peer.proc = Mock(
+            poll=lambda: None if not stuck_term else -15,
+            terminate=lambda: stuck_term.append(1),
+            kill=Mock(),
+            wait=Mock(return_value=-15),
+            stdin=stuck_stdin,
+            stdout=None,
+            stderr=None,
+        )
+        stuck_writer = threading.Thread(target=lambda: stuck_peer.send({"x": 2}), daemon=True)
+        stuck_writer.start()
+        self.assertTrue(stuck_writing.wait(2.0))
+        try:
+            t1 = time.monotonic()
+            with self.assertRaises(OSError):
+                stuck_peer.close()
+            self.assertEqual(len(stuck_term), 1)
+            self.assertLess(time.monotonic() - t1, 3.5)
+            stuck_stdin.close.assert_not_called()
+        finally:
+            stuck_release.set()
+            stuck_writer.join(timeout=2.0)
+
+        agy_writing = threading.Event()
+        agy_unblock = threading.Event()
+        agy_signals = []
+        agy_state = {"rc": None}
+
+        class AgyBlockingStdin:
+            def __init__(self):
+                self.closed = False
+
+            def write(self, _data):
+                agy_writing.set()
+                agy_unblock.wait(5.0)
+                raise BrokenPipeError("broken pipe")
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        agy_stdin = AgyBlockingStdin()
+        agy_peer = AgyPeer.__new__(AgyPeer)
+        agy_peer.closed = False
+        agy_peer.expected_close = False
+        agy_peer.write_lock = threading.Lock()
+        agy_peer.close_lock = threading.Lock()
+        agy_peer.reader_thread = None
+        agy_peer.stderr_thread = None
+
+        def fake_agy_signal(sig):
+            agy_signals.append(sig)
+            agy_state["rc"] = -15
+            agy_unblock.set()
+
+        agy_peer._signal = fake_agy_signal
+        agy_peer.proc = Mock(
+            pid=99999,
+            poll=lambda: agy_state["rc"],
+            wait=Mock(return_value=-15),
+            stdin=agy_stdin,
+            stdout=None,
+            stderr=None,
+        )
+        agy_writer = threading.Thread(target=lambda: self.assertRaises(BrokenPipeError, agy_peer.send, {"m": 1}), daemon=True)
+        agy_writer.start()
+        self.assertTrue(agy_writing.wait(2.0))
+        t2 = time.monotonic()
+        agy_peer.close(interrupt=False)
+        agy_writer.join(timeout=2.0)
+        self.assertTrue(agy_signals)
+        self.assertLess(time.monotonic() - t2, 1.5)
+        self.assertTrue(agy_stdin.closed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = AntigravityAgyAcpSession(
+                {"cli": "Antigravity", "cwd": tmp, "ownerDirectory": tmp + "/own"},
+                lambda: None,
+            )
+            dead_peer = Peer.__new__(Peer)
+            dead_peer.lock = threading.RLock()
+            dead_peer.write_lock = threading.Lock()
+            dead_peer.closed = True
+            dead_peer.reader_thread = None
+            dead_peer.stderr_thread = None
+            dead_peer.proc = Mock(poll=Mock(return_value=1), stdin=io.BytesIO(), stdout=None, stderr=None)
+            bf = str(pathlib.Path(tmp) / "b.json")
+            pathlib.Path(bf).write_text("{}", encoding="utf-8")
+            with patch("luma_cli.antigravity_agy_acp.claim_agy_standby", return_value=(dead_peer, {"protocolVersion": 1}, bf, [])):
+                result = []
+                th = threading.Thread(target=lambda: result.append(sess._take_preauthenticated_acp()), daemon=True)
+                th.start()
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive())
+                self.assertEqual(result, [None])
+                self.assertTrue(dead_peer.proc.stdin.closed)
+
+            held_peer = Peer.__new__(Peer)
+            held_peer.lock = threading.RLock()
+            held_peer.write_lock = threading.Lock()
+            held_peer.closed = False
+            held_peer.reader_thread = None
+            held_peer.stderr_thread = None
+            held_stdin = io.BytesIO()
+            close_called = []
+
+            def fake_close():
+                close_called.append(1)
+
+            held_peer.close = fake_close
+            held_peer.proc = Mock(poll=Mock(return_value=None), stdin=held_stdin, stdout=None, stderr=None)
+            sess.peer = held_peer
+            with held_peer.write_lock:
+                th2 = threading.Thread(target=sess._close_current_peer, daemon=True)
+                th2.start()
+                th2.join(timeout=2.0)
+                self.assertFalse(th2.is_alive())
+            self.assertEqual(len(close_called), 1)
+            self.assertFalse(held_stdin.closed)
 
 
 if __name__ == "__main__":

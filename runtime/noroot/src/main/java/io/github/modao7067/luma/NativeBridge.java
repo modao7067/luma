@@ -15,12 +15,18 @@ import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 final class NativeBridge implements AutoCloseable {
+    private static final SecureRandom RANDOM=new SecureRandom();
     private final Context context;
     private final LocalServerSocket server;
+    private final String authToken;
     final TaskRegistry taskRegistry;
     private final Set<Job> jobs=ConcurrentHashMap.newKeySet();
     private final Set<LocalSocket> clients=ConcurrentHashMap.newKeySet();
@@ -29,7 +35,18 @@ final class NativeBridge implements AutoCloseable {
         context=c;
         ShizukuBridge.RelaySession.cleanupStaleRelays(c);
         taskRegistry=new TaskRegistry(c);
-        server=new LocalServerSocket(LinuxEnvironment.socketName(c));
+        String activeToken=LinuxEnvironment.nativeBridgeToken(c);
+        LocalServerSocket bound;
+        try{
+            LinuxEnvironment.writeSocketNameFile(c);
+            bound=new LocalServerSocket(LinuxEnvironment.socketName(c,activeToken));
+        }catch(IOException first){
+            activeToken=LinuxEnvironment.rotateNativeBridgeToken(c);
+            try{RuntimeAssets.syncProfileSocket(c);}catch(Exception ignored){}
+            bound=new LocalServerSocket(LinuxEnvironment.socketName(c,activeToken));
+        }
+        authToken=activeToken;
+        server=bound;
         new Thread(()->{
             while(!closed)try{
                 LocalSocket socket=server.accept();
@@ -37,6 +54,56 @@ final class NativeBridge implements AutoCloseable {
                 clients.add(socket);new Thread(()->serve(socket),"LumaNativeRequest").start();
             }catch(IOException e){if(!closed)android.util.Log.w("Luma","Native socket",e);}
         },"LumaNativeBridge").start();
+    }
+    private static String randomHex(int bytes){
+        byte[] raw=new byte[bytes];
+        RANDOM.nextBytes(raw);
+        StringBuilder sb=new StringBuilder(bytes*2);
+        for(byte b:raw)sb.append(String.format(Locale.ROOT,"%02x",b&255));
+        return sb.toString();
+    }
+    private static boolean isHexNonce(String value){
+        if(value==null||value.length()<32||value.length()>64)return false;
+        for(int i=0;i<value.length();i++){
+            char ch=value.charAt(i);
+            if(!((ch>='0'&&ch<='9')||(ch>='a'&&ch<='f')))return false;
+        }
+        return true;
+    }
+    private static String hmacHex(String secret,String message)throws Exception {
+        Mac mac=Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),"HmacSHA256"));
+        byte[] digest=mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb=new StringBuilder(digest.length*2);
+        for(byte b:digest)sb.append(String.format(Locale.ROOT,"%02x",b&255));
+        return sb.toString();
+    }
+    private static boolean constantTimeEquals(String a,String b){
+        if(a==null||b==null)return false;
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8),b.getBytes(StandardCharsets.UTF_8));
+    }
+    private boolean authenticate(LocalSocket socket,InputStream input,OutputStream output)throws Exception {
+        socket.setSoTimeout(5000);
+        String helloLine=line(input);
+        if(helloLine==null)return false;
+        JSONObject hello;
+        try{hello=new JSONObject(helloLine);}catch(Exception ignored){return false;}
+        if(!"hello".equals(hello.optString("auth","")))return false;
+        String clientNonce=hello.optString("clientNonce","");
+        if(!isHexNonce(clientNonce))return false;
+        String serverNonce=randomHex(16);
+        String serverProof=hmacHex(authToken,"luma-bridge-server:"+clientNonce+":"+serverNonce);
+        event(output,new JSONObject().put("auth","challenge").put("serverNonce",serverNonce).put("serverProof",serverProof));
+        String verifyLine=line(input);
+        if(verifyLine==null)return false;
+        JSONObject verify;
+        try{verify=new JSONObject(verifyLine);}catch(Exception ignored){return false;}
+        if(!"verify".equals(verify.optString("auth","")))return false;
+        String clientProof=verify.optString("clientProof","");
+        String expected=hmacHex(authToken,"luma-bridge-client:"+clientNonce+":"+serverNonce);
+        if(!constantTimeEquals(expected,clientProof))return false;
+        socket.setSoTimeout(0);
+        return true;
     }
     private static final class Job {
         final java.lang.Process process;final File pidFile;final boolean linux;
@@ -54,7 +121,17 @@ final class NativeBridge implements AutoCloseable {
             process.destroyForcibly();
         }
         void finish()throws IOException{if(relay!=null)relay.syncBack();}
-        void cleanup(){if(pidFile!=null)pidFile.delete();if(relay!=null)relay.close();}
+        void cleanup(){
+            if(process instanceof ShizukuBridge.RemoteProcessAdapter){
+                ((ShizukuBridge.RemoteProcessAdapter)process).closeStreams();
+            }else if(process!=null){
+                try{process.getOutputStream().close();}catch(Exception ignored){}
+                try{process.getInputStream().close();}catch(Exception ignored){}
+                try{process.getErrorStream().close();}catch(Exception ignored){}
+            }
+            if(pidFile!=null)pidFile.delete();
+            if(relay!=null)relay.close();
+        }
     }
     private static String line(InputStream input)throws IOException {
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();int value;
@@ -73,6 +150,7 @@ final class NativeBridge implements AutoCloseable {
         Thread thread=new Thread(()->{
             try{byte[] b=new byte[8192];int n;while((n=input.read(b))!=-1)event(output,new JSONObject().put(channel,Base64.encodeToString(b,0,n,Base64.NO_WRAP)));}
             catch(Exception ignored){}
+            finally{try{input.close();}catch(IOException ignored){}}
         },"LumaNativeOutput");thread.start();return thread;
     }
     private boolean handleServiceOp(String op,JSONObject request,OutputStream output,TaskRegistry.Cancellation cancellation)throws Exception {
@@ -138,6 +216,7 @@ final class NativeBridge implements AutoCloseable {
         TaskRegistry.Cancellation cancellation=new TaskRegistry.Cancellation();
         try {
             InputStream input=new BufferedInputStream(socket.getInputStream(),16384);OutputStream output=socket.getOutputStream();
+            if(!authenticate(socket,input,output))return;
             String first=line(input);if(first==null)return;
             JSONObject request=new JSONObject(first);
             String op=request.optString("op","exec");
@@ -297,9 +376,9 @@ final class NativeBridge implements AutoCloseable {
                     List<String> args=command.equals("linux")?Arrays.asList("/usr/local/bin/node","-e","let s=0;for(let i=0;i<100000;i++)s+=i;if(s!==4999950000)process.exit(1);console.log('DEBIAN_CPU_OK')"):Collections.emptyList();
                     Job job=start(command,args,"/workspace");job.process.getOutputStream().close();
                     ByteArrayOutputStream stdout=new ByteArrayOutputStream(),stderr=new ByteArrayOutputStream();
-                    Thread err=new Thread(()->{try{byte[] b=new byte[8192];int n;while((n=job.process.getErrorStream().read(b))!=-1)stderr.write(b,0,n);}catch(IOException ignored){}});err.start();
+                    Thread err=new Thread(()->{try(InputStream errIn=job.process.getErrorStream()){byte[] b=new byte[8192];int n;while((n=errIn.read(b))!=-1)stderr.write(b,0,n);}catch(IOException ignored){}});err.start();
                     try(InputStream in=job.process.getInputStream()){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)stdout.write(b,0,n);}
-                    int exit=job.process.waitFor();err.join();jobs.remove(job);job.pidFile.delete();
+                    int exit=job.process.waitFor();err.join();jobs.remove(job);job.cleanup();
                     text.append("\nCOMMAND ").append(command).append(" EXIT ").append(exit).append('\n').append(stdout.toString("UTF-8")).append(stderr.toString("UTF-8"));
                 }
             }catch(Exception e){text.append("ERROR ").append(e.toString());}

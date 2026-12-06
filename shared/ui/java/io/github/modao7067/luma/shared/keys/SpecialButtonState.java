@@ -19,6 +19,7 @@ public class SpecialButtonState {
   boolean isLocked = false;
   boolean isHeld;
   boolean usedWhileHeld;
+  long lastTapAt;
 
   List<Button> buttons = new ArrayList<>();
 
@@ -55,7 +56,7 @@ public class SpecialButtonState {
     for (Button button : buttons) {
       button.setTextColor(
           (isActive || isHeld)
-              ? (isLocked ? 0xff0d1821 : mVirtualKeysView.getButtonActiveTextColor())
+              ? (isLocked ? 0xff0b0b0b : mVirtualKeysView.getButtonActiveTextColor())
               : mVirtualKeysView.getButtonTextColor());
       button.setPaintFlags(
           isLocked

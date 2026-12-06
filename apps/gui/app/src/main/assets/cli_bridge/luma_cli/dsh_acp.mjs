@@ -292,8 +292,10 @@ export async function apply(ctx) {
   }
 
   function mapSubagentStatus(nativeStatus) {
-    switch (nativeStatus) {
+    switch (String(nativeStatus ?? '').toLowerCase()) {
       case 'running': return 'running';
+      case 'done':
+      case 'ok':
       case 'completed':
       case 'succeeded': return 'succeeded';
       case 'failed':
@@ -306,12 +308,29 @@ export async function apply(ctx) {
     }
   }
 
-  async function buildSubagentsSnapshot(parentId) {
+  async function buildSubagentsSnapshot(parentId, parentProjected = null) {
     const parentAgent = owned.get(parentId);
     const byId = new Map();
+    const projectedParent = parentProjected ?? projectHistory(await readSessionEvents(parentId), sessionApi);
+    for (const entry of projectedParent?.subagents ?? []) {
+      if (!entry?.id) continue;
+      byId.set(entry.id, { ...entry });
+    }
     const tracked = trackedChildrenByParent.get(parentId);
     if (tracked) {
-      for (const [cid, info] of tracked.entries()) byId.set(cid, { ...info });
+      for (const [cid, info] of tracked.entries()) {
+        const prev = byId.get(cid) ?? {};
+        byId.set(cid, {
+          ...prev,
+          ...info,
+          id: cid,
+          role: info.role || prev.role || info.agentType || prev.agentType || info.name || prev.name || 'subagent',
+          agentType: info.agentType || prev.agentType || info.role || prev.role || 'subagent',
+          ...(info.itemId || prev.itemId ? { itemId: info.itemId || prev.itemId } : {}),
+          ...(info.turnId || prev.turnId ? { turnId: info.turnId || prev.turnId } : {}),
+          ...(info.task || prev.task ? { task: info.task || prev.task } : {}),
+        });
+      }
     }
     const projections = ctx.get('sessionProjections');
     if (parentAgent && projections && typeof projections.read === 'function') {
@@ -321,11 +340,17 @@ export async function apply(ctx) {
           const cid = entry.sessionId ?? entry.childSessionId;
           if (!cid) continue;
           const prev = byId.get(cid) ?? {};
+          const callId = entry.callId ?? entry.toolCallId ?? '';
+          const role = entry.role || entry.agentName || entry.mode || prev.role || prev.agentType || 'subagent';
           byId.set(cid, {
             ...prev,
             id: cid,
-            name: entry.label || prev.name || entry.mode || 'subagent',
-            agentType: entry.mode || prev.agentType || 'subagent',
+            name: entry.label || prev.name || entry.agentName || entry.mode || 'subagent',
+            role,
+            agentType: entry.mode || prev.agentType || role,
+            ...(prev.itemId || callId ? { itemId: prev.itemId || ('tool-' + callId) } : {}),
+            ...(prev.turnId || entry.turn != null ? { turnId: prev.turnId || String(entry.turn) } : {}),
+            ...(prev.task || entry.task ? { task: prev.task || entry.task } : {}),
             nativeStatus: entry.status || prev.nativeStatus || 'running',
           });
         }
@@ -338,11 +363,17 @@ export async function apply(ctx) {
           const cid = entry.sessionId ?? entry.childSessionId;
           if (!cid) continue;
           const prev = byId.get(cid) ?? {};
+          const callId = entry.callId ?? entry.toolCallId ?? '';
+          const role = entry.role || entry.agentName || entry.mode || entry.provider || prev.role || prev.agentType || 'subagent';
           byId.set(cid, {
             ...prev,
             id: cid,
-            name: entry.label || prev.name || entry.mode || entry.provider || 'subagent',
-            agentType: entry.mode || entry.provider || prev.agentType || 'subagent',
+            name: entry.label || prev.name || entry.agentName || entry.mode || entry.provider || 'subagent',
+            role,
+            agentType: entry.mode || entry.provider || prev.agentType || role,
+            ...(prev.itemId || callId ? { itemId: prev.itemId || ('tool-' + callId) } : {}),
+            ...(prev.turnId || entry.turn != null ? { turnId: prev.turnId || String(entry.turn) } : {}),
+            ...(prev.task || entry.task ? { task: prev.task || entry.task } : {}),
             nativeStatus: entry.status || prev.nativeStatus || 'running',
           });
         }
@@ -356,10 +387,15 @@ export async function apply(ctx) {
       const firstUser = messages.find(m => m.role === 'user');
       const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant');
       const nativeStatus = info.nativeStatus || 'running';
+      const role = info.role || info.agentType || info.name || 'subagent';
+      const agentType = info.agentType || role;
       results.push({
         id: cid,
-        name: info.name || info.agentType || 'subagent',
-        agentType: info.agentType || 'subagent',
+        name: info.name || role || 'subagent',
+        role,
+        agentType,
+        ...(info.itemId ? { itemId: info.itemId } : {}),
+        ...(info.turnId ? { turnId: info.turnId } : {}),
         status: mapSubagentStatus(nativeStatus),
         nativeStatus,
         task: info.task || (firstUser ? firstUser.text.slice(0, 240) : ''),
@@ -612,10 +648,16 @@ export async function apply(ctx) {
     if (!parentId || !childId || !owned.has(parentId)) return;
     let map = trackedChildrenByParent.get(parentId);
     if (!map) { map = new Map(); trackedChildrenByParent.set(parentId, map); }
+    const callId = payload.callId ?? payload.toolCallId ?? '';
+    const role = payload.role || payload.agentName || payload.mode || payload.provider || 'subagent';
     map.set(childId, {
       id: childId,
-      name: payload.label || payload.mode || payload.provider || 'subagent',
-      agentType: payload.mode || payload.provider || 'subagent',
+      name: payload.label || payload.agentName || payload.mode || payload.provider || 'subagent',
+      role,
+      agentType: payload.mode || payload.provider || role,
+      ...(callId ? { itemId: 'tool-' + callId } : {}),
+      ...(payload.turn != null ? { turnId: String(payload.turn) } : {}),
+      ...(typeof payload.task === 'string' && payload.task ? { task: payload.task } : {}),
       nativeStatus: 'running',
     });
     scheduleSubagentPublish(parentId, true);
@@ -628,10 +670,15 @@ export async function apply(ctx) {
     let map = trackedChildrenByParent.get(parentId);
     if (!map) { map = new Map(); trackedChildrenByParent.set(parentId, map); }
     const prev = map.get(childId) ?? { id: childId };
+    const callId = payload.callId ?? payload.toolCallId ?? '';
+    const role = payload.role || payload.agentName || payload.mode || payload.provider || prev.role || prev.agentType || 'subagent';
     map.set(childId, {
       ...prev,
-      name: payload.label || prev.name || payload.mode || payload.provider || 'subagent',
-      agentType: payload.mode || payload.provider || prev.agentType || 'subagent',
+      name: payload.label || prev.name || payload.agentName || payload.mode || payload.provider || 'subagent',
+      role,
+      agentType: payload.mode || payload.provider || prev.agentType || role,
+      ...(prev.itemId || callId ? { itemId: prev.itemId || ('tool-' + callId) } : {}),
+      ...(prev.turnId || payload.turn != null ? { turnId: prev.turnId || String(payload.turn) } : {}),
       nativeStatus: payload.status || 'completed',
       ...(typeof payload.error === 'string' && payload.error ? { detail: payload.error } : {}),
     });
@@ -687,7 +734,7 @@ export async function apply(ctx) {
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > projected.messages.length) throw new Error('Invalid history page offset');
       if (message.params?.throughSeq !== undefined && message.params.throughSeq !== projected.throughSeq) throw new Error('Native history changed between pages; reconnect to synchronize');
       const end = Math.min(offset + 200, projected.messages.length);
-      const subagents = offset === 0 ? await buildSubagentsSnapshot(id) : undefined;
+      const subagents = offset === 0 ? await buildSubagentsSnapshot(id, projected) : undefined;
       return { jsonrpc: '2.0', id: message.id, result: {
         sessionId: id,
         title: projected.title,
@@ -798,6 +845,8 @@ export async function apply(ctx) {
           }).catch(() => {});
         }
         const res = outcome.result ?? {};
+        let snap = null;
+        try { snap = snapshot(id); } catch {}
         return {
           jsonrpc: '2.0',
           id: message.id,
@@ -807,7 +856,7 @@ export async function apply(ctx) {
             kind: res.kind ?? 'success',
             text: typeof res.text === 'string' ? res.text : '',
             running: agent.status !== 'idle',
-            snapshot: snapshot(id),
+            ...(snap ? { snapshot: snap } : {}),
           },
         };
       }
@@ -1077,14 +1126,18 @@ export function projectHistory(events, api) {
     return '';
   }).filter(Boolean).join('\n');
   for (const event of events) {
-    const data = event.data; if (event.type === 'turn/start') turn = String(data.turn);
+    if (!event || typeof event !== 'object') continue;
+    const data = event.data;
+    if (event.type === 'turn/start' && data?.turn != null) turn = String(data.turn);
     if (event.type === 'plan/mode' && typeof data?.enabled === 'boolean') planMode = data.enabled;
     if (event.type === 'goal/change' && data && typeof data === 'object') goal = { active: Boolean(data.active), goal: data.goal ?? '' };
     if (event.type === 'subagent/start' && data?.sessionId) {
+      const role = data.role || data.agentName || data.mode || 'subagent';
       subagents.set(data.sessionId, {
         id: data.sessionId,
         name: data.agentName || data.label || data.mode || 'subagent',
-        role: data.agentName || data.mode || 'subagent',
+        role,
+        agentType: data.mode || role,
         itemId: data.callId ? 'tool-' + data.callId : '',
         turnId: data.turn == null ? turn : String(data.turn),
         task: data.task ?? '',
@@ -1097,9 +1150,14 @@ export function projectHistory(events, api) {
       const status = ['done', 'completed', 'succeeded', 'ok'].includes(String(nativeStatus).toLowerCase())
         ? 'succeeded'
         : ['failed', 'error'].includes(String(nativeStatus).toLowerCase()) ? 'failed' : 'cancelled';
+      const role = prev.role || data.role || data.agentName || data.mode || 'subagent';
       subagents.set(data.sessionId, {
         ...prev,
         name: data.agentName || prev.name || 'subagent',
+        role,
+        agentType: prev.agentType || data.mode || role,
+        itemId: prev.itemId || (data.callId ? 'tool-' + data.callId : ''),
+        turnId: prev.turnId || (data.turn == null ? turn : String(data.turn)),
         status,
         nativeStatus,
       });
@@ -1124,14 +1182,14 @@ export function projectHistory(events, api) {
       if (Number.isFinite(u.totalTokens) && u.totalTokens > 0) lastUsed = u.totalTokens;
       else if (promptTok > 0) lastUsed = promptTok;
     }
-    const source = { eventSeq: event.seq, time: event.time, turnId: data.turn == null ? turn : String(data.turn) };
-    if (event.type === 'session/title' && typeof data.title === 'string') title = data.title;
+    const source = { eventSeq: event.seq, time: event.time, turnId: data?.turn == null ? turn : String(data.turn) };
+    if (event.type === 'session/title' && typeof data?.title === 'string') title = data.title;
     if (event.type === 'command/done' && typeof data?.text === 'string' && data.text.trim()) {
       const id = 'dsh-command-' + event.seq;
       add({ id, role: 'system', kind: 'status', title: '/' + (data.command || 'command'),
         text: data.text.trim(), status: 'completed', ...source });
     }
-    if (event.type === 'tool/call') {
+    if (event.type === 'tool/call' && data?.callId) {
       const id = 'tool-' + data.callId;
       add({ ...rows.get(id), id, role: 'tool', kind: 'tool', text: data.name, toolName: data.name,
         toolKind: toolKindFor(data.name), input: data.arguments, status: 'unknown', ...source });
@@ -1148,7 +1206,7 @@ export function projectHistory(events, api) {
         const id = 'dsh-message-' + message.id + '-' + index;
         if (block.type === 'text' || block.type === 'reasoning') {
           add({ id, role: block.type === 'reasoning' ? 'reasoning' : 'assistant', text: block.text,
-            kind: block.type === 'reasoning' ? 'reasoning' : '', status: data.interrupted ? 'cancelled' : 'completed',
+            kind: block.type === 'reasoning' ? 'reasoning' : '', status: data?.interrupted ? 'cancelled' : 'completed',
             nativeMessageId: message.id, ...source });
         } else if (block.type === 'tool-call') {
           add({ id: 'tool-' + block.id, role: 'tool', kind: 'tool', text: block.name, toolName: block.name,
@@ -1157,7 +1215,7 @@ export function projectHistory(events, api) {
       });
     } else if (event.type === 'tool/result') {
       const id = 'tool-' + message.toolCallId;
-      const status = data.error?.code === api.TOOL_OUTCOME_UNKNOWN ? 'unknown' : message.isError ? 'failed' : 'completed';
+      const status = data?.error?.code === api.TOOL_OUTCOME_UNKNOWN ? 'unknown' : message.isError ? 'failed' : 'completed';
       add({ ...rows.get(id), id, role: 'tool', kind: 'tool', text: rows.get(id)?.text ?? tr('工具', 'Tool'),
         outcome: body(message.content), status, nativeResultMessageId: message.id,
         resultEventSeq: event.seq, ...(!rows.has(id) ? source : {}) });

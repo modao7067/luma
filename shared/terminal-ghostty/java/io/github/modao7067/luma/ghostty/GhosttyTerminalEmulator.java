@@ -83,17 +83,25 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mAdapter = GhosttyFrameAdapter.create(columns, rows, transcriptRows == null ? 1000 : transcriptRows,
             palette, palette[256], palette[257]);
         if (mAdapter == null) throw new IllegalStateException("libghostty-vt terminal creation failed");
-        if (mAdapter.resize(columns, rows, cellWidthPixels, cellHeightPixels) != 0) {
-            mAdapter.close(); throw new IllegalStateException("native cell geometry rejected");
+        try {
+            if (mAdapter.resize(columns, rows, cellWidthPixels, cellHeightPixels) != 0) {
+                throw new IllegalStateException("native cell geometry rejected");
+            }
+            GhosttyNative.bindHost(mAdapter.handle(), this);
+            setCursorStyle();
+            final long handle = mAdapter.handle();
+            mHistoryCompressor = new GhosttyScrollbackCompressor(mHandler, new GhosttyScrollbackCompressor.Backend() {
+                public long activity() { return GhosttyNative.compressionActivity(handle); }
+                public int step() { return GhosttyNative.compressStep(handle); }
+            });
+            mAdapter.setActivityObserver(this::observeHistoryActivity);
+        } catch (RuntimeException | Error failure) {
+            if (mHistoryCompressor != null) { mHistoryCompressor.close(); mHistoryCompressor = null; }
+            mAdapter.setActivityObserver(null);
+            mAdapter.close();
+            mAdapter = null;
+            throw failure;
         }
-        GhosttyNative.bindHost(mAdapter.handle(), this);
-        setCursorStyle();
-        final long handle = mAdapter.handle();
-        mHistoryCompressor = new GhosttyScrollbackCompressor(mHandler, new GhosttyScrollbackCompressor.Backend() {
-            public long activity() { return GhosttyNative.compressionActivity(handle); }
-            public int step() { return GhosttyNative.compressStep(handle); }
-        });
-        mAdapter.setActivityObserver(this::observeHistoryActivity);
     }
     private void observeHistoryActivity() {
         if (mHistoryCompressor != null) mHistoryCompressor.observe();
@@ -108,7 +116,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
             byte[] replies = mAdapter.takeReplies();
             if (replies != null && replies.length > 0) getOutputSink().write(replies, 0, replies.length);
         }
-        if ((status & GhosttyFrameAdapter.FEED_REPLY_OVERFLOW) != 0)
+        if ((status & GhosttyFrameAdapter.FEED_REPLY_OVERFLOW) != 0 && mOwnClient != null)
             mOwnClient.logWarn("GhosttyTerminal", "Native reply capacity/allocation failure; retained replies drained");
         mDirty = true;
         mLastFlags = mAdapter.lastFlags();
@@ -135,7 +143,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
 
     @Override public int[] exportModeState() {
-        if (mAdapter == null) throw new IllegalStateException("native terminal disposed");
+        if (mDisposed || mAdapter == null) throw new IllegalStateException("native terminal disposed");
         int[] state = GhosttyNative.checkpoint(mAdapter.handle());
         if (state == null) throw new IllegalStateException("native mode export failed");
         state[15] = mAutoScrollDisabled ? 1 : 0; return state;
@@ -181,8 +189,10 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         restoreModeState(values, 0);
     }
     public void restoreModeState(int[] values,int partialPrefix) {
+        if (mDisposed || mAdapter == null)
+            throw new IllegalStateException("native terminal disposed");
         byte[] setup = GhosttyModeState.restore(values, partialPrefix, mColumns, mRows);
-        if (mAdapter == null || mAdapter.feed(setup, 0, setup.length) != 0)
+        if (mAdapter.feed(setup, 0, setup.length) != 0)
             throw new IllegalStateException("native mode restore failed");
         mAutoScrollDisabled = values[15] != 0;
         GhosttyNative.takeEvents(mAdapter.handle()); mAdapter.takeReplies();
@@ -192,8 +202,9 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
     @Override public void setModeChangeListener(Runnable listener) {
         mNativeModeListener = listener;
-        mLastCheckpoint = listener != null && mAdapter != null ? exportModeState() : null;
-        mLastKeyboardCheckpoint = listener != null && mAdapter != null ? exportKeyboardState() : null;
+        boolean active = listener != null && !mDisposed && mAdapter != null;
+        mLastCheckpoint = active ? exportModeState() : null;
+        mLastKeyboardCheckpoint = active ? exportKeyboardState() : null;
     }
     @Override public boolean isAutoScrollDisabled() { return mAutoScrollDisabled; }
     @Override public void toggleAutoScrollDisabled() {
@@ -226,7 +237,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         }
     }
     private void updateAnimations() {
-        if (mAdapter == null) return;
+        if (mDisposed || mAdapter == null) return;
         long delay = mRenderingActive ? GhosttyNative.animationTick(mAdapter.handle(), SystemClock.uptimeMillis()) : -1;
         long deadline = delay < 0 ? 0 : SystemClock.uptimeMillis() + Math.max(1, delay);
         if (deadline == mAnimationDeadline) return;
@@ -238,6 +249,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
 
     private void dispatchEvents() {
+        if (mDisposed || mAdapter == null) return;
         int[] events = GhosttyNative.takeEvents(mAdapter.handle());
         if (events == null) throw new IllegalStateException("native metadata read failed");
         for (int i = 0; i + 1 < events.length; i += 2) {
@@ -265,10 +277,12 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         }
     }
     private String readString(int kind) {
+        if (mDisposed || mAdapter == null) return null;
         byte[] bytes = GhosttyNative.stringData(mAdapter.handle(), kind);
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
     private void scheduleHoldTimeout() {
+        if (mDisposed || mAdapter == null) return;
         long[] hold = GhosttyNative.holdState(mAdapter.handle());
         long deadline = hold == null ? 0 : hold[1];
         if (deadline == mScheduledDeadline) return;
@@ -283,17 +297,17 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         }
     }
     @Override public void setSelectionRange(int x1, int y1, int x2, int y2) {
-        if (mAdapter != null) {
+        if (!mDisposed && mAdapter != null) {
             GhosttyNative.setSelection(mAdapter.handle(), Math.max(0, Math.min(mColumns-1, x1)), y1,
                 Math.max(0, Math.min(mColumns-1, x2)), y2, false);
             observeHistoryActivity();
         }
     }
     @Override public int[] getSelectionRange() {
-        return mAdapter == null ? null : GhosttyNative.selection(mAdapter.handle());
+        return (mDisposed || mAdapter == null) ? null : GhosttyNative.selection(mAdapter.handle());
     }
     @Override public void clearSelectionRange() {
-        if (mAdapter != null) GhosttyNative.setSelection(mAdapter.handle(), 0,0,0,0, true);
+        if (!mDisposed && mAdapter != null) GhosttyNative.setSelection(mAdapter.handle(), 0,0,0,0, true);
     }
     @Override public String getTitle() { return mNativeTitle; }
     @Override public String getWorkingDirectory() { return mWorkingDirectory; }
@@ -301,14 +315,14 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mOwnClient = client; super.updateTerminalSessionClient(client);
     }
     @Override public void setCursorStyle() {
-        if (mAdapter == null) return;
+        if (mDisposed || mAdapter == null) return;
         Integer style = mOwnClient == null ? null : mOwnClient.getTerminalCursorStyle();
         GhosttyNative.setDefaultCursor(mAdapter.handle(), style == null ? 0 : style); mDirty = true;
     }
     @Override public void setCursorBlinkingEnabled(boolean enabled) { mBlinkEnabled = enabled; }
     @Override public void setCursorBlinkState(boolean visible) { mBlinkVisible = visible; }
     @Override public void sendFocusEvent(boolean focused) {
-        if (mAdapter != null && mAdapter.queryMode(1004) == 1) getOutputSink().write(focused ? "\033[I" : "\033[O");
+        if (!mDisposed && mAdapter != null && mAdapter.queryMode(1004) == 1) getOutputSink().write(focused ? "\033[I" : "\033[O");
     }
     @Override public boolean isMouseTrackingPixelMode() {
         return !mDisposed && mAdapter != null && mAdapter.queryMode(1016) == 1;
@@ -388,21 +402,21 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     @Override public boolean shouldCursorBeVisible() { return frame().cursorVisible && (!mBlinkEnabled || mBlinkVisible); }
     @Override public int getCursorStyle() { return frame().cursorStyle; }
     @Override public boolean isReverseVideo() {
-        if (mAdapter == null) return (mLastFlags & (1 << 5)) != 0;
+        if (mDisposed || mAdapter == null) return (mLastFlags & (1 << 5)) != 0;
         return (mAdapter.lastFlags() & (1 << 5)) != 0;
     }
     @Override public boolean isAlternateBufferActive() {
-        if (mAdapter == null) return (mLastFlags & (1 << 4)) != 0;
+        if (mDisposed || mAdapter == null) return (mLastFlags & (1 << 4)) != 0;
         return (mAdapter.lastFlags() & (1 << 4)) != 0;
     }
-    @Override public boolean isCursorEnabled() { return mAdapter != null && mAdapter.queryMode(25) == 1; }
-    @Override public boolean isCursorKeysApplicationMode() { return mAdapter != null && mAdapter.queryMode(1) == 1; }
-    @Override public boolean isKeypadApplicationMode() { return mAdapter != null && mAdapter.queryMode(66) == 1; }
+    @Override public boolean isCursorEnabled() { return !mDisposed && mAdapter != null && mAdapter.queryMode(25) == 1; }
+    @Override public boolean isCursorKeysApplicationMode() { return !mDisposed && mAdapter != null && mAdapter.queryMode(1) == 1; }
+    @Override public boolean isKeypadApplicationMode() { return !mDisposed && mAdapter != null && mAdapter.queryMode(66) == 1; }
     @Override public boolean isMouseTrackingActive() {
-        if (mAdapter == null) return false;
+        if (mDisposed || mAdapter == null) return false;
         return mAdapter.queryMode(1000) == 1 || mAdapter.queryMode(1002) == 1 || mAdapter.queryMode(1003) == 1;
     }
-    @Override public boolean isMouseTrackingAnyEventActive() { return mAdapter != null && mAdapter.queryMode(1003) == 1; }
+    @Override public boolean isMouseTrackingAnyEventActive() { return !mDisposed && mAdapter != null && mAdapter.queryMode(1003) == 1; }
 
     @Override public void resize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
         if (mDisposed || mAdapter == null) return;
@@ -507,7 +521,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
     @Override public boolean isEmulatorDisposed() { return mDisposed; }
     @Override public void captureFinalFrame() {
-        if (!mDisposed) { mDirty = true; frame(); }
+        if (!mDisposed && mAdapter != null) { mDirty = true; frame(); }
     }
 
     private int pasteInternal(String text, boolean allowUnsafe, boolean notifyOverflow) {

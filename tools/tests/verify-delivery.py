@@ -60,5 +60,10 @@ for name,policy in policies.items():
             def namelist(self):return self.archive.namelist()+['assets/signing/private.jks']
             def read(self,*args):return self.archive.read(*args)
         with mock.patch.object(delivery.zipfile,'ZipFile',PrivateEntryView):rejects(policy)
-    print('PASS',name,'package, signer, permissions, reviewed assets, private-file rejection')
+        def debuggable_output(*args):
+            res=output(*args)
+            if tuple(args[:-1])==(delivery.AAPT2,'dump','badging'):return res+'\napplication-debuggable\n'
+            return res
+        with mock.patch.object(delivery,'output',side_effect=debuggable_output):rejects(policy)
+    print('PASS',name,'package, signer, permissions, reviewed assets, private-file and debuggable rejection')
 print('ALL PASS release invariants; no APK created')

@@ -54,7 +54,8 @@ import io.github.modao7067.luma.gui.session.formatSessionActivityTime
 import io.github.modao7067.luma.gui.session.sortSessionsByActivity
 import java.io.File
 
-@OptIn(ExperimentalFoundationApi::class)
+internal const val DEFAULT_VISIBLE_SESSIONS = 6
+
 @Composable
 internal fun SessionSidebar(
     sessions: List<SessionSummary>,
@@ -92,6 +93,15 @@ internal fun SessionSidebar(
     val expansion = remember { mutableStateMapOf<String, Boolean>().apply {
         CliCatalog.sortedIds.forEach { cli -> put(cli, preferences?.getBoolean("sidebar-expanded:$cli", false) ?: (cli in initiallyExpandedClis)) }
     } }
+    val showAllByCli = remember { mutableStateMapOf<String, Boolean>() }
+    val drawerOpen = LocalDrawerOpen.current
+    var wasDrawerOpen by remember { mutableStateOf(drawerOpen) }
+    LaunchedEffect(drawerOpen) {
+        if (wasDrawerOpen && !drawerOpen) {
+            showAllByCli.clear()
+        }
+        wasDrawerOpen = drawerOpen
+    }
     val frozenIdsByCli = remember { HashMap<String, List<String>>() }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
     val listState = rememberLazyListState()
@@ -256,67 +266,70 @@ internal fun SessionSidebar(
                         }
                     }
                 }
+                val showAll = showAllByCli[cli] == true
+                val hasExtra = children.size > DEFAULT_VISIBLE_SESSIONS
+                val firstChildren = if (hasExtra) children.take(DEFAULT_VISIBLE_SESSIONS) else children
+                val extraChildren = if (hasExtra) children.drop(DEFAULT_VISIBLE_SESSIONS) else emptyList()
                 if (children.isEmpty()) item(key = "empty:$cli") {
                     SidebarChildReveal(expanded) {
                         Text(tr("暂无会话", "No sessions"), Modifier.padding(start = 48.dp, top = 12.dp, bottom = 12.dp),
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
-                children.forEach { session ->
+                firstChildren.forEach { session ->
                     item(key = "session:${session.id}") {
                         SidebarChildReveal(expanded) {
-                            Column(Modifier.padding(start = 28.dp, top = 2.dp, bottom = 2.dp)) {
-                                val active = selected == session.id
-                                val rowRadius = 16.dp
-                                var menuOpen by remember { mutableStateOf(false) }
-                                val rowHaptic = LocalHapticFeedback.current
-                                Box {
-                                    Surface(
-                                        shape = LumaCardShape(rowRadius),
-                                        color = if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .focusProperties { canFocus = false }
-                                            .clip(LumaCardShape(rowRadius))
-                                            .combinedClickable(
-                                                onClick = {
-                                                    rowHaptic.tick()
-                                                    onOpen(session.id)
-                                                },
-                                                onLongClick = {
-                                                    rowHaptic.longPress()
-                                                    menuOpen = true
-                                                },
-                                            )
-                                            .semantics {
-                                                this.selected = active
-                                                if (session.hasUnreadDot) stateDescription = tr("未读", "Unread")
-                                            },
-                                    ) {
-                                        SidebarSessionRowContent(session, active = active, nowMs = liveNowMs)
+                            SidebarSessionRow(
+                                session = session,
+                                active = selected == session.id,
+                                liveNowMs = liveNowMs,
+                                onOpen = onOpen,
+                                onArchive = onArchive,
+                                onRenameRequested = { target ->
+                                    if (onRenameRequested != null) onRenameRequested(target) else renaming = target
+                                },
+                            )
+                        }
+                    }
+                }
+                extraChildren.forEach { session ->
+                    item(key = "session:${session.id}") {
+                        SidebarChildReveal(expanded && showAll) {
+                            SidebarSessionRow(
+                                session = session,
+                                active = selected == session.id,
+                                liveNowMs = liveNowMs,
+                                onOpen = onOpen,
+                                onArchive = onArchive,
+                                onRenameRequested = { target ->
+                                    if (onRenameRequested != null) onRenameRequested(target) else renaming = target
+                                },
+                            )
+                        }
+                    }
+                }
+                if (hasExtra) {
+                    item(key = "more:$cli") {
+                        SidebarChildReveal(expanded && !showAll) {
+                            val moreHaptic = LocalHapticFeedback.current
+                            Box(
+                                Modifier
+                                    .padding(start = 28.dp, top = 2.dp, bottom = 2.dp)
+                                    .clip(LumaCardShape(12.dp))
+                                    .clickable {
+                                        moreHaptic.tick()
+                                        showAllByCli[cli] = true
                                     }
-                                    OriginMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
-                                        ActionMenuItem(
-                                            label = tr("重命名", "Rename"),
-                                            icon = MenuSymbol.EDIT,
-                                            iconContainer = true,
-                                            onClick = {
-                                                menuOpen = false
-                                                if (onRenameRequested != null) onRenameRequested(session) else renaming = session
-                                            },
-                                        )
-                                        ActionMenuItem(
-                                            label = tr("归档", "Archive"),
-                                            icon = MenuSymbol.DELETE,
-                                            destructive = true,
-                                            iconContainer = true,
-                                            onClick = {
-                                                menuOpen = false
-                                                onArchive(session.id)
-                                            },
-                                        )
-                                    }
-                                }
+                                    .semantics { role = Role.Button }
+                                    .testTag("sidebar-more:$cli")
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    tr("更多", "More"),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
@@ -510,13 +523,79 @@ internal fun parseSubAgentIdentityKey(key: String, parentSessionId: String): Str
 }
 
 @Composable
-private fun SidebarChildReveal(expanded: Boolean, content: @Composable () -> Unit) {
+private fun SidebarChildReveal(expanded: Boolean, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     AnimatedVisibility(
         visible = expanded,
+        modifier = modifier,
         enter = collapsibleEnter(expandFrom = Alignment.Top),
         exit = collapsibleExit(shrinkTowards = Alignment.Top),
     ) {
         content()
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SidebarSessionRow(
+    session: SessionSummary,
+    active: Boolean,
+    liveNowMs: Long,
+    onOpen: (String) -> Unit,
+    onArchive: (String) -> Unit,
+    onRenameRequested: (SessionSummary) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.padding(start = 28.dp, top = 2.dp, bottom = 2.dp)) {
+        val rowRadius = 16.dp
+        var menuOpen by remember { mutableStateOf(false) }
+        val rowHaptic = LocalHapticFeedback.current
+        Box {
+            Surface(
+                shape = LumaCardShape(rowRadius),
+                color = if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusProperties { canFocus = false }
+                    .clip(LumaCardShape(rowRadius))
+                    .combinedClickable(
+                        onClick = {
+                            rowHaptic.tick()
+                            onOpen(session.id)
+                        },
+                        onLongClick = {
+                            rowHaptic.longPress()
+                            menuOpen = true
+                        },
+                    )
+                    .semantics {
+                        this.selected = active
+                        if (session.hasUnreadDot) stateDescription = tr("未读", "Unread")
+                    },
+            ) {
+                SidebarSessionRowContent(session, active = active, nowMs = liveNowMs)
+            }
+            OriginMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+                ActionMenuItem(
+                    label = tr("重命名", "Rename"),
+                    icon = MenuSymbol.EDIT,
+                    iconContainer = true,
+                    onClick = {
+                        menuOpen = false
+                        onRenameRequested(session)
+                    },
+                )
+                ActionMenuItem(
+                    label = tr("归档", "Archive"),
+                    icon = MenuSymbol.DELETE,
+                    destructive = true,
+                    iconContainer = true,
+                    onClick = {
+                        menuOpen = false
+                        onArchive(session.id)
+                    },
+                )
+            }
+        }
     }
 }
 

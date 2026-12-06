@@ -5,25 +5,27 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
@@ -33,6 +35,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -40,7 +44,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.translate
@@ -48,34 +52,36 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
 import io.github.modao7067.luma.gui.ui.shapes.addSquircleRect
 import io.github.modao7067.luma.gui.ui.thirdparty.miuix.overScrollVertical
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
@@ -142,13 +148,78 @@ private fun readCachedLimitsSnapshot(
 private fun writeCachedLimitsSnapshot(
     prefs: android.content.SharedPreferences?,
     environment: String,
-    rawJson: JSONObject,
     parsed: GlobalUsageLimits,
     langCode: String = LumaI18n.langCode(),
 ) {
     val key = limitsCacheKey(environment, langCode)
     limitsMemoryCache[key] = parsed
-    prefs?.edit()?.putString("cached_limits_v2_$key", rawJson.toString())?.apply()
+    prefs?.edit()?.putString("cached_limits_v2_$key", serializeGlobalUsageLimits(parsed).toString())?.apply()
+}
+
+internal fun serializeGlobalUsageLimits(limits: GlobalUsageLimits): JSONObject {
+    val arr = JSONArray()
+    for (p in limits.providers) {
+        val winArr = JSONArray()
+        for (w in p.windows) {
+            val wObj = JSONObject()
+                .put("id", w.id)
+                .put("label", w.label)
+                .put("usedPercent", w.usedPercent)
+                .put("remainingPercent", w.remainingPercent)
+            if (w.resetsAt != null) wObj.put("resetsAt", w.resetsAt)
+            if (w.windowDurationMs != null) wObj.put("windowDurationMs", w.windowDurationMs)
+            if (w.groupLabel != null) wObj.put("groupLabel", w.groupLabel)
+            winArr.put(wObj)
+        }
+        val pObj = JSONObject()
+            .put("cli", p.cli)
+            .put("updatedAt", p.updatedAt)
+            .put("source", p.source)
+            .put("status", p.status)
+            .put("windows", winArr)
+        if (p.planType != null) pObj.put("planType", p.planType)
+        if (p.message != null) pObj.put("message", p.message)
+        p.credits?.let { c ->
+            val cObj = JSONObject()
+                .put("label", c.label)
+                .put("used", c.used)
+                .put("unit", c.unit)
+            if (c.limit != null) cObj.put("limit", c.limit)
+            if (c.remaining != null) cObj.put("remaining", c.remaining)
+            pObj.put("credits", cObj)
+        }
+        arr.put(pObj)
+    }
+    return JSONObject()
+        .put("generatedAt", limits.generatedAt)
+        .put("providers", arr)
+}
+
+internal fun mergeHistoricalLimits(
+    previous: GlobalUsageLimits?,
+    incoming: GlobalUsageLimits,
+): GlobalUsageLimits {
+    if (previous == null || previous.providers.isEmpty()) return incoming
+    val prevByCli = previous.providers
+        .filter { it.windows.isNotEmpty() || it.credits != null }
+        .associateBy { it.cli }
+    if (prevByCli.isEmpty()) return incoming
+    var changed = false
+    val merged = incoming.providers.map { cur ->
+        val hasData = cur.windows.isNotEmpty() || cur.credits != null
+        val prev = prevByCli[cur.cli]
+        if (!hasData && cur.status == "error" && prev != null) {
+            changed = true
+            prev.copy(
+                source = "session_fallback",
+                status = "ok",
+                message = null,
+            )
+        } else {
+            cur
+        }
+    }
+    return if (changed) incoming.copy(providers = merged.sortedBy(::providerLimitSortRank)) else incoming
 }
 
 internal enum class UsageMetricView(private val zh: String, private val en: String) {
@@ -617,6 +688,73 @@ internal fun parseIsoInstantMs(iso: String?): Long? {
     }
 }
 
+internal fun formatHistoricalUpdateTime(
+    iso: String?,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String? {
+    val epochMs = parseIsoInstantMs(iso) ?: return null
+    val targetZdt = Instant.ofEpochMilli(epochMs).atZone(zoneId)
+    val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zoneId)
+    val targetDate = targetZdt.toLocalDate()
+    val today = nowZdt.toLocalDate()
+    val daysDiff = ChronoUnit.DAYS.between(targetDate, today)
+    val timePart = String.format(Locale.ROOT, "%02d:%02d:%02d", targetZdt.hour, targetZdt.minute, targetZdt.second)
+    return if (LumaI18n.isZh()) {
+        when {
+            daysDiff == 0L -> "${timePart}更新"
+            daysDiff == 1L -> "昨天 ${timePart}更新"
+            daysDiff == 2L -> "前天 ${timePart}更新"
+            daysDiff in 3L..6L -> {
+                val weekday = when (targetDate.dayOfWeek) {
+                    DayOfWeek.MONDAY -> "星期一"
+                    DayOfWeek.TUESDAY -> "星期二"
+                    DayOfWeek.WEDNESDAY -> "星期三"
+                    DayOfWeek.THURSDAY -> "星期四"
+                    DayOfWeek.FRIDAY -> "星期五"
+                    DayOfWeek.SATURDAY -> "星期六"
+                    DayOfWeek.SUNDAY -> "星期日"
+                }
+                "$weekday ${timePart}更新"
+            }
+            else -> String.format(
+                Locale.ROOT,
+                "%04d.%02d.%02d %s更新",
+                targetDate.year,
+                targetDate.monthValue,
+                targetDate.dayOfMonth,
+                timePart,
+            )
+        }
+    } else {
+        when {
+            daysDiff == 0L -> "Updated $timePart"
+            daysDiff == 1L -> "Updated Yesterday $timePart"
+            daysDiff == 2L -> "Updated 2d ago $timePart"
+            daysDiff in 3L..6L -> {
+                val weekday = when (targetDate.dayOfWeek) {
+                    DayOfWeek.MONDAY -> "Mon"
+                    DayOfWeek.TUESDAY -> "Tue"
+                    DayOfWeek.WEDNESDAY -> "Wed"
+                    DayOfWeek.THURSDAY -> "Thu"
+                    DayOfWeek.FRIDAY -> "Fri"
+                    DayOfWeek.SATURDAY -> "Sat"
+                    DayOfWeek.SUNDAY -> "Sun"
+                }
+                "Updated $weekday $timePart"
+            }
+            else -> String.format(
+                Locale.ROOT,
+                "Updated %04d.%02d.%02d %s",
+                targetDate.year,
+                targetDate.monthValue,
+                targetDate.dayOfMonth,
+                timePart,
+            )
+        }
+    }
+}
+
 internal fun computeResetTimeFraction(
     resetsAtIso: String?,
     windowDurationMs: Long?,
@@ -636,6 +774,20 @@ internal fun formatCompactTokens(tokens: Long): String = when {
     else -> tokens.toString()
 }
 
+private val LIMIT_LABEL_FIVE_HOUR_RE = Regex("(?i)(?:5-?hour|5\\s*小时|\\b5h)(?:\\s*(?:窗口|限额|订阅额度|订阅限额|配额)|\\s+(?:windows?|limits?|quotas?|subscription))?")
+private val LIMIT_LABEL_SESSION_RE = Regex("(?i)\\bSession\\b|短期|主窗口")
+private val LIMIT_LABEL_WEEKLY_FULL_RE = Regex("(?i)(?:\\b7d|每周)(?:\\s*(?:总窗口|窗口|订阅额度|订阅限额|限额|配额)|\\s+(?:overall|windows?|subscription|limits?|quotas?))")
+private val LIMIT_LABEL_WEEKLY_VARIANT_RE = Regex("(?i)\\b7d\\s+(Sonnet|Opus)\\b")
+private val LIMIT_LABEL_7D_RE = Regex("(?i)\\b7d\\b")
+private val LIMIT_LABEL_WEEKLY_RE = Regex("(?i)\\bWeekly(?:\\s+(?:limit|quota|window|subscription))?\\b|每周|总窗口")
+private val LIMIT_LABEL_MONTHLY_RE = Regex("(?i)(?:月度|每月)(?:订阅额度|订阅限额|额度|限额|配额|窗口)?|\\bMonthly(?:\\s+(?:subscription|credits|limit|quota|window))?\\b")
+private val LIMIT_LABEL_CURRENT_RE = Regex("(?i)\\bCurrent\\b|当前")
+private val LIMIT_LABEL_ZH_SUFFIX_RE = Regex("订阅额度|订阅限额|限额|窗口|配额")
+private val LIMIT_LABEL_EN_SUFFIX_RE = Regex("(?i)\\b(?:subscription|windows?|limits?|quotas?)\\b")
+private val LIMIT_LABEL_DUP_DOT_RE = Regex("\\s*·\\s*·\\s*")
+private val LIMIT_LABEL_TRIM_DOT_RE = Regex("^[\\s·]+|[\\s·]+$")
+private val LIMIT_LABEL_MULTI_SPACE_RE = Regex("\\s{2,}")
+
 internal fun formatUsageLimitLabel(label: String): String {
     val raw = label.trim()
     if (raw.isEmpty()) return ""
@@ -644,19 +796,19 @@ internal fun formatUsageLimitLabel(label: String): String {
     val monthly = tr("每月", "Monthly")
     val current = tr("当前", "Current")
     return raw
-        .replace(Regex("(?i)(?:5-?hour|5\\s*小时|\\b5h)(?:\\s*(?:窗口|限额|订阅额度|订阅限额|配额)|\\s+(?:windows?|limits?|quotas?|subscription))?"), session)
-        .replace(Regex("(?i)\\bSession\\b|短期|主窗口"), session)
-        .replace(Regex("(?i)(?:\\b7d|每周)(?:\\s*(?:总窗口|窗口|订阅额度|订阅限额|限额|配额)|\\s+(?:overall|windows?|subscription|limits?|quotas?))"), weekly)
-        .replace(Regex("(?i)\\b7d\\s+(Sonnet|Opus)\\b"), "$weekly · $1")
-        .replace(Regex("(?i)\\b7d\\b"), weekly)
-        .replace(Regex("(?i)\\bWeekly(?:\\s+(?:limit|quota|window|subscription))?\\b|每周|总窗口"), weekly)
-        .replace(Regex("(?i)(?:月度|每月)(?:订阅额度|订阅限额|额度|限额|配额|窗口)?|\\bMonthly(?:\\s+(?:subscription|credits|limit|quota|window))?\\b"), monthly)
-        .replace(Regex("(?i)\\bCurrent\\b|当前"), current)
-        .replace(Regex("订阅额度|订阅限额|限额|窗口|配额"), "")
-        .replace(Regex("(?i)\\b(?:subscription|windows?|limits?|quotas?)\\b"), "")
-        .replace(Regex("\\s*·\\s*·\\s*"), " · ")
-        .replace(Regex("^[\\s·]+|[\\s·]+$"), "")
-        .replace(Regex("\\s{2,}"), " ")
+        .replace(LIMIT_LABEL_FIVE_HOUR_RE, session)
+        .replace(LIMIT_LABEL_SESSION_RE, session)
+        .replace(LIMIT_LABEL_WEEKLY_FULL_RE, weekly)
+        .replace(LIMIT_LABEL_WEEKLY_VARIANT_RE, "$weekly · $1")
+        .replace(LIMIT_LABEL_7D_RE, weekly)
+        .replace(LIMIT_LABEL_WEEKLY_RE, weekly)
+        .replace(LIMIT_LABEL_MONTHLY_RE, monthly)
+        .replace(LIMIT_LABEL_CURRENT_RE, current)
+        .replace(LIMIT_LABEL_ZH_SUFFIX_RE, "")
+        .replace(LIMIT_LABEL_EN_SUFFIX_RE, "")
+        .replace(LIMIT_LABEL_DUP_DOT_RE, " · ")
+        .replace(LIMIT_LABEL_TRIM_DOT_RE, "")
+        .replace(LIMIT_LABEL_MULTI_SPACE_RE, " ")
         .trim()
         .ifEmpty { current }
 }
@@ -789,7 +941,6 @@ internal fun GlobalUsageScreen(
     val scope = rememberCoroutineScope()
 
     val pagerState = rememberPagerState(initialPage = 0) { UsageMetricView.entries.size }
-    val metricView = UsageMetricView.entries.getOrElse(pagerState.targetPage) { UsageMetricView.STATS }
     var selectedPeriodName by rememberSaveable { mutableStateOf(UsagePeriodOption.MONTH.name) }
     val selectedPeriod = runCatching { UsagePeriodOption.valueOf(selectedPeriodName) }.getOrDefault(UsagePeriodOption.MONTH)
 
@@ -804,13 +955,22 @@ internal fun GlobalUsageScreen(
             when {
                 suppliedSummary != null -> suppliedSummary.rolling30dCostByCli.takeIf { suppliedSummary.hasRolling30dCost }
                 initialSummary?.hasRolling30dCost == true -> initialSummary.rolling30dCostByCli
-                else -> UsagePeriodOption.entries.firstNotNullOfOrNull { option ->
-                    readCachedSummarySnapshot(prefs, environment, option.periodId)
-                        ?.takeIf { it.hasRolling30dCost }
-                        ?.rolling30dCostByCli
-                }
+                else -> null
             }
         )
+    }
+    LaunchedEffect(environment, suppliedSummary, prefs, initialSummary) {
+        if (suppliedSummary != null || lastKnownRolling30dCost != null || prefs == null) return@LaunchedEffect
+        val fallback = withContext(Dispatchers.IO) {
+            UsagePeriodOption.entries.firstNotNullOfOrNull { option ->
+                readCachedSummarySnapshot(prefs, environment, option.periodId)
+                    ?.takeIf { it.hasRolling30dCost }
+                    ?.rolling30dCostByCli
+            }
+        }
+        if (fallback != null && lastKnownRolling30dCost == null) {
+            lastKnownRolling30dCost = fallback
+        }
     }
     val langCode = LumaI18n.langCode()
     var limits by remember(environment, langCode, suppliedLimits) {
@@ -921,9 +1081,11 @@ internal fun GlobalUsageScreen(
             limitsJob?.cancel()
             limitsJob = scope.launch {
                 try {
+                    val previous = readCachedLimitsSnapshot(prefs, requestEnv, requestLang)
+                        ?: limits?.takeIf { environment == requestEnv && LumaI18n.langCode() == requestLang }
                     val raw = rt.readGlobalUsageLimits(requestEnv, fresh = forceRefresh)
-                    val parsed = parseGlobalUsageLimits(raw)
-                    writeCachedLimitsSnapshot(prefs, requestEnv, raw, parsed, requestLang)
+                    val parsed = mergeHistoricalLimits(previous, parseGlobalUsageLimits(raw))
+                    writeCachedLimitsSnapshot(prefs, requestEnv, parsed, requestLang)
                     if (limitsRequestSeq == limitsReqId && environment == requestEnv && LumaI18n.langCode() == requestLang) {
                         limits = parsed
                     }
@@ -931,7 +1093,8 @@ internal fun GlobalUsageScreen(
                     throw cancelled
                 } catch (err: Exception) {
                     if (limitsRequestSeq == limitsReqId && environment == requestEnv && LumaI18n.langCode() == requestLang) {
-                        if (forceRefresh || (metricView == UsageMetricView.LIMITS && limits == null)) {
+                        val activeMetricView = UsageMetricView.entries.getOrElse(pagerState.targetPage) { UsageMetricView.STATS }
+                        if (forceRefresh || (activeMetricView == UsageMetricView.LIMITS && limits == null)) {
                             if (errorState == null) {
                                 errorState = err.message?.takeIf { it.isNotBlank() }?.let(UsageErrorState::Message)
                                     ?: UsageErrorState.LimitsLoadFailed
@@ -959,238 +1122,149 @@ internal fun GlobalUsageScreen(
     val colors = MaterialTheme.colorScheme
     val isDark = isDarkScheme(colors)
     val pullToRefreshState = rememberPullToRefreshState()
+    val statsListState = rememberLazyListState()
+    val limitsListState = rememberLazyListState()
+    val bottomContentPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 28.dp
+    val onSelectMetric = remember(scope, pagerState) {
+        { tab: UsageMetricView ->
+            scope.launch {
+                pagerState.animateScrollToPage(tab.ordinal)
+            }
+            Unit
+        }
+    }
+    val onDismissError = remember { { errorState = null } }
+    val onSelectPeriod = remember(prefs, environment) {
+        { nextPeriod: UsagePeriodOption ->
+            errorState = null
+            readCachedSummarySnapshot(prefs, environment, nextPeriod.periodId)?.let { cached ->
+                summary = cached
+                if (cached.hasRolling30dCost) {
+                    lastKnownRolling30dCost = cached.rolling30dCostByCli
+                }
+            }
+            selectedPeriodName = nextPeriod.name
+        }
+    }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = colors.background,
     ) {
-        LiquidScaffold(
-            wrapTop = false,
-            wrapBottom = false,
-            overlay = { overlayPadding ->
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(top = (overlayPadding.calculateTopPadding() - 28.dp).coerceAtLeast(0.dp)),
-                ) {
-                    PullToRefreshDefaults.Indicator(
-                        state = pullToRefreshState,
-                        isRefreshing = manualRefreshing,
-                        containerColor = if (isDark) colors.surfaceContainerHigh else colors.surfaceBright,
-                        color = colors.onSurface,
-                        modifier = Modifier.align(Alignment.TopCenter),
+        Column(Modifier.fillMaxSize()) {
+            NativeDetailTopBar(
+                onBack = onDismiss,
+                backContentDescription = tr("关闭用量", "Close usage"),
+                backTestTag = "usage-back",
+                showDivider = true,
+                centerContent = {
+                    UsageMetricTabBar(
+                        pagerState = pagerState,
+                        onSelectMetric = onSelectMetric,
                     )
-                }
-            },
-            topBar = {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val backElastic = rememberElasticPress()
-                    val refreshElastic = rememberElasticPress()
-                    LiquidGlass(
-                        Modifier
-                            .size(44.dp)
-                            .testTag("usage-back")
-                            .semantics { contentDescription = tr("关闭用量", "Close usage") }
-                            .liquidClickable(press = backElastic, onClick = onDismiss),
-                        cornerRadius = 22.dp,
-                        press = backElastic,
+                },
+                trailing = {
+                    NativeTopBarIconButton(
+                        onClick = {
+                            if (!manualRefreshing) refreshData(forceRefresh = true)
+                        },
+                        contentDescription = tr("刷新用量", "Refresh usage"),
+                        modifier = Modifier.testTag("usage-refresh"),
                     ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            ComposerGlyph("back")
+                        Box(Modifier.glyphPulse(manualRefreshing)) {
+                            MenuIcon(MenuSymbol.REFRESH, size = 19.dp)
                         }
                     }
-                    LiquidGlass(
-                        Modifier
-                            .weight(1f)
-                            .height(44.dp),
-                        cornerRadius = 22.dp,
-                    ) {
-                        Row(
-                            Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                tr("用量", "Usage"),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            )
-                            Text(
-                                environmentLabel(environment),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    LiquidGlass(
-                        Modifier
-                            .size(44.dp)
-                            .testTag("usage-refresh")
-                            .semantics { contentDescription = tr("刷新用量", "Refresh usage") }
-                            .liquidClickable(press = refreshElastic) {
-                                if (!manualRefreshing) refreshData(forceRefresh = true)
-                            },
-                        cornerRadius = 22.dp,
-                        press = refreshElastic,
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Box(Modifier.glyphPulse(manualRefreshing)) {
-                                MenuIcon(MenuSymbol.REFRESH, size = 19.dp)
-                            }
-                        }
-                    }
-                }
-            },
-            bottomBar = {},
-        ) { padding ->
-            val statsScroll = rememberScrollState()
-            val limitsScroll = rememberScrollState()
-            val layoutDirection = LocalLayoutDirection.current
-            val tabBarHeight = 38.dp
-            val topBasePadding = padding.calculateTopPadding() + 6.dp
-            val statsTopPadding = topBasePadding + tabBarHeight + 10.dp
-            val limitsTopPadding = topBasePadding + tabBarHeight + 16.dp
-            val bottomContentPadding = padding.calculateBottomPadding() + 28.dp
-
-            val interpolatedScrollPx by remember(pagerState, statsScroll, limitsScroll) {
-                derivedStateOf {
-                    val progress = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                        .coerceIn(0f, 1f)
-                    (statsScroll.value * (1f - progress) + limitsScroll.value * progress).roundToInt()
-                }
-            }
-
+                },
+            )
             Box(
                 Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds()
                     .pullToRefresh(
                         isRefreshing = manualRefreshing,
                         state = pullToRefreshState,
                         onRefresh = {
                             if (!manualRefreshing) refreshData(forceRefresh = true)
                         },
-                    )
-                    .overScrollVertical(),
+                    ),
             ) {
                 HorizontalPager(
                     state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .overScrollVertical()
+                        .testTag("usage-pager"),
                     verticalAlignment = Alignment.Top,
                 ) { page ->
                     val pageView = UsageMetricView.entries.getOrElse(page) { UsageMetricView.STATS }
                     if (pageView == UsageMetricView.LIMITS) {
-                        Column(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(limitsScroll)
-                                .padding(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = limitsTopPadding,
-                                    bottom = bottomContentPadding,
-                                ),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            UsageErrorBanner(errorState) { errorState = null }
-                            if (!manualRefreshing && limits == null && loadingLimits) {
-                                UsageLoadingPlaceholder(tr("正在读取限额…", "Loading quotas…"))
-                            } else {
-                                Column(
-                                    Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                                ) {
-                                    UsageLimitsContent(
-                                        limits = limits,
-                                        rolling30dCostByCli = lastKnownRolling30dCost,
-                                        loading = loadingLimits,
-                                    )
-                                }
-                            }
-                        }
+                        UsageLimitsPage(
+                            listState = limitsListState,
+                            environment = environment,
+                            errorState = errorState,
+                            onDismissError = onDismissError,
+                            manualRefreshing = manualRefreshing,
+                            limits = limits,
+                            rolling30dCostByCli = lastKnownRolling30dCost,
+                            loadingLimits = loadingLimits,
+                            bottomContentPadding = bottomContentPadding,
+                            colors = colors,
+                            isDark = isDark,
+                            langCode = langCode,
+                        )
                     } else {
-                        Column(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(statsScroll)
-                                .padding(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = statsTopPadding,
-                                    bottom = bottomContentPadding,
-                                ),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            UsagePeriodSelector(
-                                selectedPeriod = selectedPeriod,
-                                onSelectPeriod = { nextPeriod ->
-                                    errorState = null
-                                    readCachedSummarySnapshot(prefs, environment, nextPeriod.periodId)?.let { cached ->
-                                        summary = cached
-                                        if (cached.hasRolling30dCost) {
-                                            lastKnownRolling30dCost = cached.rolling30dCostByCli
-                                        }
-                                    }
-                                    selectedPeriodName = nextPeriod.name
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            UsageErrorBanner(errorState) { errorState = null }
-                            if (!manualRefreshing && statsSummary == null && loadingSummary) {
-                                UsageLoadingPlaceholder(tr("正在读取用量…", "Loading usage…"))
-                            } else {
-                                Column(
-                                    Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                                ) {
-                                    UsageStatsContent(
-                                        summary = statsSummary,
-                                        selectedPeriod = selectedPeriod,
-                                        loading = loadingSummary,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val activeScrollState = if (pagerState.currentPage == 0) statsScroll else limitsScroll
-                Box(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .offset { IntOffset(0, -interpolatedScrollPx) }
-                        .padding(start = 16.dp, end = 16.dp, top = topBasePadding),
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .scrollable(
-                                state = activeScrollState,
-                                orientation = Orientation.Vertical,
-                                reverseDirection = ScrollableDefaults.reverseDirection(
-                                    layoutDirection,
-                                    Orientation.Vertical,
-                                    reverseScrolling = false,
-                                ),
-                            ),
-                    ) {
-                        UsageMetricTabBar(
-                            pagerState = pagerState,
-                            metricView = metricView,
-                            onSelectMetric = { tab ->
-                                scope.launch {
-                                    pagerState.animateScrollToPage(tab.ordinal)
-                                }
-                            },
+                        UsageStatsPage(
+                            listState = statsListState,
+                            selectedPeriod = selectedPeriod,
+                            onSelectPeriod = onSelectPeriod,
+                            errorState = errorState,
+                            onDismissError = onDismissError,
+                            manualRefreshing = manualRefreshing,
+                            statsSummary = statsSummary,
+                            loadingSummary = loadingSummary,
+                            environment = environment,
+                            bottomContentPadding = bottomContentPadding,
+                            colors = colors,
                         )
                     }
                 }
+
+                PullToRefreshDefaults.Indicator(
+                    state = pullToRefreshState,
+                    isRefreshing = manualRefreshing,
+                    containerColor = colors.surfaceContainerHigh,
+                    color = colors.onSurface,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun UsageEnvironmentBadge(
+    environment: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.5f)),
+        modifier = modifier,
+    ) {
+        Text(
+            text = environmentLabel(environment),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+            ),
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -1288,59 +1362,78 @@ private fun UsageHairlineDivider(modifier: Modifier = Modifier) {
 @Composable
 private fun UsageMetricTabBar(
     pagerState: PagerState,
-    metricView: UsageMetricView,
     onSelectMetric: (UsageMetricView) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val tabShape = LumaCardShape(11.dp)
-    val indicatorColor = colors.secondaryContainer
+    val haptic = LocalHapticFeedback.current
+    val outerShape = remember { LumaCardShape(12.dp) }
+    val itemShape = remember { LumaCardShape(9.dp) }
+    val thumbColor = colors.secondaryContainer
+    val selectedIndex by remember(pagerState) {
+        derivedStateOf { pagerState.targetPage }
+    }
 
     Surface(
-        shape = LumaCardShape(14.dp),
+        shape = outerShape,
         color = colors.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .widthIn(max = 208.dp)
+            .fillMaxWidth()
+            .testTag("usage-metric-switcher"),
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .padding(3.dp)
-                .height(32.dp),
+                .height(28.dp)
+                .drawWithCache {
+                    val count = UsageMetricView.entries.size
+                    val gapPx = 2.dp.toPx()
+                    val tabWidth = if (count > 0) (size.width - gapPx * (count - 1)) / count.toFloat() else 0f
+                    val thumbPath = Path().apply {
+                        if (tabWidth > 0f && size.height > 0f) {
+                            addSquircleRect(tabWidth, size.height, 9.dp.toPx())
+                        }
+                    }
+                    onDrawBehind {
+                        if (count <= 0) return@onDrawBehind
+                        val maxIndex = (count - 1).coerceAtLeast(0).toFloat()
+                        val progress = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, maxIndex)
+                        val left = progress * (tabWidth + gapPx)
+                        translate(left = left, top = 0f) {
+                            drawPath(path = thumbPath, color = thumbColor)
+                        }
+                    }
+                },
         ) {
-            Canvas(Modifier.matchParentSize()) {
-                val count = UsageMetricView.entries.size
-                if (count <= 0) return@Canvas
-                val gapPx = 4.dp.toPx()
-                val tabWidth = (size.width - gapPx * (count - 1)) / count.toFloat()
-                val progress = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                    .coerceIn(0f, (count - 1).toFloat())
-                val left = progress * (tabWidth + gapPx)
-                val outline = tabShape.createOutline(Size(tabWidth, size.height), layoutDirection, this)
-                translate(left = left, top = 0f) {
-                    drawOutline(outline = outline, color = indicatorColor)
-                }
-            }
             Row(
                 Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                UsageMetricView.entries.forEach { tab ->
-                    val selected = tab == metricView
+                UsageMetricView.entries.forEachIndexed { index, tab ->
+                    val active = index == selectedIndex
                     Box(
                         Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(tabShape)
-                            .clickable(role = Role.Tab) { onSelectMetric(tab) }
-                            .semantics { this.selected = selected }
+                            .clip(itemShape)
+                            .clickable(role = Role.Tab) {
+                                haptic.tick()
+                                onSelectMetric(tab)
+                            }
+                            .semantics { this.selected = active }
                             .testTag("usage-tab-${tab.name.lowercase()}"),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             tab.label,
                             style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             ),
-                            color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                            color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1356,82 +1449,114 @@ private fun UsagePeriodSelector(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val itemShape = LumaCardShape(9.dp)
+    val haptic = LocalHapticFeedback.current
+    val outerShape = remember { LumaCardShape(12.dp) }
+    val itemShape = remember { LumaCardShape(9.dp) }
+    val thumbColor = colors.secondaryContainer
+    val animatedIndex = animateFloatAsState(
+        targetValue = selectedPeriod.ordinal.toFloat(),
+        animationSpec = PrismSprings.pagePush(),
+        label = "usage-period-thumb",
+    )
 
     Surface(
-        shape = LumaCardShape(12.dp),
+        shape = outerShape,
         color = colors.surfaceContainerLow,
         modifier = modifier,
     ) {
-        Row(
+        Box(
             Modifier
                 .fillMaxWidth()
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(3.dp)
+                .height(28.dp)
+                .drawWithCache {
+                    val count = UsagePeriodOption.entries.size
+                    val gapPx = 2.dp.toPx()
+                    val tabWidth = if (count > 0) (size.width - gapPx * (count - 1)) / count.toFloat() else 0f
+                    val thumbPath = Path().apply {
+                        if (tabWidth > 0f && size.height > 0f) {
+                            addSquircleRect(tabWidth, size.height, 9.dp.toPx())
+                        }
+                    }
+                    onDrawBehind {
+                        if (count <= 0) return@onDrawBehind
+                        val maxIndex = (count - 1).coerceAtLeast(0).toFloat()
+                        val progress = animatedIndex.value.coerceIn(0f, maxIndex)
+                        val left = progress * (tabWidth + gapPx)
+                        translate(left = left, top = 0f) {
+                            drawPath(path = thumbPath, color = thumbColor)
+                        }
+                    }
+                },
         ) {
-            UsagePeriodOption.entries.forEach { option ->
-                val active = selectedPeriod == option
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(28.dp)
-                        .clip(itemShape)
-                        .background(if (active) colors.secondaryContainer else Color.Transparent)
-                        .clickable(role = Role.Tab) { onSelectPeriod(option) }
-                        .semantics { selected = active }
-                        .testTag("usage-window-${option.periodId}"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        option.label,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
-                    )
+            Row(
+                Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                UsagePeriodOption.entries.forEach { option ->
+                    val active = selectedPeriod == option
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(itemShape)
+                            .clickable(role = Role.Tab) {
+                                haptic.tick()
+                                onSelectPeriod(option)
+                            }
+                            .semantics { selected = active }
+                            .testTag("usage-window-${option.periodId}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            option.label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+private fun <T> buildStableKeyedItems(items: List<T>, baseKey: (T) -> String): List<Pair<String, T>> {
+    val seen = HashMap<String, Int>(items.size)
+    return items.map { item ->
+        val base = baseKey(item)
+        val count = seen[base] ?: 0
+        seen[base] = count + 1
+        val unique = if (count == 0) base else "$base#$count"
+        unique to item
+    }
+}
+
 @Composable
-private fun UsageLimitsContent(
+private fun UsageLimitsPage(
+    listState: LazyListState,
+    environment: String,
+    errorState: UsageErrorState?,
+    onDismissError: () -> Unit,
+    manualRefreshing: Boolean,
     limits: GlobalUsageLimits?,
     rolling30dCostByCli: Map<String, Double>?,
-    loading: Boolean,
+    loadingLimits: Boolean,
+    bottomContentPadding: Dp,
+    colors: ColorScheme,
+    isDark: Boolean,
+    langCode: String,
 ) {
-    val colors = MaterialTheme.colorScheme
     val providers = remember(limits) {
-        limits?.providers.orEmpty()
+        val sorted = limits?.providers.orEmpty()
             .filter { it.status != "unconfigured" }
             .sortedBy(::providerLimitSortRank)
+        buildStableKeyedItems(sorted) { "limit:${it.cli}" }
     }
-    if (providers.isEmpty() && !loading) {
-        Surface(
-            shape = LumaCardShape(22.dp),
-            color = colors.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    tr("暂无限额数据", "No quota data"),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                )
-                Text(
-                    tr("登录订阅账号后刷新", "Sign in to a subscription, then refresh"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-        }
-        return
-    }
-
     val inspection = LocalInspectionMode.current
     val nowMs by produceState(initialValue = System.currentTimeMillis(), limits?.generatedAt, inspection) {
         value = System.currentTimeMillis()
@@ -1442,24 +1567,102 @@ private fun UsageLimitsContent(
             }
         }
     }
-    providers.forEach { provider ->
-        ProviderLimitCard(
-            provider = provider,
-            rolling30dCostByCli = rolling30dCostByCli,
-            nowMs = nowMs,
-        )
+    val hasRolling30d = rolling30dCostByCli != null
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 12.dp,
+            bottom = bottomContentPadding,
+        ),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item(key = "limits-env", contentType = "env-badge") {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                UsageEnvironmentBadge(
+                    environment = environment,
+                    modifier = Modifier.testTag("usage-environment-limits"),
+                )
+            }
+        }
+        if (errorState != null) {
+            item(key = "limits-error", contentType = "error") {
+                UsageErrorBanner(errorState, onDismissError)
+            }
+        }
+        if (!manualRefreshing && limits == null && loadingLimits) {
+            item(key = "limits-loading", contentType = "loading") {
+                UsageLoadingPlaceholder(tr("正在读取限额…", "Loading quotas…"))
+            }
+        } else if (providers.isEmpty() && !loadingLimits) {
+            item(key = "limits-empty", contentType = "empty") {
+                Surface(
+                    shape = LumaCardShape(22.dp),
+                    color = colors.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            tr("暂无限额数据", "No quota data"),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            tr("登录订阅账号后刷新", "Sign in to a subscription, then refresh"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = providers,
+                key = { _, entry -> entry.first },
+                contentType = { _, _ -> "provider-limit-card" },
+            ) { _, (_, provider) ->
+                ProviderLimitCard(
+                    provider = provider,
+                    rolling30dCost = rolling30dCostByCli?.get(provider.cli),
+                    hasRolling30dCost = hasRolling30d,
+                    nowMs = nowMs,
+                    colors = colors,
+                    isDark = isDark,
+                    langCode = langCode,
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun ProviderLimitCard(
     provider: ProviderLimitSnapshot,
-    rolling30dCostByCli: Map<String, Double>?,
+    rolling30dCost: Double?,
+    hasRolling30dCost: Boolean,
     nowMs: Long,
+    colors: ColorScheme,
+    isDark: Boolean,
+    langCode: String,
 ) {
-    val colors = MaterialTheme.colorScheme
     val hasWindows = provider.windows.isNotEmpty() || provider.credits != null
     val accent = resolvedProviderColor(provider.cli, colors)
+    val isHistorical = provider.source == "session_fallback" || provider.source == "historical"
+    val historicalLabel = remember(isHistorical, provider.updatedAt, nowMs, langCode) {
+        if (isHistorical) formatHistoricalUpdateTime(provider.updatedAt, nowMs) else null
+    }
+    val rolling30dLabel = remember(hasRolling30dCost, rolling30dCost) {
+        if (!hasRolling30dCost) "—" else formatUsdCost(rolling30dCost ?: 0.0, approximate = (rolling30dCost ?: 0.0) > 0.0)
+    }
 
     Surface(
         shape = LumaCardShape(22.dp),
@@ -1507,7 +1710,7 @@ private fun ProviderLimitCard(
                     }
                 }
                 val statusHint = when {
-                    provider.source == "session_fallback" -> tr("历史", "History") to colors.onSurfaceVariant
+                    isHistorical -> (historicalLabel ?: tr("历史", "History")) to colors.onSurfaceVariant
                     provider.status == "error" -> tr("读取失败", "Unavailable") to colors.error
                     !hasWindows -> tr("未配置", "Not configured") to colors.onSurfaceVariant
                     else -> null
@@ -1515,8 +1718,10 @@ private fun ProviderLimitCard(
                 if (statusHint != null) {
                     Text(
                         statusHint.first,
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.tabular(),
                         color = statusHint.second,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(start = 8.dp),
                     )
                 }
@@ -1535,6 +1740,9 @@ private fun ProviderLimitCard(
                             window = window,
                             accentColor = accent,
                             nowMs = nowMs,
+                            colors = colors,
+                            isDark = isDark,
+                            langCode = langCode,
                         )
                     }
                 }
@@ -1551,6 +1759,9 @@ private fun ProviderLimitCard(
                     provider.credits?.let { cred ->
                         val credLabel = when (cred.label.trim()) {
                             "", "额度", "Quota" -> tr("额度", "Quota")
+                            "账户余额", "Account balance" -> tr("账户余额", "Account balance")
+                            "可用额度", "Available credits" -> tr("可用额度", "Available credits")
+                            "额外用量", "Extra usage" -> tr("额外用量", "Extra usage")
                             else -> cred.label
                         }
                         Row(
@@ -1585,7 +1796,7 @@ private fun ProviderLimitCard(
                             color = colors.onSurfaceVariant,
                         )
                         Text(
-                            formatRolling30dCost(rolling30dCostByCli, provider.cli),
+                            rolling30dLabel,
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold).tabular(),
                             color = colors.onSurface.copy(alpha = 0.85f),
                         )
@@ -1611,10 +1822,10 @@ private fun LimitWindowRow(
     window: UsageLimitWindow,
     accentColor: Color,
     nowMs: Long,
+    colors: ColorScheme,
+    isDark: Boolean,
+    langCode: String,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val isDark = isDarkScheme(colors)
-    val langCode = LumaI18n.langCode()
     val remaining = (window.remainingPercent.takeIf { it.isFinite() } ?: 100.0).coerceIn(0.0, 100.0)
     val resetTimeFraction = remember(window.resetsAt, window.windowDurationMs, nowMs) {
         computeResetTimeFraction(window.resetsAt, window.windowDurationMs, nowMs)
@@ -1682,83 +1893,262 @@ private fun LimitWindowRow(
             )
         }
 
-        Canvas(
+        Box(
             Modifier
                 .fillMaxWidth()
-                .height(12.dp),
-        ) {
-            val w = size.width
-            val h = size.height
-            val clip = Path().apply {
-                addSquircleRect(w, h, 5.dp.toPx())
-            }
+                .height(12.dp)
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val clip = Path().apply {
+                        if (w > 0f && h > 0f) {
+                            addSquircleRect(w, h, 5.dp.toPx())
+                        }
+                    }
+                    val minFillPx = 4.dp.toPx()
+                    val inset = 4.dp.toPx()
+                    val gapHalf = 2.dp.toPx()
+                    val markerW = 1.6.dp.toPx()
+                    val markerVPad = 1.5.dp.toPx()
+                    val markerRadius = CornerRadius(markerW / 2f, markerW / 2f)
+                    onDrawBehind {
+                        clipPath(clip) {
+                            drawRect(color = trackColor, size = size)
+                            val rawFill = (w * (remaining.toFloat() / 100f)).coerceIn(0f, w)
+                            val fillWidth = if (remaining > 0.0) max(rawFill, minFillPx).coerceAtMost(w) else 0f
+                            if (fillWidth > 0.5f) {
+                                drawRect(color = barFillColor, size = Size(fillWidth, h))
+                            }
+                        }
 
-            clipPath(clip) {
-                drawRect(color = trackColor, size = size)
-                val rawFill = (w * (remaining.toFloat() / 100f)).coerceIn(0f, w)
-                val fillWidth = if (remaining > 0.0) max(rawFill, 4.dp.toPx()).coerceAtMost(w) else 0f
-                if (fillWidth > 0.5f) {
-                    drawRect(color = barFillColor, size = Size(fillWidth, h))
+                        if (resetTimeFraction != null && resetTimeFraction in 0.02f..0.98f) {
+                            val markerX = (w * resetTimeFraction).coerceIn(inset, max(inset, w - inset))
+                            drawRect(
+                                color = surfaceColor,
+                                topLeft = Offset(max(0f, markerX - gapHalf), 0f),
+                                size = Size(min(w, gapHalf * 2f), h),
+                            )
+                            drawRoundRect(
+                                color = tickColor,
+                                topLeft = Offset(max(0f, markerX - markerW / 2f), markerVPad),
+                                size = Size(markerW, (h - markerVPad * 2f).coerceAtLeast(2f)),
+                                cornerRadius = markerRadius,
+                            )
+                        }
+                    }
+                },
+        )
+    }
+}
+
+@Composable
+private fun UsageStatsPage(
+    listState: LazyListState,
+    selectedPeriod: UsagePeriodOption,
+    onSelectPeriod: (UsagePeriodOption) -> Unit,
+    errorState: UsageErrorState?,
+    onDismissError: () -> Unit,
+    manualRefreshing: Boolean,
+    statsSummary: GlobalUsageSummary?,
+    loadingSummary: Boolean,
+    environment: String,
+    bottomContentPadding: Dp,
+    colors: ColorScheme,
+) {
+    val displayedModels = remember(statsSummary?.byModel) {
+        val sorted = statsSummary?.byModel.orEmpty()
+            .sortedWith(compareByDescending<ModelUsageTotal> { it.totalTokens }.thenByDescending { it.costUsd })
+            .take(24)
+        buildStableKeyedItems(sorted) { "model:${it.cli}:${it.model}" }
+    }
+    val singleCardShape = remember { LumaCardShape(22.dp) }
+    val topCardShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val bottomCardShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 12.dp,
+            bottom = bottomContentPadding,
+        ),
+    ) {
+        item(key = "stats-period", contentType = "period-selector") {
+            UsagePeriodSelector(
+                selectedPeriod = selectedPeriod,
+                onSelectPeriod = onSelectPeriod,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+            )
+        }
+        if (errorState != null) {
+            item(key = "stats-error", contentType = "error") {
+                Box(Modifier.padding(bottom = 16.dp)) {
+                    UsageErrorBanner(errorState, onDismissError)
                 }
             }
-
-            if (resetTimeFraction != null && resetTimeFraction in 0.02f..0.98f) {
-                val inset = 4.dp.toPx()
-                val markerX = (w * resetTimeFraction).coerceIn(inset, max(inset, w - inset))
-                val gapHalf = 2.dp.toPx()
-                val markerW = 1.6.dp.toPx()
-                val markerVPad = 1.5.dp.toPx()
-                drawRect(
-                    color = surfaceColor,
-                    topLeft = Offset(max(0f, markerX - gapHalf), 0f),
-                    size = Size(min(w, gapHalf * 2f), h),
+        }
+        if (!manualRefreshing && statsSummary == null && loadingSummary) {
+            item(key = "stats-env-loading", contentType = "env-badge") {
+                UsageEnvironmentBadge(
+                    environment = environment,
+                    modifier = Modifier
+                        .padding(bottom = 16.dp)
+                        .testTag("usage-environment-stats"),
                 )
-                drawRoundRect(
-                    color = tickColor,
-                    topLeft = Offset(max(0f, markerX - markerW / 2f), markerVPad),
-                    size = Size(markerW, (h - markerVPad * 2f).coerceAtLeast(2f)),
-                    cornerRadius = CornerRadius(markerW / 2f, markerW / 2f),
+            }
+            item(key = "stats-loading", contentType = "loading") {
+                UsageLoadingPlaceholder(tr("正在读取用量…", "Loading usage…"))
+            }
+        } else if (statsSummary == null) {
+            if (!loadingSummary) {
+                item(key = "stats-empty", contentType = "empty") {
+                    Surface(
+                        shape = singleCardShape,
+                        color = colors.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                tr("暂无用量数据", "No usage data"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                            )
+                            UsageEnvironmentBadge(
+                                environment = environment,
+                                modifier = Modifier.testTag("usage-environment-stats"),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            item(key = "stats-hero", contentType = "hero-card") {
+                UsageStatsHeroCard(
+                    summary = statsSummary,
+                    selectedPeriod = selectedPeriod,
+                    environment = environment,
+                    colors = colors,
+                    modifier = Modifier.padding(bottom = 20.dp),
                 )
+            }
+            if (statsSummary.byProvider.isNotEmpty()) {
+                item(key = "stats-by-cli", contentType = "by-cli-section") {
+                    UsageByCliSection(
+                        summary = statsSummary,
+                        colors = colors,
+                        modifier = Modifier.padding(bottom = 20.dp),
+                    )
+                }
+            }
+            item(key = "stats-totals", contentType = "totals-grid") {
+                Box(Modifier.padding(bottom = 20.dp)) {
+                    TotalsMetricGrid(summary = statsSummary)
+                }
+            }
+            if (statsSummary.totals.categoryCostUsd.total > 0.0) {
+                item(key = "stats-cost-breakdown", contentType = "cost-breakdown") {
+                    Box(Modifier.padding(bottom = 20.dp)) {
+                        CostCategoryBreakdownCard(statsSummary.totals.categoryCostUsd)
+                    }
+                }
+            }
+            if (statsSummary.activity.days.isNotEmpty()) {
+                item(key = "stats-heatmap", contentType = "activity-heatmap") {
+                    Box(Modifier.padding(bottom = 20.dp)) {
+                        UsageActivityHeatmapCard(activity = statsSummary.activity)
+                    }
+                }
+            }
+            if (displayedModels.isNotEmpty()) {
+                item(key = "stats-top-models-header", contentType = "section-header") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            tr("模型排行", "Top models"),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 0.2.sp,
+                            ),
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            tr("* API 费率估算", "* API estimate"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                        )
+                    }
+                }
+                val lastModelIndex = displayedModels.lastIndex
+                itemsIndexed(
+                    items = displayedModels,
+                    key = { _, entry -> entry.first },
+                    contentType = { _, _ -> "top-model-row" },
+                ) { index, (_, m) ->
+                    val rowShape = when {
+                        lastModelIndex == 0 -> singleCardShape
+                        index == 0 -> topCardShape
+                        index == lastModelIndex -> bottomCardShape
+                        else -> RectangleShape
+                    }
+                    Surface(
+                        shape = rowShape,
+                        color = colors.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (index == lastModelIndex) Modifier.padding(bottom = 20.dp) else Modifier),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            if (index > 0) {
+                                UsageHairlineDivider(Modifier.padding(start = 16.dp))
+                            }
+                            UsageTopModelRow(model = m, colors = colors)
+                        }
+                    }
+                }
+            }
+            item(key = "stats-pricing-footer", contentType = "pricing-footer") {
+                PricingSourceFooter(pricingSource = statsSummary.pricingSource)
             }
         }
     }
 }
 
 @Composable
-private fun UsageStatsContent(
-    summary: GlobalUsageSummary?,
+private fun UsageStatsHeroCard(
+    summary: GlobalUsageSummary,
     selectedPeriod: UsagePeriodOption,
-    loading: Boolean,
+    environment: String,
+    colors: ColorScheme,
+    modifier: Modifier = Modifier,
 ) {
-    val colors = MaterialTheme.colorScheme
-    if (summary == null) {
-        if (!loading) {
-            Surface(
-                shape = LumaCardShape(22.dp),
-                color = colors.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    tr("暂无用量数据", "No usage data"),
-                    Modifier.padding(20.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-        }
-        return
-    }
-
     val totals = summary.totals
     val hasApproximate = totals.modelPricedCostUsd > 0.0
     var selectedBucketIdx by remember(summary.period, summary.buckets.size) { mutableStateOf<Int?>(null) }
     val activeBucket = selectedBucketIdx?.let { summary.buckets.getOrNull(it) }
-    var expandedClis by remember { mutableStateOf(setOf<String>()) }
+    val providers = remember(summary.byProvider) { summary.byProvider.map { it.cli } }
+    val onSelectBucket = remember { { idx: Int? -> selectedBucketIdx = idx } }
 
     Surface(
         shape = LumaCardShape(22.dp),
         color = colors.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(
             Modifier.padding(horizontal = 18.dp, vertical = 18.dp),
@@ -1774,7 +2164,11 @@ private fun UsageStatsContent(
                     else tr("${selectedPeriod.label}总览", "${selectedPeriod.label} overview"),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (activeBucket != null) colors.onSurface else colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                Spacer(Modifier.width(8.dp))
                 if (activeBucket != null) {
                     Text(
                         tr("返回总览", "Overview"),
@@ -1784,6 +2178,11 @@ private fun UsageStatsContent(
                             .clip(LumaCardShape(6.dp))
                             .clickable(role = Role.Button) { selectedBucketIdx = null }
                             .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                } else {
+                    UsageEnvironmentBadge(
+                        environment = environment,
+                        modifier = Modifier.testTag("usage-environment-stats"),
                     )
                 }
             }
@@ -1835,9 +2234,11 @@ private fun UsageStatsContent(
             }
 
             if (activeBucket != null) {
-                val cliItems = activeBucket.byCli.entries
-                    .filter { it.value.totalTokens > 0L || it.value.costUsd > 0.0 }
-                    .sortedByDescending { it.value.totalTokens }
+                val cliItems = remember(activeBucket) {
+                    activeBucket.byCli.entries
+                        .filter { it.value.totalTokens > 0L || it.value.costUsd > 0.0 }
+                        .sortedByDescending { it.value.totalTokens }
+                }
                 if (cliItems.isEmpty()) {
                     Text(
                         tr("暂无记录", "No activity"),
@@ -1889,18 +2290,36 @@ private fun UsageStatsContent(
             if (summary.buckets.isNotEmpty()) {
                 UsageStackedBarChart(
                     buckets = summary.buckets,
-                    providers = summary.byProvider.map { it.cli },
+                    providers = providers,
                     selectedIndex = selectedBucketIdx,
-                    onSelectBucket = { idx -> selectedBucketIdx = idx },
+                    onSelectBucket = onSelectBucket,
                 )
             }
         }
     }
+}
 
-    if (summary.byProvider.isNotEmpty()) {
+@Composable
+private fun UsageByCliSection(
+    summary: GlobalUsageSummary,
+    colors: ColorScheme,
+    modifier: Modifier = Modifier,
+) {
+    var expandedClis by remember { mutableStateOf(emptySet<String>()) }
+    val totalProviderTokens = remember(summary.byProvider) {
+        summary.byProvider.sumOf { it.totalTokens }.toDouble().takeIf { it > 0.0 } ?: 1.0
+    }
+    val modelsByCli = remember(summary.byModel) {
+        summary.byModel
+            .groupBy { it.cli }
+            .mapValues { (_, list) ->
+                list.sortedWith(compareByDescending<ModelUsageTotal> { it.totalTokens }.thenByDescending { it.costUsd })
+            }
+    }
+    val trackColor = usageTrackColor(colors)
+
+    Box(modifier) {
         UsageSection(title = tr("CLI 用量", "By CLI")) {
-            val totalProviderTokens = summary.byProvider.sumOf { it.totalTokens }.toDouble().takeIf { it > 0.0 } ?: 1.0
-            val trackColor = usageTrackColor(colors)
             summary.byProvider.forEachIndexed { idx, p ->
                 if (idx > 0) {
                     UsageHairlineDivider(Modifier.padding(start = 16.dp))
@@ -1908,11 +2327,7 @@ private fun UsageStatsContent(
                 val share = (p.totalTokens.toDouble() / totalProviderTokens).coerceIn(0.0, 1.0)
                 val pColor = resolvedProviderColor(p.cli, colors)
                 val isExpanded = p.cli in expandedClis
-                val cliModels = remember(summary.byModel, p.cli) {
-                    summary.byModel
-                        .filter { it.cli == p.cli }
-                        .sortedWith(compareByDescending<ModelUsageTotal> { it.totalTokens }.thenByDescending { it.costUsd })
-                }
+                val cliModels = modelsByCli[p.cli].orEmpty()
 
                 Column(
                     Modifier
@@ -2120,100 +2535,74 @@ private fun UsageStatsContent(
             }
         }
     }
+}
 
-    TotalsMetricGrid(summary = summary)
-
-    if (totals.categoryCostUsd.total > 0.0) {
-        CostCategoryBreakdownCard(totals.categoryCostUsd)
-    }
-
-    if (summary.activity.days.isNotEmpty()) {
-        UsageActivityHeatmapCard(activity = summary.activity)
-    }
-
-    if (summary.byModel.isNotEmpty()) {
-        UsageSection(
-            title = tr("模型排行", "Top models"),
-            trailing = {
-                Text(
-                    tr("* API 费率估算", "* API estimate"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant.copy(alpha = 0.8f),
-                )
-            },
+@Composable
+private fun UsageTopModelRow(
+    model: ModelUsageTotal,
+    colors: ColorScheme,
+) {
+    val mColor = resolvedProviderColor(model.cli, colors)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .background(mColor, CircleShape),
+        )
+        Column(
+            Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            val displayedModels = remember(summary.byModel) {
-                summary.byModel
-                    .sortedWith(compareByDescending<ModelUsageTotal> { it.totalTokens }.thenByDescending { it.costUsd })
-                    .take(24)
+            Text(
+                model.model,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val uiSuffix = if (model.uiLabels.isNotEmpty()) " · ${model.uiLabels.first()}" else ""
+            Text(
+                tr(
+                    "${cliDisplayLabel(model.cli)}$uiSuffix · 输入 ${formatCompactTokens(model.inputTokens)} · 输出 ${formatCompactTokens(model.outputTokens)}",
+                    "${cliDisplayLabel(model.cli)}$uiSuffix · In ${formatCompactTokens(model.inputTokens)} · Out ${formatCompactTokens(model.outputTokens)}",
+                ),
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            val costTag = when (model.costSource) {
+                "unpriced" -> tr("未定价", "Unpriced")
+                "modelPriced", "mixed" -> formatUsdCost(model.costUsd) + "*"
+                else -> formatUsdCost(model.costUsd)
             }
-            displayedModels.forEachIndexed { index, m ->
-                if (index > 0) {
-                    UsageHairlineDivider(Modifier.padding(start = 16.dp))
-                }
-                val mColor = resolvedProviderColor(m.cli, colors)
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .size(8.dp)
-                            .background(mColor, CircleShape),
-                    )
-                    Column(
-                        Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            m.model,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = colors.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val uiSuffix = if (m.uiLabels.isNotEmpty()) " · ${m.uiLabels.first()}" else ""
-                        Text(
-                            tr(
-                                "${cliDisplayLabel(m.cli)}$uiSuffix · 输入 ${formatCompactTokens(m.inputTokens)} · 输出 ${formatCompactTokens(m.outputTokens)}",
-                                "${cliDisplayLabel(m.cli)}$uiSuffix · In ${formatCompactTokens(m.inputTokens)} · Out ${formatCompactTokens(m.outputTokens)}",
-                            ),
-                            style = MaterialTheme.typography.labelSmall.tabular(),
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        val costTag = when (m.costSource) {
-                            "unpriced" -> tr("未定价", "Unpriced")
-                            "modelPriced", "mixed" -> formatUsdCost(m.costUsd) + "*"
-                            else -> formatUsdCost(m.costUsd)
-                        }
-                        Text(
-                            formatCompactTokens(m.totalTokens),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold).tabular(),
-                            color = colors.onSurface,
-                        )
-                        Text(
-                            costTag,
-                            style = MaterialTheme.typography.labelSmall.tabular(),
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
+            Text(
+                formatCompactTokens(model.totalTokens),
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold).tabular(),
+                color = colors.onSurface,
+            )
+            Text(
+                costTag,
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = colors.onSurfaceVariant,
+            )
         }
     }
-
-    PricingSourceFooter(pricingSource = summary.pricingSource)
 }
+
+private val PRICING_SYNC_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
 
 internal fun formatPricingSyncTime(iso: String, zoneId: ZoneId = ZoneId.systemDefault()): String? {
     val trimmed = iso.trim()
@@ -2221,8 +2610,7 @@ internal fun formatPricingSyncTime(iso: String, zoneId: ZoneId = ZoneId.systemDe
     val instant = runCatching { Instant.parse(trimmed) }.getOrNull()
         ?: runCatching { OffsetDateTime.parse(trimmed).toInstant() }.getOrNull()
         ?: return null
-    val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US).withZone(zoneId)
-    return formatter.format(instant)
+    return PRICING_SYNC_FORMATTER.withZone(zoneId).format(instant)
 }
 
 @Composable
@@ -2337,13 +2725,24 @@ private fun UsageActivityHeatmapCard(activity: UsageActivitySummary) {
 
     val emptyCell = colors.surfaceContainerHighest.copy(alpha = 0.72f)
     val highlightBorder = colors.primary
+    val cellColors = remember(days, maxLog, colors) {
+        List(days.size) { idx ->
+            val tokens = days[idx].totalTokens
+            if (tokens <= 0L) {
+                emptyCell
+            } else {
+                val ratio = (ln(tokens.toDouble() + 1.0) / maxLog).toFloat().coerceIn(0.24f, 1f)
+                usageAccentTone(colors, ratio)
+            }
+        }
+    }
 
     UsageSection(title = tr("活跃记录", "Activity")) {
         Column(
             Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Canvas(
+            Box(
                 Modifier
                     .fillMaxWidth()
                     .height(88.dp)
@@ -2357,42 +2756,39 @@ private fun UsageActivityHeatmapCard(activity: UsageActivitySummary) {
                                 selectedDayIdx = if (selectedDayIdx == idx) null else idx
                             }
                         }
+                    }
+                    .drawWithCache {
+                        val gap = 2.5.dp.toPx()
+                        val cellW = if (cols > 0) max(2f, (size.width - gap * (cols - 1)) / cols.toFloat()) else 0f
+                        val cellH = max(2f, (size.height - gap * 6f) / 7f)
+                        val cellSize = Size(cellW, cellH)
+                        val radius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                        val highlightStroke = Stroke(width = 1.4.dp.toPx())
+                        onDrawBehind {
+                            if (cols <= 0) return@onDrawBehind
+                            for (idx in cellColors.indices) {
+                                val col = idx / 7
+                                val row = idx % 7
+                                val topLeft = Offset(col * (cellW + gap), row * (cellH + gap))
+                                drawRoundRect(
+                                    color = cellColors[idx],
+                                    topLeft = topLeft,
+                                    size = cellSize,
+                                    cornerRadius = radius,
+                                )
+                                if (selectedDayIdx == idx) {
+                                    drawRoundRect(
+                                        color = highlightBorder,
+                                        topLeft = topLeft,
+                                        size = cellSize,
+                                        cornerRadius = radius,
+                                        style = highlightStroke,
+                                    )
+                                }
+                            }
+                        }
                     },
-            ) {
-                if (cols <= 0) return@Canvas
-                val gap = 2.5.dp.toPx()
-                val cellW = max(2f, (size.width - gap * (cols - 1)) / cols.toFloat())
-                val cellH = max(2f, (size.height - gap * 6f) / 7f)
-                val radius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
-
-                days.forEachIndexed { idx, d ->
-                    val col = idx / 7
-                    val row = idx % 7
-                    val x = col * (cellW + gap)
-                    val y = row * (cellH + gap)
-                    val fillColor = if (d.totalTokens <= 0L) {
-                        emptyCell
-                    } else {
-                        val ratio = (ln(d.totalTokens.toDouble() + 1.0) / maxLog).toFloat().coerceIn(0.24f, 1f)
-                        usageAccentTone(colors, ratio)
-                    }
-                    drawRoundRect(
-                        color = fillColor,
-                        topLeft = Offset(x, y),
-                        size = Size(cellW, cellH),
-                        cornerRadius = radius,
-                    )
-                    if (selectedDayIdx == idx) {
-                        drawRoundRect(
-                            color = highlightBorder,
-                            topLeft = Offset(x, y),
-                            size = Size(cellW, cellH),
-                            cornerRadius = radius,
-                            style = Stroke(width = 1.4.dp.toPx()),
-                        )
-                    }
-                }
-            }
+            )
 
             val footerText = if (inspectedDay != null) {
                 "${inspectedDay.date} · ${formatCompactTokens(inspectedDay.totalTokens)} · ${formatUsdCost(inspectedDay.costUsd, approximate = inspectedDay.costUsd > 0.0)}"
@@ -2421,86 +2817,98 @@ private fun UsageStackedBarChart(
     val maxBucketVal = remember(buckets) {
         buckets.maxOfOrNull { it.totalTokens.toDouble() }?.takeIf { it > 0.0 } ?: 1.0
     }
-    val providerColors = providers.associateWith { resolvedProviderColor(it, colors) }
+    val providerColors = remember(providers, colors) {
+        providers.associateWith { resolvedProviderColor(it, colors) }
+    }
+    val fallbackBarColor = usageAccentTone(colors, 0.5f)
     val baselineColor = usageHairlineColor(colors)
     val selectedSlotTint = colors.primary.copy(alpha = 0.09f)
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
+    val latestOnSelectBucket by rememberUpdatedState(onSelectBucket)
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Canvas(
+        Box(
             Modifier
                 .fillMaxWidth()
                 .height(172.dp)
-                .pointerInput(buckets.size, selectedIndex) {
+                .pointerInput(buckets.size) {
                     detectTapGestures { offset ->
                         if (buckets.isEmpty() || size.width <= 0) return@detectTapGestures
                         val idx = ((offset.x / size.width) * buckets.size).toInt().coerceIn(0, buckets.lastIndex)
-                        onSelectBucket(if (selectedIndex == idx) null else idx)
+                        latestOnSelectBucket(if (latestSelectedIndex == idx) null else idx)
                     }
-                },
-        ) {
-            val count = buckets.size
-            if (count == 0) return@Canvas
-            val totalW = size.width
-            val totalH = size.height
-            val slotW = totalW / count.toFloat()
-            val gap = (slotW * 0.18f).coerceIn(1.5f, 4.dp.toPx())
-            val barW = max(2f, slotW - gap)
-            val topRadius = CornerRadius(3.dp.toPx().coerceAtMost(barW / 2f), 3.dp.toPx().coerceAtMost(barW / 2f))
-
-            buckets.forEachIndexed { idx, bucket ->
-                val x = idx * slotW + gap / 2f
-                val isSelected = selectedIndex == idx
-                val alphaFactor = if (selectedIndex == null || isSelected) 1f else 0.30f
-                if (isSelected) {
-                    drawRoundRect(
-                        color = selectedSlotTint,
-                        topLeft = Offset(idx * slotW, 0f),
-                        size = Size(slotW, totalH),
-                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
-                    )
                 }
-                val bucketTotal = bucket.totalTokens.toDouble()
-                if (bucketTotal > 0.0) {
-                    val barTotalH = ((bucketTotal / maxBucketVal).toFloat().coerceIn(0.03f, 1f)) * (totalH - 2.dp.toPx())
-                    val barTop = (totalH - barTotalH).coerceAtLeast(0f)
-                    val barPath = Path().apply {
-                        addRoundRect(
-                            RoundRect(
-                                rect = Rect(x, barTop, x + barW, totalH),
-                                topLeft = topRadius,
-                                topRight = topRadius,
-                                bottomLeft = CornerRadius.Zero,
-                                bottomRight = CornerRadius.Zero,
-                            ),
+                .drawWithCache {
+                    val barPath = Path()
+                    val count = buckets.size
+                    val totalW = size.width
+                    val totalH = size.height
+                    val slotW = if (count > 0) totalW / count.toFloat() else 0f
+                    val gap = (slotW * 0.18f).coerceIn(1.5f, 4.dp.toPx())
+                    val barW = max(2f, slotW - gap)
+                    val topRadius = CornerRadius(3.dp.toPx().coerceAtMost(barW / 2f), 3.dp.toPx().coerceAtMost(barW / 2f))
+                    val slotCorner = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    val topInsetPx = 2.dp.toPx()
+                    val baselineStrokePx = 0.5.dp.toPx()
+                    onDrawBehind {
+                        if (count == 0) return@onDrawBehind
+                        for (idx in 0 until count) {
+                            val bucket = buckets[idx]
+                            val x = idx * slotW + gap / 2f
+                            val isSelected = selectedIndex == idx
+                            val alphaFactor = if (selectedIndex == null || isSelected) 1f else 0.30f
+                            if (isSelected) {
+                                drawRoundRect(
+                                    color = selectedSlotTint,
+                                    topLeft = Offset(idx * slotW, 0f),
+                                    size = Size(slotW, totalH),
+                                    cornerRadius = slotCorner,
+                                )
+                            }
+                            val bucketTotal = bucket.totalTokens.toDouble()
+                            if (bucketTotal > 0.0) {
+                                val barTotalH = ((bucketTotal / maxBucketVal).toFloat().coerceIn(0.03f, 1f)) * (totalH - topInsetPx)
+                                val barTop = (totalH - barTotalH).coerceAtLeast(0f)
+                                barPath.rewind()
+                                barPath.addRoundRect(
+                                    RoundRect(
+                                        rect = Rect(x, barTop, x + barW, totalH),
+                                        topLeft = topRadius,
+                                        topRight = topRadius,
+                                        bottomLeft = CornerRadius.Zero,
+                                        bottomRight = CornerRadius.Zero,
+                                    ),
+                                )
+                                clipPath(barPath) {
+                                    var currentBottom = totalH
+                                    for (pIdx in providers.indices) {
+                                        val cli = providers[pIdx]
+                                        val cliSlot = bucket.byCli[cli] ?: continue
+                                        val cliVal = cliSlot.totalTokens.toDouble()
+                                        if (cliVal <= 0.0) continue
+                                        val segH = ((cliVal / bucketTotal).toFloat() * barTotalH).coerceAtLeast(1.5f)
+                                        val top = max(barTop, currentBottom - segH)
+                                        val baseC = providerColors[cli] ?: fallbackBarColor
+                                        drawRect(
+                                            color = baseC.copy(alpha = alphaFactor),
+                                            topLeft = Offset(x, top),
+                                            size = Size(barW, (currentBottom - top).coerceAtLeast(0f)),
+                                        )
+                                        currentBottom = top
+                                    }
+                                }
+                            }
+                        }
+
+                        drawLine(
+                            color = baselineColor,
+                            start = Offset(0f, totalH - baselineStrokePx),
+                            end = Offset(totalW, totalH - baselineStrokePx),
+                            strokeWidth = baselineStrokePx,
                         )
                     }
-                    clipPath(barPath) {
-                        var currentBottom = totalH
-                        providers.forEach { cli ->
-                            val cliSlot = bucket.byCli[cli] ?: return@forEach
-                            val cliVal = cliSlot.totalTokens.toDouble()
-                            if (cliVal <= 0.0) return@forEach
-                            val segH = ((cliVal / bucketTotal).toFloat() * barTotalH).coerceAtLeast(1.5f)
-                            val top = max(barTop, currentBottom - segH)
-                            val baseC = providerColors[cli] ?: usageAccentTone(colors, 0.5f)
-                            drawRect(
-                                color = baseC.copy(alpha = alphaFactor),
-                                topLeft = Offset(x, top),
-                                size = Size(barW, (currentBottom - top).coerceAtLeast(0f)),
-                            )
-                            currentBottom = top
-                        }
-                    }
-                }
-            }
-
-            drawLine(
-                color = baselineColor,
-                start = Offset(0f, totalH - 0.5.dp.toPx()),
-                end = Offset(totalW, totalH - 0.5.dp.toPx()),
-                strokeWidth = 0.5.dp.toPx(),
-            )
-        }
+                },
+        )
 
         if (buckets.size >= 2) {
             Row(

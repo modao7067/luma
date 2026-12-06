@@ -34,6 +34,7 @@ android {
     }
     buildTypes {
         release {
+            debuggable false
             minifyEnabled true; shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), rootProject.file('apps/gui/app/proguard-rules.pro')
             if (releasePropsFile.isFile()) signingConfig signingConfigs.release

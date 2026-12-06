@@ -6,6 +6,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -14,7 +15,6 @@ from .base import Session, item, parse_ts_ms
 from .i18n import lang_code, tr
 from .media import display_tool_output
 from .transport import Rejected
-from .metrics import agy_usage, agy_steps, agy_session_metrics
 
 PROTOCOL = "antigravity-cli-stream-json"
 FULL_ACCESS = "always-proceed"
@@ -24,6 +24,7 @@ _LOG_TAIL = ("brain", ".system_generated", "logs", "transcript.jsonl")
 _ROW_INDEX = re.compile(r"agy:(.+):(\d+):(agent_response|tool)")
 _SWARM_BOARD_PING_RE = re.compile(r"^\[swarm\] new board message #\d+$")
 _SWARM_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_-])@([A-Za-z0-9_.-]*[A-Za-z0-9_-])")
+_STEP_INDEX_BYTES_RE = re.compile(rb'"step_index"\s*:\s*(\d+)')
 _SWARM_STATUS_MAP = {
     "working": ("running", "swarm:working"),
     "waiting": ("succeeded", "swarm:waiting"),
@@ -31,6 +32,95 @@ _SWARM_STATUS_MAP = {
     "killed": ("closed", "swarm:killed"),
 }
 STREAM_STALL_SECONDS = 3.0
+_CHILD_MAX_MESSAGES = 250
+_CHILD_TOOL_TEXT_LIMIT = 4096
+_CHILD_TEXT_LIMIT = 16000
+_PARENT_TOOL_TEXT_LIMIT = 16384
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SHUTIL_WHICH = shutil.which
+_AGY_VERSION_CACHE_LOCK = threading.Lock()
+_AGY_VERSION_CACHE = {}
+
+def truncate_tool_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[:limit]
+
+def _shrink_json_value(value, str_limit):
+    if isinstance(value, str):
+        if len(value) <= str_limit:
+            return value
+        return value[:str_limit] + "...<truncated>"
+    if isinstance(value, list):
+        return [_shrink_json_value(v, str_limit) for v in value[:64]]
+    if isinstance(value, dict):
+        return {k: _shrink_json_value(v, str_limit) for k, v in value.items()}
+    return value
+
+def compact_tool_input(args, limit):
+    try:
+        raw = json.dumps(args, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return truncate_tool_text(str(args), limit)
+    if len(raw) <= limit:
+        return raw
+    if isinstance(args, (dict, list)):
+        for str_limit in (max(256, limit // 2), max(128, limit // 4), max(64, limit // 8)):
+            try:
+                shrunk = json.dumps(_shrink_json_value(args, str_limit), ensure_ascii=False)
+            except (TypeError, ValueError):
+                break
+            if len(shrunk) <= limit:
+                return shrunk
+    return raw[:limit]
+
+def _line_may_match_step_index(line, target_bytes):
+    if b'"step_index"' not in line:
+        return False
+    for match in _STEP_INDEX_BYTES_RE.finditer(line):
+        if match.group(1) == target_bytes:
+            return True
+    return False
+
+def _line_unique_step_index(line):
+    if b'"step_index"' not in line:
+        return None
+    matches = _STEP_INDEX_BYTES_RE.findall(line)
+    if len(matches) == 1:
+        return int(matches[0])
+    return None
+
+def _probe_agy_cli_version(argv, cwd, env):
+    binary = shutil.which(argv[0])
+    if not binary:
+        return False, None
+    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN and shutil.which is _ORIG_SHUTIL_WHICH
+    cache_key = None
+    if use_cache:
+        try:
+            real_bin = os.path.realpath(binary)
+            st = os.stat(real_bin)
+            cache_key = (real_bin, st.st_mtime_ns, st.st_size, tuple(argv[1:]))
+        except OSError:
+            cache_key = None
+        if cache_key is not None:
+            with _AGY_VERSION_CACHE_LOCK:
+                cached = _AGY_VERSION_CACHE.get(cache_key)
+            if cached is not None:
+                return True, cached
+    version = subprocess.run([*argv, "--version"], env=env, cwd=cwd, capture_output=True, timeout=10, check=False)
+    match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
+    if version.returncode or not match:
+        return True, None
+    parsed = tuple(map(int, match.groups()))
+    if cache_key is not None:
+        with _AGY_VERSION_CACHE_LOCK:
+            if len(_AGY_VERSION_CACHE) >= 16:
+                _AGY_VERSION_CACHE.clear()
+            _AGY_VERSION_CACHE[cache_key] = parsed
+    return True, parsed
 
 def native_error(value):
     message = value if isinstance(value, str) else tr("agy 返回了错误", "agy returned an error")
@@ -254,9 +344,12 @@ def transcript_args(call):
 
 def read_full_step(path, target_index):
     if type(target_index) is not int: return None
+    target_bytes = str(target_index).encode("ascii")
     try:
         with open(path, "rb") as handle:
             for line in handle:
+                if not _line_may_match_step_index(line, target_bytes):
+                    continue
                 try: value = json.loads(line)
                 except ValueError: continue
                 if isinstance(value, dict) and value.get("step_index") == target_index:
@@ -265,20 +358,27 @@ def read_full_step(path, target_index):
     return None
 
 def read_transcript(path):
+    steps = []
     try:
         with open(path, "rb") as handle:
             handle.seek(0, 2)
             size = handle.tell()
             if size > 2_000_000:
-                handle.seek(-2_000_000, 2); handle.readline()
-            else: handle.seek(0)
-            raw = handle.read()
-    except OSError: return []
-    steps = []
-    for line in raw.decode("utf-8", "replace").splitlines():
-        try: value = json.loads(line)
-        except ValueError: continue
-        if isinstance(value, dict): steps.append(value)
+                handle.seek(-2_000_000, 2)
+                handle.readline()
+            else:
+                handle.seek(0)
+            for raw_line in handle:
+                if not raw_line.strip():
+                    continue
+                try:
+                    value = json.loads(raw_line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    steps.append(value)
+    except OSError:
+        return []
     return steps
 
 def child_transcript_state(steps):
@@ -373,6 +473,37 @@ def extract_agy_bg_task_id(raw, tool_name="", generic_state=None):
             return match.group(1)
     return ""
 
+def _confined_agy_bg_log_path(path):
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\x00" in path:
+        return ""
+    try:
+        resolved = pathlib.Path(os.path.realpath(path))
+    except OSError:
+        return ""
+    if resolved.suffix != ".log":
+        return ""
+    homes = []
+    if os.environ.get("GEMINI_HOME"):
+        homes.append(pathlib.Path(os.environ["GEMINI_HOME"]))
+    homes.append(pathlib.Path.home() / ".gemini")
+    for home in homes:
+        root = home if home.name == "antigravity-cli" else home / "antigravity-cli"
+        try:
+            brain_root = pathlib.Path(os.path.realpath(str(root / "brain")))
+            rel = resolved.relative_to(brain_root)
+        except (OSError, ValueError):
+            continue
+        if len(rel.parts) >= 3 and _ID.fullmatch(rel.parts[0]) and rel.parts[1] == ".system_generated":
+            return str(resolved)
+    try:
+        tmp_root = pathlib.Path(os.path.realpath(tempfile.gettempdir()))
+        rel = resolved.relative_to(tmp_root)
+    except (OSError, ValueError):
+        return ""
+    if rel.parts:
+        return str(resolved)
+    return ""
+
 def extract_agy_bg_log_path(raw):
     body, _ = unwrap_agy_tool_text(raw)
     if not body or "file://" not in body:
@@ -381,32 +512,46 @@ def extract_agy_bg_log_path(raw):
         match = _BG_LOG_URI_RE.match(ln.strip())
         if match:
             path = urllib.parse.unquote(match.group(1)).strip()
-            if path.startswith("/"):
-                return path
+            if not path.startswith("/") or os.path.islink(path):
+                return ""
+            return _confined_agy_bg_log_path(path)
     return ""
 
 def read_agy_bg_log_tail(log_path, prev_stat=None, max_bytes=16384):
-    if not isinstance(log_path, str) or not log_path.startswith("/"):
+    if not _confined_agy_bg_log_path(log_path):
         return None, prev_stat
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = os.stat(log_path)
+        fd = os.open(log_path, flags)
     except OSError:
         return None, prev_stat
-    if not stat.S_ISREG(st.st_mode):
-        return None, prev_stat
-    sig = (st.st_mtime_ns, st.st_size)
-    if sig == prev_stat:
-        return None, prev_stat
-    if st.st_size <= 0:
-        return "", sig
     try:
-        with open(log_path, "rb") as handle:
-            start = max(0, st.st_size - max_bytes)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, prev_stat
+        after_canonical = _confined_agy_bg_log_path(log_path)
+        if not after_canonical:
+            return None, prev_stat
+        st_check = os.lstat(after_canonical)
+        if (st.st_dev, st.st_ino) != (st_check.st_dev, st_check.st_ino):
+            return None, prev_stat
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig == prev_stat:
+            return None, prev_stat
+        if st.st_size <= 0:
+            return "", sig
+        start = max(0, st.st_size - max_bytes)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
             if start > 0:
                 handle.seek(start)
             raw = handle.read(max_bytes)
     except OSError:
         return None, prev_stat
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if start > 0:
         cut_nl = raw.find(b"\n")
         cut_cr = raw.find(b"\r")
@@ -497,22 +642,49 @@ def parse_system_message(content):
     if match: return match.group(1), match.group(2).strip()
     return "", raw
 
-def project_child_transcript(ident, steps):
-    messages, open_tools = [], []
-    bg_tasks, oneshot_timers, conditional_timers = {}, set(), {}
+class _ChildTranscriptProjector:
+    def __init__(self, ident):
+        self.ident = ident
+        self.messages = []
+        self.open_tools = []
+        self.bg_tasks = {}
+        self.oneshot_timers = set()
+        self.conditional_timers = {}
+        self.state_tail = []
+        self.last_step_index = -1
+        self.step_count = 0
 
-    def settle_open_tools(target_status):
-        while open_tools:
-            msg_idx, _, _ = open_tools.pop(0)
-            if 0 <= msg_idx < len(messages) and messages[msg_idx].get("status") in ("running", "in_progress", "pending"):
-                messages[msg_idx] = {**messages[msg_idx], "status": target_status}
+    def _trim_messages(self):
+        overflow = len(self.messages) - _CHILD_MAX_MESSAGES
+        if overflow <= 0:
+            return
+        del self.messages[:overflow]
+        self.open_tools = [(idx - overflow, name, args) for idx, name, args in self.open_tools if idx >= overflow]
+        dropped_tids = []
+        next_bg = {}
+        for tid, idx in self.bg_tasks.items():
+            shifted = idx - overflow
+            if shifted >= 0:
+                next_bg[tid] = shifted
+            else:
+                dropped_tids.append(tid)
+        self.bg_tasks = next_bg
+        for tid in dropped_tids:
+            self.oneshot_timers.discard(tid)
+            self.conditional_timers.pop(tid, None)
 
-    def settle_bg(tid, target_status="completed", extra_outcome="", settled_at_ms=0):
-        oneshot_timers.discard(tid)
-        conditional_timers.pop(tid, None)
-        msg_idx = bg_tasks.pop(tid, None)
-        if msg_idx is not None and 0 <= msg_idx < len(messages):
-            cur = messages[msg_idx]
+    def _settle_open_tools(self, target_status):
+        while self.open_tools:
+            msg_idx, _, _ = self.open_tools.pop(0)
+            if 0 <= msg_idx < len(self.messages) and self.messages[msg_idx].get("status") in ("running", "in_progress", "pending"):
+                self.messages[msg_idx] = {**self.messages[msg_idx], "status": target_status}
+
+    def _settle_bg(self, tid, target_status="completed", extra_outcome="", settled_at_ms=0):
+        self.oneshot_timers.discard(tid)
+        self.conditional_timers.pop(tid, None)
+        msg_idx = self.bg_tasks.pop(tid, None)
+        if msg_idx is not None and 0 <= msg_idx < len(self.messages):
+            cur = self.messages[msg_idx]
             updates = {}
             if cur.get("status") in ("running", "in_progress", "pending"):
                 updates["status"] = target_status
@@ -520,11 +692,12 @@ def project_child_transcript(ident, steps):
                     updates["completedAtMs"] = settled_at_ms
             if extra_outcome:
                 prev = (cur.get("outcome") or "").strip()
-                updates["outcome"] = f"{prev}\n{extra_outcome}" if prev and extra_outcome not in prev else extra_outcome
+                combined = f"{prev}\n{extra_outcome}" if prev and extra_outcome not in prev else extra_outcome
+                updates["outcome"] = truncate_tool_text(combined, _CHILD_TOOL_TEXT_LIMIT)
             if updates:
-                messages[msg_idx] = {**cur, **updates}
+                self.messages[msg_idx] = {**cur, **updates}
 
-    def handle_manage_task(params, raw_output, settled_at_ms=0):
+    def _handle_manage_task(self, params, raw_output, settled_at_ms=0):
         if not isinstance(params, dict):
             return
         action = params.get("Action")
@@ -532,17 +705,17 @@ def project_child_transcript(ident, steps):
         lower_out = (raw_output or "").lower()
         if action == "kill" and task_id:
             if not any(err in lower_out for err in ("invalid", "failed", "error")):
-                for matched in _matching_bg_task_ids(task_id, bg_tasks):
-                    settle_bg(matched, "cancelled", settled_at_ms=settled_at_ms)
+                for matched in _matching_bg_task_ids(task_id, self.bg_tasks):
+                    self._settle_bg(matched, "cancelled", settled_at_ms=settled_at_ms)
         elif action == "status" and task_id:
             if any(term in lower_out for term in ("completed", "finished", "exited", "not running", "not found", "cancelled", "canceled", "killed")):
                 t_state = "cancelled" if ("cancel" in lower_out or "killed" in lower_out) else "completed"
-                for matched in _matching_bg_task_ids(task_id, bg_tasks):
-                    settle_bg(matched, t_state, settled_at_ms=settled_at_ms)
+                for matched in _matching_bg_task_ids(task_id, self.bg_tasks):
+                    self._settle_bg(matched, t_state, settled_at_ms=settled_at_ms)
         elif action == "list":
             if "no running" in lower_out or "no background" in lower_out:
-                for tid in list(bg_tasks):
-                    settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
+                for tid in list(self.bg_tasks):
+                    self._settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
                 return
             try:
                 parsed = json.loads(raw_output or "")
@@ -555,94 +728,121 @@ def project_child_transcript(ident, steps):
                     if isinstance(entry, dict)
                 }
                 live.discard("")
-                for tid in list(bg_tasks):
+                for tid in list(self.bg_tasks):
                     if tid not in live and not any(tid.endswith("/" + l) or l.endswith("/" + tid) for l in live):
-                        settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
+                        self._settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
 
-    for step in steps:
-        if not isinstance(step, dict): continue
+    def feed_step(self, step):
+        if not isinstance(step, dict):
+            return
+        self.step_count += 1
         index, kind, state = step.get("step_index"), step.get("type"), step.get("status")
+        self.last_step_index = index if type(index) is int else self.step_count - 1
+        if kind in ("ERROR_MESSAGE", "SYSTEM_MESSAGE", "USER_INPUT"):
+            self.state_tail = [{"type": kind, "status": state}]
+        elif kind == "PLANNER_RESPONSE":
+            raw_calls = step.get("tool_calls")
+            call_names = [{"name": c.get("name")} for c in raw_calls if isinstance(c, dict)] if isinstance(raw_calls, list) else []
+            self.state_tail = [{"type": "PLANNER_RESPONSE", "status": state, "tool_calls": call_names}]
+        elif kind == "GENERIC":
+            self.state_tail.append({"type": "GENERIC", "status": state})
+            if len(self.state_tail) > 512:
+                self.state_tail = self.state_tail[-512:]
         step_ts = parse_ts_ms(step.get("created_at"))
         status = "running" if state in ("RUNNING", "ACTIVE") else "failed" if state == "ERROR" else "completed"
+        ident = self.ident
         base = f"agy:{ident}:{index}:{kind}"
-        if kind in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE", "ERROR_MESSAGE") and open_tools:
-            settle_open_tools("failed" if kind == "ERROR_MESSAGE" else "cancelled")
+        if kind in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE", "ERROR_MESSAGE") and self.open_tools:
+            self._settle_open_tools("failed" if kind == "ERROR_MESSAGE" else "cancelled")
         if kind == "PLANNER_RESPONSE":
             thinking = step.get("thinking")
             calls = [c for c in (step.get("tool_calls") if isinstance(step.get("tool_calls"), list) else []) if isinstance(c, dict)]
             if isinstance(thinking, str) and thinking:
                 think_status = "completed" if calls or state == "DONE" else status
-                messages.append(item(base + ":think", "tool", thinking[:16000], kind="reasoning", status=think_status, turnId=ident,
-                                     timestampMs=step_ts, completedAtMs=step_ts if think_status != "running" else 0))
+                self.messages.append(item(base + ":think", "tool", thinking[:_CHILD_TEXT_LIMIT], kind="reasoning", status=think_status, turnId=ident,
+                                          timestampMs=step_ts, completedAtMs=step_ts if think_status != "running" else 0))
             if calls:
                 for number, call in enumerate(calls):
                     name = call.get("name") if isinstance(call.get("name"), str) else ""
                     args = transcript_args(call)
-                    raw = json.dumps(args, ensure_ascii=False)
-                    msg_idx = len(messages)
-                    messages.append(item(f"{base}:tool:{number}", "tool", name, kind="tool", toolName=name,
-                        input=raw[:16000], status="failed" if status == "failed" else "running", turnId=ident, timestampMs=step_ts))
-                    open_tools.append((msg_idx, name, args))
-                continue
+                    msg_idx = len(self.messages)
+                    self.messages.append(item(f"{base}:tool:{number}", "tool", name, kind="tool", toolName=name,
+                        input=compact_tool_input(args, _CHILD_TOOL_TEXT_LIMIT), status="failed" if status == "failed" else "running", turnId=ident, timestampMs=step_ts))
+                    self.open_tools.append((msg_idx, name, args))
+                self._trim_messages()
+                return
             content = step.get("content") if isinstance(step.get("content"), str) else ""
             if content:
-                messages.append(item(base + ":text", "assistant", content[:16000], status=status, turnId=ident, timestampMs=step_ts))
+                self.messages.append(item(base + ":text", "assistant", content[:_CHILD_TEXT_LIMIT], status=status, turnId=ident, timestampMs=step_ts))
         elif kind == "GENERIC":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
-            if open_tools:
-                msg_idx, cname, decoded = open_tools.pop(0)
+            if self.open_tools:
+                msg_idx, cname, decoded = self.open_tools.pop(0)
                 cleaned = clean_agy_tool_output(content)
                 t_created, t_completed = extract_agy_tool_timestamps(content)
                 tid = extract_agy_bg_task_id(content, cname, generic_state=state)
                 tool_status = "running" if tid else ("running" if state in ("RUNNING", "ACTIVE") else status)
-                if 0 <= msg_idx < len(messages):
-                    cur_msg = messages[msg_idx]
+                if 0 <= msg_idx < len(self.messages):
+                    cur_msg = self.messages[msg_idx]
                     start_ts = cur_msg.get("timestampMs") or t_created or step_ts
                     done_ts = t_completed or step_ts
-                    updates = {"outcome": cleaned[:16000], "status": tool_status}
+                    updates = {"outcome": truncate_tool_text(cleaned, _CHILD_TOOL_TEXT_LIMIT), "status": tool_status}
                     if start_ts > 0:
                         updates["timestampMs"] = start_ts
                     if tool_status not in ("running", "in_progress", "pending") and done_ts > 0:
                         updates["completedAtMs"] = done_ts
-                    messages[msg_idx] = {**cur_msg, **updates}
+                    self.messages[msg_idx] = {**cur_msg, **updates}
                 if tid:
-                    bg_tasks[tid] = msg_idx
+                    self.bg_tasks[tid] = msg_idx
                     if is_agy_oneshot_timer(content, cname, decoded):
-                        oneshot_timers.add(tid)
+                        self.oneshot_timers.add(tid)
                         cond = agy_timer_condition(decoded)
                         if cond:
-                            conditional_timers[tid] = cond
+                            self.conditional_timers[tid] = cond
                 if cname == "manage_task" and state == "DONE":
-                    handle_manage_task(decoded, content, settled_at_ms=step_ts)
+                    self._handle_manage_task(decoded, content, settled_at_ms=step_ts)
             elif content:
-                messages.append(item(base + ":out", "assistant", content[:16000], status=status, turnId=ident, timestampMs=step_ts))
+                self.messages.append(item(base + ":out", "assistant", content[:_CHILD_TEXT_LIMIT], status=status, turnId=ident, timestampMs=step_ts))
         elif kind == "USER_INPUT":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
-            if content: messages.append(item(base + ":user", "user", content[:16000], status="completed", turnId=ident, timestampMs=step_ts))
+            if content:
+                self.messages.append(item(base + ":user", "user", content[:_CHILD_TEXT_LIMIT], status="completed", turnId=ident, timestampMs=step_ts))
         elif kind == "ERROR_MESSAGE":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
-            messages.append(item(base + ":error", "assistant", content[:16000] or tr("agy 子代理错误", "agy subagent error"), status="failed", turnId=ident, timestampMs=step_ts))
+            self.messages.append(item(base + ":error", "assistant", content[:_CHILD_TEXT_LIMIT] or tr("agy 子代理错误", "agy subagent error"), status="failed", turnId=ident, timestampMs=step_ts))
         elif kind == "SYSTEM_MESSAGE":
             sender, body = parse_system_message(step.get("content"))
             if "All your subagents and background tasks have been stopped" in body:
-                for tid in list(bg_tasks):
-                    settle_bg(tid, "cancelled", settled_at_ms=step_ts)
+                for tid in list(self.bg_tasks):
+                    self._settle_bg(tid, "cancelled", settled_at_ms=step_ts)
             for cron_match in _CRON_CANCELLED_MSG_RE.finditer(body):
-                for matched in _matching_bg_task_ids(cron_match.group(1).strip(), bg_tasks):
-                    settle_bg(matched, "completed", settled_at_ms=step_ts)
-            if sender and sender in bg_tasks:
-                if sender in oneshot_timers:
-                    settle_bg(sender, "completed", settled_at_ms=step_ts)
+                for matched in _matching_bg_task_ids(cron_match.group(1).strip(), self.bg_tasks):
+                    self._settle_bg(matched, "completed", settled_at_ms=step_ts)
+            if sender and sender in self.bg_tasks:
+                if sender in self.oneshot_timers:
+                    self._settle_bg(sender, "completed", settled_at_ms=step_ts)
                 else:
                     t_status = "cancelled" if _TASK_KILLED_MSG_RE.match(body) else "completed"
-                    settle_bg(sender, t_status, extract_agy_task_result(body)[:16000], settled_at_ms=step_ts)
-            elif conditional_timers and (sender or (body and not _SWARM_BOARD_PING_RE.match(body.strip()))):
-                for tid, cond in list(conditional_timers.items()):
+                    self._settle_bg(sender, t_status, truncate_tool_text(extract_agy_task_result(body), _CHILD_TOOL_TEXT_LIMIT), settled_at_ms=step_ts)
+            elif self.conditional_timers and (sender or (body and not _SWARM_BOARD_PING_RE.match(body.strip()))):
+                for tid, cond in list(self.conditional_timers.items()):
                     if cond.lower() == "any" or (sender and sender == cond):
-                        settle_bg(tid, "completed", settled_at_ms=step_ts)
+                        self._settle_bg(tid, "completed", settled_at_ms=step_ts)
             if body and not _SWARM_BOARD_PING_RE.match(body.strip()):
-                messages.append(item(base + ":system", "user", body[:16000], status="completed", turnId=ident, timestampMs=step_ts))
-    return messages[-500:]
+                self.messages.append(item(base + ":system", "user", body[:_CHILD_TEXT_LIMIT], status="completed", turnId=ident, timestampMs=step_ts))
+        self._trim_messages()
+
+    def state(self):
+        return child_transcript_state(self.state_tail)
+
+    def snapshot_messages(self):
+        return list(self.messages)
+
+def project_child_transcript(ident, steps):
+    projector = _ChildTranscriptProjector(ident)
+    for step in steps:
+        projector.feed_step(step)
+    return projector.snapshot_messages()
 
 class AgyChildTailMixin:
     def _swarm_state(self):
@@ -859,10 +1059,7 @@ class AgyChildTailMixin:
                     self.subagent(cid, status="running", nativeStatus="revived")
             return bool(matched)
 
-    def apply_child_transcript(self, ident, steps, reply_detail="", protected=("manage_subagents", "swarm:killed")):
-        messages = project_child_transcript(ident, steps)
-        state = child_transcript_state(steps)
-        last_idx = child_last_step_index(steps)
+    def _apply_child_projection(self, ident, messages, state, last_idx, reply_detail="", protected=("manage_subagents", "swarm:killed")):
         _, _, revived, stopped, highs = self._swarm_state()
         with self.lock:
             if self.close_pending or self.released:
@@ -894,6 +1091,122 @@ class AgyChildTailMixin:
             self.subagent(ident, **fields)
             return True
 
+    def apply_child_transcript(self, ident, steps, reply_detail="", protected=("manage_subagents", "swarm:killed")):
+        messages = project_child_transcript(ident, steps)
+        state = child_transcript_state(steps)
+        last_idx = child_last_step_index(steps)
+        return self._apply_child_projection(ident, messages, state, last_idx, reply_detail=reply_detail, protected=protected)
+
+    def _child_tail_states_map(self):
+        with self.lock:
+            states = getattr(self, "_child_tail_states", None)
+            if states is None:
+                states = {}
+                self._child_tail_states = states
+            return states
+
+    def _clear_child_tail_states(self):
+        with self.lock:
+            states = getattr(self, "_child_tail_states", None)
+            if states is not None:
+                states.clear()
+
+    def poll_child_transcript(self, ident, path):
+        if type(self).changed_transcript is not AgyChildTailMixin.changed_transcript:
+            steps = self.changed_transcript(path)
+            if steps is None:
+                return None
+            return project_child_transcript(ident, steps), child_transcript_state(steps), child_last_step_index(steps)
+        try:
+            st = pathlib.Path(path).stat()
+        except OSError:
+            return None
+        version = (st.st_mtime_ns, st.st_size)
+        with self.lock:
+            if self.transcript_versions.get(path) == version:
+                return None
+        states = self._child_tail_states_map()
+        with self.lock:
+            prev = states.get(path)
+        try:
+            with open(path, "rb") as handle:
+                fst = os.fstat(handle.fileno())
+                size = fst.st_size
+                version = (fst.st_mtime_ns, size)
+                can_append = False
+                if prev is not None and prev["ident"] == ident and prev["ino"] == fst.st_ino and size >= prev["offset"]:
+                    head_sig = prev["head_sig"]
+                    tail_sig = prev["tail_sig"]
+                    prev_off = prev["offset"]
+                    can_append = True
+                    if head_sig:
+                        handle.seek(0)
+                        if handle.read(len(head_sig)) != head_sig:
+                            can_append = False
+                    if can_append and tail_sig:
+                        handle.seek(prev_off - len(tail_sig))
+                        if handle.read(len(tail_sig)) != tail_sig:
+                            can_append = False
+                if can_append:
+                    projector = prev["projector"]
+                    offset = prev["offset"]
+                    head_sig = prev["head_sig"]
+                    tail_sig = prev["tail_sig"]
+                    handle.seek(offset)
+                else:
+                    projector = _ChildTranscriptProjector(ident)
+                    handle.seek(0)
+                    head_sig = handle.read(min(size, 64))
+                    if size > 2_000_000:
+                        handle.seek(-2_000_000, 2)
+                        handle.readline()
+                    else:
+                        handle.seek(0)
+                    offset = handle.tell()
+                    tail_sig = b""
+                while True:
+                    line_start = handle.tell()
+                    raw_line = handle.readline()
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        if line_start == offset:
+                            try:
+                                value = json.loads(raw_line.decode("utf-8", "replace"))
+                            except ValueError:
+                                value = None
+                            if isinstance(value, dict):
+                                projector.feed_step(value)
+                                offset = handle.tell()
+                        break
+                    offset = handle.tell()
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        value = json.loads(raw_line.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(value, dict):
+                        projector.feed_step(value)
+                if offset > 0:
+                    sig_len = min(offset, 64)
+                    handle.seek(offset - sig_len)
+                    tail_sig = handle.read(sig_len)
+                entry = {
+                    "ident": ident,
+                    "ino": fst.st_ino,
+                    "offset": offset,
+                    "head_sig": head_sig,
+                    "tail_sig": tail_sig,
+                    "projector": projector,
+                }
+        except OSError:
+            return None
+        with self.lock:
+            self.transcript_versions[path] = version
+            states[path] = entry
+        return projector.snapshot_messages(), projector.state(), projector.last_step_index
+
     def note_manage(self, params, known_children=None):
         if not isinstance(params, dict):
             return
@@ -916,20 +1229,23 @@ class AgyChildTailMixin:
                         self.subagent(ident, messages=settled_msgs, detail=child_transcript_detail(settled_msgs, old.get("detail", "")))
 
     def ensure_child_tail(self):
-        if self.tail_thread and self.tail_thread.is_alive() and not self.tail_stop.is_set():
-            return
+        with self.lock:
+            if self.tail_thread and self.tail_thread.is_alive() and not self.tail_stop.is_set():
+                return
         self.restart_child_tail()
 
     def changed_transcript(self, path):
         try:
-            stat = pathlib.Path(path).stat()
+            st = pathlib.Path(path).stat()
         except OSError:
             return None
-        version = (stat.st_mtime_ns, stat.st_size)
-        if self.transcript_versions.get(path) == version:
-            return None
+        version = (st.st_mtime_ns, st.st_size)
+        with self.lock:
+            if self.transcript_versions.get(path) == version:
+                return None
         steps = read_transcript(path)
-        self.transcript_versions[path] = version
+        with self.lock:
+            self.transcript_versions[path] = version
         return steps
 
 class AntigravityCliSession(AgyChildTailMixin, Session):
@@ -953,7 +1269,10 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
         self.tail_stop = threading.Event()
         self.tail_thread = None
         self.transcript_versions = {}
+        self._child_tail_states = {}
         self.parent_offset = 0
+        self.parent_full_offset = 0
+        self.parent_full_last_index = -1
         self.parent_calls = []
         self.parent_children = set()
         self.stream_high = None
@@ -978,14 +1297,14 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
         return env
 
     def discover(self):
-        if not shutil.which(self.argv[0]): raise Rejected(tr("未找到 agy；请在当前运行环境安装并完成 agy 原生登录。", "agy not found; install agy in the current environment and complete native sign-in."))
+        env = self.environment()
         try:
-            version = subprocess.run([*self.argv, "--version"], env=self.environment(), cwd=self.config["cwd"],
-                capture_output=True, timeout=10, check=False)
-            match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
-            if version.returncode or not match or tuple(map(int, match.groups())) < (1, 1, 15):
+            found, parsed_ver = _probe_agy_cli_version(self.argv, self.config["cwd"], env)
+            if not found:
+                raise Rejected(tr("未找到 agy；请在当前运行环境安装并完成 agy 原生登录。", "agy not found; install agy in the current environment and complete native sign-in."))
+            if parsed_ver is None or parsed_ver < (1, 1, 15):
                 raise Rejected(tr("此 agy 未提供所需 stream-json 接口；请使用 1.1.15 或更新版本。", "This agy build lacks the required stream-json interface; upgrade to 1.1.15 or newer."))
-            result = subprocess.run([*self.argv, "models"], env=self.environment(), cwd=self.config["cwd"],
+            result = subprocess.run([*self.argv, "models"], env=env, cwd=self.config["cwd"],
                 capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Rejected(tr("agy 目录探测失败；请在终端核对安装与原生登录。", "Failed to probe agy catalog; check installation and native sign-in in terminal.")) from exc
@@ -1208,13 +1527,14 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
             info = step.get("tool_info") or {}; name = info.get("name") or step.get("tool_name", "")
             old = self.rows.get(ident, item(ident, "tool", name, kind="tool", turnId=turn))
             changes = {"toolName": name or old.get("toolName", ""), "status": "failed" if info.get("error") else status}
-            if "parameters" in info: changes["input"] = json.dumps(info["parameters"], ensure_ascii=False)
-            if "output" in info: changes["outcome"] = clean_agy_tool_output(display_tool_output(None, info["output"]))
-            if info.get("error"): changes["outcome"] = clean_agy_tool_output(display_tool_output(None, info["error"]))
+            if "parameters" in info: changes["input"] = compact_tool_input(info["parameters"], _PARENT_TOOL_TEXT_LIMIT)
+            if "output" in info: changes["outcome"] = truncate_tool_text(clean_agy_tool_output(display_tool_output(None, info["output"])), _PARENT_TOOL_TEXT_LIMIT)
+            if info.get("error"): changes["outcome"] = truncate_tool_text(clean_agy_tool_output(display_tool_output(None, info["error"])), _PARENT_TOOL_TEXT_LIMIT)
             self.row({**old, **changes})
             self._reanchor_cli_swarm(index, ident, turn)
             if not info.get("error") and state != "ERROR":
-                for child in (step.get("subagent_info") or {}).get("subagents", []):
+                for child in ((step.get("subagent_info") or {}).get("subagents") or []):
+                    if not isinstance(child, dict): continue
                     child_id = child.get("conversation_id")
                     if isinstance(child_id, str) and _ID.fullmatch(child_id):
                         self.register_child(child_id, ident, turn, child.get("type_name", ""),
@@ -1232,6 +1552,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                         if self.note_post_message(params, info.get("output", ""), allow_revive=True):
                             self.handled_swarm_steps.add(index)
         if state == "DONE" and isinstance(step.get("usage"), dict):
+            from .metrics import agy_steps
             self.turn_steps[index] = step["usage"]
             total = agy_steps(list(self.turn_steps.values()))
             self.usage(total, tr("本回合", "This turn"))
@@ -1292,45 +1613,117 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
         if path: self.ensure_child_tail()
 
     def restart_child_tail(self):
-        self.tail_stop.set()
-        self.tail_stop = threading.Event()
-        self.transcript_versions = {}
-        self.tail_thread = threading.Thread(target=self.tail_children, args=(self.tail_stop,), name="LumaAgyChildLog", daemon=True)
-        self.tail_thread.start()
+        with self.lock:
+            old_stop = self.tail_stop
+            old_thread = self.tail_thread
+            old_stop.set()
+        if old_thread is not None and old_thread.is_alive() and threading.current_thread() is not old_thread:
+            old_thread.join(timeout=2.0)
+        with self.lock:
+            self.tail_stop = threading.Event()
+            self.transcript_versions = {}
+            self._clear_child_tail_states()
+            self.tail_thread = threading.Thread(target=self.tail_children, args=(self.tail_stop,), name="LumaAgyChildLog", daemon=True)
+            self.tail_thread.start()
 
     def refresh_parent_log(self):
         with self.lock:
             if self.close_pending or self.released: return
             native_id = self.data["nativeId"]
-        path = child_log_path(native_id, "")
-        if not path: return
-        full_path = str(pathlib.Path(path).with_name("transcript_full.jsonl"))
-        changed = False
-        try:
-            with open(path, "rb") as source:
-                if os.fstat(source.fileno()).st_size < self.parent_offset:
-                    self.parent_offset = 0; self.parent_calls = []; self.parent_children.clear()
-                    self.swarm_child_steps.clear(); self.handled_swarm_steps.clear()
-                source.seek(self.parent_offset)
-                while True:
-                    line = source.readline()
-                    if not line or not line.endswith(b"\n"): break
-                    self.parent_offset = source.tell()
-                    try: step = json.loads(line)
-                    except ValueError: continue
-                    if not isinstance(step, dict): continue
-                    if step.get("truncated_fields"):
-                        step = read_full_step(full_path, step.get("step_index")) or step
-                    self.note_transcript_step(step)
-                    if step.get("type") == "PLANNER_RESPONSE":
-                        self.parent_calls = [c for c in step.get("tool_calls", []) if isinstance(c, dict)]
-                    elif step.get("type") == "GENERIC" and self.parent_calls:
-                        call = self.parent_calls.pop(0)
-                        if step.get("status") != "DONE": continue
-                        index = step.get("step_index")
-                        info = {"parameters": transcript_args(call), "output": step.get("content", "")}
-                        cname = call.get("name")
-                        with self.lock:
+            path = child_log_path(native_id, "")
+            if not path: return
+            full_path = str(pathlib.Path(path).with_name("transcript_full.jsonl"))
+            changed = False
+            full_handle = None
+            full_eof = False
+            full_peek = None
+
+            def _next_full_step(target_index):
+                nonlocal full_handle, full_eof, full_peek
+                if type(target_index) is not int:
+                    return None
+                if full_peek is not None:
+                    pidx = full_peek.get("step_index")
+                    if pidx == target_index:
+                        res = full_peek
+                        full_peek = None
+                        self.parent_full_last_index = pidx
+                        return res
+                    if type(pidx) is int and pidx > target_index:
+                        return read_full_step(full_path, target_index)
+                    full_peek = None
+                if full_handle is None and not full_eof:
+                    try:
+                        full_handle = open(full_path, "rb")
+                        fsize = os.fstat(full_handle.fileno()).st_size
+                        if fsize < self.parent_full_offset or target_index <= self.parent_full_last_index:
+                            self.parent_full_offset = 0
+                            self.parent_full_last_index = -1
+                        full_handle.seek(self.parent_full_offset)
+                    except OSError:
+                        full_eof = True
+                        return None
+                if full_handle is not None and not full_eof:
+                    while True:
+                        line_pos = full_handle.tell()
+                        fline = full_handle.readline()
+                        if not fline or not fline.endswith(b"\n"):
+                            full_eof = True
+                            break
+                        next_pos = full_handle.tell()
+                        unique_idx = _line_unique_step_index(fline)
+                        if unique_idx is not None and unique_idx < target_index:
+                            self.parent_full_offset = next_pos
+                            self.parent_full_last_index = unique_idx
+                            continue
+                        try:
+                            fstep = json.loads(fline)
+                        except ValueError:
+                            self.parent_full_offset = next_pos
+                            continue
+                        if not isinstance(fstep, dict):
+                            self.parent_full_offset = next_pos
+                            continue
+                        fidx = fstep.get("step_index")
+                        if fidx == target_index:
+                            self.parent_full_offset = next_pos
+                            self.parent_full_last_index = fidx
+                            return fstep
+                        if type(fidx) is int and fidx > target_index:
+                            full_peek = fstep
+                            self.parent_full_offset = line_pos
+                            return read_full_step(full_path, target_index)
+                        self.parent_full_offset = next_pos
+                        if type(fidx) is int:
+                            self.parent_full_last_index = fidx
+                return read_full_step(full_path, target_index)
+
+            try:
+                with open(path, "rb") as source:
+                    if os.fstat(source.fileno()).st_size < self.parent_offset:
+                        self.parent_offset = 0; self.parent_full_offset = 0; self.parent_full_last_index = -1
+                        self.parent_calls = []; self.parent_children.clear()
+                        self.swarm_child_steps.clear(); self.handled_swarm_steps.clear()
+                    source.seek(self.parent_offset)
+                    while True:
+                        line = source.readline()
+                        if not line or not line.endswith(b"\n"): break
+                        self.parent_offset = source.tell()
+                        try: step = json.loads(line)
+                        except ValueError: continue
+                        if not isinstance(step, dict): continue
+                        if step.get("truncated_fields"):
+                            step = _next_full_step(step.get("step_index")) or step
+                        self.note_transcript_step(step)
+                        if step.get("type") == "PLANNER_RESPONSE":
+                            raw_calls = step.get("tool_calls")
+                            self.parent_calls = [c for c in (raw_calls if isinstance(raw_calls, list) else []) if isinstance(c, dict)]
+                        elif step.get("type") == "GENERIC" and self.parent_calls:
+                            call = self.parent_calls.pop(0)
+                            if step.get("status") != "DONE": continue
+                            index = step.get("step_index")
+                            info = {"parameters": transcript_args(call), "output": step.get("content", "")}
+                            cname = call.get("name")
                             if self.close_pending or self.released: return
                             if cname == "invoke_subagent":
                                 child_id, _ = invoke_child(info["output"])
@@ -1357,8 +1750,13 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                                     if type(index) is int:
                                         self.handled_swarm_steps.add(index)
                                     changed = True
-        except OSError: return
-        with self.lock:
+            except OSError: return
+            finally:
+                if full_handle is not None:
+                    try:
+                        full_handle.close()
+                    except OSError:
+                        pass
             if self.close_pending or self.released: return
             if self.backfill_held_steps(): changed = True
             self._reanchor_all_cli_swarm()
@@ -1421,25 +1819,33 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
 
     def tail_children(self, stop):
         while not stop.wait(0.2):
-            self.refresh_parent_log()
-            with self.lock:
-                jobs = [(ident, child.get("logPath")) for ident, child in self.subagents.items() if child.get("logPath")]
-            for ident, path in jobs:
-                if stop.is_set(): return
-                self.refresh_child_log(ident, path)
+            try:
+                self.refresh_parent_log()
+                with self.lock:
+                    jobs = [(ident, child.get("logPath")) for ident, child in self.subagents.items() if child.get("logPath")]
+                for ident, path in jobs:
+                    if stop.is_set(): return
+                    try:
+                        self.refresh_child_log(ident, path)
+                    except Exception as exc:
+                        self.diagnostic("agy-child-tail-error", exc)
+            except Exception as exc:
+                self.diagnostic("agy-tail-error", exc)
 
     def refresh_child_log(self, ident, path):
         with self.lock:
             if self.close_pending or self.released: return
-        steps = self.changed_transcript(path)
-        if steps is None: return
+        polled = self.poll_child_transcript(ident, path)
+        if polled is None: return
+        messages, state, last_idx = polled
         with self.lock:
             if self.close_pending or self.released: return
-            if not self.apply_child_transcript(ident, steps, protected=("manage_subagents", "swarm:killed")):
+            if not self._apply_child_projection(ident, messages, state, last_idx, protected=("manage_subagents", "swarm:killed")):
                 return
             self.checkpoint()
 
     def usage(self, usage, scope):
+        from .metrics import agy_session_metrics, agy_usage
         native_id = self.data.get("nativeId") or self.config.get("nativeId", "")
         model = self.data.get("model") or self.config.get("model", "")
         rows = agy_session_metrics(
@@ -1524,6 +1930,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
         return {}
 
     def refresh(self):
+        from .metrics import agy_session_metrics
         self.discover()
         rows = agy_session_metrics(self.data.get("nativeId"), model=self.data.get("model") or self.config.get("model", ""))
         if rows:
@@ -1564,6 +1971,41 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
     def release_blocker(self):
         return super().release_blocker()
 
+    def _clear_cli_runtime_caches(self):
+        with self.lock:
+            self.turn_steps.clear()
+            self.transcript_versions.clear()
+            self._clear_child_tail_states()
+            self.parent_offset = 0
+            self.parent_full_offset = 0
+            self.parent_full_last_index = -1
+            self.parent_calls.clear()
+            self.parent_children.clear()
+            self.pending_transcript.clear()
+            self.index_rows.clear()
+            self.restored_rows.clear()
+            self.restored_replay_buf.clear()
+            self.swarm_revived_steps.clear()
+            self.swarm_stopped_steps.clear()
+            self.child_step_highs.clear()
+            self.swarm_child_steps.clear()
+
+    def destroy_resources(self):
+        tail_stop = getattr(self, "tail_stop", None)
+        if tail_stop is not None:
+            tail_stop.set()
+        with self.lock:
+            self.checkpoint_generation = getattr(self, "checkpoint_generation", 0) + 1
+            timer = getattr(self, "checkpoint_timer", None)
+            if timer is not None:
+                timer.cancel()
+                self.checkpoint_timer = None
+            tail_thread = getattr(self, "tail_thread", None)
+        if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
+            tail_thread.join(timeout=2.0)
+        self._clear_cli_runtime_caches()
+        super().destroy_resources()
+
     def finish_observer_close(self):
         tail_stop = getattr(self, "tail_stop", None)
         if tail_stop is not None:
@@ -1577,4 +2019,5 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
             tail_thread = getattr(self, "tail_thread", None)
         if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
             tail_thread.join(timeout=2.0)
+        self._clear_cli_runtime_caches()
         super().finish_observer_close()

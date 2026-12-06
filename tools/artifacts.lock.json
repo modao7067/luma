@@ -2940,11 +2940,17 @@
    "origin": "fetch:fonts",
    "sha256": "404ddfb5ed0aaa6b6ec8a85700d682978992062d67da93903967b56cbd9a4acc"
   },
+  "runtime/root/src/main/jniLibs/arm64-v8a/libluma_service_launch.so": {
+   "bytes": 83880,
+   "note": "runtime/root/scripts/build-service-launch.sh",
+   "origin": "build:service-launch",
+   "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
+  },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
-   "bytes": 9592,
+   "bytes": 11128,
    "note": "shared/terminal-emulator/build-native.sh",
    "origin": "build:termux",
-   "sha256": "27ca7f39435b0197adc6d932c9d5aebf40195e3503ca766ae28a24240b669b52"
+   "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
    "bytes": 11284464,

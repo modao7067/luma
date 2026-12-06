@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -95,6 +96,12 @@ internal fun MenuIcon(
         MenuSymbol.RULES -> R.drawable.ic_menu_rule
         MenuSymbol.UNKNOWN -> R.drawable.ic_menu_help_outline
         MenuSymbol.AUTO_ALLOW -> R.drawable.ic_menu_bolt
+        MenuSymbol.WRAP_TEXT -> R.drawable.ic_menu_wrap_text
+        MenuSymbol.NO_WRAP -> R.drawable.ic_menu_no_wrap
+        MenuSymbol.FONT_SIZE -> R.drawable.ic_menu_font_size
+        MenuSymbol.MORE -> R.drawable.ic_menu_more
+        MenuSymbol.CURSOR_TRAIL -> R.drawable.ic_menu_cursor_trail
+        MenuSymbol.VIBRATE -> R.drawable.ic_menu_vibrate
     }
     val tint = if (warning) {
         if (containerLuminance > 0.5f) Color(0xFF996000) else Color(0xFFFFC76B)
@@ -118,6 +125,9 @@ internal fun MenuIcon(
         tint = tint,
     )
 }
+
+internal val LocalMenuItemCornerRadius = compositionLocalOf { 22.dp }
+internal val LocalMenuItemHorizontalPadding = compositionLocalOf { 6.dp }
 
 @Composable
 internal fun ActionMenuItem(
@@ -154,7 +164,12 @@ internal fun ActionMenuItem(
             label = "menu-chevron-rotation",
         )
     } else null
-    val rowShape = CircleShape
+    val itemCornerRadius = LocalMenuItemCornerRadius.current
+    val itemHorizontalPadding = LocalMenuItemHorizontalPadding.current
+    val rowShape = LumaCardShape(itemCornerRadius)
+    val useIconWell = iconContainer && !(selectionAtStart && selected)
+    val startPadding = if (useIconWell) 6.dp else 12.dp
+    val endPadding = if (selectionAtStart && badge.isNotBlank()) 19.dp else 12.dp
     val trailingContent: (@Composable () -> Unit)? = if (
         (statusAtEdge && statusContent != null) || (!selectionAtStart && selected) || trailing != null ||
         (!selectionAtStart && (badge.isNotBlank() || statusContent != null))
@@ -197,7 +212,7 @@ internal fun ActionMenuItem(
             onClick()
         },
         enabled = active && enabled,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 1.dp)
+        modifier = Modifier.fillMaxWidth().padding(horizontal = itemHorizontalPadding, vertical = 1.dp)
             .then(if (morphRow != null) Modifier.onGloballyPositioned { morphRow.coordinates = it } else Modifier)
             .clip(rowShape)
             .then(if (selected) Modifier.background(rowContainer, rowShape) else Modifier)
@@ -206,31 +221,33 @@ internal fun ActionMenuItem(
                 this.selected = selected
                 this.role = Role.Button
             },
-        contentPadding = PaddingValues(start = 12.dp, end = if (selectionAtStart && badge.isNotBlank()) 19.dp else 12.dp, top = 7.dp, bottom = 7.dp),
+        contentPadding = PaddingValues(start = startPadding, end = endPadding, top = 6.dp, bottom = 6.dp),
         colors = MenuDefaults.itemColors(
             textColor = foreground, leadingIconColor = foreground, trailingIconColor = foreground,
             disabledTextColor = foreground, disabledLeadingIconColor = foreground, disabledTrailingIconColor = foreground,
         ),
         leadingIcon = {
-            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                CompositionLocalProvider(LocalContentColor provides foreground) {
-                    if (selectionAtStart && selected) {
-                        CompositionLocalProvider(LocalContentColor provides colors.primary.copy(alpha = contentAlpha)) {
-                            MenuIcon(MenuSymbol.CHECK, size = 20.dp)
-                        }
-                    } else if (iconContainer) {
-                        val containerBg = if (selected) colors.primary.copy(alpha = contentAlpha) else colors.surfaceContainerHighest.copy(alpha = contentAlpha)
-                        Surface(
-                            shape = CircleShape,
-                            color = containerBg,
-                            contentColor = (if (selected) colors.onPrimary else colors.onSurfaceVariant).copy(alpha = contentAlpha),
-                        ) {
-                            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                                MenuIcon(icon, warning && enabled, size = 19.dp, containerLuminance = containerBg.luminance())
+            if (useIconWell) {
+                val containerBg = if (selected) colors.primary.copy(alpha = contentAlpha) else colors.surfaceContainerHighest.copy(alpha = contentAlpha)
+                Surface(
+                    shape = CircleShape,
+                    color = containerBg,
+                    contentColor = (if (selected) colors.onPrimary else colors.onSurfaceVariant).copy(alpha = contentAlpha),
+                ) {
+                    Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                        MenuIcon(icon, warning && enabled, size = 18.dp, containerLuminance = containerBg.luminance())
+                    }
+                }
+            } else {
+                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                    CompositionLocalProvider(LocalContentColor provides foreground) {
+                        if (selectionAtStart && selected) {
+                            CompositionLocalProvider(LocalContentColor provides colors.primary.copy(alpha = contentAlpha)) {
+                                MenuIcon(MenuSymbol.CHECK, size = 20.dp)
                             }
+                        } else {
+                            MenuIcon(icon, warning && enabled, size = 20.dp)
                         }
-                    } else {
-                        MenuIcon(icon, warning && enabled, size = 20.dp)
                     }
                 }
             }

@@ -2,26 +2,34 @@ package io.github.modao7067.luma.shared.keys;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.os.Build;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
-import android.util.AttributeSet;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.GridLayout;
-import android.widget.PopupWindow;
+import android.widget.LinearLayout;
 
+import android.util.AttributeSet;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import com.termux.view.LumaHapticsPrefs;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -129,6 +137,9 @@ public final class VirtualKeysView extends GridLayout {
    * #DEFAULT_BUTTON_ACTIVE_BACKGROUND_COLOR}.
    */
   private int mButtonActiveBackgroundColor;
+  private int mButtonLegendColor = 0x80ffffff;
+  private static final long DOUBLE_TAP_LOCK_MS = 400;
+  private static final Typeface KEY_TYPEFACE = Typeface.create("sans-serif-medium", Typeface.NORMAL);
   /** Defines whether text for the extra keys button should be all capitalized automatically. */
   private boolean mButtonTextAllCaps = true;
   /**
@@ -150,7 +161,7 @@ public final class VirtualKeysView extends GridLayout {
    * The popup window shown if {@link VirtualKeyButton#getPopup()} returns a {@code non-null} value
    * and a swipe up action is done on an extra key.
    */
-  private PopupWindow mPopupWindow;
+  private View mPopupView;
 
   private final Handler mKeyHandler = new Handler(Looper.getMainLooper());
   private final Map<View, KeyPress> mKeyPresses = new HashMap<>();
@@ -196,6 +207,10 @@ public final class VirtualKeysView extends GridLayout {
     mButtonActiveTextColor = buttonActiveTextColor;
     mButtonBackgroundColor = buttonBackgroundColor;
     mButtonActiveBackgroundColor = buttonActiveBackgroundColor;
+  }
+
+  public void setButtonLegendColor(int color) {
+    mButtonLegendColor = color;
   }
 
   /** Get the default map that can be used for {@link #mSpecialButtons}. */
@@ -341,11 +356,18 @@ public final class VirtualKeysView extends GridLayout {
     if (extraKeysInfo == null) return;
     cancelPendingPresses();
 
+    dismissOverlays();
+    dismissPopup();
+    mPadButton = null;
+
     for (SpecialButtonState state : mSpecialButtons.values()) state.buttons = new ArrayList<>();
 
     removeAllViews();
 
     VirtualKeyButton[][] buttons = extraKeysInfo.getMatrix();
+    boolean singleRow = buttons.length == 1;
+    float density = getResources().getDisplayMetrics().density;
+    ColorStateList textColors = createButtonTextColors();
 
     setRowCount(buttons.length);
     setColumnCount(maximumLength(buttons));
@@ -353,24 +375,47 @@ public final class VirtualKeysView extends GridLayout {
     for (int row = 0; row < buttons.length; row++) {
       for (int col = 0; col < buttons[row].length; col++) {
         final VirtualKeyButton buttonInfo = buttons[row][col];
+        final boolean isDpad = "DPAD".equals(buttonInfo.getKey());
 
         Button button;
         if (isSpecialButton(buttonInfo)) {
           button = createSpecialButton(buttonInfo.getKey(), true);
           if (button == null) return;
         } else {
-          button = new Button(getContext(), null, android.R.attr.buttonBarButtonStyle);
+          button = new KeyCapButton(getContext());
+          if (!singleRow && buttonInfo.getPopup() != null) {
+            ((KeyCapButton) button).setLegend(buttonInfo.getPopup().getDisplay(), mButtonLegendColor);
+          }
         }
 
         button.setText(buttonInfo.getDisplay());
-        button.setTextColor(mButtonTextColor);
+        button.setTextColor(textColors);
         button.setAllCaps(mButtonTextAllCaps);
         button.setPadding(0, 0, 0, 0);
-        applyButtonBackground(button, false);
+        button.setBackground(createButtonBackgroundDrawable(density, singleRow));
         button.setFocusable(false);
         button.setFocusableInTouchMode(false);
-        button.setTextSize(12f);
-
+        float textSize = singleRow ? 13.5f : (buttonInfo.getDisplay().length() > 2 ? 12.5f : 15f);
+        button.setTextSize(textSize);
+        button.setTypeface(KEY_TYPEFACE);
+        button.setLetterSpacing(!singleRow && buttonInfo.getDisplay().length() > 2 ? 0.02f : 0f);
+        button.setStateListAnimator(null);
+        int icon = iconFor(buttonInfo.getKey());
+        if (icon != KeyIcons.NONE && button instanceof KeyCapButton) {
+          ((KeyCapButton) button).setIconDrawable(new KeyIcons(icon, 0.95f * density, textColors, false));
+          button.setContentDescription(buttonInfo.getDisplay());
+        }
+        if (isSpecialButton(buttonInfo)) {
+          SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
+          if (state != null) {
+            button.setActivated(state.isLocked);
+            button.setSelected(state.isActive || state.isHeld);
+          }
+        }
+        if (isDpad) {
+          mPadButton = button;
+          button.setSelected(mArrowPad != null && mArrowPad.isShowing());
+        }
         button.setOnClickListener(
             view -> {
               performVirtualKeyButtonHapticFeedback(view, buttonInfo, button);
@@ -379,32 +424,42 @@ public final class VirtualKeysView extends GridLayout {
 
         button.setOnTouchListener(
             (view, event) -> {
-              switch (event.getAction()) {
+              switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                  applyButtonBackground(view, true);
+                  view.drawableHotspotChanged(event.getX(), event.getY());
+                  view.setPressed(true);
+                  if (isDpad) {
+                    performVirtualKeyButtonHapticFeedback(view, buttonInfo, button);
+                    dismissHoldPanel();
+                    arrowPad().toggle(resolveOverlayHost(), view);
+                    return true;
+                  }
                   beginPress(view, buttonInfo, button);
                   return true;
 
                 case MotionEvent.ACTION_MOVE:
+                  if (isDpad) return true;
                   if (buttonInfo.getPopup() != null) {
-                    if (mPopupWindow == null && event.getY() < 0) {
+                    if (mPopupView == null && event.getY() < 0) {
                       cancelCallbacks(mKeyPresses.get(view));
-                      refreshButtonVisual(view, buttonInfo);
+                      view.setPressed(false);
                       showPopup(view, buttonInfo.getPopup());
                     }
-                    if (mPopupWindow != null && event.getY() > 0) {
-                      applyButtonBackground(view, true);
+                    if (mPopupView != null && event.getY() > 0) {
+                      view.setPressed(true);
                       dismissPopup();
                     }
                   }
                   return true;
 
                 case MotionEvent.ACTION_CANCEL:
-                  finishPress(view, buttonInfo, button, false);
+                  view.setPressed(false);
+                  if (!isDpad) finishPress(view, buttonInfo, button, false);
                   return true;
 
                 case MotionEvent.ACTION_UP:
-                  finishPress(view, buttonInfo, button, true);
+                  view.setPressed(false);
+                  if (!isDpad) finishPress(view, buttonInfo, button, true);
                   return true;
 
                 default:
@@ -425,52 +480,291 @@ public final class VirtualKeysView extends GridLayout {
     }
   }
 
-  void applyButtonBackground(View view, boolean active) {
-    applySpecialButtonBackground(view, active, false);
+  private static int iconFor(String key) {
+    switch (key) {
+      case "KEYBOARD": return KeyIcons.KEYBOARD;
+      case "DPAD": return KeyIcons.DPAD;
+      case "SIDEBAR": return KeyIcons.SIDEBAR;
+      case "PASTE": return KeyIcons.PASTE;
+      default: return KeyIcons.NONE;
+    }
   }
 
-  void applySpecialButtonBackground(View view, boolean active, boolean locked) {
-    if (!active) {
-      view.setBackgroundColor(mButtonBackgroundColor);
-      return;
+  private ArrowPad mArrowPad;
+  private FrameLayout mOverlayHost;
+  private View mPadButton;
+  private final Rect mTmpOverlayRect = new Rect();
+
+  public void setOverlayHost(@Nullable FrameLayout host) {
+    mOverlayHost = host;
+  }
+
+  @Nullable
+  private FrameLayout resolveOverlayHost() {
+    if (mOverlayHost != null && mOverlayHost.isAttachedToWindow()) return mOverlayHost;
+    View root = getRootView();
+    if (root != null) {
+      View content = root.findViewById(android.R.id.content);
+      if (content instanceof FrameLayout) return (FrameLayout) content;
     }
+    ViewParent cur = getParent();
+    FrameLayout best = null;
+    while (cur instanceof View) {
+      if (cur instanceof FrameLayout) best = (FrameLayout) cur;
+      cur = cur.getParent();
+    }
+    return best;
+  }
+
+  private ArrowPad arrowPad() {
+    if (mArrowPad == null) {
+      mArrowPad = new ArrowPad(this, (view, key) -> onVirtualKeyButtonClick(view, key, null), this::syncPadButton, mLongPressTimeout, mLongPressRepeatDelay);
+      mArrowPad.setColors(mButtonTextColor, mButtonActiveTextColor);
+    }
+    return mArrowPad;
+  }
+
+  public void dismissArrowPad() {
+    if (mArrowPad != null) mArrowPad.dismiss();
+    syncPadButton();
+  }
+
+  public boolean dismissOverlays() {
+    boolean closed = false;
+    if (mHoldPanelView != null) {
+      dismissHoldPanel();
+      closed = true;
+    }
+    if (mArrowPad != null && mArrowPad.dismiss()) {
+      closed = true;
+    }
+    return closed;
+  }
+
+  private void syncPadButton() {
+    if (mPadButton != null) {
+      mPadButton.setSelected(mArrowPad != null && mArrowPad.isShowing());
+    }
+  }
+
+  private boolean handleLocalKey(VirtualKeyButton buttonInfo) {
+    if ("DPAD".equals(buttonInfo.getKey())) {
+      dismissHoldPanel();
+      arrowPad().toggle(resolveOverlayHost(), mPadButton);
+      return true;
+    }
+    return false;
+  }
+
+  private final Map<SpecialButton, VirtualKeyButton[]> mHoldPanels = new HashMap<>();
+  private View mHoldScrim;
+  private View mHoldPanelView;
+
+  public void setHoldPanel(SpecialButton button, VirtualKeyButton[] keys) {
+    if (keys == null || keys.length == 0) mHoldPanels.remove(button);
+    else mHoldPanels.put(button, keys);
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  private void showHoldPanel(VirtualKeyButton[] keys) {
+    dismissArrowPad();
+    dismissHoldPanel();
+    FrameLayout host = resolveOverlayHost();
+    if (host == null || host.getWidth() <= 0 || host.getHeight() <= 0) return;
     float density = getResources().getDisplayMetrics().density;
-    int insetH = Math.round(3f * density);
-    int insetV = Math.round(4f * density);
-    GradientDrawable pill = new GradientDrawable();
-    pill.setShape(GradientDrawable.RECTANGLE);
-    pill.setCornerRadius(10f * density);
-    if (locked) {
-      pill.setColor(mButtonActiveTextColor);
-      pill.setStroke(Math.max(1, Math.round(1.4f * density)), 0xffffffff);
-    } else {
-      pill.setColor(mButtonActiveBackgroundColor);
-      pill.setStroke(Math.max(1, Math.round(1.0f * density)), 0x55abefdc);
+    int strokePx = Math.max(1, Math.round(0.7f * density));
+    float baseRadius = 13f * density;
+
+    View scrim = new View(getContext());
+    scrim.setOnTouchListener((v, ev) -> {
+      if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+        dismissHoldPanel();
+      }
+      return false;
+    });
+    host.addView(scrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+    LinearLayout row = new LinearLayout(getContext());
+    row.setOrientation(LinearLayout.HORIZONTAL);
+    row.setElevation(6f * density);
+    GradientDrawable rowBg = new GradientDrawable();
+    rowBg.setShape(GradientDrawable.RECTANGLE);
+    rowBg.setCornerRadius(baseRadius);
+    rowBg.setColor(0x8c121211);
+    rowBg.setStroke(strokePx, 0x45ffffff);
+    row.setBackground(rowBg);
+    int padH = Math.round(2f * density);
+    int padV = Math.round(1.5f * density);
+    row.setPadding(padH, padV, padH, padV);
+
+    int cols = Math.max(1, getColumnCount());
+    int innerBarW = Math.max(cols, getWidth() - getPaddingLeft() - getPaddingRight());
+    int slotW = Math.max(Math.round(36f * density), Math.round((float) innerBarW / cols));
+    int slotH = Math.max(Math.round(38f * density), getHeight() - getPaddingTop() - getPaddingBottom());
+    ColorStateList holdTextColors = new ColorStateList(
+        new int[][]{{android.R.attr.state_pressed}, new int[0]},
+        new int[]{mButtonActiveTextColor, mButtonTextColor}
+    );
+
+    for (VirtualKeyButton info : keys) {
+      KeyCapButton key = new KeyCapButton(getContext());
+      key.setText(info.getDisplay());
+      key.setAllCaps(false);
+      key.setTextColor(holdTextColors);
+      key.setTypeface(KEY_TYPEFACE);
+      key.setTextSize(13.5f);
+      key.setShadowLayer(2.5f * density, 0f, 0f, 0xd80b0b0b);
+      key.setPadding(0, 0, 0, 0);
+      key.setMinWidth(0);
+      key.setMinimumWidth(0);
+      key.setMinHeight(0);
+      key.setMinimumHeight(0);
+      key.setStateListAnimator(null);
+      key.setFocusable(false);
+      key.setBackground(createGhostHoldKeyDrawable(density, strokePx));
+      key.setOnClickListener(view -> {
+        try { LumaHapticsPrefs.performIfEnabled(view, HapticFeedbackConstants.KEYBOARD_TAP); } catch (Exception ignored) {}
+        dismissHoldPanel();
+        onVirtualKeyButtonClick(view, info, key);
+      });
+      row.addView(key, new LinearLayout.LayoutParams(slotW, slotH));
     }
-    view.setBackground(new InsetDrawable(pill, insetH, insetV, insetH, insetV));
+    int maxPanelWidth = getWidth() - Math.round(8f * density);
+    int width = Math.min(maxPanelWidth, keys.length * slotW + padH * 2);
+    int height = slotH + padV * 2;
+    mTmpOverlayRect.set(0, 0, getWidth(), getHeight());
+    host.offsetDescendantRectToMyCoords(this, mTmpOverlayRect);
+    int x = Math.max(Math.round(2f * density), mTmpOverlayRect.left + getPaddingLeft() - padH);
+    int y = Math.max(Math.round(34f * density), mTmpOverlayRect.top - height - Math.round(5f * density));
+    row.setTranslationX(x);
+    row.setTranslationY(y);
+    host.addView(row, new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.START));
+    mHoldScrim = scrim;
+    mHoldPanelView = row;
   }
 
-  private void refreshButtonVisual(View view, VirtualKeyButton buttonInfo) {
-    if (!isSpecialButton(buttonInfo)) {
-      applyButtonBackground(view, false);
-      return;
+  private void dismissHoldPanel() {
+    if (mHoldScrim != null) {
+      if (mHoldScrim.getParent() instanceof ViewGroup) {
+        ((ViewGroup) mHoldScrim.getParent()).removeView(mHoldScrim);
+      }
+      mHoldScrim = null;
     }
-    SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
-    if (state != null) {
-      applySpecialButtonBackground(view, state.isActive || state.isHeld, state.isLocked);
-    } else {
-      applyButtonBackground(view, false);
+    if (mHoldPanelView != null) {
+      if (mHoldPanelView.getParent() instanceof ViewGroup) {
+        ((ViewGroup) mHoldPanelView.getParent()).removeView(mHoldPanelView);
+      }
+      mHoldPanelView = null;
     }
+  }
+
+  public void applySpecialButtonBackground(View view, boolean active, boolean locked) {
+    view.setActivated(locked);
+    view.setSelected(active);
+  }
+
+  private ColorStateList createButtonTextColors() {
+    return new ColorStateList(
+        new int[][]{
+            {android.R.attr.state_activated},
+            {android.R.attr.state_selected},
+            {android.R.attr.state_pressed},
+            new int[0]
+        },
+        new int[]{
+            0xff0b0b0b,
+            mButtonActiveTextColor,
+            mButtonTextColor,
+            mButtonTextColor
+        }
+    );
+  }
+
+  private Drawable createButtonBackgroundDrawable(float density, boolean singleRow) {
+    int insetH = Math.round(2.5f * density);
+    int insetV = Math.round((singleRow ? 3.5f : 3f) * density);
+    float radius = (singleRow ? 10f : 9f) * density;
+    int strokePx = Math.max(1, Math.round(0.7f * density));
+
+    GradientDrawable locked = new GradientDrawable();
+    locked.setShape(GradientDrawable.RECTANGLE);
+    locked.setCornerRadius(radius);
+    locked.setColor(mButtonActiveTextColor);
+
+    GradientDrawable selected = new GradientDrawable();
+    selected.setShape(GradientDrawable.RECTANGLE);
+    selected.setCornerRadius(radius);
+    selected.setColor(mButtonActiveBackgroundColor);
+    selected.setStroke(strokePx, 0x596da7ec);
+
+    GradientDrawable pressed = new GradientDrawable();
+    pressed.setShape(GradientDrawable.RECTANGLE);
+    pressed.setCornerRadius(radius);
+    pressed.setColor(Color.alpha(mButtonBackgroundColor) == 0 ? mButtonActiveBackgroundColor : 0x2cffffff);
+    pressed.setStroke(strokePx, 0x40ffffff);
+
+    GradientDrawable idle = new GradientDrawable();
+    idle.setShape(GradientDrawable.RECTANGLE);
+    idle.setCornerRadius(radius);
+    idle.setColor(mButtonBackgroundColor);
+    if (Color.alpha(mButtonBackgroundColor) > 0) {
+      idle.setStroke(strokePx, 0x26ffffff);
+    }
+
+    StateListDrawable states = new StateListDrawable();
+    states.addState(new int[]{android.R.attr.state_activated}, locked);
+    states.addState(new int[]{android.R.attr.state_selected}, selected);
+    states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+    states.addState(new int[0], idle);
+
+    GradientDrawable mask = new GradientDrawable();
+    mask.setShape(GradientDrawable.RECTANGLE);
+    mask.setCornerRadius(radius);
+    mask.setColor(Color.WHITE);
+
+    RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x24ffffff), states, mask);
+    return new InsetDrawable(ripple, insetH, insetV, insetH, insetV);
+  }
+
+  private static Drawable createGhostHoldKeyDrawable(float density, int strokePx) {
+    int insetH = Math.round(2f * density);
+    int insetV = Math.round(2.5f * density);
+    float radius = 9.5f * density;
+
+    GradientDrawable pressed = new GradientDrawable();
+    pressed.setShape(GradientDrawable.RECTANGLE);
+    pressed.setCornerRadius(radius);
+    pressed.setColor(0x576da7ec);
+    pressed.setStroke(strokePx, 0x8c6da7ec);
+
+    GradientDrawable idle = new GradientDrawable();
+    idle.setShape(GradientDrawable.RECTANGLE);
+    idle.setCornerRadius(radius);
+    idle.setColor(0x24ffffff);
+    idle.setStroke(strokePx, 0x38ffffff);
+
+    StateListDrawable states = new StateListDrawable();
+    states.addState(new int[]{android.R.attr.state_pressed}, pressed);
+    states.addState(new int[0], idle);
+
+    GradientDrawable mask = new GradientDrawable();
+    mask.setShape(GradientDrawable.RECTANGLE);
+    mask.setCornerRadius(radius);
+    mask.setColor(Color.WHITE);
+
+    RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x26ffffff), states, mask);
+    return new InsetDrawable(ripple, insetH, insetV, insetH, insetV);
   }
 
   private void performVirtualKeyButtonHapticFeedback(
       View view, VirtualKeyButton buttonInfo, Button button) {
+    if (!LumaHapticsPrefs.isEnabled(getContext())) return;
     if (mVirtualKeysViewClient != null) {
       if (mVirtualKeysViewClient.performVirtualKeyButtonHapticFeedback(view, buttonInfo, button))
         return;
     }
     try {
-      button.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+      LumaHapticsPrefs.performIfEnabled(button, HapticFeedbackConstants.KEYBOARD_TAP);
     } catch (Exception ignored) {}
   }
 
@@ -480,10 +774,18 @@ public final class VirtualKeysView extends GridLayout {
       SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
       if (state == null) return;
 
+      long now = android.os.SystemClock.uptimeMillis();
+      boolean doubleTap = state.isActive && !state.isLocked && now - state.lastTapAt < DOUBLE_TAP_LOCK_MS;
+      state.lastTapAt = doubleTap ? 0 : now;
+      if (doubleTap) {
+        state.setIsLocked(true);
+        return;
+      }
       // Toggle active state and disable lock state if new state is not active
       state.setIsActive(!state.isActive);
       if (!state.isActive) state.setIsLocked(false);
     } else {
+      if (handleLocalKey(buttonInfo)) return;
       onVirtualKeyButtonClick(view, buttonInfo, button);
     }
   }
@@ -508,10 +810,17 @@ public final class VirtualKeysView extends GridLayout {
         if (mKeyPresses.get(view) != press) return;
         press.longHeld = true;
         if (state.usedWhileHeld) return; // A held chord is not a request to latch the modifier.
+        VirtualKeyButton[] panel = mHoldPanels.get(SpecialButton.valueOf(info.getKey()));
+        if (panel != null) {
+          if (!state.isLocked) state.setHeld(false);
+          try { LumaHapticsPrefs.performIfEnabled(button, HapticFeedbackConstants.LONG_PRESS); } catch (Exception ignored) {}
+          showHoldPanel(panel);
+          return;
+        }
         boolean locked = !state.isLocked;
         state.setIsActive(locked);
         state.setIsLocked(locked);
-        try { button.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); } catch (Exception ignored) {}
+        try { LumaHapticsPrefs.performIfEnabled(button, HapticFeedbackConstants.LONG_PRESS); } catch (Exception ignored) {}
       };
       mKeyHandler.postDelayed(press.hold, mLongPressTimeout);
     } else if (mRepetitiveKeys.contains(info.getKey())) {
@@ -544,24 +853,24 @@ public final class VirtualKeysView extends GridLayout {
       SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(info.getKey()));
       if (state != null) {
         boolean used = state.usedWhileHeld;
-        state.setHeld(false);
-        if (used && !state.isLocked) state.setIsActive(false);
+        state.isHeld = false;
+        if (used && !state.isLocked) state.isActive = false;
         if (click && press != null && !press.longHeld && !used) view.performClick();
+        state.setHeld(false);
       }
-    } else if (click && press != null && (!press.repeated || mPopupWindow != null)) {
-      if (mPopupWindow != null) {
+    } else if (click && press != null && (!press.repeated || mPopupView != null)) {
+      if (mPopupView != null) {
         dismissPopup();
         if (info.getPopup() != null) onAnyVirtualKeyButtonClick(view, info.getPopup(), button);
       } else view.performClick();
     }
-    refreshButtonVisual(view, info);
   }
 
   public void cancelPendingPresses() {
     if (mKeyPresses == null) return;
     for (KeyPress press : mKeyPresses.values()) {
       cancelCallbacks(press);
-      refreshButtonVisual(press.view, press.info);
+      press.view.setPressed(false);
     }
     mKeyPresses.clear();
     mRepeatingView = null;
@@ -570,10 +879,16 @@ public final class VirtualKeysView extends GridLayout {
       state.setHeld(false);
     }
     dismissPopup();
+    dismissHoldPanel();
+    if (mArrowPad != null) mArrowPad.stopRepeat();
   }
 
   @Override protected void onDetachedFromWindow() {
     cancelPendingPresses();
+    if (mArrowPad != null) {
+      mArrowPad.destroy();
+      mArrowPad = null;
+    }
     super.onDetachedFromWindow();
   }
 
@@ -588,50 +903,59 @@ public final class VirtualKeysView extends GridLayout {
   }
 
   void showPopup(View view, VirtualKeyButton extraButton) {
+    dismissPopup();
+    FrameLayout host = resolveOverlayHost();
+    if (host == null) return;
     int width = view.getMeasuredWidth();
     int height = view.getMeasuredHeight();
+    if (width <= 0 || height <= 0) return;
     Button button;
     if (isSpecialButton(extraButton)) {
       button = createSpecialButton(extraButton.getKey(), false);
       if (button == null) return;
     } else {
       button = new Button(getContext(), null, android.R.attr.buttonBarButtonStyle);
-      button.setTextColor(mButtonTextColor);
     }
+    float density = getResources().getDisplayMetrics().density;
     button.setText(extraButton.getDisplay());
     button.setAllCaps(mButtonTextAllCaps);
     button.setPadding(0, 0, 0, 0);
     button.setFocusable(false);
     button.setFocusableInTouchMode(false);
-    button.setTextSize(13f);
+    button.setClickable(false);
+    button.setTextSize(15f);
+    button.setTypeface(KEY_TYPEFACE);
+    button.setStateListAnimator(null);
     button.setTextColor(mButtonActiveTextColor);
+    button.setShadowLayer(2.5f * density, 0f, 0f, 0xd80b0b0b);
     button.setMinHeight(0);
     button.setMinWidth(0);
     button.setMinimumWidth(0);
     button.setMinimumHeight(0);
-    button.setWidth(width);
-    button.setHeight(height);
-    float density = getResources().getDisplayMetrics().density;
-    GradientDrawable popupBg = new GradientDrawable();
-    popupBg.setShape(GradientDrawable.RECTANGLE);
-    popupBg.setCornerRadius(11f * density);
-    popupBg.setColor(0xf21b2333);
-    popupBg.setStroke(Math.max(1, Math.round(density)), 0x66abefdc);
-    button.setBackground(popupBg);
-    mPopupWindow = new PopupWindow(this);
-    mPopupWindow.setWidth(LayoutParams.WRAP_CONTENT);
-    mPopupWindow.setHeight(LayoutParams.WRAP_CONTENT);
-    mPopupWindow.setContentView(button);
-    mPopupWindow.setOutsideTouchable(true);
-    mPopupWindow.setFocusable(false);
-    mPopupWindow.showAsDropDown(view, 0, -2 * height);
+    int strokePx = Math.max(1, Math.round(0.7f * density));
+    button.setElevation(6f * density);
+    GradientDrawable bg = new GradientDrawable();
+    bg.setShape(GradientDrawable.RECTANGLE);
+    bg.setCornerRadius(10f * density);
+    bg.setColor(0xa6161615);
+    bg.setStroke(strokePx, 0x8c6da7ec);
+    button.setBackground(bg);
+    mTmpOverlayRect.set(0, 0, width, height);
+    host.offsetDescendantRectToMyCoords(view, mTmpOverlayRect);
+    int x = Math.max(0, Math.min(host.getWidth() - width, mTmpOverlayRect.left));
+    int y = Math.max(Math.round(4f * density), mTmpOverlayRect.top - height - Math.round(4f * density));
+    button.setTranslationX(x);
+    button.setTranslationY(y);
+    host.addView(button, new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.START));
+    mPopupView = button;
   }
 
   private void dismissPopup() {
-    if (mPopupWindow == null) return;
-    mPopupWindow.setContentView(null);
-    mPopupWindow.dismiss();
-    mPopupWindow = null;
+    if (mPopupView == null) return;
+    if (mPopupView.getParent() instanceof ViewGroup) {
+      ((ViewGroup) mPopupView.getParent()).removeView(mPopupView);
+    }
+    mPopupView = null;
   }
 
   /** Check whether a {@link VirtualKeyButton} is a {@link SpecialButton}. */

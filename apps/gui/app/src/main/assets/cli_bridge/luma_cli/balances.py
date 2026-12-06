@@ -23,6 +23,7 @@ AGENT = "luma-balance/1"
 OFFICIAL_URL = "https://api.deepseek.com/user/balance"
 ACCOUNT_URL = "https://platform.deepseek.com/api/v0/users/get_user_summary"
 SYMBOLS = {"CNY": "¥", "USD": "$"}
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 def _home() -> Path:
     return Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
@@ -57,12 +58,97 @@ def _account_token(text: str) -> tuple[str, str]:
             issuer = origin.group(1).strip("'\"").rstrip("/")
     return token, issuer or "https://platform.deepseek.com"
 
-def _get(url: str, headers: dict[str, str]) -> dict:
-    parsed_url = urllib.parse.urlparse(url)
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+def _validate_url(url: str) -> str:
+    if not isinstance(url, str):
         raise ValueError("Invalid URL scheme")
-    request = urllib.request.Request(url, headers={"User-Agent": AGENT, **headers})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("Invalid URL")
+    parsed_url = urllib.parse.urlparse(cleaned)
+    scheme = parsed_url.scheme.lower()
+    if scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError("Invalid URL scheme")
+    if parsed_url.username is not None or parsed_url.password is not None or "@" in parsed_url.netloc:
+        raise ValueError("Invalid URL userinfo")
+    if parsed_url.params or parsed_url.query or parsed_url.fragment:
+        raise ValueError("Invalid URL query or fragment")
+    origin = _url_origin(cleaned)
+    if origin is None:
+        raise ValueError("Invalid URL host")
+    if scheme == "http" and origin[1] not in LOOPBACK_HOSTS:
+        raise ValueError("Invalid URL scheme")
+    return cleaned
+
+def _is_trusted_deepseek_origin(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host == "platform.deepseek.com":
+        return True
+    return host.endswith(".deepseek.com") and len(host) > len(".deepseek.com") and not host.startswith(".") and ".." not in host
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        src_origin = _url_origin(req.full_url)
+        dst_origin = _url_origin(newurl)
+        if src_origin is None or dst_origin is None or src_origin != dst_origin:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked cross-origin redirect ({code})",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _open_url(request: urllib.request.Request, timeout: float = TIMEOUT):
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+def _get(url: str, headers: dict[str, str]) -> dict:
+    safe_url = _validate_url(url)
+    request = urllib.request.Request(safe_url, headers={"User-Agent": AGENT, **headers})
+    with _open_url(request, timeout=TIMEOUT) as response:
         if response.status != 200:
             raise ValueError(f"HTTP {response.status}")
         raw = response.read(MAX_RESPONSE_BYTES + 1)
@@ -129,6 +215,8 @@ def _account(text: str) -> dict:
     token, origin = _account_token(text)
     if not token:
         return {"status": "unavailable", "reason": tr("未登录 DSH 账号", "Not signed in to DSH account")}
+    if not _is_trusted_deepseek_origin(origin):
+        return {"status": "unavailable", "reason": tr("无效的 DeepSeek 账户地址", "Invalid DeepSeek issuer")}
     payload, reason = _fetch_json(origin + "/api/v0/users/get_user_summary", {"x-dsh-auth-token": token})
     if payload is None:
         return {"status": "unavailable", "reason": reason}

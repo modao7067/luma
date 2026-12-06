@@ -33,7 +33,11 @@ public class RuntimeCheck {
         Path pnpmYaml=LinuxEnvironment.root(context).toPath().resolve("root/.config/pnpm/config.yaml");
         check(Files.readString(pnpmYaml).contains("packageImportMethod: copy"),"pnpm 12 config.yaml missing");
         check(Arrays.asList(session.args).contains("NO_PROXY=127.0.0.1,localhost,::1"),"NO_PROXY missing");
-        check(Arrays.asList(session.args).contains("LUMA_NATIVE_SOCKET=luma.native.1234"),"UID socket missing");
+        String bridgeToken=Files.readString(runtime.resolve("native-bridge.token")).trim();
+        check(bridgeToken.matches("[0-9a-f]{64}"),"native bridge token invalid");
+        String expectedSocket="luma.native.1234."+bridgeToken.substring(0,12);
+        check(Files.readString(runtime.resolve("socket-name")).trim().equals(expectedSocket),"socket-name mismatch");
+        check(Arrays.asList(session.args).contains("LUMA_NATIVE_SOCKET="+expectedSocket),"UID socket missing");
         Map<String,String> customEnv=new LinkedHashMap<>();customEnv.put("PORT","32123");customEnv.put("LUMA_TASK_ID","svc-1:deadbeef");
         String[] svcArgs=LinuxEnvironment.command(context,Arrays.asList("node","server.js"),"/workspace",customEnv);
         check(Arrays.asList(svcArgs).contains("PORT=32123"),"custom guest env PORT missing");

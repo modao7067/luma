@@ -5,23 +5,56 @@ const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
 const dns = require('node:dns');
+const crypto = require('node:crypto');
 const ZH = String(process.env.LUMA_LANG || 'zh').toLowerCase().startsWith('zh');
 const tr = (zh, en) => (ZH ? zh : en);
 
 function getSocketName() {
+  try {
+    const fileVal = fs.readFileSync('/opt/luma/socket-name', 'utf8').trim();
+    if (fileVal) return fileVal;
+  } catch {}
   if (process.env.LUMA_NATIVE_SOCKET) return process.env.LUMA_NATIVE_SOCKET;
-  return fs.readFileSync('/opt/luma/socket-name', 'utf8').trim();
+  throw new Error(tr('未找到原生桥接地址', 'Native bridge socket name not found'));
+}
+
+function getBridgeToken() {
+  const token = fs.readFileSync('/opt/luma/native-bridge.token', 'utf8').trim();
+  if (!/^[0-9a-f]{64}$/.test(token)) {
+    throw new Error(tr('原生桥接凭证无效', 'Invalid native bridge token'));
+  }
+  return token;
+}
+
+function hmacHex(secret, message) {
+  return crypto.createHmac('sha256', secret).update(message, 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(expected, actual) {
+  if (typeof actual !== 'string' || actual.length !== expected.length || !/^[0-9a-f]+$/.test(actual)) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'));
 }
 
 function callBridge(request, onStdout) {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ path: '\0' + getSocketName() });
+    let token;
+    let socketName;
+    try {
+      token = getBridgeToken();
+      socketName = getSocketName();
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const clientNonce = crypto.randomBytes(16).toString('hex');
+    const socket = net.createConnection({ path: '\0' + socketName });
     let pending = '';
     let result = null;
     let lastOffset = 0;
     let completed = false;
+    let authenticated = false;
     socket.on('connect', () => {
-      socket.write(JSON.stringify(request) + '\n');
+      socket.write(JSON.stringify({ auth: 'hello', clientNonce }) + '\n');
     });
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
@@ -38,6 +71,23 @@ function callBridge(request, onStdout) {
           reject(new Error('Invalid bridge JSON: ' + e.message));
           socket.destroy();
           return;
+        }
+        if (!authenticated) {
+          if (ev.auth !== 'challenge' || typeof ev.serverNonce !== 'string' || !/^[0-9a-f]{32,64}$/.test(ev.serverNonce)) {
+            socket.destroy();
+            reject(new Error(tr('原生桥接认证失败', 'Native bridge authentication failed')));
+            return;
+          }
+          const expectedServer = hmacHex(token, 'luma-bridge-server:' + clientNonce + ':' + ev.serverNonce);
+          if (!timingSafeHexEqual(expectedServer, ev.serverProof)) {
+            socket.destroy();
+            reject(new Error(tr('原生桥接服务端校验失败', 'Native bridge server verification failed')));
+            return;
+          }
+          const clientProof = hmacHex(token, 'luma-bridge-client:' + clientNonce + ':' + ev.serverNonce);
+          authenticated = true;
+          socket.write(JSON.stringify({ auth: 'verify', clientProof }) + '\n' + JSON.stringify(request) + '\n');
+          continue;
         }
         if (ev.stdout !== undefined && onStdout) {
           onStdout(Buffer.from(ev.stdout, 'base64'), ev.offset);

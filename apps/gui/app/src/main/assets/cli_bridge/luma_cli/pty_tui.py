@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import secrets
@@ -84,6 +85,11 @@ class PtyTuiSession(Session):
             self.hook_url = self.hook_manager.register_hook(self.config["id"], token, self._dispatch_hook)
         else:
             self.hook_url = ""
+        if self.hook_url:
+            try:
+                owner.write_private_file("hook-endpoint.json", json.dumps({"url": self.hook_url}, ensure_ascii=False), mode=0o600)
+            except OSError:
+                pass
         return self.hook_url, self.hook_token
 
     def _dispatch_hook(self, payload):
@@ -225,38 +231,41 @@ class PtyTuiSession(Session):
 
     def _tail_loop(self):
         while not self.tail_stop.is_set():
-            if self.close_pending or self.released:
-                return
-            if self.owner is not None and not self.owner.alive():
-                self.on_owner_exited()
-                return
-            with self._waiter_lock:
-                has_waiters = bool(self._hook_waiters)
-            if has_waiters and self.is_terminal_active():
-                self.handoff_requests_to_tui()
-            changed = self._force_sync or self.should_poll_sync()
-            self._force_sync = False
-            for path in self.watched_transcript_paths():
-                if not path:
-                    continue
-                try:
-                    st = os.stat(path)
-                    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-                except OSError:
-                    sig = None
-                key = str(path)
-                if self._tail_state.get(key) != sig:
-                    self._tail_state[key] = sig
-                    changed = True
-            if changed:
-                try:
-                    self.sync_transcript()
-                except Exception as exc:
-                    self.diagnostic("pty-transcript-sync-failed", exc)
             try:
-                self.on_tail_tick()
+                if self.close_pending or self.released:
+                    return
+                if self.owner is not None and not self.owner.alive():
+                    self.on_owner_exited()
+                    return
+                with self._waiter_lock:
+                    has_waiters = bool(self._hook_waiters)
+                if has_waiters and self.is_terminal_active():
+                    self.handoff_requests_to_tui()
+                changed = self._force_sync or self.should_poll_sync()
+                self._force_sync = False
+                for path in self.watched_transcript_paths():
+                    if not path:
+                        continue
+                    try:
+                        st = os.stat(path)
+                        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        sig = None
+                    key = str(path)
+                    if self._tail_state.get(key) != sig:
+                        self._tail_state[key] = sig
+                        changed = True
+                if changed:
+                    try:
+                        self.sync_transcript()
+                    except Exception as exc:
+                        self.diagnostic("pty-transcript-sync-failed", exc)
+                try:
+                    self.on_tail_tick()
+                except Exception as exc:
+                    self.diagnostic("pty-tail-tick-failed", exc)
             except Exception as exc:
-                self.diagnostic("pty-tail-tick-failed", exc)
+                self.diagnostic("pty-tail-loop-failed", exc)
             interval = 0.25 if (self.data.get("running") or self._startup_waiting) else 1.5
             self.tail_wake.wait(interval)
             self.tail_wake.clear()

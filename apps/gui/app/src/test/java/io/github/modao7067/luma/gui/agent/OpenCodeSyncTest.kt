@@ -255,6 +255,39 @@ class OpenCodeSyncTest {
         } finally { sync.close(); scope.cancel() }
     }
 
+    @Test fun repeatedDisconnectsBackOffInsteadOfSpinReconnecting() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var live = false
+        var disconnect: ((Throwable) -> Unit)? = null
+        var attachments = 0
+        val healthy = ChannelSignal()
+        val failed = ChannelSignal()
+        val sync = OpenCodeSync(scope, { live }, { callback ->
+            live = true
+            attachments++
+            disconnect = callback
+        }, { _, _, _ -> }, { state ->
+            if (state.connected) healthy.send() else failed.send()
+        })
+        try {
+            sync.start()
+            healthy.await()
+            assertEquals(1, attachments)
+            live = false
+            disconnect!!(EOFException("first drop"))
+            failed.await()
+            healthy.await()
+            assertEquals(2, attachments)
+            live = false
+            disconnect!!(EOFException("rapid second drop"))
+            failed.await()
+            delay(400)
+            assertEquals("Rapid repeated disconnect must wait for backoff", 2, attachments)
+            healthy.await()
+            assertEquals(3, attachments)
+        } finally { sync.close(); scope.cancel() }
+    }
+
     private class ChannelSignal {
         private val signals = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         fun send() { signals.trySend(Unit) }

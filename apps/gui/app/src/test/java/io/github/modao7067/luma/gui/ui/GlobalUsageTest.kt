@@ -587,4 +587,105 @@ class GlobalUsageTest {
         assertNull(directParsed.credits!!.limit)
         assertNull(directParsed.credits!!.remaining)
     }
+
+    @Test fun formatsHistoricalUpdateTimeWithSessionListDateAndFullSeconds() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val nowMs = java.time.ZonedDateTime.of(2026, 11, 30, 12, 55, 0, 0, zone).toInstant().toEpochMilli()
+        fun isoAt(y: Int, m: Int, d: Int, hh: Int, mm: Int, ss: Int): String =
+            java.time.ZonedDateTime.of(y, m, d, hh, mm, ss, 0, zone).toInstant().toString()
+
+        assertEquals("08:05:09更新", formatHistoricalUpdateTime(isoAt(2026, 11, 30, 8, 5, 9), nowMs, zone))
+        assertEquals("昨天 23:59:59更新", formatHistoricalUpdateTime(isoAt(2026, 11, 29, 23, 59, 59), nowMs, zone))
+        assertEquals("前天 18:30:05更新", formatHistoricalUpdateTime(isoAt(2026, 11, 28, 18, 30, 5), nowMs, zone))
+        assertEquals("星期五 09:12:00更新", formatHistoricalUpdateTime(isoAt(2026, 11, 27, 9, 12, 0), nowMs, zone))
+        assertEquals("星期二 00:00:01更新", formatHistoricalUpdateTime(isoAt(2026, 11, 24, 0, 0, 1), nowMs, zone))
+        assertEquals("2026.11.20 23:59:59更新", formatHistoricalUpdateTime(isoAt(2026, 11, 20, 23, 59, 59), nowMs, zone))
+        assertEquals("2025.12.31 23:59:59更新", formatHistoricalUpdateTime(isoAt(2025, 12, 31, 23, 59, 59), nowMs, zone))
+        assertNull(formatHistoricalUpdateTime("", nowMs, zone))
+        assertNull(formatHistoricalUpdateTime("bad-time", nowMs, zone))
+
+        LumaI18n.overrideLanguage = "en"
+        assertEquals("Updated 08:05:09", formatHistoricalUpdateTime(isoAt(2026, 11, 30, 8, 5, 9), nowMs, zone))
+        assertEquals("Updated Yesterday 23:59:59", formatHistoricalUpdateTime(isoAt(2026, 11, 29, 23, 59, 59), nowMs, zone))
+        assertEquals("Updated 2d ago 18:30:05", formatHistoricalUpdateTime(isoAt(2026, 11, 28, 18, 30, 5), nowMs, zone))
+        assertEquals("Updated Fri 09:12:00", formatHistoricalUpdateTime(isoAt(2026, 11, 27, 9, 12, 0), nowMs, zone))
+        assertEquals("Updated 2026.11.20 23:59:59", formatHistoricalUpdateTime(isoAt(2026, 11, 20, 23, 59, 59), nowMs, zone))
+    }
+
+    @Test fun mergesHistoricalLimitsWhenLiveFetchErrorsWithoutResurrectingUnconfigured() {
+        val previous = GlobalUsageLimits(
+            generatedAt = "2026-11-20T15:59:59Z",
+            providers = listOf(
+                ProviderLimitSnapshot(
+                    cli = "Kimi Code",
+                    planType = "Kimi Code",
+                    updatedAt = "2026-11-20T15:59:59Z",
+                    source = "live",
+                    status = "ok",
+                    message = null,
+                    windows = listOf(
+                        UsageLimitWindow(
+                            id = "weekly",
+                            label = "7d 窗口",
+                            usedPercent = 28.0,
+                            remainingPercent = 72.0,
+                            resetsAt = "2026-11-27T00:00:00Z",
+                            windowDurationMs = 604_800_000L,
+                        ),
+                    ),
+                    credits = null,
+                ),
+                ProviderLimitSnapshot(
+                    cli = "Claude Code",
+                    planType = "Max",
+                    updatedAt = "2026-11-20T15:59:59Z",
+                    source = "live",
+                    status = "ok",
+                    message = null,
+                    windows = emptyList(),
+                    credits = UsageCreditsSnapshot(label = "额外用量", used = 5.0, limit = 20.0, remaining = 15.0, unit = "USD"),
+                ),
+            ),
+        )
+        val incoming = GlobalUsageLimits(
+            generatedAt = "2026-11-30T04:45:00Z",
+            providers = listOf(
+                ProviderLimitSnapshot(
+                    cli = "Kimi Code",
+                    planType = "Kimi Code",
+                    updatedAt = "2026-11-30T04:45:00Z",
+                    source = "unavailable",
+                    status = "error",
+                    message = "Kimi Code OAuth 令牌已过期，请在 Kimi Code 中重新登录",
+                    windows = emptyList(),
+                    credits = null,
+                ),
+                ProviderLimitSnapshot(
+                    cli = "Grok Build",
+                    planType = null,
+                    updatedAt = "2026-11-30T04:45:00Z",
+                    source = "unavailable",
+                    status = "error",
+                    message = "实时限额探测超时",
+                    windows = emptyList(),
+                    credits = null,
+                ),
+            ),
+        )
+
+        val merged = mergeHistoricalLimits(previous, incoming)
+        assertEquals(listOf("Kimi Code", "Grok Build"), merged.providers.map { it.cli })
+        val kimi = merged.providers[0]
+        assertEquals("ok", kimi.status)
+        assertEquals("session_fallback", kimi.source)
+        assertNull(kimi.message)
+        assertEquals("2026-11-20T15:59:59Z", kimi.updatedAt)
+        assertEquals(72.0, kimi.windows.single().remainingPercent, 1e-6)
+        assertEquals("error", merged.providers[1].status)
+
+        val roundTrip = parseGlobalUsageLimits(serializeGlobalUsageLimits(merged))
+        assertEquals(listOf("Kimi Code", "Grok Build"), roundTrip.providers.map { it.cli })
+        assertEquals("session_fallback", roundTrip.providers[0].source)
+        assertEquals("2026-11-20T15:59:59Z", roundTrip.providers[0].updatedAt)
+    }
 }

@@ -24,6 +24,7 @@ internal class NativeCliSession(
     initialModels: List<ModelOption> = emptyList(),
     private var resetCatalogOnSnapshot: Boolean = false,
     private val persistCheckpoint: () -> Unit = persist,
+    private val onPermissionConfigured: (String) -> Unit = {},
 ) {
     private var job = SupervisorJob()
     private var scope = CoroutineScope(job + Dispatchers.Main.immediate)
@@ -73,8 +74,8 @@ internal class NativeCliSession(
             burstDeadlineNs = fastPollDeadlineNs,
         )
     private fun publish() = changed(view, models)
-    private fun apply(s: JSONObject) = apply(s, null)
-    private fun apply(s: JSONObject, preprojected: Pair<SessionView, SessionView>?) {
+    private fun apply(s: JSONObject) = apply(s, null, notifyPollLoop = true)
+    private fun apply(s: JSONObject, preprojected: Pair<SessionView, SessionView>?, notifyPollLoop: Boolean = true) {
         if (s.optBoolean("unchanged") || s.optLong("revision", -1) < revision) return
         revision = s.optLong("revision", -1); snapshot = s
         val oldRequests = view.requests.map { it.id }.toSet()
@@ -184,7 +185,7 @@ internal class NativeCliSession(
         lastPendingIds = currentPendingIds
         answering.retainAll(view.requests.map { it.id }.toSet())
         publish()
-        if (view.loading || awaitingTurnStart || (view.activeTurnId != null && !awaitingApproval)) watchSignals?.trySend(Unit)
+        if (notifyPollLoop && (view.loading || awaitingTurnStart || (view.activeTurnId != null && !awaitingApproval))) watchSignals?.trySend(Unit)
         if (view.requests.any { it.id !in oldRequests }) approval()
     }
     private fun run(block: suspend () -> Unit) {
@@ -215,7 +216,9 @@ internal class NativeCliSession(
                 connectClient(client)
                 scope.launch {
                     try {
+                        var eofBackoffMs = 250L
                         while (isActive && (view.connected || view.loading)) {
+                            val startedNs = System.nanoTime()
                             val supported = try {
                                 client.watchEvents(
                                     onConnected = {
@@ -238,6 +241,13 @@ internal class NativeCliSession(
                                 break
                             }
                             signals.trySend(Unit)
+                            if (System.nanoTime() - startedNs >= 5_000_000_000L) {
+                                eofBackoffMs = 250L
+                            } else {
+                                watchSseSupported = null
+                                delay(eofBackoffMs)
+                                eofBackoffMs = (eofBackoffMs * 2).coerceAtMost(4_000L)
+                            }
                         }
                     } catch (e: CancellationException) { throw e }
                 }
@@ -247,7 +257,7 @@ internal class NativeCliSession(
                         while (isActive) {
                             if (view.loading || awaitingTurnStart || (view.activeTurnId != null && !awaitingApproval)) {
                                 idleBackoffMs = 1_000L
-                                delay(60)
+                                withTimeoutOrNull(60) { signals.receive() }
                             } else if (watchSseSupported == true) {
                                 idleBackoffMs = 1_000L
                                 signals.receive()
@@ -260,7 +270,7 @@ internal class NativeCliSession(
                                 idleBackoffMs = 1_000L
                                 val base = view
                                 val projected = withContext(Dispatchers.Default) { NativeCliProjection.view(next, base) }
-                                apply(next, base to projected)
+                                apply(next, base to projected, notifyPollLoop = false)
                             }
                             if (!view.connected && !view.loading) break
                         }
@@ -282,7 +292,9 @@ internal class NativeCliSession(
         }
     }
     internal suspend fun connectClient(client: NativeCliClient) {
-        val health = client.call("/health")
+        val prefetched = endpoint?.initialHealth
+        if (prefetched != null) endpoint = endpoint?.copy(initialHealth = null)
+        val health = prefetched ?: client.call("/health")
         reliableDelivery = health.optInt("deliveryProtocol") >= 2
         if (NativeCliRuntimePolicy.requiresHealthValidation(record.cli)) NativeCliRuntimePolicy.acceptHealth(record.cli, health)
         ManagedSessionPolicy.acceptNativeProtocol(record, health)
@@ -290,6 +302,8 @@ internal class NativeCliSession(
         apply(client.call("/sessions/connect", obj("id" to record.id, "cli" to record.cli, "cwd" to record.cwd,
             "nativeId" to record.threadId, "model" to record.model, "initialTitle" to record.initialNativeTitle.takeIf { record.needsName && !record.requireLoaded && !record.useNativeTitle }, "browserConfig" to bindBrowser(record.threadId)).also {
             record.nativeProtocol?.let { protocol -> it.put("nativeProtocol", protocol) }
+            if (record.threadId == null && record.initialPermission.isNotBlank()) it.put("permission", record.initialPermission)
+            if (record.cli == "Antigravity" && record.threadId == null) it.put("standby", true)
         }))
     }
     private suspend fun action(name: String, body: JSONObject = JSONObject()) { apply(api!!.call("$path/$name", body)) }
@@ -400,7 +414,18 @@ internal class NativeCliSession(
         run {
             check(view.connected && view.activeTurnId == null && view.queue.isEmpty() && !SubmissionLedger.pending(record)) { tr("请等待任务与队列结束再修改设置", "Wait for active turn and queue to finish before changing settings") }
             view = view.copy(configuring = true); publish()
-            try { action("configure", body) } finally { view = view.copy(configuring = false) }
+            try {
+                action("configure", body)
+                if (body.has("permission")) {
+                    val configId = body.optString("permissionConfigId")
+                    val primaryConfigId = view.permissions.firstOrNull { it.id == "always-proceed" }?.configId
+                        ?: view.permissions.firstOrNull()?.configId.orEmpty()
+                    if (configId.isBlank() || configId == primaryConfigId) {
+                        val confirmed = view.permission.trim()
+                        if (confirmed.isNotEmpty() && confirmed != "plan") onPermissionConfigured(confirmed)
+                    }
+                }
+            } finally { view = view.copy(configuring = false) }
         }
     }
     internal val nativeQueue: List<QueueEntry> get() = view.queue

@@ -17,6 +17,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.*
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.Base64
 import kotlin.coroutines.CoroutineContext
 
@@ -79,7 +80,7 @@ class GeneratedPreviewSaveTest {
     @Test fun failedGeneratedPreviewNeverPublishesAnErrorMessageAsAnOriginalFile()=Harness().use{h->
         val sink=h.sink();h.controller.previewDiff();h.pump();h.reply(128,"partial output","fixture git failure")
         val preview=h.controller.state.value.filePreview!!
-        assertFalse(preview.loading);assertTrue(preview.text.contains("git diff 退出码 128"));assertTrue(preview.text.contains("partial output"));assertNull(preview.sourceResource)
+        assertFalse(preview.loading);assertEquals("",preview.text);assertTrue(preview.error.orEmpty().contains("git diff 退出码 128"));assertTrue(preview.error.orEmpty().contains("partial output"));assertNull(preview.sourceResource)
         assertTrue(sink.rows.isEmpty())
     }
     @Test fun largeMarkdownPreviewErrorRetainsOriginalResourceAndSaveDoesNotWriteTheErrorOrTruncatedText()=Harness().use{h->
@@ -88,10 +89,85 @@ class GeneratedPreviewSaveTest {
         MediaDownloadsTest.Source(file,"large.md","text/markdown").also{it.attachInfo(h.app,ProviderInfo().apply{authority="save-source"});ShadowContentResolver.registerProviderInternal("save-source",it)}
         val original=MediaResource("content://save-source/file","large.md","text/markdown",h.id,"/original/cwd")
         h.controller.previewResource(original);h.await{h.controller.state.value.filePreview?.loading==false}
-        val preview=h.controller.state.value.filePreview!!;assertTrue(preview.text.contains("512 KiB"));assertEquals(original,preview.sourceResource)
+        val preview=h.controller.state.value.filePreview!!
+        assertNull(preview.error);assertTrue(preview.truncated);assertEquals(file.length(),preview.totalBytes)
+        assertTrue(preview.text.contains("# 原始 Markdown 正文"));assertTrue(preview.text.toByteArray(Charsets.UTF_8).size<=512*1024)
+        assertEquals(original,preview.sourceResource)
+        assertTrue(File(h.app.cacheDir,"session-media").listFiles().orEmpty().isEmpty())
         runBlocking{h.controller.saveMedia(preview.sourceResource!!)}
         assertEquals(file.length(),sink.rows.values.single().file.length());assertArrayEquals(file.readBytes(),sink.rows.values.single().file.readBytes())
+        assertFalse(File(h.app.cacheDir,"session-export").exists())
         assertTrue(h.calls.isEmpty())
+    }
+    @Test fun zeroByteTextFileOpensEmptyStateWithoutAttachmentEmptyErrorAndWithoutCacheCopy()=Harness().use{h->
+        val empty=File(h.app.cacheDir,"empty-file").apply{writeBytes(ByteArray(0))}
+        assertEquals(0L,empty.length())
+        MediaDownloadsTest.Source(empty,"empty.txt","text/plain").also{it.attachInfo(h.app,ProviderInfo().apply{authority="empty-source"});ShadowContentResolver.registerProviderInternal("empty-source",it)}
+        val original=MediaResource("content://empty-source/file","empty.txt","text/plain",h.id,"/original/cwd")
+        h.controller.previewResource(original);h.await{h.controller.state.value.filePreview?.loading==false}
+        val preview=h.controller.state.value.filePreview!!
+        assertNull(preview.error)
+        assertEquals("",preview.text)
+        assertFalse(preview.truncated)
+        assertEquals(0L,preview.totalBytes)
+        assertEquals(1,preview.startLineNumber)
+        assertEquals(original,preview.sourceResource)
+        assertTrue(File(h.app.cacheDir,"session-media").listFiles().orEmpty().isEmpty())
+
+        val inlineEmpty=MediaResource("data:text/plain,","inline.txt","text/plain",h.id,"/original/cwd")
+        h.controller.previewResource(inlineEmpty);h.await{h.controller.state.value.filePreview?.loading==false && h.controller.state.value.filePreview?.path=="inline.txt"}
+        val inlinePreview=h.controller.state.value.filePreview!!
+        assertNull(inlinePreview.error)
+        assertEquals("",inlinePreview.text)
+        assertFalse(inlinePreview.truncated)
+        assertEquals(0L,inlinePreview.totalBytes)
+    }
+    @Test fun textFileOver64MiBPreviewsBoundedFirst512KiBAndLateFocusWithoutAttachmentCache()=Harness().use{h->
+        val hugeSize=65L*1024*1024
+        val sparse=File(h.app.cacheDir,"huge-65m.log")
+        val headerLine="超64MB文本预览头部验证0123456789abcdef\n".toByteArray(Charsets.UTF_8)
+        RandomAccessFile(sparse,"rw").use{raf->
+            raf.setLength(hugeSize)
+            raf.seek(0L)
+            var written=0
+            while(written<512*1024+65_536){
+                raf.write(headerLine)
+                written+=headerLine.size
+            }
+        }
+        assertEquals(hugeSize,sparse.length())
+        MediaDownloadsTest.Source(sparse,"huge.log","text/plain").also{it.attachInfo(h.app,ProviderInfo().apply{authority="huge-source"});ShadowContentResolver.registerProviderInternal("huge-source",it)}
+        val original=MediaResource("content://huge-source/file","huge.log","text/plain",h.id,"/original/cwd")
+        h.controller.previewResource(original);h.await{h.controller.state.value.filePreview?.loading==false}
+        val preview=h.controller.state.value.filePreview!!
+        assertNull(preview.error)
+        assertTrue(preview.truncated)
+        assertEquals(hugeSize,preview.totalBytes)
+        assertEquals(1,preview.startLineNumber)
+        assertTrue(preview.text.startsWith("超64MB文本预览头部验证0123456789abcdef\n"))
+        assertTrue(preview.text.toByteArray(Charsets.UTF_8).size<=512*1024)
+        assertEquals(original,preview.sourceResource)
+        assertTrue(File(h.app.cacheDir,"session-media").listFiles().orEmpty().isEmpty())
+
+        val lateFocusFile=File(h.app.cacheDir,"late-focus.kt").apply{
+            bufferedWriter(Charsets.UTF_8).use{writer->
+                for(line in 1..12_000){
+                    writer.write(String.format(java.util.Locale.ROOT,"line %05d val entry_%05d = \"payload-padding-for-window-check-12345\"\n",line,line))
+                }
+            }
+        }
+        assertTrue(lateFocusFile.length()>512*1024)
+        MediaDownloadsTest.Source(lateFocusFile,"late-focus.kt","text/plain").also{it.attachInfo(h.app,ProviderInfo().apply{authority="focus-source"});ShadowContentResolver.registerProviderInternal("focus-source",it)}
+        val focusRes=MediaResource("content://focus-source/file","late-focus.kt","text/plain",h.id,"/original/cwd")
+        val loaded=runBlocking{AgentRuntime(h.app).readBoundedTextPreview("root",focusRes,focusLine=10_500,focusEndLine=10_505)} as BoundedTextPreview.Loaded
+        val readText=loaded.result as PreviewFileReadResult.Text
+        assertTrue(readText.truncated)
+        assertEquals(lateFocusFile.length(),readText.totalBytes)
+        assertEquals(10_500-64,readText.startLineNumber)
+        val lines=readText.text.lines()
+        assertTrue(lines[10_500-readText.startLineNumber].startsWith("line 10500 "))
+        assertTrue(lines[10_505-readText.startLineNumber].startsWith("line 10505 "))
+        assertTrue(File(h.app.cacheDir,"session-media").listFiles().orEmpty().isEmpty())
     }
     @Test fun inventorySaveUsesOnlyTheDisplayedRedactedTextSnapshotAndNeverAnOriginalPath()=Harness().use{h->
         val sink=h.sink()
@@ -118,7 +194,7 @@ class GeneratedPreviewSaveTest {
         h.controller.previewInventory(ReadOnlyEntry("config.toml","not a substitute","relative-path-is-not-an-authorized-file"))
         h.await{h.controller.state.value.filePreview?.loading==false}
         val preview=h.controller.state.value.filePreview!!
-        assertTrue(preview.text.startsWith("无法读取："));assertNull(preview.sourceResource);assertTrue(h.calls.isEmpty())
+        assertEquals("",preview.text);assertTrue(preview.error.orEmpty().startsWith("无法读取："));assertNull(preview.sourceResource);assertTrue(h.calls.isEmpty())
     }
     companion object{
         private fun field(o:Any,n:String):Any?=o.javaClass.getDeclaredField(n).apply{isAccessible=true}.get(o)

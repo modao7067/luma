@@ -141,8 +141,10 @@ class MediaExternalOpenInteractionTest {
         val codeText = "fun main() {\n    println(\"hello\")\n}"
         val preview = FilePreview("Main.kt", codeText, sourceResource = MediaResource("Main.kt", "Main.kt", "text/plain"))
         rule.setContent { MaterialTheme { FilePreviewScreen(preview, previewActions) } }
-        rule.onNodeWithText("复制全文").assertIsDisplayed()
-        rule.onNodeWithText("1\n2\n3").assertIsDisplayed()
         rule.onNodeWithText(codeText, substring = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("更多").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("复制全文").assertIsDisplayed().assertIsEnabled()
+        rule.onNodeWithText("用其他应用打开").assertIsDisplayed().assertIsEnabled()
     }
 }

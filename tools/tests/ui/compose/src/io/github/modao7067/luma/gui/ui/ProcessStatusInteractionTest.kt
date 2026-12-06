@@ -26,7 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.*
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w393dp-h852dp")
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @SQLiteMode(SQLiteMode.Mode.LEGACY)
 @ConscryptMode(ConscryptMode.Mode.OFF)
@@ -68,8 +68,8 @@ class ProcessStatusInteractionTest {
         } } }
         rule.onAllNodesWithText("进行中", useUnmergedTree = true).assertCountEquals(0)
         rule.onAllNodes(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo)).assertCountEquals(0)
-        val label = rule.onNodeWithText("shell · printf ready", useUnmergedTree = true)
-        val command = rule.onNodeWithText("shell · printf ready")
+        val label = rule.onNodeWithText("shell", useUnmergedTree = true)
+        val command = rule.onNodeWithText("printf ready")
         val labelBounds = label.fetchSemanticsNode().boundsInRoot
         val commandBounds = command.fetchSemanticsNode().boundsInRoot
         for (sample in listOf(.25f, .5f, .75f, 1f)) {
@@ -206,25 +206,33 @@ class ProcessStatusInteractionTest {
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
 
-        val grepTitle = rule.onNodeWithText("grep · carrierRevision", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-        val readTitle = rule.onNodeWithText("read · base.py ×2", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-        val editBaseNode = rule.onNodeWithText("edit · base.py", useUnmergedTree = true)
-        val editKtNode = rule.onNodeWithText("edit · NativeCliSession.kt", useUnmergedTree = true)
+        val grepTitle = rule.onNodeWithText("grep", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        rule.onNodeWithText("carrierRevision", useUnmergedTree = true).assertExists()
+        val readTitle = rule.onNodeWithText("read", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        rule.onNodeWithText("base.py ×2", useUnmergedTree = true).assertExists()
+        val editLabels = rule.onAllNodesWithText("edit", useUnmergedTree = true).fetchSemanticsNodes()
+        assertEquals(2, editLabels.size)
+        val editBaseRow = rule.onNodeWithText("base.py")
+        val editKtRow = rule.onNodeWithText("NativeCliSession.kt")
+        val editBaseNode = rule.onNodeWithText("base.py", useUnmergedTree = true)
+        val editKtNode = rule.onNodeWithText("NativeCliSession.kt", useUnmergedTree = true)
         val editBaseCollapsed = editBaseNode.fetchSemanticsNode().boundsInRoot
         val editKtCollapsed = editKtNode.fetchSemanticsNode().boundsInRoot
 
         val groupRow = rule.onNodeWithText("6 步 · 修改 3 处").fetchSemanticsNode().boundsInRoot
         val groupSummary = rule.onNodeWithText("6 步 · 修改 3 处", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val band = rule.onNodeWithTag("process-group-band", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
         assertEquals(0f, groupRow.left, 0.5f)
         assertTrue(groupSummary.left > groupRow.left + 14f)
+        assertEquals(groupRow.left, band.left, 0.5f)
+        assertEquals(groupRow.right, band.right, 0.5f)
         assertEquals(grepTitle.left, readTitle.left, 0.5f)
-        assertEquals(grepTitle.left, editBaseCollapsed.left, 0.5f)
-        assertEquals(grepTitle.left, editKtCollapsed.left, 0.5f)
-        assertTrue(grepTitle.left > groupSummary.left + 8f)
+        assertEquals(grepTitle.left, editLabels[0].boundsInRoot.left, 0.5f)
+        assertEquals(grepTitle.left, editLabels[1].boundsInRoot.left, 0.5f)
         rule.onAllNodes(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "已完成"), useUnmergedTree = true).assertCountEquals(0)
         rule.onNodeWithText("2 处", useUnmergedTree = true).assertExists()
 
-        editBaseNode.performClick()
+        editBaseRow.performClick()
         var prevKtTop = editKtCollapsed.top
         val sampledTops = mutableListOf<Float>()
         repeat(18) {
@@ -241,7 +249,10 @@ class ProcessStatusInteractionTest {
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
         val editKtExpandedTop = editKtNode.fetchSemanticsNode().boundsInRoot.top
-        assertTrue("diff body must expand", editKtExpandedTop > editKtCollapsed.top + 40f)
+        assertTrue(
+            "diff body must expand: collapsed=${editKtCollapsed.top}, expanded=$editKtExpandedTop, sampled=$sampledTops",
+            editKtExpandedTop > editKtCollapsed.top + 40f,
+        )
         assertTrue(
             "edit card must animate smoothly across frames instead of snapping on frame 1: $sampledTops -> $editKtExpandedTop",
             sampledTops.any { it > editKtCollapsed.top + 4f && it < editKtExpandedTop - 4f },
@@ -249,7 +260,7 @@ class ProcessStatusInteractionTest {
         rule.onNodeWithText("⋯  L403–404 · 第 2/2 处", useUnmergedTree = true).assertExists()
 
         val seamKtTopBeforeDock = editKtNode.fetchSemanticsNode().boundsInRoot.top
-        editKtNode.performClick()
+        editKtRow.performClick()
         repeat(18) {
             rule.mainClock.advanceTimeBy(16)
             rule.waitForIdle()
@@ -260,7 +271,7 @@ class ProcessStatusInteractionTest {
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
 
-        editBaseNode.performClick()
+        editBaseRow.performClick()
         var prevShrinkTop = editKtNode.fetchSemanticsNode().boundsInRoot.top
         repeat(20) {
             rule.mainClock.advanceTimeBy(16)
@@ -376,7 +387,7 @@ class ProcessStatusInteractionTest {
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
 
-        rule.onNodeWithText("shell · ls -la").performClick()
+        rule.onNodeWithText("ls -la").performClick()
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
         rule.onNode(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "进行中 · 收起shell")).assertExists()
@@ -388,12 +399,12 @@ class ProcessStatusInteractionTest {
         rule.waitForIdle()
         rule.onNode(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "收起shell")).assertExists()
 
-        rule.onNodeWithText("shell · ls -la").performClick()
+        rule.onNodeWithText("ls -la").performClick()
         rule.mainClock.advanceTimeByFrame()
         rule.waitForIdle()
         rule.mainClock.advanceTimeBy(600)
         rule.waitForIdle()
-        rule.onNodeWithText("shell · ls -la").assertDoesNotExist()
+        rule.onNodeWithText("ls -la").assertDoesNotExist()
     }
 
     @Test fun manualExpandedReadStaysOpenAcrossSequentialMultiFileReads() {
@@ -439,7 +450,7 @@ class ProcessStatusInteractionTest {
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
 
-        rule.onNodeWithText("read · Alpha.kt").performClick()
+        rule.onNodeWithText("Alpha.kt").performClick()
         rule.mainClock.advanceTimeBy(500)
         rule.waitForIdle()
         rule.onNode(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "进行中 · 收起read")).assertExists()
@@ -469,6 +480,146 @@ class ProcessStatusInteractionTest {
         rule.waitForIdle()
         rule.onNode(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "收起批量读取")).assertExists()
         rule.onNodeWithText("Beta.kt").assertIsSelected()
+    }
+
+    @Test fun toolGroupExpandAndCollapseFoldsPurelyVerticallyWithoutHorizontalShift() {
+        val entries = listOf(
+            ConversationItem("s1", "tool", text = "git status", input = "git status", kind = "commandExecution", outcome = "succeeded"),
+            ConversationItem("s2", "tool", text = "ls -la", input = "ls -la", kind = "commandExecution", outcome = "succeeded"),
+            ConversationItem("s3", "tool", text = "pwd", input = "pwd", kind = "commandExecution", outcome = "succeeded"),
+        )
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            SessionTypography {
+                ConversationTypography {
+                    Column(Modifier.width(340.dp)) {
+                        ProcessGroup(entries, cli = "Codex", initiallyExpanded = false)
+                        Text("trailing-anchor")
+                    }
+                }
+            }
+        }
+        rule.mainClock.advanceTimeBy(500)
+        rule.waitForIdle()
+
+        val headerNode = rule.onNodeWithText("3 步")
+        val headerBounds = headerNode.fetchSemanticsNode().boundsInRoot
+        val anchorNode = rule.onNodeWithText("trailing-anchor")
+        val anchorCollapsedTop = anchorNode.fetchSemanticsNode().boundsInRoot.top
+
+        headerNode.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeByFrame()
+        rule.waitForIdle()
+        var lockedRowLeft: Float? = null
+        var checkedBandExpand = 0
+        var checkedRowExpand = 0
+        var prevAnchorTop = anchorCollapsedTop
+        val expandTops = mutableListOf<Float>()
+        repeat(20) {
+            val bandBounds = rule.onNodeWithTag("process-group-band", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            if (bandBounds.height > 0f) {
+                assertEquals("band left must stay pinned to full width during expand", headerBounds.left, bandBounds.left, 0.5f)
+                assertEquals("band right must stay pinned to full width during expand", headerBounds.right, bandBounds.right, 0.5f)
+                checkedBandExpand++
+            }
+            val firstRowNodes = rule.onAllNodesWithText("git status", useUnmergedTree = true).fetchSemanticsNodes()
+            if (firstRowNodes.isNotEmpty()) {
+                val rowBounds = firstRowNodes.first().boundsInRoot
+                if (rowBounds.width > 0f && rowBounds.height > 0f) {
+                    val expectedLeft = lockedRowLeft ?: rowBounds.left.also { lockedRowLeft = it }
+                    assertEquals("row X must not drift horizontally during group expand", expectedLeft, rowBounds.left, 0.5f)
+                    checkedRowExpand++
+                }
+            }
+            val curAnchorTop = anchorNode.fetchSemanticsNode().boundsInRoot.top
+            assertTrue("trailing anchor must move monotonically downward during group expand: $prevAnchorTop -> $curAnchorTop", curAnchorTop >= prevAnchorTop - 0.5f)
+            expandTops += curAnchorTop
+            prevAnchorTop = curAnchorTop
+            rule.mainClock.advanceTimeBy(16)
+            rule.waitForIdle()
+        }
+        rule.mainClock.advanceTimeBy(500)
+        rule.waitForIdle()
+        val anchorExpandedTop = anchorNode.fetchSemanticsNode().boundsInRoot.top
+        val expectedRowLeft = requireNotNull(lockedRowLeft)
+        assertTrue("must verify full-width band frames during expand", checkedBandExpand > 0)
+        assertTrue("must verify steady row X frames during expand", checkedRowExpand > 0)
+        assertTrue(
+            "group expand must animate smoothly across intermediate heights: $expandTops -> $anchorExpandedTop",
+            expandTops.any { it > anchorCollapsedTop + 4f && it < anchorExpandedTop - 4f },
+        )
+
+        headerNode.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeByFrame()
+        rule.waitForIdle()
+        var checkedBandCollapse = 0
+        var checkedRowCollapse = 0
+        var prevCollapseTop = anchorExpandedTop
+        val collapseTops = mutableListOf<Float>()
+        repeat(18) {
+            val bandBounds = rule.onNodeWithTag("process-group-band", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            if (bandBounds.height > 0f) {
+                assertEquals("band left must stay pinned to full width during collapse", headerBounds.left, bandBounds.left, 0.5f)
+                assertEquals("band right must stay pinned to full width during collapse", headerBounds.right, bandBounds.right, 0.5f)
+                checkedBandCollapse++
+            }
+            val firstRowNodes = rule.onAllNodesWithText("git status", useUnmergedTree = true).fetchSemanticsNodes()
+            if (firstRowNodes.isNotEmpty()) {
+                val rowBounds = firstRowNodes.first().boundsInRoot
+                if (rowBounds.width > 0f && rowBounds.height > 0f) {
+                    assertEquals("row X must not drift horizontally during group collapse", expectedRowLeft, rowBounds.left, 0.5f)
+                    checkedRowCollapse++
+                }
+            }
+            val curAnchorTop = anchorNode.fetchSemanticsNode().boundsInRoot.top
+            assertTrue("trailing anchor must move monotonically upward during group collapse: $prevCollapseTop -> $curAnchorTop", curAnchorTop <= prevCollapseTop + 0.5f)
+            collapseTops += curAnchorTop
+            prevCollapseTop = curAnchorTop
+            rule.mainClock.advanceTimeBy(16)
+            rule.waitForIdle()
+        }
+        rule.mainClock.advanceTimeBy(500)
+        rule.waitForIdle()
+        assertTrue("must verify full-width band frames during collapse", checkedBandCollapse > 0)
+        assertTrue("must verify steady row X frames during collapse", checkedRowCollapse > 0)
+        assertTrue(
+            "group collapse must animate smoothly across intermediate heights: $collapseTops -> $anchorCollapsedTop",
+            collapseTops.any { it < anchorExpandedTop - 4f && it > anchorCollapsedTop + 4f },
+        )
+        assertEquals(anchorCollapsedTop, anchorNode.fetchSemanticsNode().boundsInRoot.top, 0.5f)
+    }
+
+    @Test fun streamingThoughtAutoRevealHasNoBandAndManualExpandLocksCoordinates() {
+        val thought = ConversationItem(
+            id = "live-thought",
+            role = "tool",
+            text = "分析依赖关系",
+            detail = "第一行实时思考\n第二行实时思考\n第三行实时思考",
+            kind = "reasoning",
+            outcome = "running",
+        )
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.width(350.dp)) {
+                    ProcessGroup(listOf(thought), cli = "Codex", initiallyExpanded = false)
+                }
+            }
+        }
+        rule.waitForIdle()
+        val rowMatcher = SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "进行中 · 展开thought")
+        val initialBounds = rule.onNode(rowMatcher).fetchSemanticsNode().boundsInRoot
+        rule.onNodeWithTag("process-group-band", useUnmergedTree = true)
+            .assert(SemanticsMatcher.expectValue(ProcessBandVisibleKey, false))
+
+        rule.onNodeWithText("正在思考…").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("process-group-band", useUnmergedTree = true)
+            .assert(SemanticsMatcher.expectValue(ProcessBandVisibleKey, true))
+        val expandedBounds = rule.onNode(rowMatcher).fetchSemanticsNode().boundsInRoot
+        assertEquals("manual expand must keep thought row X locked", initialBounds.left, expandedBounds.left, 0.5f)
+        assertEquals("manual expand must keep thought row Y locked", initialBounds.top, expandedBounds.top, 0.5f)
     }
 
 }

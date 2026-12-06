@@ -7,6 +7,7 @@ import io.github.modao7067.luma.gui.i18n.tr
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -15,13 +16,13 @@ import android.view.PixelCopy
 import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,7 +32,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,11 +43,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -60,12 +63,14 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -81,7 +86,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -101,10 +105,6 @@ import kotlin.math.roundToInt
 internal val LocalAgentBrowser = staticCompositionLocalOf<AgentBrowser?> { null }
 internal val LocalBrowserPreviewFixture = staticCompositionLocalOf<Bitmap?> { null }
 
-private class InFlightFileChooserHolder {
-    var request: AgentBrowser.FileChooserRequest? = null
-}
-
 private class WebViewHostHolder {
     var host: FrameLayout? = null
     var attachedTab: AgentBrowser.Tab? = null
@@ -116,6 +116,12 @@ private class BrowserMenuBackdropSnapshot(
     val offsetY: Int,
     val widthPx: Int,
     val heightPx: Int,
+)
+
+private class QueuedFileChooser(
+    val sessionId: String,
+    val tab: AgentBrowser.Tab,
+    val request: AgentBrowser.FileChooserRequest,
 )
 
 private fun Context.findBrowserActivity(): Activity? {
@@ -136,71 +142,106 @@ internal fun rememberAgentBrowser(): AgentBrowser? {
 }
 
 @Composable
-private fun BrowserChromeCapsule(
-    modifier: Modifier = Modifier,
-    cornerRadius: Dp = FloatingChromeRadius,
-    tonalTint: Color? = null,
-    borderColor: Color? = null,
-    elevation: Dp? = null,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val isLight = scheme.surface.luminance() > 0.5f
-    val shape = RoundedCornerShape(cornerRadius)
-    val fill = tonalTint ?: if (isLight) {
-        scheme.surfaceContainerLowest
-    } else {
-        scheme.surfaceContainerHigh
-    }
-    val rimColor = borderColor ?: if (isLight) {
-        scheme.outlineVariant.copy(alpha = 0.52f)
-    } else {
-        Color.White.copy(alpha = 0.12f)
-    }
-    val shadowDp = elevation ?: if (isLight) 1.5.dp else 2.5.dp
+private fun BrowserAddressGlyph(secure: Boolean) {
+    val color = LocalContentColor.current
     Box(
-        modifier
-            .shadow(
-                elevation = shadowDp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = if (isLight) 0.08f else 0.28f),
-                spotColor = Color.Black.copy(alpha = if (isLight) 0.10f else 0.34f),
-            )
-            .clip(shape)
-            .background(fill, shape)
-            .border(BorderStroke(0.75.dp, rimColor), shape),
-        content = content,
+        Modifier
+            .size(15.dp)
+            .drawWithCache {
+                val stroke = 1.4.dp.toPx()
+                val strokeStyle = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                if (secure) {
+                    val bodyTop = size.height * 0.46f
+                    val bodyLeft = size.width * 0.18f
+                    val bodyWidth = size.width * 0.64f
+                    val bodyHeight = size.height * 0.44f
+                    val shackleWidth = size.width * 0.40f
+                    val shackleLeft = (size.width - shackleWidth) / 2f
+                    val shackleTop = size.height * 0.12f
+                    val shacklePath = Path().apply {
+                        moveTo(shackleLeft, bodyTop)
+                        lineTo(shackleLeft, shackleTop + shackleWidth / 2f)
+                        arcTo(
+                            rect = Rect(
+                                left = shackleLeft,
+                                top = shackleTop,
+                                right = shackleLeft + shackleWidth,
+                                bottom = shackleTop + shackleWidth,
+                            ),
+                            startAngleDegrees = 180f,
+                            sweepAngleDegrees = 180f,
+                            forceMoveTo = false,
+                        )
+                        lineTo(shackleLeft + shackleWidth, bodyTop)
+                    }
+                    val corner = CornerRadius(2.dp.toPx())
+                    onDrawBehind {
+                        drawPath(shacklePath, color, style = strokeStyle)
+                        drawRoundRect(
+                            color = color,
+                            topLeft = Offset(bodyLeft, bodyTop),
+                            size = Size(bodyWidth, bodyHeight),
+                            cornerRadius = corner,
+                            style = strokeStyle,
+                        )
+                    }
+                } else {
+                    val radius = size.minDimension * 0.42f
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    onDrawBehind {
+                        drawCircle(color, radius = radius, center = Offset(cx, cy), style = strokeStyle)
+                        drawLine(color, Offset(cx - radius, cy), Offset(cx + radius, cy), strokeWidth = stroke, cap = StrokeCap.Round)
+                        drawOval(
+                            color = color,
+                            topLeft = Offset(cx - radius * 0.46f, cy - radius),
+                            size = Size(radius * 0.92f, radius * 2f),
+                            style = strokeStyle,
+                        )
+                    }
+                }
+            },
     )
 }
 
 @Composable
 private fun BrowserMoreGlyph() {
     val color = LocalContentColor.current
-    Canvas(Modifier.size(20.dp)) {
-        for (fraction in listOf(0.24f, 0.5f, 0.76f)) {
-            drawCircle(color, radius = 1.65.dp.toPx(), center = Offset(size.width / 2f, size.height * fraction))
-        }
-    }
+    Box(
+        Modifier
+            .size(20.dp)
+            .drawBehind {
+                val radius = 1.65.dp.toPx()
+                val cx = size.width / 2f
+                drawCircle(color, radius = radius, center = Offset(cx, size.height * 0.24f))
+                drawCircle(color, radius = radius, center = Offset(cx, size.height * 0.50f))
+                drawCircle(color, radius = radius, center = Offset(cx, size.height * 0.76f))
+            },
+    )
 }
 
 @Composable
 private fun BrowserChevronGlyph(forward: Boolean) {
     val color = LocalContentColor.current
-    Canvas(Modifier.size(18.dp)) {
-        val stroke = 1.85.dp.toPx()
-        val path = Path().apply {
-            if (!forward) {
-                moveTo(11.5.dp.toPx(), 4.dp.toPx())
-                lineTo(6.dp.toPx(), size.height / 2f)
-                lineTo(11.5.dp.toPx(), size.height - 4.dp.toPx())
-            } else {
-                moveTo(6.5.dp.toPx(), 4.dp.toPx())
-                lineTo(12.dp.toPx(), size.height / 2f)
-                lineTo(6.5.dp.toPx(), size.height - 4.dp.toPx())
-            }
-        }
-        drawPath(path, color, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
-    }
+    Box(
+        Modifier
+            .size(18.dp)
+            .drawWithCache {
+                val stroke = Stroke(1.85.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val path = Path().apply {
+                    if (!forward) {
+                        moveTo(11.5.dp.toPx(), 4.dp.toPx())
+                        lineTo(6.dp.toPx(), size.height / 2f)
+                        lineTo(11.5.dp.toPx(), size.height - 4.dp.toPx())
+                    } else {
+                        moveTo(6.5.dp.toPx(), 4.dp.toPx())
+                        lineTo(12.dp.toPx(), size.height / 2f)
+                        lineTo(6.5.dp.toPx(), size.height - 4.dp.toPx())
+                    }
+                }
+                onDrawBehind { drawPath(path, color, style = stroke) }
+            },
+    )
 }
 
 @Composable
@@ -228,6 +269,9 @@ private fun BrowserVectorMenuItem(
         }
     }
     val held = morphRows != null && morphRows.held === morphRow
+    val itemCornerRadius = LocalMenuItemCornerRadius.current
+    val itemHorizontalPadding = LocalMenuItemHorizontalPadding.current
+    val rowShape = LumaCardShape(itemCornerRadius)
     DropdownMenuItem(
         onClick = {
             haptic.tick()
@@ -236,12 +280,12 @@ private fun BrowserVectorMenuItem(
         enabled = active && enabled,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 1.dp)
+            .padding(horizontal = itemHorizontalPadding, vertical = 1.dp)
             .then(if (morphRow != null) Modifier.onGloballyPositioned { morphRow.coordinates = it } else Modifier)
-            .clip(CircleShape)
-            .then(if (held) Modifier.background(colors.onSurface.copy(alpha = 0.1f), CircleShape) else Modifier)
+            .clip(rowShape)
+            .then(if (held) Modifier.background(colors.onSurface.copy(alpha = 0.1f), rowShape) else Modifier)
             .semantics(mergeDescendants = true) { this.role = Role.Button },
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+        contentPadding = PaddingValues(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
         colors = MenuDefaults.itemColors(
             textColor = foreground,
             leadingIconColor = foreground,
@@ -254,7 +298,7 @@ private fun BrowserVectorMenuItem(
                 color = colors.surfaceContainerHighest.copy(alpha = contentAlpha),
                 contentColor = colors.onSurfaceVariant.copy(alpha = contentAlpha),
             ) {
-                Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
                     icon()
                 }
             }
@@ -280,12 +324,21 @@ internal fun AttachedBrowserPane(
     onQuoteSelection: ((String) -> Unit)? = null,
 ) {
     val browser = rememberAgentBrowser()
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val addressFocusRequester = remember { FocusRequester() }
     val inspection = LocalInspectionMode.current
+    val darkTheme = colors.background.luminance() < 0.5f
+    val nightModeFlag = configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    val surfaceArgb = colors.background.toArgb()
+
+    LaunchedEffect(browser, context, darkTheme, nightModeFlag, surfaceArgb) {
+        browser?.syncTheme(context, configuration, darkTheme, surfaceArgb)
+    }
 
     DisposableEffect(browser, sessionId, active) {
         if (browser != null && active) {
@@ -363,59 +416,202 @@ internal fun AttachedBrowserPane(
     }
 
     val pendingChooser = tab?.fileChooser?.value
-    val inFlightChooser = remember(sessionId) { InFlightFileChooserHolder() }
-    DisposableEffect(sessionId) {
+    val latestBrowser by rememberUpdatedState(browser)
+    var singleChooserSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var singleChooserRequestId by rememberSaveable { mutableStateOf<String?>(null) }
+    var singleLauncherBusy by rememberSaveable { mutableStateOf(false) }
+    var multiChooserSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var multiChooserRequestId by rememberSaveable { mutableStateOf<String?>(null) }
+    var multiLauncherBusy by rememberSaveable { mutableStateOf(false) }
+    var queuedSingleChooser by remember { mutableStateOf<QueuedFileChooser?>(null) }
+    var queuedMultiChooser by remember { mutableStateOf<QueuedFileChooser?>(null) }
+    DisposableEffect(browser, sessionId) {
         onDispose {
-            inFlightChooser.request?.complete(null)
-            inFlightChooser.request = null
+            val changingConfig = context.findBrowserActivity()?.isChangingConfigurations == true
+            val pendingSingle = queuedSingleChooser
+            if (pendingSingle != null && pendingSingle.sessionId == sessionId) {
+                queuedSingleChooser = null
+                if (changingConfig && !pendingSingle.tab.closed && !pendingSingle.tab.crashed.value && pendingSingle.tab.fileChooser.value == null) {
+                    pendingSingle.tab.fileChooser.value = pendingSingle.request
+                } else {
+                    pendingSingle.request.complete(null)
+                }
+            }
+            val pendingMulti = queuedMultiChooser
+            if (pendingMulti != null && pendingMulti.sessionId == sessionId) {
+                queuedMultiChooser = null
+                if (changingConfig && !pendingMulti.tab.closed && !pendingMulti.tab.crashed.value && pendingMulti.tab.fileChooser.value == null) {
+                    pendingMulti.tab.fileChooser.value = pendingMulti.request
+                } else {
+                    pendingMulti.request.complete(null)
+                }
+            }
+            if (!changingConfig) {
+                val singleToken = singleChooserRequestId.takeIf { singleChooserSessionId == sessionId }
+                val multiToken = multiChooserRequestId.takeIf { multiChooserSessionId == sessionId }
+                if (singleToken != null) {
+                    browser?.clearInFlightFileChooser(sessionId, singleToken)
+                }
+                if (multiToken != null) {
+                    browser?.clearInFlightFileChooser(sessionId, multiToken)
+                }
+            }
         }
     }
     val multiFileLauncher = if (!inspection) {
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            val req = inFlightChooser.request
-            inFlightChooser.request = null
-            req?.complete(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+            val owner = multiChooserSessionId
+            val token = multiChooserRequestId
+            multiChooserSessionId = null
+            multiChooserRequestId = null
+            multiLauncherBusy = false
+            if (owner != null) {
+                latestBrowser?.completeInFlightFileChooser(owner, token, uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+            }
         }
     } else null
     val singleFileLauncher = if (!inspection) {
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            val req = inFlightChooser.request
-            inFlightChooser.request = null
-            req?.complete(uri?.let { arrayOf(it) })
+            val owner = singleChooserSessionId
+            val token = singleChooserRequestId
+            singleChooserSessionId = null
+            singleChooserRequestId = null
+            singleLauncherBusy = false
+            if (owner != null) {
+                latestBrowser?.completeInFlightFileChooser(owner, token, uri?.let { arrayOf(it) })
+            }
         }
     } else null
-    LaunchedEffect(pendingChooser, active) {
-        if (pendingChooser != null && active) {
-            tab?.fileChooser?.value = null
-            inFlightChooser.request?.complete(null)
-            inFlightChooser.request = pendingChooser
-            val mimeTypes = pendingChooser.acceptTypes
-                .map { if (it.contains('/')) it else "*/*" }
-                .distinct()
-                .ifEmpty { listOf("*/*") }
-                .toTypedArray()
-            val launched = runCatching {
-                if (pendingChooser.multiple) {
-                    val launcher = multiFileLauncher ?: return@runCatching false
-                    launcher.launch(mimeTypes)
-                    true
-                } else {
-                    val launcher = singleFileLauncher ?: return@runCatching false
-                    launcher.launch(mimeTypes)
-                    true
+    fun launchChooser(targetTab: AgentBrowser.Tab, request: AgentBrowser.FileChooserRequest) {
+        val currentBrowser = browser
+        if (currentBrowser == null || targetTab.closed || targetTab.crashed.value) {
+            request.complete(null)
+            return
+        }
+        val launcher: ActivityResultLauncher<Array<String>>? =
+            if (request.multiple) multiFileLauncher else singleFileLauncher
+        if (launcher == null) {
+            request.complete(null)
+            return
+        }
+        if (!currentBrowser.beginInFlightFileChooser(sessionId, targetTab.id, request)) {
+            return
+        }
+        val launchToken = request.id
+        if (request.multiple) {
+            multiChooserSessionId = sessionId
+            multiChooserRequestId = launchToken
+            multiLauncherBusy = true
+        } else {
+            singleChooserSessionId = sessionId
+            singleChooserRequestId = launchToken
+            singleLauncherBusy = true
+        }
+        val mimeTypes = request.acceptTypes
+            .map { if (it.contains('/')) it else "*/*" }
+            .distinct()
+            .ifEmpty { listOf("*/*") }
+            .toTypedArray()
+        val launched = runCatching {
+            launcher.launch(mimeTypes)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            if (request.multiple) {
+                if (multiChooserRequestId == launchToken) {
+                    multiChooserSessionId = null
+                    multiChooserRequestId = null
+                    multiLauncherBusy = false
                 }
-            }.getOrDefault(false)
-            if (!launched) {
-                if (inFlightChooser.request === pendingChooser) {
-                    inFlightChooser.request = null
+            } else {
+                if (singleChooserRequestId == launchToken) {
+                    singleChooserSessionId = null
+                    singleChooserRequestId = null
+                    singleLauncherBusy = false
                 }
-                pendingChooser.complete(null)
             }
+            currentBrowser.clearInFlightFileChooser(sessionId, launchToken)
+            request.complete(null)
+        }
+    }
+    val queuedSingleValid = queuedSingleChooser?.let { queued ->
+        active &&
+            browser != null &&
+            queued.sessionId == sessionId &&
+            tab?.id == queued.tab.id &&
+            !queued.tab.closed &&
+            !queued.tab.crashed.value &&
+            tabs.any { it.id == queued.tab.id }
+    } ?: true
+    val queuedMultiValid = queuedMultiChooser?.let { queued ->
+        active &&
+            browser != null &&
+            queued.sessionId == sessionId &&
+            tab?.id == queued.tab.id &&
+            !queued.tab.closed &&
+            !queued.tab.crashed.value &&
+            tabs.any { it.id == queued.tab.id }
+    } ?: true
+    LaunchedEffect(
+        pendingChooser,
+        active,
+        singleLauncherBusy,
+        multiLauncherBusy,
+        queuedSingleChooser,
+        queuedMultiChooser,
+        queuedSingleValid,
+        queuedMultiValid,
+    ) {
+        val staleSingle = queuedSingleChooser
+        if (staleSingle != null && !queuedSingleValid) {
+            queuedSingleChooser = null
+            staleSingle.request.complete(null)
+        }
+        val staleMulti = queuedMultiChooser
+        if (staleMulti != null && !queuedMultiValid) {
+            queuedMultiChooser = null
+            staleMulti.request.complete(null)
+        }
+        if (!active) return@LaunchedEffect
+        val currentTab = tab
+        val incoming = pendingChooser
+        if (incoming != null) {
+            currentTab?.fileChooser?.value = null
+            if (browser == null || currentTab == null || currentTab.closed || currentTab.crashed.value) {
+                incoming.complete(null)
+            } else if (incoming.multiple) {
+                if (multiLauncherBusy) {
+                    queuedMultiChooser?.request?.complete(null)
+                    queuedMultiChooser = QueuedFileChooser(sessionId, currentTab, incoming)
+                } else {
+                    queuedMultiChooser?.request?.complete(null)
+                    queuedMultiChooser = null
+                    launchChooser(currentTab, incoming)
+                }
+            } else {
+                if (singleLauncherBusy) {
+                    queuedSingleChooser?.request?.complete(null)
+                    queuedSingleChooser = QueuedFileChooser(sessionId, currentTab, incoming)
+                } else {
+                    queuedSingleChooser?.request?.complete(null)
+                    queuedSingleChooser = null
+                    launchChooser(currentTab, incoming)
+                }
+            }
+        }
+        val readySingle = queuedSingleChooser
+        if (readySingle != null && !singleLauncherBusy && queuedSingleValid) {
+            queuedSingleChooser = null
+            launchChooser(readySingle.tab, readySingle.request)
+        }
+        val readyMulti = queuedMultiChooser
+        if (readyMulti != null && !multiLauncherBusy && queuedMultiValid) {
+            queuedMultiChooser = null
+            launchChooser(readyMulti.tab, readyMulti.request)
         }
     }
 
     val density = LocalDensity.current
-    val context = LocalContext.current
     val hostView = LocalView.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val backdropBlur = rememberPrismBackdropBlur(density.density)
@@ -428,7 +624,7 @@ internal fun AttachedBrowserPane(
     val menuHost = remember { MorphMenuHost() }
     val moreAnchor = rememberMorphAnchor()
     val moreElastic = rememberElasticPress()
-    val moreFill = if (colors.surface.luminance() > 0.5f) colors.surfaceContainerLowest else colors.surfaceContainerHigh
+    val moreFill = colors.surface
     var rootWindowOffset by remember { mutableStateOf(IntOffset.Zero) }
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     var menuBackdrop by remember(sessionId) { mutableStateOf<BrowserMenuBackdropSnapshot?>(null) }
@@ -460,7 +656,8 @@ internal fun AttachedBrowserPane(
             moreOpen = true
         } else {
             val ticket = ++captureTicket[0]
-            val window = if (!inspection && Build.VERSION.SDK_INT >= 26 && hostView.isHardwareAccelerated) {
+            val hasLiveWebView = browser != null && tab != null && !tab.crashed.value
+            val window = if (!inspection && hasLiveWebView && Build.VERSION.SDK_INT >= 26 && hostView.isHardwareAccelerated) {
                 context.findBrowserActivity()?.window
             } else null
             val decor = window?.decorView
@@ -539,59 +736,47 @@ internal fun AttachedBrowserPane(
                     .background(colors.background)
                     .testTag("attached-browser-pane"),
             ) {
+        val topBarSurface = colors.surface
+        val topBarBorder = colors.outlineVariant.copy(alpha = 0.5f)
+        val tabHaptic = LocalHapticFeedback.current
         Surface(
-            color = colors.surfaceContainerLow,
-            shadowElevation = 2.dp,
+            color = topBarSurface,
+            contentColor = colors.onSurface,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Box(Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = FloatingChromeHorizontalPadding, vertical = FloatingChromeVerticalPadding),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BrowserChromeCapsule(
-                            modifier = Modifier
-                                .size(FloatingChromeSize)
-                                .liquidClickable(onClick = {
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
-                                    onBack()
-                                })
-                                .semantics { contentDescription = tr("返回会话", "Back to session") }
-                                .testTag("browser-back-button"),
-                            cornerRadius = FloatingChromeRadius,
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                ComposerGlyph("back")
-                            }
-                        }
-
-                        BrowserChromeCapsule(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(FloatingChromeSize),
-                            cornerRadius = FloatingChromeRadius,
-                        ) {
+                Column(Modifier.fillMaxWidth()) {
+                    NativeDetailTopBar(
+                        onBack = {
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                            onBack()
+                        },
+                        backContentDescription = tr("返回会话", "Back to session"),
+                        backTestTag = "browser-back-button",
+                        showDivider = false,
+                        containerColor = Color.Transparent,
+                        centerContent = {
+                            val addressShape = CircleShape
+                            val fieldFill = if (addressFocused) colors.surfaceContainerHigh else colors.surfaceContainerLow
+                            val fieldBorderColor = if (addressFocused) colors.primary else colors.outlineVariant.copy(alpha = 0.55f)
+                            val glyphColor = if (addressFocused) colors.primary else colors.onSurfaceVariant
                             Row(
                                 Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 16.dp),
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .clip(addressShape)
+                                    .background(fieldFill, addressShape)
+                                    .border(
+                                        BorderStroke(if (addressFocused) 1.5.dp else 0.5.dp, fieldBorderColor),
+                                        addressShape,
+                                    )
+                                    .padding(horizontal = 13.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-                                    MenuIcon(
-                                        if (address.startsWith("https://", ignoreCase = true)) MenuSymbol.LOCK else MenuSymbol.BROWSER,
-                                        size = 15.dp,
-                                    )
+                                CompositionLocalProvider(LocalContentColor provides glyphColor) {
+                                    BrowserAddressGlyph(secure = address.startsWith("https://", ignoreCase = true))
                                 }
                                 BasicTextField(
                                     value = address,
@@ -611,182 +796,168 @@ internal fun AttachedBrowserPane(
                                         .semantics { contentDescription = tr("网址输入", "URL input") }
                                         .testTag("browser-address-field"),
                                     decorationBox = { inner ->
-                                        Box(contentAlignment = Alignment.CenterStart) {
-                                            if (address.isEmpty()) {
-                                                Text(
-                                                    tr("输入网址并按回车…", "Enter URL and press Enter…"),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = colors.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
+                                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                                             inner()
                                         }
                                     },
                                 )
                             }
-                        }
-
-                        Box {
-                            Box(
-                                Modifier
-                                    .morphAnchor(
-                                        moreAnchor,
-                                        enabled = true,
-                                        elastic = moreElastic,
-                                        sourceColor = moreFill,
-                                        onOpen = openMoreMenu,
-                                    )
-                                    .semantics { contentDescription = tr("更多", "More") }
-                                    .testTag("browser-more-button"),
-                            ) {
-                                BrowserChromeCapsule(
-                                    modifier = Modifier.size(FloatingChromeSize),
-                                    cornerRadius = FloatingChromeRadius,
+                        },
+                        trailing = {
+                            Box {
+                                Box(
+                                    Modifier
+                                        .size(NativeDetailTopBarButtonSize)
+                                        .morphAnchor(
+                                            moreAnchor,
+                                            enabled = true,
+                                            elastic = moreElastic,
+                                            sourceColor = moreFill,
+                                            onOpen = openMoreMenu,
+                                        )
+                                        .semantics { contentDescription = tr("更多", "More") }
+                                        .testTag("browser-more-button"),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        BrowserMoreGlyph()
-                                    }
+                                    BrowserMoreGlyph()
                                 }
-                            }
 
-                            val isLoading = tab?.loading?.value == true
-                            MorphMenu(
-                                moreOpen,
-                                { moreOpen = false },
-                                moreAnchor,
-                                width = 228.dp,
-                                placement = MorphPlacement.End,
-                            ) {
-                                BrowserVectorMenuItem(
-                                    label = tr("后退", "Back"),
-                                    enabled = tab != null && tab.canGoBack.value && !tab.crashed.value,
-                                    icon = { BrowserChevronGlyph(forward = false) },
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null && tab != null) browser.goBack(tab)
-                                    },
-                                )
-                                BrowserVectorMenuItem(
-                                    label = tr("前进", "Forward"),
-                                    enabled = tab != null && tab.canGoForward.value && !tab.crashed.value,
-                                    icon = { BrowserChevronGlyph(forward = true) },
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null && tab != null) browser.goForward(tab)
-                                    },
-                                )
-                                ActionMenuItem(
-                                    label = if (isLoading) tr("停止", "Stop") else tr("刷新", "Reload"),
-                                    icon = if (isLoading) MenuSymbol.STOP else MenuSymbol.REFRESH,
-                                    iconContainer = true,
-                                    enabled = tab != null && !tab.crashed.value,
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null && tab != null && !tab.crashed.value) {
-                                            if (isLoading) browser.stopLoading(tab) else browser.reload(tab)
-                                        }
-                                    },
-                                )
-                                HorizontalDivider(
-                                    Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                                    color = colors.outlineVariant.copy(alpha = 0.4f),
-                                )
-                                BrowserVectorMenuItem(
-                                    label = tr("新建标签页", "New tab"),
-                                    enabled = browser != null,
-                                    icon = { ComposerGlyph("plus") },
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null) {
-                                            val created = browser.newTab(sessionId)
-                                            selectedId = created.id
-                                            address = ""
-                                            requestAddressFocus = true
-                                        }
-                                    },
-                                )
-                                if (onQuoteSelection != null) {
-                                    ActionMenuItem(
-                                        label = tr("引用选中内容", "Quote selection"),
-                                        icon = MenuSymbol.NEW_CHAT,
-                                        iconContainer = true,
-                                        enabled = browser != null && tab != null && !tab.loading.value && !tab.crashed.value,
+                                val isLoading = tab?.loading?.value == true
+                                MorphMenu(
+                                    moreOpen,
+                                    { moreOpen = false },
+                                    moreAnchor,
+                                    width = 228.dp,
+                                    placement = MorphPlacement.End,
+                                ) {
+                                    BrowserVectorMenuItem(
+                                        label = tr("后退", "Back"),
+                                        enabled = tab != null && tab.canGoBack.value && !tab.crashed.value,
+                                        icon = { BrowserChevronGlyph(forward = false) },
                                         onClick = {
                                             moreOpen = false
-                                            val currentTab = tab
-                                            if (browser != null && currentTab != null) {
-                                                scope.launch {
-                                                    val quote = browser.extractSelectionQuote(currentTab)
-                                                    if (quote != null) {
-                                                        onQuoteSelection(quote)
-                                                    } else {
-                                                        currentTab.notice.value = tr("请先在网页中选中要引用的文字", "Select text on the page first to quote it")
+                                            if (browser != null && tab != null) browser.goBack(tab)
+                                        },
+                                    )
+                                    BrowserVectorMenuItem(
+                                        label = tr("前进", "Forward"),
+                                        enabled = tab != null && tab.canGoForward.value && !tab.crashed.value,
+                                        icon = { BrowserChevronGlyph(forward = true) },
+                                        onClick = {
+                                            moreOpen = false
+                                            if (browser != null && tab != null) browser.goForward(tab)
+                                        },
+                                    )
+                                    ActionMenuItem(
+                                        label = if (isLoading) tr("停止", "Stop") else tr("刷新", "Reload"),
+                                        icon = if (isLoading) MenuSymbol.STOP else MenuSymbol.REFRESH,
+                                        iconContainer = true,
+                                        enabled = tab != null && !tab.crashed.value,
+                                        onClick = {
+                                            moreOpen = false
+                                            if (browser != null && tab != null && !tab.crashed.value) {
+                                                if (isLoading) browser.stopLoading(tab) else browser.reload(tab)
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                        color = colors.outlineVariant.copy(alpha = 0.4f),
+                                    )
+                                    BrowserVectorMenuItem(
+                                        label = tr("新建标签页", "New tab"),
+                                        enabled = browser != null,
+                                        icon = { ComposerGlyph("plus") },
+                                        onClick = {
+                                            moreOpen = false
+                                            if (browser != null) {
+                                                val created = browser.newTab(sessionId)
+                                                selectedId = created.id
+                                                address = ""
+                                                requestAddressFocus = true
+                                            }
+                                        },
+                                    )
+                                    if (onQuoteSelection != null) {
+                                        ActionMenuItem(
+                                            label = tr("引用选中内容", "Quote selection"),
+                                            icon = MenuSymbol.NEW_CHAT,
+                                            iconContainer = true,
+                                            enabled = browser != null && tab != null && !tab.loading.value && !tab.crashed.value,
+                                            onClick = {
+                                                moreOpen = false
+                                                val currentTab = tab
+                                                if (browser != null && currentTab != null) {
+                                                    scope.launch {
+                                                        val quote = browser.extractSelectionQuote(currentTab)
+                                                        if (quote != null) {
+                                                            onQuoteSelection(quote)
+                                                        } else {
+                                                            currentTab.notice.value = tr("请先在网页中选中要引用的文字", "Select text on the page first to quote it")
+                                                        }
                                                     }
                                                 }
+                                            },
+                                        )
+                                    }
+                                    ActionMenuItem(
+                                        label = tr("桌面版网站", "Desktop site"),
+                                        icon = MenuSymbol.BROWSER,
+                                        iconContainer = true,
+                                        selected = tab?.desktopMode?.value == true,
+                                        enabled = browser != null && tab != null && !tab.crashed.value,
+                                        onClick = {
+                                            moreOpen = false
+                                            if (browser != null && tab != null && !tab.crashed.value) {
+                                                browser.setDesktopMode(tab, !tab.desktopMode.value)
+                                            }
+                                        },
+                                    )
+                                    ActionMenuItem(
+                                        label = tr("允许 AI 现场操作", "Allow live AI control"),
+                                        icon = MenuSymbol.MODEL,
+                                        iconContainer = true,
+                                        selected = browser?.allowLiveAgent?.value == true,
+                                        enabled = browser != null,
+                                        onClick = {
+                                            moreOpen = false
+                                            if (browser != null) {
+                                                browser.allowLiveAgent.value = !browser.allowLiveAgent.value
                                             }
                                         },
                                     )
                                 }
-                                ActionMenuItem(
-                                    label = tr("桌面版网站", "Desktop site"),
-                                    icon = MenuSymbol.BROWSER,
-                                    iconContainer = true,
-                                    selected = tab?.desktopMode?.value == true,
-                                    enabled = browser != null && tab != null && !tab.crashed.value,
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null && tab != null && !tab.crashed.value) {
-                                            browser.setDesktopMode(tab, !tab.desktopMode.value)
-                                        }
-                                    },
-                                )
-                                ActionMenuItem(
-                                    label = tr("允许 AI 现场操作", "Allow live AI control"),
-                                    icon = MenuSymbol.MODEL,
-                                    iconContainer = true,
-                                    selected = browser?.allowLiveAgent?.value == true,
-                                    enabled = browser != null,
-                                    onClick = {
-                                        moreOpen = false
-                                        if (browser != null) {
-                                            browser.allowLiveAgent.value = !browser.allowLiveAgent.value
-                                        }
-                                    },
-                                )
                             }
-                        }
-                    }
+                        },
+                    )
 
                     if (tabs.isNotEmpty()) {
+                        val tabShape = remember { LumaCardShape(10.dp) }
                         LazyRow(
                             Modifier
                                 .fillMaxWidth()
-                                .height(42.dp)
-                                .padding(start = 12.dp, end = 12.dp, bottom = 6.dp)
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                .height(40.dp)
+                                .padding(start = 10.dp, end = 10.dp, bottom = 6.dp)
                                 .testTag("browser-tab-bar"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            items(tabs, key = { it.id }) { t ->
+                            items(tabs, key = { it.id }, contentType = { "browser-tab" }) { t ->
                                 val isSelected = tab?.id == t.id
-                                BrowserChromeCapsule(
-                                    cornerRadius = 18.dp,
-                                    tonalTint = if (isSelected) {
-                                        colors.secondaryContainer
-                                    } else {
-                                        colors.surfaceContainer
-                                    },
-                                    borderColor = if (isSelected) {
-                                        colors.primary.copy(alpha = 0.28f)
-                                    } else {
-                                        colors.outlineVariant.copy(alpha = 0.38f)
-                                    },
-                                    elevation = if (isSelected) 1.5.dp else 0.dp,
+                                val tabFill = if (isSelected) colors.secondaryContainer else colors.surfaceContainerLow
+                                val tabContentColor = if (isSelected) colors.onSecondaryContainer else colors.onSurfaceVariant
+                                val tabBorder = if (isSelected) null else BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.5f))
+                                Surface(
+                                    shape = tabShape,
+                                    color = tabFill,
+                                    contentColor = tabContentColor,
+                                    border = tabBorder,
                                     modifier = Modifier
-                                        .height(36.dp)
-                                        .liquidClickable(stretch = false, blockDrawerSwipe = false) {
+                                        .height(34.dp)
+                                        .clip(tabShape)
+                                        .clickable(role = Role.Tab) {
+                                            tabHaptic.tick()
                                             selectedId = t.id
                                             browser?.selectActiveTab(sessionId, t.id)
                                         },
@@ -794,33 +965,33 @@ internal fun AttachedBrowserPane(
                                     Row(
                                         Modifier
                                             .fillMaxHeight()
-                                            .padding(start = 12.dp, end = 3.dp),
+                                            .padding(start = 10.dp, end = 3.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
                                         Text(
                                             t.title.value.let { if (it.isBlank() || it == "新标签页" || it == "New tab") tr("新标签页", "New tab") else it }.take(22),
                                             style = MaterialTheme.typography.labelMedium.copy(
-                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                             ),
-                                            color = if (isSelected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                                            color = tabContentColor,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        val tabCloseHaptic = LocalHapticFeedback.current
                                         Box(
                                             Modifier
-                                                .size(28.dp)
-                                                .elasticPress(stretch = false)
+                                                .size(26.dp)
                                                 .clip(CircleShape)
                                                 .clickable {
-                                                    tabCloseHaptic.tick()
+                                                    tabHaptic.tick()
                                                     browser?.close(t)
                                                 }
                                                 .semantics { contentDescription = tr("关闭标签页", "Close tab") },
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            ComposerGlyph("close")
+                                            CompositionLocalProvider(LocalContentColor provides tabContentColor) {
+                                                ComposerGlyph("close")
+                                            }
                                         }
                                     }
                                 }
@@ -830,7 +1001,7 @@ internal fun AttachedBrowserPane(
 
                     HorizontalDivider(
                         thickness = 0.5.dp,
-                        color = colors.outlineVariant.copy(alpha = 0.55f),
+                        color = topBarBorder,
                     )
                 }
 
@@ -838,6 +1009,8 @@ internal fun AttachedBrowserPane(
                     val prog = (tab.progress.intValue / 100f).coerceIn(0.06f, 0.98f)
                     LinearProgressIndicator(
                         progress = { prog },
+                        color = colors.primary,
+                        trackColor = colors.surfaceContainerHighest,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
@@ -901,20 +1074,15 @@ internal fun AttachedBrowserPane(
                         .padding(horizontal = 28.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    if (tab?.crashed?.value == true) {
                         Text(
-                            if (tab?.crashed?.value == true) tr("网页渲染进程已退出", "WebView renderer exited") else tr("输入网址开始浏览", "Enter a URL to start browsing"),
+                            tr("网页渲染进程已退出", "WebView renderer exited"),
                             style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
                         )
-                        if (tab?.crashed?.value == true) {
-                            Text(
-                                tr("请关闭该标签页后从菜单新建标签页重试。", "Close this tab and open a new one from the menu."),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.onSurfaceVariant,
-                            )
+                    } else {
+                        CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant.copy(alpha = 0.24f)) {
+                            MenuIcon(MenuSymbol.BROWSER, size = 32.dp)
                         }
                     }
                 }
@@ -1105,8 +1273,8 @@ internal fun BoxScope.BrowserFloatingPreview(
 
     var hostSize by remember { mutableStateOf(IntSize.Zero) }
     val statusTopPx = WindowInsets.safeDrawing.getTop(density)
-    val topBarRowPx = with(density) { (FloatingChromeSize + FloatingChromeVerticalPadding * 2).roundToPx() }
-    val tabBarRowPx = with(density) { 42.dp.roundToPx() }
+    val topBarRowPx = with(density) { NativeDetailTopBarHeight.roundToPx() }
+    val tabBarRowPx = with(density) { 40.dp.roundToPx() }
     val dividerPx = with(density) { 0.5.dp.roundToPx().coerceAtLeast(1) }
     val viewportWidthPx = hostSize.width
     val viewportHeightPx = (hostSize.height - statusTopPx - topBarRowPx - tabBarRowPx - dividerPx).coerceAtLeast(1)
@@ -1201,15 +1369,11 @@ internal fun BoxScope.BrowserFloatingPreview(
             val currentBitmap = displayBitmap
             if (currentBitmap != null) {
                 val shape = LumaCardShape(16.dp)
-                val borderColor = if (colors.surface.luminance() > 0.5f) {
-                    Color.Black.copy(alpha = 0.09f)
-                } else {
-                    Color.White.copy(alpha = 0.16f)
-                }
+                val borderColor = colors.outlineVariant.copy(alpha = 0.65f)
                 val previewHaptic = LocalHapticFeedback.current
                 Surface(
                     shape = shape,
-                    color = Color.White,
+                    color = colors.surface,
                     shadowElevation = 10.dp,
                     border = BorderStroke(0.75.dp, borderColor),
                     modifier = Modifier
@@ -1223,10 +1387,12 @@ internal fun BoxScope.BrowserFloatingPreview(
                         }
                         .pointerInput(hostSize, topLimitPx, bottomReservedPx) {
                             val tracker = VelocityTracker()
+                            var trackedOffset = Offset.Zero
                             detectDragGestures(
                                 onDragStart = {
                                     dragging = true
                                     tracker.resetTracking()
+                                    trackedOffset = Offset(offsetX.value, offsetY.value)
                                 },
                                 onDragCancel = {
                                     dragging = false
@@ -1265,7 +1431,8 @@ internal fun BoxScope.BrowserFloatingPreview(
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
-                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                    trackedOffset += dragAmount
+                                    tracker.addPosition(change.uptimeMillis, trackedOffset)
                                     val minX = -cardWidthPx
                                     val maxX = hostSize.width.toFloat()
                                     val minY = topLimitPx

@@ -2,11 +2,15 @@ import base64
 import copy
 import datetime as dt
 import fcntl
+import gc
+import hashlib
 import json
 import math
 import mimetypes
 import os
 import re
+import stat
+import sys
 import threading
 import uuid
 import time
@@ -15,6 +19,68 @@ from .i18n import lang_code, tr
 from .transport import Peer, Rejected, Conflict
 from .media import media_blocks, display_content
 from .native_owner import non_mcp_background_child_alive
+from .task_plan import copy_task_plan
+
+_GLIBC_LOCK = threading.Lock()
+_GLIBC_TUNED = False
+_LIBC = None
+
+def _load_glibc():
+    global _LIBC
+    if _LIBC is not None:
+        return _LIBC or None
+    if not sys.platform.startswith("linux"):
+        _LIBC = False
+        return None
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libc.so.6")
+        mallopt = getattr(lib, "mallopt", None)
+        if mallopt is not None:
+            mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+            mallopt.restype = ctypes.c_int
+        trim = getattr(lib, "malloc_trim", None)
+        if trim is not None:
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+        _LIBC = lib
+        return lib
+    except Exception:
+        _LIBC = False
+        return None
+
+def _configure_glibc_allocator():
+    global _GLIBC_TUNED
+    if _GLIBC_TUNED:
+        return
+    with _GLIBC_LOCK:
+        if _GLIBC_TUNED:
+            return
+        _GLIBC_TUNED = True
+        lib = _load_glibc()
+        if lib is None:
+            return
+        mallopt = getattr(lib, "mallopt", None)
+        if mallopt is None:
+            return
+        for param, val in ((-3, 131072), (-1, 131072), (-8, 2)):
+            try:
+                mallopt(param, val)
+            except Exception:
+                pass
+
+def reclaim_memory():
+    gc.collect()
+    lib = _load_glibc()
+    if lib is None:
+        return
+    trim = getattr(lib, "malloc_trim", None)
+    if trim is None:
+        return
+    try:
+        trim(0)
+    except Exception:
+        pass
 
 _MEDIA_CACHE_LOCK = threading.Lock()
 _IMAGE_EXTENSIONS = {
@@ -30,43 +96,75 @@ def _media_extension(mime_type):
     mime = (mime_type or "").split(";", 1)[0].strip().lower()
     return _IMAGE_EXTENSIONS.get(mime) or mimetypes.guess_extension(mime) or ".bin"
 
+def _fchmod_fchown_file(dir_fd, name, mode, uid, gid):
+    fd = None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        os.fchmod(fd, mode)
+        os.fchown(fd, uid, gid)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 def ensure_root_media_cache_access(sessions_dir, file_path=None):
     if os.geteuid() != 0:
         return None
     sessions_dir = Path(sessions_dir)
     try:
-        parent_stat = sessions_dir.parent.stat()
+        parent_stat = os.lstat(sessions_dir.parent)
     except OSError:
+        return None
+    if not stat.S_ISDIR(parent_stat.st_mode):
         return None
     app_uid, app_gid = parent_stat.st_uid, parent_stat.st_gid
     if app_uid == 0:
         return None
+    sessions_fd = None
+    cache_fd = None
     try:
-        os.chmod(sessions_dir, 0o711)
-    except OSError:
-        pass
-    media_cache = sessions_dir / "media-cache"
-    if media_cache.is_dir():
+        sessions_fd = os.open(os.fspath(sessions_dir), os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
         try:
-            os.chmod(media_cache, 0o700)
-            os.chown(media_cache, app_uid, app_gid)
+            os.fchmod(sessions_fd, 0o711)
+        except OSError:
+            pass
+        try:
+            cache_fd = os.open("media-cache", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=sessions_fd)
+        except OSError:
+            return (app_uid, app_gid)
+        try:
+            os.fchmod(cache_fd, 0o700)
+            os.fchown(cache_fd, app_uid, app_gid)
         except OSError:
             pass
         if file_path is not None:
-            try:
-                os.chmod(file_path, 0o600)
-                os.chown(file_path, app_uid, app_gid)
-            except OSError:
-                pass
+            fp = Path(file_path)
+            if fp.parent == sessions_dir / "media-cache" and fp.name not in ("", ".", ".."):
+                _fchmod_fchown_file(cache_fd, fp.name, 0o600, app_uid, app_gid)
         else:
             try:
-                for entry in media_cache.iterdir():
-                    if entry.is_file():
-                        try:
-                            os.chmod(entry, 0o600)
-                            os.chown(entry, app_uid, app_gid)
-                        except OSError:
-                            pass
+                names = os.listdir(cache_fd)
+            except OSError:
+                names = []
+            for name in names:
+                _fchmod_fchown_file(cache_fd, name, 0o600, app_uid, app_gid)
+    except OSError:
+        pass
+    finally:
+        if cache_fd is not None:
+            try:
+                os.close(cache_fd)
+            except OSError:
+                pass
+        if sessions_fd is not None:
+            try:
+                os.close(sessions_fd)
             except OSError:
                 pass
     return (app_uid, app_gid)
@@ -158,6 +256,7 @@ class Session:
     busy_default_steer = True
     check_peer_background_children = True
     def __init__(self, config, save):
+        _configure_glibc_allocator()
         self.config, self.save = config, save
         self.lock = threading.RLock()
         self.operation = threading.RLock()
@@ -189,7 +288,7 @@ class Session:
                      "models": [], "permissions": [], "permission": "", "queue": [], "requests": [],
                      "metrics": [], "skills": [], "mcp": [], "capabilities": {}, "notice": "",
                      "permissionNotice": None, "planModeSupported": False, "planMode": False,
-                     "skipPermissionsActive": False, "error": None}
+                     "skipPermissionsActive": False, "taskPlan": None, "error": None}
 
     def touch(self):
         self.last_activity = time.monotonic()
@@ -199,6 +298,17 @@ class Session:
         if cb:
             try: cb()
             except Exception: pass
+
+    def current_user_turn_ordinal(self):
+        with self.lock:
+            receipts = self.config.get("receipts", {})
+            return sum(
+                1 for row in self.rows.values()
+                if row.get("role") == "user" and receipts.get(row.get("id")) != "rejected"
+            )
+
+    def set_task_plan(self, plan):
+        self.update(taskPlan=copy_task_plan(plan) if plan is not None else None)
 
     def update(self, **fields):
         if not fields: return
@@ -239,6 +349,109 @@ class Session:
             except OSError:
                 return [{**r, "source": "luma-error:" + tr("无法保存会话附件", "Unable to save session attachment")} if r["source"].startswith("data:") else r for r in resources]
 
+    def _evict_media_cache(self, target, keep_path):
+        entries = []
+        for candidate in target.glob("*"):
+            if candidate.name.startswith("."):
+                continue
+            try:
+                st = candidate.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, candidate))
+        entries.sort(key=lambda entry: entry[0])
+        size = sum(entry[1] for entry in entries)
+        for _, old_size, old_file in entries:
+            if size <= 192 * 1024 * 1024:
+                break
+            if old_file == keep_path:
+                continue
+            try:
+                old_file.unlink()
+                size -= old_size
+            except OSError:
+                pass
+
+    def _record_media_cache_entry(self, cache_key, path_str):
+        self.media_files[cache_key] = path_str
+        while len(self.media_files) > 128:
+            self.media_files.pop(next(iter(self.media_files)))
+
+    def cache_media_file(self, src_path, mime_type, max_bytes=20 * 1024 * 1024):
+        directory = self.config.get("ownerDirectory")
+        if not directory:
+            return None
+        p = Path(src_path)
+        try:
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+                return None
+            hasher = hashlib.sha256()
+            total = 0
+            with p.open("rb") as src:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    hasher.update(chunk)
+            if total <= 0:
+                return None
+        except OSError:
+            return None
+        digest = hasher.hexdigest()
+        cache_key = f"file:{mime_type}:{digest}"
+        with _MEDIA_CACHE_LOCK:
+            lock = Path(directory).parent / "media-cache.lock"
+            try:
+                with lock.open("a+b") as handle:
+                    os.chmod(lock, 0o600)
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    old = self.media_files.get(cache_key)
+                    if old and Path(old).is_file():
+                        return {"source": old, "name": "", "mimeType": mime_type, "sizeBytes": Path(old).stat().st_size}
+                    target = Path(directory).parent / "media-cache"
+                    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    ext = _media_extension(mime_type)
+                    path = target / f"sha256-{digest[:32]}{ext}"
+                    if path.is_symlink():
+                        path = target / (str(uuid.uuid4()) + ext)
+                    elif path.is_file():
+                        try:
+                            os.utime(path, None)
+                        except OSError:
+                            pass
+                        ensure_root_media_cache_access(target.parent, path)
+                        self._record_media_cache_entry(cache_key, str(path))
+                        return {"source": str(path), "name": "", "mimeType": mime_type, "sizeBytes": path.stat().st_size}
+                    tmp_path = target / f".{uuid.uuid4()}.tmp"
+                    written = 0
+                    try:
+                        with p.open("rb") as src, tmp_path.open("xb") as out:
+                            os.chmod(tmp_path, 0o600)
+                            while True:
+                                chunk = src.read(65536)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise ValueError(tr("附件过大", "Attachment too large"))
+                                out.write(chunk)
+                        if written <= 0:
+                            raise ValueError(tr("内嵌附件损坏或不可保存", "Embedded attachment is corrupted or cannot be saved"))
+                        os.replace(tmp_path, path)
+                        ensure_root_media_cache_access(target.parent, path)
+                        self._record_media_cache_entry(cache_key, str(path))
+                        self._evict_media_cache(target, path)
+                        return {"source": str(path), "name": "", "mimeType": mime_type, "sizeBytes": written}
+                    except (OSError, ValueError):
+                        tmp_path.unlink(missing_ok=True)
+                        return None
+            except OSError:
+                return {"source": "luma-error:" + tr("无法保存会话附件", "Unable to save session attachment"), "name": "", "mimeType": mime_type}
+
     def _media(self, content):
         resources = media_blocks(content)
         directory = self.config.get("ownerDirectory")
@@ -246,7 +459,8 @@ class Session:
         for resource in resources:
             source = resource["source"]
             if not source.startswith("data:"): continue
-            old = self.media_files.get(source)
+            cache_key = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
+            old = self.media_files.get(cache_key)
             if old and Path(old).is_file():
                 resource["source"] = old; resource["sizeBytes"] = Path(old).stat().st_size
                 continue
@@ -261,14 +475,8 @@ class Session:
                 with path.open("xb") as out:
                     os.chmod(path, 0o600); out.write(raw)
                 ensure_root_media_cache_access(target.parent, path)
-                self.media_files[source] = str(path)
-                while len(self.media_files) > 32 or sum(len(key) for key in self.media_files) > 16 * 1024 * 1024: self.media_files.pop(next(iter(self.media_files)))
-                files = sorted(target.glob("*"), key=lambda f: f.stat().st_mtime)
-                size = sum(f.stat().st_size for f in files)
-                for old_file in files:
-                    if size <= 192 * 1024 * 1024: break
-                    if old_file == path: continue
-                    old_size = old_file.stat().st_size; old_file.unlink(); size -= old_size
+                self._record_media_cache_entry(cache_key, str(path))
+                self._evict_media_cache(target, path)
                 resource["source"] = str(path); resource["sizeBytes"] = len(raw)
             except (OSError, ValueError):
                 path.unlink(missing_ok=True)
@@ -450,7 +658,8 @@ class Session:
         if since == self.seq: return {"unchanged": True, "revision": self.seq}
         observer = {"connected": False, "connecting": False, "canOpenTui": False} if self.close_pending else {}
         data_copy = {
-            k: ([dict(x) if isinstance(x, dict) else x for x in v] if isinstance(v, list)
+            k: (copy_task_plan(v) if k == "taskPlan"
+                else [dict(x) if isinstance(x, dict) else x for x in v] if isinstance(v, list)
                 else dict(v) if isinstance(v, dict) else v)
             for k, v in self.data.items()
         }
@@ -927,9 +1136,11 @@ class Session:
         with self.lock:
             self.close_pending = False
             self.close_error = None
+            self.pending_requests.clear()
             self.rows.clear(); self.subagents.clear(); self.media_files.clear()
-            self.data.update(connected=False, released=True, models=[], skills=[], mcp=[], metrics=[])
+            self.data.update(connected=False, released=True, models=[], skills=[], mcp=[], metrics=[], taskPlan=None)
             self.seq += 1
+        reclaim_memory()
 
     def retire_observer(self):
         if not self.operation.acquire(blocking=False): raise Conflict(tr("旧会话操作仍在进行", "Previous session action is still in progress"))
@@ -966,9 +1177,11 @@ class Session:
             self.close_pending = False
             self.close_error = None
             self.peer = None
+            self.pending_requests.clear()
             self.rows.clear(); self.subagents.clear(); self.media_files.clear()
-            self.data.update(connected=False, released=True, models=[], skills=[], mcp=[], metrics=[])
+            self.data.update(connected=False, released=True, models=[], skills=[], mcp=[], metrics=[], taskPlan=None)
             self.seq += 1
+        reclaim_memory()
 
     def event(self, frame): pass
     def refresh(self): return {}

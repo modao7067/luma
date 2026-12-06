@@ -3,18 +3,26 @@ import pathlib
 import re
 import shutil
 import tempfile
+import threading
 import uuid
 from .acp import AcpSession
 from .balances import account_rows, official_result, official_rows
 from .base import item, text
 from .i18n import tr
+from .task_plan import build_task_plan, parse_todo_write
 from .transport import Rejected
 
 class DshSession(AcpSession):
+    defer_connected = True
     balance_rows = ()
     cache_usage = None
     last_usage = None
     commands = ()
+
+    def call(self, method, params=None, **kwargs):
+        if method == 'luma/questions/answer':
+            kwargs.setdefault('pause_for_user', False)
+        return super().call(method, params, **kwargs)
 
     def apply_usage(self, update):
         self.last_usage = update
@@ -27,20 +35,42 @@ class DshSession(AcpSession):
             self.balance_rows = list(rows)
             self.seq += 1
 
-    def refresh_balances(self):
+    def _can_refresh_balances(self):
+        with self.lock:
+            return not self.close_pending and not self.released and bool(self.data.get('connected'))
+
+    def _fetch_balance_rows(self, check_live=False):
+        if check_live and not self._can_refresh_balances():
+            return None
         try:
             account = self.call('luma/balance/read', {'sessionId': self.data['nativeId']}, timeout=8)
         except Exception:
             account = None
+        if check_live and not self._can_refresh_balances():
+            return None
         if isinstance(account, dict) and account.get('status') == 'ready' and account.get('wallets'):
-            self._set_balance_rows(account_rows(account))
-            return
+            return account_rows(account)
         try:
             official = official_result()
             wallets = official.get('wallets') if official.get('status') == 'ready' else None
-            self._set_balance_rows(official_rows(official) if wallets else [{'label': tr('余额', 'Balance'), 'value': tr('不可用', 'Unavailable')}])
+            return official_rows(official) if wallets else [{'label': tr('余额', 'Balance'), 'value': tr('不可用', 'Unavailable')}]
         except Exception:
-            self._set_balance_rows([{'label': tr('余额', 'Balance'), 'value': tr('不可用', 'Unavailable')}])
+            return [{'label': tr('余额', 'Balance'), 'value': tr('不可用', 'Unavailable')}]
+
+    def refresh_balances(self):
+        self._set_balance_rows(self._fetch_balance_rows())
+
+    def _refresh_balances_async(self):
+        def worker():
+            rows = self._fetch_balance_rows(check_live=True)
+            if rows is None:
+                return
+            with self.lock:
+                if self.close_pending or self.released or not self.data.get('connected'):
+                    return
+                self.balance_rows = list(rows)
+                self.seq += 1
+        threading.Thread(target=worker, daemon=True, name='LumaDshBalance').start()
 
     def can_steer(self, payload):
         return (
@@ -79,6 +109,7 @@ class DshSession(AcpSession):
         self.live_streamed = set()
         self.native_queue = []
         self.question_requests = {}
+        self.steered_submissions = set()
         executable = shutil.which(argv[0])
         manifest = pathlib.Path(executable).resolve().parent.parent / 'package.json' if executable else None
         try:
@@ -159,7 +190,8 @@ class DshSession(AcpSession):
             unavail = tr('DSH 官方 ACP 不提供会话模式切换；权限扩展不可用：',
                          'Official DSH ACP does not support mode switching; permission extension unavailable: ') + self.permission_unavailable
             self.update(notice=unavail, permissionNotice=unavail, planModeSupported=False, planMode=False)
-        self.refresh_balances()
+        self.update(connected=True)
+        self._refresh_balances_async()
 
     def _sync_extensions(self, meta):
         if not isinstance(meta, dict): return
@@ -196,6 +228,7 @@ class DshSession(AcpSession):
 
     def restore_history(self):
         messages, offset, through = [], 0, None
+        subagents = []
         while True:
             params = {'sessionId': self.data['nativeId'], 'offset': offset}
             if through is not None: params['throughSeq'] = through
@@ -204,6 +237,8 @@ class DshSession(AcpSession):
             if type(restored.get('throughSeq')) is not int or restored['throughSeq'] < -1: raise Rejected(tr('DSH 原生历史缺少有效快照边界', 'Native DSH history is missing a valid snapshot boundary'))
             if through is not None and restored.get('throughSeq') != through: raise Rejected(tr('DSH 历史分页边界改变', 'DSH history pagination boundary changed'))
             through = restored.get('throughSeq')
+            if isinstance(restored.get('subagents'), list) and not subagents:
+                subagents = list(restored['subagents'])
             page = restored.get('messages')
             if not isinstance(page, list) or any(not isinstance(row, dict) or not isinstance(row.get('id'), str) for row in page):
                 raise Rejected(tr('DSH 原生历史格式不兼容', 'Incompatible native DSH history format'))
@@ -219,8 +254,19 @@ class DshSession(AcpSession):
                 row['id'] = admissions[row['nativeMessageId']]
         with self.lock:
             if self.data['running']: raise Rejected(tr('会话已开始运行，不能覆盖实时输出', 'Session is already running; cannot overwrite live output'))
-            for row in messages: self.row(row)
-            for sub in restored.get('subagents', []) if isinstance(restored.get('subagents'), list) else []:
+            user_ordinal = 0
+            latest_plan = None
+            for row in messages:
+                if row.get('role') == 'user':
+                    user_ordinal += 1
+                elif row.get('role') == 'tool' and (row.get('toolName') == 'todo_write' or row.get('text') == 'todo_write') and row.get('status') != 'failed':
+                    ok_todo, todo_entries = parse_todo_write(row.get('input'))
+                    if ok_todo:
+                        row = {**row, 'kind': 'task_plan', 'toolName': 'todo_write'}
+                        latest_plan = build_task_plan('dshTodo', todo_entries, user_ordinal, turn_id=row.get('turnId', ''), source_item_id=row.get('id', ''))
+                self.row(row)
+            self.set_task_plan(latest_plan)
+            for sub in subagents:
                 if isinstance(sub, dict) and sub.get('id'):
                     self.subagent(sub['id'], **{k: v for k, v in sub.items() if k != 'id'})
             restored_usage = restored.get('usage')
@@ -300,7 +346,7 @@ class DshSession(AcpSession):
                 'multiple': False,
             }]
             self.request(
-                req_id, value, tr('计划审阅 (Plan Review)', 'Plan Review'), body,
+                req_id, {**value, '_cancelChoice': 'deny'}, tr('计划审阅 (Plan Review)', 'Plan Review'), body,
                 [{'id': 'allow', 'label': tr('提交', 'Submit')}, {'id': 'deny', 'label': tr('取消', 'Cancel')}],
                 questions, submit_choice='allow', skip_choice='deny',
             )
@@ -317,7 +363,7 @@ class DshSession(AcpSession):
                 'multiple': bool(q.get('multiSelect', False)),
             })
         self.request(
-            req_id, value, value.get('title') or tr('问题确认', 'Question'), '',
+            req_id, {**value, '_cancelChoice': 'deny'}, 'Answer', '',
             [{'id': 'allow', 'label': tr('提交', 'Submit')}, {'id': 'deny', 'label': tr('跳过', 'Skip')}],
             questions, submit_choice='allow', skip_choice='deny',
         )
@@ -330,7 +376,7 @@ class DshSession(AcpSession):
         choice = p.get('choice', '')
         intent = qreq.get('intent') or {}
         raw_questions = qreq.get('questions') or []
-        if choice == 'deny':
+        if choice in ('deny', 'cancel'):
             self.call('luma/questions/answer', {
                 'sessionId': self.data['nativeId'],
                 'requestId': req_id,
@@ -399,11 +445,17 @@ class DshSession(AcpSession):
         if method == 'luma/submissions/accepted':
             value = frame.get('params', {})
             ident = value.get('submissionId')
-            if (self.initialize_info.get('_meta', {}).get('lumaSubmissions', {}).get('protocol') == 1
-                    and value.get('sessionId') == self.data['nativeId'] and ident == self.current_submission
-                    and isinstance(value.get('nativeMessageId'), str) and value['nativeMessageId']):
-                self.config.setdefault('submissionNativeIds', {})[ident] = value['nativeMessageId']
-                self.receipt(ident, 'accepted')
+            with self.lock:
+                valid_ident = isinstance(ident, str) and bool(ident) and (
+                    ident == getattr(self, 'current_submission', None)
+                    or ident in getattr(self, 'steered_submissions', ())
+                    or ident in getattr(self, 'pending_command_texts', {})
+                )
+                if (getattr(self, 'initialize_info', {}).get('_meta', {}).get('lumaSubmissions', {}).get('protocol') == 1
+                        and value.get('sessionId') == self.data['nativeId'] and valid_ident
+                        and isinstance(value.get('nativeMessageId'), str) and value['nativeMessageId']):
+                    self.config.setdefault('submissionNativeIds', {})[ident] = value['nativeMessageId']
+                    self.receipt(ident, 'accepted')
             return
         if method == 'luma/permissions/updated':
             value = frame.get('params', {})
@@ -496,6 +548,24 @@ class DshSession(AcpSession):
                     self.chunk_kind = 'user_message_chunk'
                     self.row(item(steer_id, 'user', '', origin='native'))
         super().event(frame)
+        if method == 'session/update':
+            update = frame.get('params', {}).get('update', {})
+            kind = update.get('sessionUpdate')
+            if kind in ('tool_call', 'tool_call_update') and update.get('toolCallId'):
+                ident = 'tool-' + update['toolCallId']
+                row = self.rows.get(ident, {})
+                tname = row.get('toolName') or update.get('name') or update.get('title') or ''
+                if tname == 'todo_write':
+                    if row.get('status') == 'failed':
+                        if row.get('kind') == 'task_plan':
+                            self.row({**row, 'kind': 'tool'})
+                    else:
+                        raw_in = update.get('rawInput') if 'rawInput' in update else row.get('input')
+                        ok_todo, todo_entries = parse_todo_write(raw_in)
+                        if ok_todo:
+                            if row.get('kind') != 'task_plan':
+                                self.row({**row, 'kind': 'task_plan', 'toolName': 'todo_write'})
+                            self.set_task_plan(build_task_plan('dshTodo', todo_entries, self.current_user_turn_ordinal(), source_item_id=ident))
 
     def queue_change(self, data):
         action = data.get('action')
@@ -554,14 +624,26 @@ class DshSession(AcpSession):
         if skills:
             body = f'/{skills[0]} {body}'.strip()
         if p.get('steer') and self.data.get('running'):
-            res = self.call('luma/prompt/steer', {
-                'sessionId': self.data['nativeId'],
-                'submissionId': ident,
-                'text': body,
-            })
-            if not res.get('accepted'):
-                raise Rejected(res.get('reason') or tr('当前回合无法引导', 'Cannot steer the current turn'))
             with self.lock:
+                if not hasattr(self, 'steered_submissions'):
+                    self.steered_submissions = set()
+                self.steered_submissions.add(ident)
+            try:
+                res = self.call('luma/prompt/steer', {
+                    'sessionId': self.data['nativeId'],
+                    'submissionId': ident,
+                    'text': body,
+                })
+                if not res.get('accepted'):
+                    raise Rejected(res.get('reason') or tr('当前回合无法引导', 'Cannot steer the current turn'))
+            except Rejected:
+                with self.lock:
+                    self.steered_submissions.discard(ident)
+                raise
+            with self.lock:
+                native_msg_id = res.get('nativeMessageId')
+                if isinstance(native_msg_id, str) and native_msg_id:
+                    self.config.setdefault('submissionNativeIds', {})[ident] = native_msg_id
                 self.finish_chunk()
                 self.chunk_id = self.chunk_kind = None
                 self.row(item(ident, 'user', body, origin='native', status='completed'))
@@ -605,15 +687,18 @@ class DshSession(AcpSession):
                         self.receipt(ident, 'accepted')
                     self.consumed(ident)
                     if not res.get('running'):
-                        self.current_submission = None
+                        if self.current_submission == ident:
+                            self.current_submission = None
                         self.update(running=False)
                     return True
                 if self.current_submission == ident:
                     self.current_submission = None
+                    self.update(running=False)
         if skills:
             p = {**p, 'text': body}
         self.live_streamed = set()
         self.steered_echo_queue = []
+        self.steered_submissions = set()
         return super().prompt(p)
 
     def compact(self):

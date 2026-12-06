@@ -109,7 +109,9 @@ internal class SessionCommandStore internal constructor(
         val batch = try {
             enqueueSnapshot(trackForFlush = false)
         } catch (e: Exception) {
-            entry.state = previous; entry.error = previousError
+            if (entry.state == state && entry.error == error) {
+                entry.state = previous; entry.error = previousError
+            }
             throw e
         }
         try {
@@ -117,7 +119,9 @@ internal class SessionCommandStore internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            entry.state = previous; entry.error = previousError
+            if (entry.state == state && entry.error == error) {
+                entry.state = previous; entry.error = previousError
+            }
             throw e
         }
     }

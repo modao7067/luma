@@ -19,7 +19,10 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.security.SecureRandom;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
@@ -59,7 +62,64 @@ final class LinuxEnvironment {
     static boolean storageGranted(){return Environment.isExternalStorageManager();}
     static File sharedStorage(){return Environment.getExternalStorageDirectory();}
     static boolean storageAvailable(){return storageGranted() && sharedStorage().isDirectory() && sharedStorage().canRead();}
-    static String socketName(Context c){return "luma.native."+c.getApplicationInfo().uid;}
+    private static final SecureRandom RANDOM=new SecureRandom();
+    static File nativeBridgeTokenFile(Context c){return new File(new File(c.getFilesDir(),"runtime"),"native-bridge.token");}
+    private static String generateToken(){
+        byte[] bytes=new byte[32];
+        RANDOM.nextBytes(bytes);
+        StringBuilder out=new StringBuilder(64);
+        for(byte b:bytes)out.append(String.format(Locale.ROOT,"%02x",b&255));
+        return out.toString();
+    }
+    private static boolean isValidToken(String token){
+        if(token==null||token.length()!=64)return false;
+        for(int i=0;i<64;i++){
+            char ch=token.charAt(i);
+            if(!((ch>='0'&&ch<='9')||(ch>='a'&&ch<='f')))return false;
+        }
+        return true;
+    }
+    private static void writePrivateFile(File target,String content)throws IOException {
+        File parent=target.getParentFile();
+        if(parent!=null && !parent.isDirectory() && !parent.mkdirs())throw new IOException(com.termux.terminal.LumaLang.tr("无法创建目录","Failed to create directory"));
+        File temp=File.createTempFile("luma-",".tmp",parent);
+        try{
+            try{android.system.Os.chmod(temp.getAbsolutePath(),0600);}catch(Exception ignored){}
+            try(FileOutputStream out=new FileOutputStream(temp)){out.write(content.getBytes(StandardCharsets.UTF_8));out.getFD().sync();}
+            if(Files.isSymbolicLink(target.toPath()))Files.deleteIfExists(target.toPath());
+            if(!temp.renameTo(target)){
+                Files.deleteIfExists(target.toPath());
+                if(!temp.renameTo(target))throw new IOException(com.termux.terminal.LumaLang.tr("无法更新运行文件：","Failed to update runtime file: ")+target);
+            }
+            try{android.system.Os.chmod(target.getAbsolutePath(),0600);}catch(Exception ignored){}
+        }finally{temp.delete();}
+    }
+    static synchronized String nativeBridgeToken(Context c){
+        File file=nativeBridgeTokenFile(c);
+        try{
+            if(file.isFile()&&!Files.isSymbolicLink(file.toPath())){
+                String existing=new String(Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8).trim();
+                if(isValidToken(existing)){
+                    try{android.system.Os.chmod(file.getAbsolutePath(),0600);}catch(Exception ignored){}
+                    return existing;
+                }
+            }
+        }catch(IOException ignored){}
+        String token=generateToken();
+        try{writePrivateFile(file,token+"\n");}
+        catch(IOException e){throw new IllegalStateException(e);}
+        return token;
+    }
+    static synchronized String rotateNativeBridgeToken(Context c)throws IOException {
+        String token=generateToken();
+        writePrivateFile(nativeBridgeTokenFile(c),token+"\n");
+        writeSocketNameFile(c,socketName(c,token));
+        return token;
+    }
+    static String socketName(Context c,String token){return "luma.native."+c.getApplicationInfo().uid+"."+token.substring(0,12);}
+    static String socketName(Context c){return socketName(c,nativeBridgeToken(c));}
+    static synchronized void writeSocketNameFile(Context c)throws IOException {writeSocketNameFile(c,socketName(c));}
+    private static void writeSocketNameFile(Context c,String name)throws IOException {writePrivateFile(new File(new File(c.getFilesDir(),"runtime"),"socket-name"),name+"\n");}
     private static final java.util.Set<String> CHINA_MAINLAND_TIMEZONES=Collections.unmodifiableSet(new java.util.HashSet<>(Arrays.asList(
         "Asia/Shanghai","Asia/Urumqi","Asia/Chongqing","Asia/Chungking","Asia/Harbin","Asia/Kashgar","PRC")));
     static String timezoneId(){

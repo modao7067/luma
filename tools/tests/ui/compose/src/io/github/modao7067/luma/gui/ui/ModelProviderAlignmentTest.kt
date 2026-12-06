@@ -143,7 +143,9 @@ class ModelProviderAlignmentTest {
             Box(Modifier.size(360.dp, 700.dp)) { ModelMenu(true, {}, CockpitState(models = listOf(first, second)), view, actions) }
         } } }
         rule.onNodeWithText("模型").clickAction()
+        modelOption("Other model").performScrollTo()
         val row = modelOption("Other model").fetchSemanticsNode().boundsInRoot
+        assertTrue("Expected Other model option to be visible after scrolling: $row", row.width > 0f)
         val edge = textBounds("another-provider")
         assertEquals(row.right - 19 * density, edge.right, 1f)
         modelOption("Current model").assertIsSelected()

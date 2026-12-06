@@ -602,4 +602,27 @@ class ProcessCategoryTest {
             assertEquals("rangeLabel mismatch for ${item.id}", full.rangeLabel, header.rangeLabel)
         }
     }
+
+    @Test fun failedProcessEntriesKeepTheirCategoryOrEntrySymbol() {
+        val cases = listOf(
+            Triple(native("tool"), "", MenuSymbol.TOOLBOX),
+            Triple(native("commandExecution"), "Codex", MenuSymbol.TERMINAL),
+            Triple(native("fileChange"), "Codex", MenuSymbol.EDIT_DOCUMENT),
+            Triple(named("read"), "pi", MenuSymbol.FILE),
+            Triple(named("grep"), "pi", MenuSymbol.SEARCH),
+            Triple(native("webSearch"), "Codex", MenuSymbol.BROWSER),
+            Triple(named("webfetch"), "OpenCode", MenuSymbol.BROWSER),
+            Triple(native("imageView"), "Codex", MenuSymbol.IMAGE),
+            Triple(native("reasoning"), "Codex", MenuSymbol.LIGHTBULB),
+            Triple(native("compaction"), "Codex", MenuSymbol.COMPRESS),
+        )
+        cases.forEach { (item, cli, expected) ->
+            val failed = item.copy(outcome = "failed")
+            val succeededCategory = processCategory(item, cli)
+            val failedCategory = processCategory(failed, cli)
+            assertEquals(expected, processEntrySymbol(item, succeededCategory))
+            assertEquals(expected, processEntrySymbol(failed, failedCategory))
+            assertNotEquals(MenuSymbol.WARNING, processEntrySymbol(failed, failedCategory))
+        }
+    }
 }

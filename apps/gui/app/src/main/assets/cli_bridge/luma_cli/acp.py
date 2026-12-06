@@ -7,6 +7,7 @@ from .i18n import tr
 from .transport import Rejected
 from .metrics import acp_usage
 from .media import display_content, display_object, display_tool_output, format_diff_block, is_json_fallback_output
+from .task_plan import build_task_plan, parse_acp_plan
 
 def _single_line_json_dict(value):
     if isinstance(value, dict):
@@ -47,8 +48,11 @@ class AcpSession(Session):
     def session_attach_method(self, native, caps):
         return "session/load" if caps.get("loadSession") else "session/resume"
 
+    def _take_preauthenticated_acp(self):
+        return None
+
     def connect(self):
-        self.update(historyReady=False)
+        self.update(historyReady=False, taskPlan=None)
         self.options = []
         self.chunk_kind = None
         self.chunk_id = None
@@ -56,18 +60,28 @@ class AcpSession(Session):
         self.echoed_user_submission = False
         self.pending_echo_submissions = []
         self.preexisting_tool_ids = set()
-        self.start(self.argv)
-        client_caps = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
-        if self.supports_forms: client_caps["elicitation"] = {"form": {}}
-        info = self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "luma", "version": "1"},
-                                        "clientCapabilities": client_caps})
-        self.initialize_info = info
-        if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
-        caps = info.get("agentCapabilities", {})
-        meta = info.get("_meta", {})
-        self.native_caps = caps
-        self.commands = meta.get("availableCommands", [])
-        self.authenticate(info)
+        preauth = self._take_preauthenticated_acp()
+        if preauth is not None:
+            info = preauth
+            self.initialize_info = info
+            if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
+            caps = info.get("agentCapabilities", {})
+            meta = info.get("_meta", {})
+            self.native_caps = caps
+            self.commands = meta.get("availableCommands", [])
+        else:
+            self.start(self.argv)
+            client_caps = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
+            if self.supports_forms: client_caps["elicitation"] = {"form": {}}
+            info = self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "luma", "version": "1"},
+                                            "clientCapabilities": client_caps})
+            self.initialize_info = info
+            if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
+            caps = info.get("agentCapabilities", {})
+            meta = info.get("_meta", {})
+            self.native_caps = caps
+            self.commands = meta.get("availableCommands", [])
+            self.authenticate(info)
         args = {"cwd": self.config["cwd"], "mcpServers": []}
         native = self.config.get("nativeId")
         if native:
@@ -314,6 +328,20 @@ class AcpSession(Session):
             elif kind == "available_commands_update":
                 self.apply_commands(u.get("availableCommands", []))
             elif kind == "session_info_update" and "title" in u: self.update(title=u["title"])
+            elif kind == "plan":
+                ok, entries, explanation = parse_acp_plan(u)
+                if ok:
+                    if not entries:
+                        self.set_task_plan(None)
+                    else:
+                        self.set_task_plan(
+                            build_task_plan(
+                                "acp",
+                                entries,
+                                self.current_user_turn_ordinal(),
+                                explanation=explanation,
+                            )
+                        )
             elif kind == "usage_update":
                 self.apply_usage(u)
             if self.current_submission and kind in ("user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
@@ -505,9 +533,19 @@ class AcpSession(Session):
 
     def stop(self):
         self.peer.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.data["nativeId"]}})
-        with self.answer_lock, self.lock:
-            for key, raw in list(self.pending_requests.items()):
-                self.answer({"id": key, "choice": raw.get("_cancelChoice", "cancel"), "answers": {}})
+        with self.answer_lock:
+            with self.lock:
+                pending = list(self.pending_requests.items())
+            for key, raw in pending:
+                with self.lock:
+                    if key not in self.pending_requests:
+                        continue
+                try:
+                    self.answer({"id": key, "choice": raw.get("_cancelChoice", "cancel"), "answers": {}})
+                except Rejected:
+                    with self.lock:
+                        if key in self.pending_requests:
+                            raise
         return {}
 
     def compact(self):

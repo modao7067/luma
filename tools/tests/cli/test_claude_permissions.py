@@ -197,21 +197,23 @@ for line in sys.stdin:
             config = {'id': 'local', 'cli': 'Claude Code', 'cwd': tmp}
             with patch.dict(os.environ, {'PATH': str(binary), 'HOME': tmp, 'CLAUDE_CONFIG_DIR': str(base / '.claude')}, clear=True), \
                  patch('luma_cli.claude.os.geteuid', return_value=1000):
-                s = Manager(base / 'sessions').connect(config)
-                try:
-                    self.assertEqual(s.data['permission'], 'default'); self.assertNotIn('selectedPermission', s.config)
-                    native = s.data['nativeId']
-                    for mode in ('auto', 'bypassPermissions'):
-                        s.configure({'permission': mode}); self.assertEqual(s.data['permission'], mode)
-                    saved = json.loads((base / 'sessions/local.json').read_text())
-                    self.assertEqual(saved['selectedPermission'], 'bypassPermissions')
-                    self.assertFalse((base / '.claude/settings.json').exists())
-                finally: s.peer.close()
-                restored = Manager(base / 'sessions').connect(config)
-                try:
-                    self.assertEqual(restored.data['nativeId'], native)
-                    self.assertEqual(restored.data['permission'], 'bypassPermissions')
-                    self.assertIn('--allow-dangerously-skip-permissions', restored.peer.proc.args)
-                finally: restored.peer.close()
+                with Manager(base / 'sessions') as m1:
+                    s = m1.connect(config)
+                    try:
+                        self.assertEqual(s.data['permission'], 'default'); self.assertNotIn('selectedPermission', s.config)
+                        native = s.data['nativeId']
+                        for mode in ('auto', 'bypassPermissions'):
+                            s.configure({'permission': mode}); self.assertEqual(s.data['permission'], mode)
+                        saved = json.loads((base / 'sessions/local.json').read_text())
+                        self.assertEqual(saved['selectedPermission'], 'bypassPermissions')
+                        self.assertFalse((base / '.claude/settings.json').exists())
+                    finally: s.peer.close()
+                with Manager(base / 'sessions') as m2:
+                    restored = m2.connect(config)
+                    try:
+                        self.assertEqual(restored.data['nativeId'], native)
+                        self.assertEqual(restored.data['permission'], 'bypassPermissions')
+                        self.assertIn('--allow-dangerously-skip-permissions', restored.peer.proc.args)
+                    finally: restored.peer.close()
 
 if __name__ == '__main__': unittest.main(verbosity=2)

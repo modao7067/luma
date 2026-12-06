@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import stat
 import subprocess
@@ -173,13 +174,13 @@ def prepare_toolchain(ndk_dir: Path, build_dir: Path) -> tuple[Path, dict[str, s
     wrapper = bin_dir / 'aarch64-linux-android34-clang'
     wrapper.write_text(
         '#!/bin/sh\n'
-        f'exec "{host_clang}" \\\n'
+        f'exec {shlex.quote(str(host_clang))} \\\n'
         '  --target=aarch64-linux-android34 \\\n'
-        f'  --sysroot="{prebuilt / "sysroot"}" \\\n'
-        f'  -resource-dir="{rt_dir}" \\\n'
+        f'  --sysroot={shlex.quote(str(prebuilt / "sysroot"))} \\\n'
+        f'  -resource-dir={shlex.quote(str(rt_dir))} \\\n'
         '  -rtlib=compiler-rt \\\n'
         f'{lld_flag}'
-        f'  --gcc-toolchain="{prebuilt}" \\\n'
+        f'  --gcc-toolchain={shlex.quote(str(prebuilt))} \\\n'
         '  "$@"\n'
     )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

@@ -41,6 +41,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -120,6 +121,8 @@ internal class TextSelectionWindow(
     val launch: (Intent, (Intent?) -> Unit) -> Unit,
 ) {
     var active: NativeSelectionToolbar? = null
+    val hasShownToolbar: Boolean
+        get() = active?.status == TextToolbarStatus.Shown
     private val toolbars = mutableSetOf<NativeSelectionToolbar>()
     fun register(toolbar: NativeSelectionToolbar) { toolbars += toolbar }
     fun unregister(toolbar: NativeSelectionToolbar) { toolbars -= toolbar; if (active === toolbar) active = null; toolbar.hide() }
@@ -136,6 +139,11 @@ internal class TextSelectionWindow(
     fun notifyScrollMovement() { active?.onScrollMovement() }
     fun activate(toolbar: NativeSelectionToolbar) { if (active !== toolbar) active?.hide(); active = toolbar }
 }
+
+internal fun isSelectAllKeyEvent(event: KeyEvent): Boolean =
+    event.type == KeyEventType.KeyDown &&
+        event.key == Key.A &&
+        (event.isCtrlPressed || event.isMetaPressed)
 
 internal fun isSelectionOrNavigationKeyEvent(event: KeyEvent): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
@@ -157,7 +165,17 @@ internal fun isSelectionOrNavigationKeyEvent(event: KeyEvent): Boolean {
     }
     return (event.isCtrlPressed || event.isMetaPressed) && (key == Key.A || key == Key.C || key == Key.X || key == Key.V)
 }
-private val LocalSelectionWindow = staticCompositionLocalOf<TextSelectionWindow?> { null }
+internal class ActiveTextSelectionRegistry {
+    private val activeOwners = LinkedHashSet<Any>()
+    val hasActiveSelection: Boolean
+        get() = activeOwners.isNotEmpty()
+    fun setActive(owner: Any, active: Boolean) {
+        if (active) activeOwners.add(owner) else activeOwners.remove(owner)
+    }
+}
+
+internal val LocalActiveTextSelectionRegistry = staticCompositionLocalOf<ActiveTextSelectionRegistry?> { null }
+internal val LocalSelectionWindow = staticCompositionLocalOf<TextSelectionWindow?> { null }
 
 private class RelativePositionSelectionRegistrar(
     val delegate: SelectionRegistrarImpl,
@@ -204,10 +222,56 @@ private class RelativePositionSelectionRegistrar(
     }
 }
 
+private class NoSelectAllTextToolbar(
+    private val delegate: TextToolbar,
+) : TextToolbar {
+    override val status: TextToolbarStatus
+        get() = delegate.status
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+    ) {
+        delegate.showMenu(
+            rect = rect,
+            onCopyRequested = onCopyRequested,
+            onPasteRequested = onPasteRequested,
+            onCutRequested = onCutRequested,
+            onSelectAllRequested = null,
+        )
+    }
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+        onAutofillRequested: (() -> Unit)?,
+    ) {
+        delegate.showMenu(
+            rect = rect,
+            onCopyRequested = onCopyRequested,
+            onPasteRequested = onPasteRequested,
+            onCutRequested = onCutRequested,
+            onSelectAllRequested = null,
+            onAutofillRequested = onAutofillRequested,
+        )
+    }
+
+    override fun hide() {
+        delegate.hide()
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun LumaSelectionContainer(
     modifier: Modifier = Modifier,
+    allowSelectAll: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     LumaSelectionConfiguration.initialize()
@@ -218,6 +282,9 @@ internal fun LumaSelectionContainer(
     val clipboard = LocalReadOnlySelectionClipboard.current ?: LocalClipboard.current
     val coroutineScope = rememberCoroutineScope()
     val textToolbar = LocalTextToolbar.current
+    val managerToolbar = remember(textToolbar, allowSelectAll) {
+        if (allowSelectAll) textToolbar else NoSelectAllTextToolbar(textToolbar)
+    }
     manager.hapticFeedBack = LocalHapticFeedback.current
     manager.onCopyHandler = remember(coroutineScope, clipboard) {
         { textToCopy: AnnotatedString ->
@@ -228,7 +295,7 @@ internal fun LumaSelectionContainer(
             }
         }
     }
-    manager.textToolbar = textToolbar
+    manager.textToolbar = managerToolbar
     manager.onSelectionChange = { selection = it }
     manager.selection = selection
     if (ComposeFoundationFlags.isSmartSelectionEnabled) {
@@ -243,15 +310,24 @@ internal fun LumaSelectionContainer(
 
     val listScrolling = LocalConversationScrolling.current
     val nativeToolbar = textToolbar as? NativeSelectionToolbar
+    val selectionRegistry = LocalActiveTextSelectionRegistry.current
+    val selectionActive = selection != null && !manager.isTriviallyCollapsedSelection()
     SideEffect {
+        selectionRegistry?.setActive(manager, selectionActive)
         if (listScrolling && selection != null && manager.draggingHandle == null) {
             nativeToolbar?.onScrollMovement()
         }
+    }
+    DisposableEffect(selectionRegistry, manager) {
+        onDispose { selectionRegistry?.setActive(manager, false) }
     }
 
     SimpleLayout(
         modifier = modifier
             .onPreviewKeyEvent { event ->
+                if (!allowSelectAll && isSelectAllKeyEvent(event)) {
+                    return@onPreviewKeyEvent true
+                }
                 if (isSelectionOrNavigationKeyEvent(event) && nativeToolbar != null && nativeToolbar.status == TextToolbarStatus.Hidden) {
                     nativeToolbar.allowNextGesture()
                 }
@@ -370,8 +446,10 @@ private fun NativeTextSelectionWindow(content: @Composable () -> Unit) {
     val window = remember(view, clipboard, start, processTextCatalog) {
         TextSelectionWindow(view, clipboard, start, processTextCatalog) { intent, callback -> latestLaunch(intent, callback) }
     }
+    val selectionRegistry = remember(view) { ActiveTextSelectionRegistry() }
     CompositionLocalProvider(
         LocalSelectionWindow provides window,
+        LocalActiveTextSelectionRegistry provides selectionRegistry,
         LocalReadOnlySelectionClipboard provides clipboard,
         LocalAutofill provides null,
         LocalAutofillManager provides null,
@@ -389,6 +467,7 @@ private fun NativeTextSelectionWindow(content: @Composable () -> Unit) {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
                     val shown = window.active
                     val anchorAtDown = shown?.anchorRevision ?: 0L
+                    val hiddenSelectionAtDown = selectionRegistry.hasActiveSelection && !window.hasShownToolbar
                     window.beginRootGesture()
                     var tap = true
                     var notifiedScroll = false
@@ -415,6 +494,8 @@ private fun NativeTextSelectionWindow(content: @Composable () -> Unit) {
                                 val clearSelection = !shown.keepsEditorFocus && !change.isConsumed
                                 shown.dismissOutside()
                                 if (clearSelection) focus.clearFocus()
+                            } else if (tap && hiddenSelectionAtDown && !change.isConsumed && !window.hasShownToolbar) {
+                                focus.clearFocus()
                             }
                             finished = true
                         }

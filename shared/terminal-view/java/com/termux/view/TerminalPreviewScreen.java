@@ -31,7 +31,82 @@ public final class TerminalPreviewScreen implements AutoCloseable {
         final byte[] ansi;final int[] widths,counts;final int longest;
         private PreparedText(byte[] ansi,int[] widths,int[] counts,int longest){this.ansi=ansi;this.widths=widths;this.counts=counts;this.longest=longest;}
     }
-    public static PreparedText prepareText(byte[] data){
+    static byte[] sanitizePreviewBytes(byte[] raw){
+        if(raw==null||raw.length==0)return new byte[0];
+        String s=new String(raw,StandardCharsets.UTF_8);
+        int n=s.length();
+        StringBuilder out=new StringBuilder(n);
+        int i=0;
+        while(i<n){
+            char ch=s.charAt(i);
+            if(ch==0x1b){
+                if(i+1>=n){i++;continue;}
+                char nxt=s.charAt(i+1);
+                if(nxt=='['){
+                    int j=i+2;
+                    while(j<n&&s.charAt(j)>=0x30&&s.charAt(j)<=0x3f)j++;
+                    int k=j;
+                    while(k<n&&s.charAt(k)>=0x20&&s.charAt(k)<=0x2f)k++;
+                    if(k<n&&s.charAt(k)>=0x40&&s.charAt(k)<=0x7e){
+                        if(s.charAt(k)=='m'&&k==j&&j-(i+2)<=128){
+                            boolean sgr=true;
+                            for(int p=i+2;p<j;p++){
+                                char pc=s.charAt(p);
+                                if(!((pc>='0'&&pc<='9')||pc==';'||pc==':')){sgr=false;break;}
+                            }
+                            if(sgr)out.append(s,i,k+1);
+                        }
+                        i=k+1;
+                    }else{
+                        i=k;
+                    }
+                }else if(nxt==']'||nxt=='P'||nxt=='_'||nxt=='^'||nxt=='X'){
+                    boolean isOsc=nxt==']';
+                    int j=i+2;
+                    while(j<n){
+                        char c=s.charAt(j);
+                        if(isOsc&&c==0x07){j++;break;}
+                        if(c==0x9c){j++;break;}
+                        if(c==0x1b&&j+1<n&&s.charAt(j+1)=='\\'){j+=2;break;}
+                        j++;
+                    }
+                    i=j;
+                }else if(nxt>=0x20&&nxt<=0x2f){
+                    int j=i+2;
+                    while(j<n&&s.charAt(j)>=0x20&&s.charAt(j)<=0x2f)j++;
+                    i=(j<n&&s.charAt(j)>=0x30&&s.charAt(j)<=0x7e)?j+1:j;
+                }else if(nxt>=0x30&&nxt<=0x7e){
+                    i+=2;
+                }else{
+                    i++;
+                }
+            }else if(ch==0x9b){
+                int j=i+1;
+                while(j<n&&s.charAt(j)>=0x30&&s.charAt(j)<=0x3f)j++;
+                while(j<n&&s.charAt(j)>=0x20&&s.charAt(j)<=0x2f)j++;
+                i=(j<n&&s.charAt(j)>=0x40&&s.charAt(j)<=0x7e)?j+1:j;
+            }else if(ch==0x9d||ch==0x90||ch==0x9f||ch==0x9e||ch==0x98){
+                boolean isOsc=ch==0x9d;
+                int j=i+1;
+                while(j<n){
+                    char c=s.charAt(j);
+                    if(isOsc&&c==0x07){j++;break;}
+                    if(c==0x9c){j++;break;}
+                    if(c==0x1b&&j+1<n&&s.charAt(j+1)=='\\'){j+=2;break;}
+                    j++;
+                }
+                i=j;
+            }else if((ch<0x20&&ch!='\r'&&ch!='\n'&&ch!='\t')||ch==0x7f||(ch>=0x80&&ch<=0x9f)){
+                i++;
+            }else{
+                out.append(ch);
+                i++;
+            }
+        }
+        return out.toString().getBytes(StandardCharsets.UTF_8);
+    }
+    public static PreparedText prepareText(byte[] raw){
+        byte[] data=sanitizePreviewBytes(raw);
         int end=data.length;boolean newline=false;
         while(end>0){
             int c=data[end-1];if(c=='\r'||c=='\n'){newline=true;end--;continue;}

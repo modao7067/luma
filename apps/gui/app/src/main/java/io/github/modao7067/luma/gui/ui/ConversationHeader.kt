@@ -179,10 +179,10 @@ internal fun ConversationHeader(
                     Surface(
                         color = dangerColor.copy(alpha = 0.12f),
                         border = BorderStroke(0.5.dp, dangerColor.copy(alpha = 0.32f)),
-                        shape = LumaCardShape(14.dp),
+                        shape = LumaCardShape(22.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Column(
                             Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -226,10 +226,10 @@ internal fun ConversationHeader(
                     if (visibleMetrics.isNotEmpty()) {
                         Surface(
                             color = colors.surfaceContainer.copy(alpha = 0.55f),
-                            shape = LumaCardShape(16.dp),
+                            shape = LumaCardShape(22.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
                         ) {
                             Column(
                                 Modifier.heightIn(max = 240.dp)

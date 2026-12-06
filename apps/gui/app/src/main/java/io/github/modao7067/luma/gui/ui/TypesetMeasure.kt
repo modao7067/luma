@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
+import java.util.Arrays
+import java.util.TreeSet
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -172,10 +174,16 @@ internal fun prepareTypesetInput(
     }
 
     val inlineRanges = annotated.getStringAnnotations(INLINE_CONTENT_TAG, 0, text.length)
-        .filter { it.end > it.start && it.item in inlineFormulas }
+        .mapNotNull { r ->
+            if (r.item !in inlineFormulas) return@mapNotNull null
+            val s = r.start.coerceIn(0, text.length)
+            val e = r.end.coerceIn(s, text.length)
+            if (e > s) AnnotatedString.Range(r.item, s, e) else null
+        }
+        .sortedWith(compareBy<AnnotatedString.Range<String>>({ it.start }, { it.end }))
     inlineRanges.forEach { r ->
-        boundaries.add(r.start.coerceIn(0, text.length))
-        boundaries.add(r.end.coerceIn(0, text.length))
+        boundaries.add(r.start)
+        boundaries.add(r.end)
     }
 
     val sortedBounds = boundaries.toIntArray()
@@ -225,12 +233,56 @@ internal fun prepareTypesetInput(
     val baseStyleId = resolveStyleId(baseSpan)
     val runs = ArrayList<TypesetRunInput>(sortedBounds.size)
 
+    val startOrder = if (styledRanges.isNotEmpty()) {
+        Array(styledRanges.size) { it }.also { order ->
+            Arrays.sort(order) { a, b -> styledRanges[a].start.compareTo(styledRanges[b].start) }
+        }
+    } else {
+        emptyArray()
+    }
+    val endOrder = if (styledRanges.isNotEmpty()) {
+        Array(styledRanges.size) { it }.also { order ->
+            Arrays.sort(order) { a, b -> styledRanges[a].end.compareTo(styledRanges[b].end) }
+        }
+    } else {
+        emptyArray()
+    }
+    val activeStyled = if (styledRanges.isNotEmpty()) TreeSet<Int>() else null
+    var startPtr = 0
+    var endPtr = 0
+    var inlinePtr = 0
+
     for (b in 0 until sortedBounds.size - 1) {
         val segStart = sortedBounds[b]
         val segEnd = sortedBounds[b + 1]
         if (segEnd <= segStart) continue
 
-        val inlineAnn = inlineRanges.firstOrNull { segStart >= it.start && segEnd <= it.end }
+        if (activeStyled != null) {
+            while (endPtr < endOrder.size && styledRanges[endOrder[endPtr]].end <= segStart) {
+                activeStyled.remove(endOrder[endPtr])
+                endPtr++
+            }
+            while (startPtr < startOrder.size && styledRanges[startOrder[startPtr]].start <= segStart) {
+                val idx = startOrder[startPtr++]
+                if (styledRanges[idx].end > segStart) {
+                    activeStyled.add(idx)
+                }
+            }
+        }
+
+        while (inlinePtr < inlineRanges.size && inlineRanges[inlinePtr].end <= segStart) {
+            inlinePtr++
+        }
+        var inlineAnn: AnnotatedString.Range<String>? = null
+        var inlineScan = inlinePtr
+        while (inlineScan < inlineRanges.size && inlineRanges[inlineScan].start <= segStart) {
+            val candidate = inlineRanges[inlineScan]
+            if (segStart >= candidate.start && segEnd <= candidate.end) {
+                inlineAnn = candidate
+                break
+            }
+            inlineScan++
+        }
         if (inlineAnn != null) {
             val spec = inlineFormulas[inlineAnn.item]
             if (spec != null) {
@@ -251,9 +303,9 @@ internal fun prepareTypesetInput(
         }
 
         var merged = baseSpan
-        for (sr in styledRanges) {
-            if (sr.start <= segStart && sr.end >= segEnd) {
-                merged = merged.merge(sr.item)
+        if (activeStyled != null) {
+            for (idx in activeStyled) {
+                merged = merged.merge(styledRanges[idx].item)
             }
         }
         val styleId = resolveStyleId(merged)

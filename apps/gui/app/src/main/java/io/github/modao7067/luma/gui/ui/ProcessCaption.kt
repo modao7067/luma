@@ -147,7 +147,10 @@ internal class SessionProcessDurationTracker(
     }
 }
 
-internal data class ProcessSummaryPart(val text: String, val emphasized: Boolean = false)
+internal data class ProcessSummaryPart(
+    val text: String,
+    val emphasized: Boolean = false,
+)
 
 internal fun processActiveVerb(item: ConversationItem, cli: String = "Codex"): String {
     val zh = LumaI18n.isZh()

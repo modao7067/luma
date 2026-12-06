@@ -4,6 +4,7 @@ import io.github.modao7067.luma.gui.i18n.LumaI18n
 import io.github.modao7067.luma.gui.i18n.tr
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,12 +31,15 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalDensity
@@ -72,6 +76,15 @@ private sealed interface CockpitSecondaryPage {
 @Composable
 private fun CockpitContent(state: CockpitState, actions: CockpitActions, previewDrawerOpen: Boolean, currentSessionId: () -> String?, currentBlankKey: () -> String) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val browser = rememberAgentBrowser()
+    val themeColors = MaterialTheme.colorScheme
+    val darkTheme = themeColors.background.luminance() < 0.5f
+    val nightModeFlag = configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    val surfaceArgb = themeColors.background.toArgb()
+    LaunchedEffect(browser, context, darkTheme, nightModeFlag, surfaceArgb) {
+        browser?.syncTheme(context, configuration, darkTheme, surfaceArgb)
+    }
     val inspection = LocalInspectionMode.current
     val prefs = remember(context, inspection) {
         if (inspection) null else runCatching { context.getSharedPreferences("cockpit-navigation", Context.MODE_PRIVATE) }.getOrNull()
@@ -130,6 +143,9 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         seenSaveableIds.add(it.summary.id)
     }
     val activeSessionId = selected?.summary?.id
+    LaunchedEffect(browser, activeSessionId) {
+        browser?.setActiveChatSession(activeSessionId)
+    }
     LaunchedEffect(activeSessionId) {
         if (activeSessionId != null) kotlinx.coroutines.delay(250)
         lastViews.keys.retainAll(setOfNotNull(activeSessionId))
@@ -171,16 +187,15 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
     var retainedBrowserSessionId by remember { mutableStateOf(selected?.summary?.id?.takeIf { state.browserOpen }) }
     if (selected != null && state.browserOpen) retainedBrowserSessionId = selected.summary.id
     val browserOffset = remember { Animatable(if (browserActive) 1f else 0f) }
-    var browserBackDragging by remember { mutableStateOf(false) }
-    var measuredWidthPx by remember { mutableIntStateOf(0) }
-    val slideWidthPx = (measuredWidthPx.takeIf { it > 0 } ?: viewportWidth.takeIf { it > 0 } ?: with(density) { 412.dp.roundToPx() }).toFloat()
-    LaunchedEffect(browserActive, browserBackDragging) {
-        if (!browserBackDragging) {
+    val latestBrowserActive by rememberUpdatedState(browserActive)
+    val fallbackSlideWidthPx = (viewportWidth.takeIf { it > 0 } ?: with(density) { 412.dp.roundToPx() }).toFloat()
+    LaunchedEffect(browserActive) {
+        if (browserActive || browserOffset.value > 0f) {
             keyboard?.hide()
-            if (browserActive && drawer.isOpen) closeDrawer()
-            browserOffset.animatePagePush(if (browserActive) 1f else 0f)
-            if (!browserActive) retainedBrowserSessionId = null
         }
+        if (browserActive && drawer.isOpen) closeDrawer()
+        browserOffset.animatePagePush(if (browserActive) 1f else 0f)
+        if (!browserActive) retainedBrowserSessionId = null
     }
 
     val liveSecondaryPage: CockpitSecondaryPage? = when {
@@ -193,16 +208,14 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
     if (liveSecondaryPage != null) retainedSecondaryPage = liveSecondaryPage
     val secondaryActive = liveSecondaryPage != null
     val secondaryOffset = remember { Animatable(if (secondaryActive) 1f else 0f) }
-    var secondaryBackDragging by remember { mutableStateOf(false) }
-    LaunchedEffect(secondaryActive, secondaryBackDragging) {
-        if (!secondaryBackDragging) {
-            if (secondaryActive) {
-                keyboard?.hide()
-                if (drawer.isOpen) closeDrawer()
-            }
-            secondaryOffset.animatePagePush(if (secondaryActive) 1f else 0f)
-            if (!secondaryActive) retainedSecondaryPage = null
+    val latestSecondaryActive by rememberUpdatedState(secondaryActive)
+    LaunchedEffect(secondaryActive) {
+        if (secondaryActive) {
+            keyboard?.hide()
+            if (drawer.isOpen) closeDrawer()
         }
+        secondaryOffset.animatePagePush(if (secondaryActive) 1f else 0f)
+        if (!secondaryActive) retainedSecondaryPage = null
     }
 
     val liveInlinePreview = state.filePreview?.takeIf { state.inventory == null }
@@ -210,13 +223,11 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
     if (liveInlinePreview != null) retainedInlinePreview = liveInlinePreview
     val previewActive = liveInlinePreview != null
     val previewOffset = remember { Animatable(if (previewActive) 1f else 0f) }
-    var previewBackDragging by remember { mutableStateOf(false) }
-    LaunchedEffect(previewActive, previewBackDragging) {
-        if (!previewBackDragging) {
-            if (previewActive) keyboard?.hide()
-            previewOffset.animatePagePush(if (previewActive) 1f else 0f)
-            if (!previewActive) retainedInlinePreview = null
-        }
+    val latestPreviewActive by rememberUpdatedState(previewActive)
+    LaunchedEffect(previewActive) {
+        if (previewActive) keyboard?.hide()
+        previewOffset.animatePagePush(if (previewActive) 1f else 0f)
+        if (!previewActive) retainedInlinePreview = null
     }
 
     fun dismissSecondaryPage() {
@@ -227,10 +238,36 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         }
     }
 
-    val secProgress = secondaryOffset.value.coerceIn(0f, 1f)
-    val prevProgress = previewOffset.value.coerceIn(0f, 1f)
-    val tier0Depth = (secProgress + (1f - secProgress) * prevProgress).coerceIn(0f, 1f)
-    val tier0Covered = secondaryActive || previewActive || tier0Depth > 0.01f
+    val tier0Animating by remember {
+        derivedStateOf {
+            val s = secondaryOffset.value.coerceIn(0f, 1f)
+            val p = previewOffset.value.coerceIn(0f, 1f)
+            (s + (1f - s) * p) > 0.01f
+        }
+    }
+    val tier0Covered = secondaryActive || previewActive || tier0Animating
+    val tier0ScrimVisible by remember {
+        derivedStateOf {
+            val s = secondaryOffset.value.coerceIn(0f, 1f)
+            val p = previewOffset.value.coerceIn(0f, 1f)
+            (s + (1f - s) * p) > 0.001f
+        }
+    }
+    val browserOffsetBlocking by remember { derivedStateOf { browserOffset.value >= 0.01f } }
+    val browserOffsetVisible by remember { derivedStateOf { browserOffset.value > 0.001f } }
+    val browserCovered = browserActive || browserOffsetBlocking
+    val browserVisible = browserActive || browserOffsetVisible
+    val drawerGesturesEnabled = !browserCovered && !tier0Covered
+
+    val secondaryOffsetVisible by remember { derivedStateOf { secondaryOffset.value > 0.001f } }
+    val secondaryEdgeVisible by remember { derivedStateOf { secondaryOffset.value < 0.999f } }
+    val secondaryVisible = secondaryActive || secondaryOffsetVisible
+
+    val previewOffsetBlocking by remember { derivedStateOf { previewOffset.value > 0.01f } }
+    val previewOffsetVisible by remember { derivedStateOf { previewOffset.value > 0.001f } }
+    val previewEdgeVisible by remember { derivedStateOf { previewOffset.value < 0.999f } }
+    val tier1Covered = !secondaryActive || previewActive || previewOffsetBlocking
+    val previewVisible = previewActive || previewOffsetVisible
 
     PredictiveBackHandler(enabled = drawer.isOpen && !browserActive && !secondaryActive && !previewActive) { progress ->
         try {
@@ -250,32 +287,33 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         }
     }
     PredictiveBackHandler(enabled = browserActive && !secondaryActive && !previewActive) { progress ->
-        browserBackDragging = true
         try {
             progress.collect { backEvent ->
                 val clamped = backEvent.progress.coerceIn(0f, 1f)
                 browserOffset.snapTo(1f - clamped)
             }
-            browserBackDragging = false
             actions.closeBrowser()
-            scope.launch {
-                browserOffset.animatePagePush(0f)
-                retainedBrowserSessionId = null
-            }
         } catch (cancelled: CancellationException) {
-            browserBackDragging = false
-            scope.launch { browserOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+            if (latestBrowserActive) {
+                scope.launch { browserOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+            }
             throw cancelled
         }
     }
 
     val hostInteractive = LocalSessionInteractive.current
-    Box(Modifier.fillMaxSize().onSizeChanged { measuredWidthPx = it.width }) {
+    Box(Modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalSessionInteractive provides (hostInteractive && !tier0Covered)) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer { translationX = -0.26f * slideWidthPx * tier0Depth }
+                    .graphicsLayer {
+                        val s = secondaryOffset.value.coerceIn(0f, 1f)
+                        val p = previewOffset.value.coerceIn(0f, 1f)
+                        val depth = (s + (1f - s) * p).coerceIn(0f, 1f)
+                        val width = if (size.width > 0f) size.width else fallbackSlideWidthPx
+                        translationX = -0.26f * width * depth
+                    }
                     .then(
                         if (!tier0Covered) Modifier
                         else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
@@ -288,172 +326,185 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                 CompositionLocalProvider(LocalDrawerOpen provides drawerVisible) {
                     DismissibleNavigationDrawer(
                         drawerState = drawer,
-                    gesturesEnabled = !browserActive && browserOffset.value < 0.01f && !tier0Covered,
-                    drawerContent = {
-                        DismissibleDrawerSheet(
-                            Modifier.widthIn(max = 316.dp),
-                            drawerShape = RectangleShape,
-                            drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                        ) {
-                            Row(Modifier.fillMaxSize()) {
-                                Box(Modifier.weight(1f).fillMaxHeight()) {
-                                    SessionSidebar(
-                                        state.sessions,
-                                        selected?.summary?.id,
-                                        onOpen = { actions.openSession(it); scope.launch { closeDrawer() } },
-                                        onNew = { cli -> actions.createDefaultCliSession(cli); scope.launch { closeDrawer() } },
-                                        enabledClis = enabledClis,
-                                        onRename = { id, title -> actions.renameSession(id, title) },
-                                        onArchive = { id -> actions.archiveSession(id) },
-                                        onRenameRequested = { target ->
-                                            sidebarRenaming = target
-                                            scope.launch { closeDrawer() }
-                                        },
-                                        freezeOrder = drawerVisible,
+                        gesturesEnabled = drawerGesturesEnabled,
+                        drawerContent = {
+                            DismissibleDrawerSheet(
+                                Modifier.widthIn(max = 316.dp),
+                                drawerShape = RectangleShape,
+                                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                            ) {
+                                Row(Modifier.fillMaxSize()) {
+                                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                                        SessionSidebar(
+                                            state.sessions,
+                                            selected?.summary?.id,
+                                            onOpen = { actions.openSession(it); scope.launch { closeDrawer() } },
+                                            onNew = { cli -> actions.createDefaultCliSession(cli); scope.launch { closeDrawer() } },
+                                            enabledClis = enabledClis,
+                                            onRename = { id, title -> actions.renameSession(id, title) },
+                                            onArchive = { id -> actions.archiveSession(id) },
+                                            onRenameRequested = { target ->
+                                                sidebarRenaming = target
+                                                scope.launch { closeDrawer() }
+                                            },
+                                            freezeOrder = drawerVisible,
+                                        )
+                                    }
+                                    VerticalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f),
                                     )
                                 }
-                                VerticalDivider(
-                                    thickness = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f),
-                                )
                             }
-                        }
-                    },
-                ) {
-                    Box(Modifier.fillMaxSize()) {
-                        CompositionLocalProvider(LocalSessionInteractive provides (hostInteractive && !tier0Covered && !drawerVisible)) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.background,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { translationX = -slideWidthPx * browserOffset.value.coerceIn(0f, 1f) }
-                                .then(
-                                    if (!browserActive && browserOffset.value < 0.01f) Modifier
-                                    else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
-                                        awaitPointerEventScope {
-                                            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                        },
+                    ) {
+                        Box(Modifier.fillMaxSize()) {
+                            CompositionLocalProvider(LocalSessionInteractive provides (hostInteractive && !tier0Covered && !drawerVisible)) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.background,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val width = if (size.width > 0f) size.width else fallbackSlideWidthPx
+                                            translationX = -width * browserOffset.value.coerceIn(0f, 1f)
                                         }
-                                    },
-                                ),
-                        ) {
-                            AnimatedContent(
-                                targetState = selected?.summary?.id,
-                                transitionSpec = {
-                                    fadeIn(menuMotionSpec(true)) togetherWith fadeOut(menuMotionSpec(false))
-                                },
-                                label = "cockpit-session-transition",
-                            ) { sessionId ->
-                                val activeView = if (sessionId == null) null else state.selected?.takeIf { it.summary.id == sessionId } ?: lastViews[sessionId]
-                                if (activeView == null) {
-                                    BlankConversation(
-                                        state, actions, currentSessionId, currentBlankKey,
-                                        onPickImages = { launchImagePicker("blank:${state.blank.key}") },
-                                        onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
-                                        onDrawer = { scope.launch { openDrawer() } },
-                                        onNew = { actions.createDefaultCliSession(state.blank.cli) },
-                                        onSettings = { usageOpen = false; settingsOpen = true },
-                                        onUsage = { settingsOpen = false; usageOpen = true },
-                                    )
-                                } else {
-                                    savedScreens.SaveableStateProvider(activeView.summary.id) {
-                                        SessionDetail(
-                                            state,
-                                            activeView,
-                                            actions,
-                                            onPickImages = { launchImagePicker("session:${activeView.summary.id}") },
-                                            onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
-                                            onDrawer = { scope.launch { openDrawer() } },
-                                            onNew = { actions.createDefaultCliSession(activeView.summary.cli) },
-                                            onSettings = { usageOpen = false; settingsOpen = true },
-                                            onUsage = { settingsOpen = false; usageOpen = true },
-                                            currentSessionId = currentSessionId,
-                                        )
+                                        .then(
+                                            if (!browserCovered) Modifier
+                                            else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                                }
+                                            },
+                                        ),
+                                ) {
+                                    AnimatedContent(
+                                        targetState = selected?.summary?.id,
+                                        transitionSpec = {
+                                            fadeIn(menuMotionSpec(true)) togetherWith fadeOut(menuMotionSpec(false))
+                                        },
+                                        label = "cockpit-session-transition",
+                                    ) { sessionId ->
+                                        val activeView = if (sessionId == null) null else state.selected?.takeIf { it.summary.id == sessionId } ?: lastViews[sessionId]
+                                        if (activeView == null) {
+                                            BlankConversation(
+                                                state, actions, currentSessionId, currentBlankKey,
+                                                onPickImages = { launchImagePicker("blank:${state.blank.key}") },
+                                                onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
+                                                onDrawer = { scope.launch { openDrawer() } },
+                                                onNew = { actions.createDefaultCliSession(state.blank.cli) },
+                                                onSettings = { usageOpen = false; settingsOpen = true },
+                                                onUsage = { settingsOpen = false; usageOpen = true },
+                                            )
+                                        } else {
+                                            savedScreens.SaveableStateProvider(activeView.summary.id) {
+                                                SessionDetail(
+                                                    state,
+                                                    activeView,
+                                                    actions,
+                                                    onPickImages = { launchImagePicker("session:${activeView.summary.id}") },
+                                                    onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
+                                                    onDrawer = { scope.launch { openDrawer() } },
+                                                    onNew = { actions.createDefaultCliSession(activeView.summary.cli) },
+                                                    onSettings = { usageOpen = false; settingsOpen = true },
+                                                    onUsage = { settingsOpen = false; usageOpen = true },
+                                                    currentSessionId = currentSessionId,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        }
-                        val browserOwnerId = selected?.summary?.id?.takeIf { browserActive } ?: retainedBrowserSessionId
-                        if (browserOwnerId != null && (browserActive || browserOffset.value > 0.001f)) {
-                            Row(
-                                Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer { translationX = slideWidthPx * (1f - browserOffset.value.coerceIn(0f, 1f)) },
-                            ) {
-                                VerticalDivider(
-                                    thickness = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f),
-                                )
-                                AttachedBrowserPane(
-                                    sessionId = browserOwnerId,
-                                    active = browserActive,
-                                    onBack = actions::closeBrowser,
-                                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                                    onQuoteSelection = { quote ->
-                                        val existing = selected?.draft.orEmpty()
-                                        actions.draft(if (existing.isBlank()) quote else existing.trimEnd() + "\n\n" + quote)
-                                        actions.closeBrowser()
-                                    },
+                            val browserOwnerId = selected?.summary?.id?.takeIf { browserActive } ?: retainedBrowserSessionId
+                            if (browserOwnerId != null && browserVisible) {
+                                Row(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val width = if (size.width > 0f) size.width else fallbackSlideWidthPx
+                                            translationX = width * (1f - browserOffset.value.coerceIn(0f, 1f))
+                                        },
+                                ) {
+                                    VerticalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f),
+                                    )
+                                    AttachedBrowserPane(
+                                        sessionId = browserOwnerId,
+                                        active = browserActive,
+                                        onBack = actions::closeBrowser,
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        onQuoteSelection = { quote ->
+                                            val existing = selected?.draft.orEmpty()
+                                            actions.draft(if (existing.isBlank()) quote else existing.trimEnd() + "\n\n" + quote)
+                                            actions.closeBrowser()
+                                        },
+                                    )
+                                }
+                            }
+                            if (drawer.isOpen) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(drawer) {
+                                            detectTapGestures { scope.launch { closeDrawer() } }
+                                        },
                                 )
                             }
                         }
-                        if (drawer.isOpen) {
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(drawer) {
-                                        detectTapGestures { scope.launch { closeDrawer() } }
-                                    },
-                            )
-                        }
-                    }
                     }
                 }
-                if (tier0Depth > 0.001f) {
+                if (tier0ScrimVisible) {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.22f * tier0Depth)),
+                            .drawBehind {
+                                val s = secondaryOffset.value.coerceIn(0f, 1f)
+                                val p = previewOffset.value.coerceIn(0f, 1f)
+                                val depth = (s + (1f - s) * p).coerceIn(0f, 1f)
+                                if (depth > 0.001f) {
+                                    drawRect(Color.Black, alpha = 0.22f * depth)
+                                }
+                            },
                     )
                 }
             }
         }
 
         PredictiveBackHandler(enabled = secondaryActive && !previewActive) { progress ->
-            secondaryBackDragging = true
             try {
                 progress.collect { backEvent ->
                     val clamped = backEvent.progress.coerceIn(0f, 1f)
                     secondaryOffset.snapTo(1f - clamped)
                 }
-                secondaryBackDragging = false
                 dismissSecondaryPage()
-                scope.launch {
-                    secondaryOffset.animatePagePush(0f)
-                    retainedSecondaryPage = null
-                }
             } catch (cancelled: CancellationException) {
-                secondaryBackDragging = false
-                scope.launch { secondaryOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+                if (latestSecondaryActive) {
+                    scope.launch { secondaryOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+                }
                 throw cancelled
             }
         }
 
         val displayedSecondary = liveSecondaryPage ?: retainedSecondaryPage
-        if (displayedSecondary != null && (secondaryActive || secProgress > 0.001f)) {
-            val tier1Covered = !secondaryActive || previewActive || prevProgress > 0.01f
-            val secCorner = ((1f - secProgress) * 26f).dp
+        if (displayedSecondary != null && secondaryVisible) {
             Row(
                 Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        translationX = slideWidthPx * (1f - secProgress) - 0.26f * slideWidthPx * prevProgress
+                        val s = secondaryOffset.value.coerceIn(0f, 1f)
+                        val p = previewOffset.value.coerceIn(0f, 1f)
+                        val width = if (size.width > 0f) size.width else fallbackSlideWidthPx
+                        translationX = width * (1f - s) - 0.26f * width * p
+                        val rounded = s < 0.999f
+                        clip = rounded
+                        shape = if (rounded) {
+                            val corner = ((1f - s) * 26f).dp
+                            RoundedCornerShape(topStart = corner, bottomStart = corner)
+                        } else {
+                            RectangleShape
+                        }
                     }
-                    .then(
-                        if (secProgress < 0.999f) Modifier.clip(RoundedCornerShape(topStart = secCorner, bottomStart = secCorner))
-                        else Modifier,
-                    )
                     .then(
                         if (!tier1Covered) Modifier
                         else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
@@ -463,7 +514,7 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                         },
                     ),
             ) {
-                if (secProgress < 0.999f) {
+                if (secondaryEdgeVisible) {
                     VerticalDivider(
                         thickness = 0.5.dp,
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f),
@@ -480,8 +531,10 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                                 enabledClis = enabledClis,
                                 onToggleCli = { cli, enabled ->
                                     val updated = if (enabled) enabledClis + cli else enabledClis - cli
-                                    enabledClis = updated
-                                    prefs?.edit()?.putStringSet("enabled_clis", updated)?.apply()
+                                    if (updated.isNotEmpty()) {
+                                        enabledClis = updated
+                                        prefs?.edit()?.putStringSet("enabled_clis", updated)?.apply()
+                                    }
                                 },
                                 onDismiss = { settingsOpen = false },
                             )
@@ -491,11 +544,16 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                             )
                         }
                     }
-                    if (prevProgress > 0.001f) {
+                    if (previewOffsetVisible) {
                         Box(
                             Modifier
                                 .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.22f * prevProgress)),
+                                .drawBehind {
+                                    val p = previewOffset.value.coerceIn(0f, 1f)
+                                    if (p > 0.001f) {
+                                        drawRect(Color.Black, alpha = 0.22f * p)
+                                    }
+                                },
                         )
                     }
                 }
@@ -503,36 +561,38 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         }
 
         PredictiveBackHandler(enabled = previewActive) { progress ->
-            previewBackDragging = true
             try {
                 progress.collect { backEvent ->
                     val clamped = backEvent.progress.coerceIn(0f, 1f)
                     previewOffset.snapTo(1f - clamped)
                 }
-                previewBackDragging = false
                 actions.closePreview()
-                scope.launch {
-                    previewOffset.animatePagePush(0f)
-                    retainedInlinePreview = null
-                }
             } catch (cancelled: CancellationException) {
-                previewBackDragging = false
-                scope.launch { previewOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+                if (latestPreviewActive) {
+                    scope.launch { previewOffset.animateTo(1f, PrismSprings.dragBackRelease()) }
+                }
                 throw cancelled
             }
         }
 
         val displayedPreview = liveInlinePreview ?: retainedInlinePreview
-        if (displayedPreview != null && (previewActive || prevProgress > 0.001f)) {
-            val prevCorner = ((1f - prevProgress) * 26f).dp
+        if (displayedPreview != null && previewVisible) {
             Row(
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer { translationX = slideWidthPx * (1f - prevProgress) }
-                    .then(
-                        if (prevProgress < 0.999f) Modifier.clip(RoundedCornerShape(topStart = prevCorner, bottomStart = prevCorner))
-                        else Modifier,
-                    )
+                    .graphicsLayer {
+                        val p = previewOffset.value.coerceIn(0f, 1f)
+                        val width = if (size.width > 0f) size.width else fallbackSlideWidthPx
+                        translationX = width * (1f - p)
+                        val rounded = p < 0.999f
+                        clip = rounded
+                        shape = if (rounded) {
+                            val corner = ((1f - p) * 26f).dp
+                            RoundedCornerShape(topStart = corner, bottomStart = corner)
+                        } else {
+                            RectangleShape
+                        }
+                    }
                     .then(
                         if (previewActive) Modifier
                         else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
@@ -542,7 +602,7 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                         },
                     ),
             ) {
-                if (prevProgress < 0.999f) {
+                if (previewEdgeVisible) {
                     VerticalDivider(
                         thickness = 0.5.dp,
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f),

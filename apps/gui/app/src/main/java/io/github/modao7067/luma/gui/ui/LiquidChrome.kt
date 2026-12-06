@@ -71,6 +71,8 @@ internal val FloatingChromeSize = 44.dp
 internal val FloatingChromeRadius = 22.dp
 internal val FloatingChromeHorizontalPadding = 12.dp
 internal val FloatingChromeVerticalPadding = 6.dp
+private val FloatingChromeTopReadingInset = 10.dp
+internal val FloatingChromeTopContentGap = FloatingChromeVerticalPadding + FloatingChromeTopReadingInset
 internal val FloatingOverlayBottomGap = 8.dp
 
 @Composable
@@ -250,7 +252,7 @@ internal fun LiquidScaffold(
                 CompositionLocalProvider(LocalGlassScene provides null) {
                     content(
                         PaddingValues(
-                            top = topDp + 10.dp + contentTopInset,
+                            top = topDp + FloatingChromeTopReadingInset + contentTopInset,
                             bottom = maxOf(bottomDp + readingGap, bottomChromeDp + floatingBottomClearance) + contentBottomInset,
                             start = contentLeftInset, end = contentRightInset,
                         ),
@@ -258,7 +260,7 @@ internal fun LiquidScaffold(
                 }
             }
             Box(Modifier.fillMaxSize()) {
-                overlay(PaddingValues(top = topDp + 10.dp + contentTopInset, bottom = bottomChromeDp + contentBottomInset))
+                overlay(PaddingValues(top = topDp + FloatingChromeTopReadingInset + contentTopInset, bottom = bottomChromeDp + contentBottomInset))
             }
             Box(
                 Modifier

@@ -13,7 +13,7 @@ final class TerminalTheme {
         for(int i=0;i<palette.length;i++)colors.setProperty("color"+i,hex(palette[i]));
         colors.setProperty("foreground",hex(0xffe4eaf5));
         colors.setProperty("background",hex(DEFAULT_BACKGROUND));
-        colors.setProperty("cursor",hex(0xffb8ddd8));
+        colors.setProperty("cursor",hex(0xffd97757));
         TerminalColors.COLOR_SCHEME.updateWith(colors);
     }
 

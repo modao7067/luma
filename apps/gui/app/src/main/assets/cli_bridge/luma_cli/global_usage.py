@@ -29,6 +29,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 
 def _is_zh() -> bool:
     return os.environ.get("LUMA_LANG", "zh").strip().lower().startswith("zh")
@@ -56,6 +61,10 @@ PRICING_OFFLINE_BACKOFF_SECONDS = 300
 MAX_HTTP_RESPONSE_BYTES = 1_048_576
 MAX_PRICING_RESPONSE_BYTES = 33_554_432
 MAX_SQLITE_SNAPSHOT_BYTES = 67_108_864
+MAX_DSH_DECOMPRESSED_BYTES = 134_217_728
+MAX_DSH_LINE_BYTES = 16_777_216
+MAX_PROBE_RPC_BUFFER_BYTES = 2_097_152
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 RateTuple = tuple[float, float, float, float, tuple[int, float, float, float, float] | None]
 
@@ -248,6 +257,15 @@ def _safe_float(val: Any) -> float | None:
             pass
     return None
 
+def _total_tokens(rec: dict[str, Any]) -> int:
+    return (
+        _safe_int(rec.get("uncachedInputTokens"))
+        + _safe_int(rec.get("cachedInputTokens"))
+        + _safe_int(rec.get("cacheCreationTokens"))
+        + _safe_int(rec.get("outputTokens"))
+        + _safe_int(rec.get("reasoningTokens"))
+    )
+
 def _parse_ts_ms(val: Any) -> int | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         if val <= 0:
@@ -297,7 +315,7 @@ def _normalize_model_id(raw: Any) -> str:
     low = m.lower()
     if low.startswith("claude-"):
         import re
-        low = re.sub(r"^claude-(\d+(?:\.\d+)?)-(sonnet|opus|haiku)(.*)$", r"claude-\2-\1\3", low)
+        low = re.sub(r"^claude-([4-9](?:\.\d+)?)-(sonnet|opus|haiku)(.*)$", r"claude-\2-\1\3", low)
         low = re.sub(r"^(claude-(?:sonnet|opus|haiku)-\d+)\.(\d+)(.*)$", r"\1-\2\3", low)
         return low
     return low
@@ -411,15 +429,53 @@ def _validate_http_url(url: Any) -> str | None:
     if not isinstance(url, str):
         return None
     cleaned = url.strip()
-    if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
         return None
     try:
         parsed = urllib.parse.urlparse(cleaned)
     except Exception:
         return None
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    origin = _url_origin(cleaned)
+    if origin is None:
+        return None
+    if scheme == "http" and origin[1] not in LOOPBACK_HOSTS:
         return None
     return cleaned
+
+
+def _is_trusted_deepseek_origin(url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host == "platform.deepseek.com":
+        return True
+    return host.endswith(".deepseek.com") and len(host) > len(".deepseek.com") and not host.startswith(".") and ".." not in host
 
 
 def _url_origin(url: str) -> tuple[str, str, int] | None:
@@ -429,6 +485,8 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
         return None
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return None
     host = (parsed.hostname or "").lower()
     if not host:
@@ -460,6 +518,85 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _urlopen_auth(req: urllib.request.Request, timeout: float):
     opener = urllib.request.build_opener(_SameOriginRedirectHandler())
     return opener.open(req, timeout=timeout)
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path):
+    if fcntl is None:
+        yield
+        return
+    fh = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
+_PROBE_PGIDS_LOCK = threading.Lock()
+_ACTIVE_PROBE_PROCS: dict[int, subprocess.Popen[Any]] = {}
+_PROBE_RUN_PROCS = threading.local()
+
+
+def _kill_probe_proc(pid: int, proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:
+        pass
+
+
+def _register_probe_proc(proc: subprocess.Popen[Any]) -> None:
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    state = getattr(_PROBE_RUN_PROCS, "state", None)
+    should_kill = False
+    with _PROBE_PGIDS_LOCK:
+        if isinstance(state, dict) and state.get("cancelled"):
+            should_kill = True
+        else:
+            _ACTIVE_PROBE_PROCS[pid] = proc
+            if isinstance(state, dict):
+                state["procs"][pid] = proc
+    if should_kill:
+        _kill_probe_proc(pid, proc)
+
+
+def _unregister_probe_proc(proc: subprocess.Popen[Any]) -> None:
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    state = getattr(_PROBE_RUN_PROCS, "state", None)
+    with _PROBE_PGIDS_LOCK:
+        if _ACTIVE_PROBE_PROCS.get(pid) is proc:
+            _ACTIVE_PROBE_PROCS.pop(pid, None)
+        if isinstance(state, dict) and state["procs"].get(pid) is proc:
+            state["procs"].pop(pid, None)
 
 
 def _read_response_bytes(resp: Any, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
@@ -590,18 +727,27 @@ def _open_readonly_sqlite(db_path: Path, timeout: float = 2.0):
         if db_bytes + wal_sig[0] <= MAX_SQLITE_SNAPSHOT_BYTES:
             with tempfile.TemporaryDirectory(prefix="luma-sqlite-") as tmpdir:
                 t_db = Path(tmpdir) / "db.sqlite"
+                t_wal = Path(str(t_db) + "-wal")
                 shutil.copy2(abs_path, t_db)
                 try:
-                    shutil.copy2(wal_path, Path(str(t_db) + "-wal"))
-                except FileNotFoundError:
-                    shutil.copy2(abs_path, t_db)
-                shm_path = Path(str(abs_path) + "-shm")
-                try:
-                    shutil.copy2(shm_path, Path(str(t_db) + "-shm"))
+                    os.chmod(t_db, 0o600)
                 except OSError:
                     pass
-                con = sqlite3.connect(f"{t_db.as_uri()}?mode=ro", uri=True, timeout=timeout)
                 try:
+                    shutil.copy2(wal_path, t_wal)
+                    try:
+                        os.chmod(t_wal, 0o600)
+                    except OSError:
+                        pass
+                except FileNotFoundError:
+                    shutil.copy2(abs_path, t_db)
+                    try:
+                        os.chmod(t_db, 0o600)
+                    except OSError:
+                        pass
+                con = sqlite3.connect(str(t_db), timeout=timeout)
+                try:
+                    con.execute("PRAGMA query_only = ON")
                     yield con
                 finally:
                     con.close()
@@ -612,6 +758,12 @@ def _open_readonly_sqlite(db_path: Path, timeout: float = 2.0):
     else:
         uri = f"{abs_path.as_uri()}?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=timeout)
+    if "immutable=1" not in uri and (is_wal_hdr or wal_sig is not None):
+        try:
+            con.execute("PRAGMA schema_version")
+        except sqlite3.OperationalError:
+            con.close()
+            con = sqlite3.connect(f"{abs_path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=timeout)
     try:
         yield con
     finally:
@@ -1010,6 +1162,11 @@ def _fetch_litellm_json() -> Any | None:
 
 
 def _sync_pricing_catalog(force: bool = False) -> dict[str, Any]:
+    with _file_lock(_cache_dir() / ".pricing-sync.lock"):
+        return _sync_pricing_catalog_locked(force=force)
+
+
+def _sync_pricing_catalog_locked(force: bool = False) -> dict[str, Any]:
     path = _pricing_cache_path()
     backoff_path = _pricing_backoff_path()
     now_sec = int(time.time())
@@ -1251,7 +1408,7 @@ def _lookup_model_rate(model_id: str) -> RateTuple | None:
 def _price_record(
     rec: dict[str, Any],
     catalog: dict[str, Any] | None = None,
-    event_count: int = 1,
+    event_count: int | None = 1,
 ) -> dict[str, Any]:
     uncached = _safe_int(rec.get("uncachedInputTokens"))
     cached = _safe_int(rec.get("cachedInputTokens"))
@@ -1279,7 +1436,7 @@ def _price_record(
     if rate is not None:
         in_m, out_m, read_m, write_m, tiered = rate
         prompt_tokens = uncached + cached + cache_write
-        if tiered is not None and (prompt_tokens / max(1, event_count)) > tiered[0]:
+        if tiered is not None and event_count is not None and (prompt_tokens / max(1, event_count)) > tiered[0]:
             _, in_m, out_m, read_m, write_m = tiered
 
         cat_in = (uncached * in_m / 1_000_000.0) * multiplier
@@ -1314,12 +1471,12 @@ def _price_record(
             },
         }
 
-    if is_explicit_free and (reported == 0.0 or rate is None):
+    if is_explicit_free and (reported is None or reported == 0.0):
         return {
             "totalTokens": total,
             "costUsd": 0.0,
             "costSource": "providerReported",
-            "cacheSavingsUsd": cache_savings,
+            "cacheSavingsUsd": 0.0,
             "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
         }
 
@@ -1871,6 +2028,64 @@ def _serialize_pricing_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_codex_plan_status(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    key = raw.strip().lower().replace("-", "_")
+    if key in ("pending", "todo", "not_started"):
+        return "pending"
+    if key in ("in_progress", "inprogress", "running", "active"):
+        return "in_progress"
+    if key in ("completed", "done", "finished", "succeeded"):
+        return "completed"
+    if key == "skipped":
+        return "skipped"
+    if key in ("failed", "error"):
+        return "failed"
+    if key in ("cancelled", "canceled", "aborted"):
+        return "cancelled"
+    return "unknown"
+
+
+def _parse_codex_rollout_plan(raw: Any, turn_ordinal: int) -> tuple[bool, dict[str, Any] | None]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s.startswith("{"):
+            return False, None
+        try:
+            raw = json.loads(s)
+        except ValueError:
+            return False, None
+    if not isinstance(raw, dict):
+        return False, None
+    raw_plan = raw.get("plan")
+    if not isinstance(raw_plan, list):
+        return False, None
+    entries: list[dict[str, Any]] = []
+    for item in raw_plan:
+        if not isinstance(item, dict):
+            return False, None
+        step = item.get("step") or item.get("content") or item.get("title")
+        if not isinstance(step, str) or not step.strip():
+            return False, None
+        entries.append({
+            "text": step.strip(),
+            "status": _normalize_codex_plan_status(item.get("status")),
+        })
+    if not entries:
+        return True, None
+    explanation = raw.get("explanation")
+    plan_obj: dict[str, Any] = {
+        "source": "codexPlan",
+        "entries": entries,
+        "turnOrdinal": turn_ordinal if turn_ordinal > 0 else 0,
+        "knownStatus": True,
+    }
+    if isinstance(explanation, str) and explanation.strip():
+        plan_obj["explanation"] = explanation.strip()
+    return True, plan_obj
+
+
 def summarize_codex_rollout(
     rollout_path: str | Path,
     catalog: dict[str, Any] | None = None,
@@ -1890,6 +2105,9 @@ def summarize_codex_rollout(
     context_window: int | None = None
     last_model: str | None = None
     last_speed: str | None = None
+    user_event_ordinal = 0
+    user_response_ordinal = 0
+    latest_task_plan: dict[str, Any] | None = None
     path = Path(rollout_path)
     if path.is_file():
         try:
@@ -1907,16 +2125,38 @@ def summarize_codex_rollout(
                     state["_line_offset"] = line_idx
                     t = obj.get("type")
                     payload = obj.get("payload")
-                    if t == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count":
-                        info = payload.get("info")
-                        if isinstance(info, dict):
-                            if isinstance(info.get("last_token_usage"), dict):
-                                last_usage = info["last_token_usage"]
-                            if isinstance(info.get("total_token_usage"), dict):
-                                total_usage = info["total_token_usage"]
-                            cw = _safe_int(info.get("model_context_window"))
-                            if cw > 0:
-                                context_window = cw
+                    if t == "event_msg" and isinstance(payload, dict):
+                        ptype = payload.get("type")
+                        if ptype == "user_message":
+                            user_event_ordinal += 1
+                        elif ptype == "plan_update":
+                            ok_p, parsed_p = _parse_codex_rollout_plan(
+                                payload,
+                                user_event_ordinal or user_response_ordinal,
+                            )
+                            if ok_p:
+                                latest_task_plan = parsed_p
+                        elif ptype == "token_count":
+                            info = payload.get("info")
+                            if isinstance(info, dict):
+                                if isinstance(info.get("last_token_usage"), dict):
+                                    last_usage = info["last_token_usage"]
+                                if isinstance(info.get("total_token_usage"), dict):
+                                    total_usage = info["total_token_usage"]
+                                cw = _safe_int(info.get("model_context_window"))
+                                if cw > 0:
+                                    context_window = cw
+                    elif t == "response_item" and isinstance(payload, dict):
+                        ptype = payload.get("type")
+                        if ptype == "message" and payload.get("role") == "user":
+                            user_response_ordinal += 1
+                        elif ptype == "function_call" and payload.get("name") == "update_plan":
+                            ok_p, parsed_p = _parse_codex_rollout_plan(
+                                payload.get("arguments"),
+                                user_event_ordinal or user_response_ordinal,
+                            )
+                            if ok_p:
+                                latest_task_plan = parsed_p
                     rec = _codex_rollout_parse_line(obj, state, require_ts=False)
                     if rec is not None:
                         priced_rec = _price_record(rec, catalog=active_cat, event_count=1)
@@ -1968,6 +2208,8 @@ def summarize_codex_rollout(
         "modelContextWindow": context_window,
         "model": last_model or state.get("model"),
         "speed": last_speed if last_speed is not None else ("fast" if state.get("fast") else None),
+        "taskPlan": latest_task_plan,
+        "userTurnCount": user_event_ordinal or user_response_ordinal,
     }
 
 
@@ -2252,10 +2494,18 @@ def _scan_grok(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[
     session_dirs_by_sid: dict[str, Path] = {}
 
     if sessions_dir.is_dir():
-        for ws_dir in sorted(sessions_dir.iterdir()):
+        try:
+            ws_dirs = sorted(sessions_dir.iterdir())
+        except OSError:
+            ws_dirs = []
+        for ws_dir in ws_dirs:
             if not ws_dir.is_dir():
                 continue
-            for s_dir in sorted(ws_dir.iterdir()):
+            try:
+                s_dirs = sorted(ws_dir.iterdir())
+            except OSError:
+                continue
+            for s_dir in s_dirs:
                 if s_dir.is_dir():
                     session_dirs_by_sid[s_dir.name] = s_dir
 
@@ -2715,52 +2965,91 @@ def _iter_dsh_json_objects(path: Path, on_obj: Any) -> bool:
     except OSError:
         return False
 
+    def _consume_line_text(raw_line: str, idx: int) -> None:
+        if idx == 0 and raw_line.startswith("\ufeff"):
+            raw_line = raw_line[1:]
+        line = raw_line.strip()
+        if not line:
+            return
+        try:
+            obj = json.loads(line)
+        except Exception:
+            return
+        if isinstance(obj, dict) and isinstance(obj.get("type"), str):
+            on_obj(obj)
+
+    def _consume_raw_line(raw_bytes: bytes, idx: int) -> None:
+        _consume_line_text(raw_bytes.decode("utf-8", errors="replace"), idx)
+
     def _consume_lines(line_iter: Any) -> None:
         for idx, raw_line in enumerate(line_iter):
-            if idx == 0 and raw_line.startswith("\ufeff"):
-                raw_line = raw_line[1:]
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(obj, dict) and isinstance(obj.get("type"), str):
-                on_obj(obj)
+            _consume_line_text(raw_line, idx)
 
     if magic == b"\x28\xb5\x2f\xfd":
         try:
             from compression import zstd
+            deadline = time.monotonic() + 15.0
+            total_bytes = 0
             with zstd.ZstdFile(path, "rb") as zf:
-                with io.TextIOWrapper(zf, encoding="utf-8", errors="replace") as wrapper:
-                    _consume_lines(wrapper)
+                for idx, raw_bytes in enumerate(zf):
+                    if time.monotonic() > deadline:
+                        return False
+                    total_bytes += len(raw_bytes)
+                    if total_bytes > MAX_DSH_DECOMPRESSED_BYTES:
+                        return False
+                    _consume_raw_line(raw_bytes, idx)
             return True
         except ImportError:
             proc: subprocess.Popen[bytes] | None = None
-            wrapper = None
             try:
                 proc = subprocess.Popen(
                     ["zstd", "-dc", "--", str(path)],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    cwd="/",
                 )
                 if proc.stdout is None:
                     return False
-                wrapper = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace")
+                fd = proc.stdout.fileno()
                 deadline = time.monotonic() + 15.0
-                _consume_lines(wrapper)
+                buf = bytearray()
+                total_bytes = 0
+                line_idx = 0
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    ready, _, _ = select.select([fd], [], [], min(0.25, rem))
+                    if not ready:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_DSH_DECOMPRESSED_BYTES:
+                        return False
+                    buf.extend(chunk)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        raw_line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        _consume_raw_line(raw_line, line_idx)
+                        line_idx += 1
+                    if len(buf) > MAX_DSH_LINE_BYTES:
+                        return False
+                if buf:
+                    _consume_raw_line(bytes(buf), line_idx)
                 rem = max(0.1, deadline - time.monotonic())
                 rc = proc.wait(timeout=rem)
                 return rc == 0
             except Exception:
                 return False
             finally:
-                if wrapper is not None:
-                    try:
-                        wrapper.close()
-                    except Exception:
-                        pass
                 if proc is not None:
                     if proc.stdout is not None:
                         try:
@@ -3357,7 +3646,11 @@ def _scan_qoder(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list
                     pass
         logs_sess_dir = base_p / "logs" / "sessions"
         if logs_sess_dir.is_dir():
-            for sid_dir in logs_sess_dir.iterdir():
+            try:
+                sid_dirs = list(logs_sess_dir.iterdir())
+            except OSError:
+                sid_dirs = []
+            for sid_dir in sid_dirs:
                 if not sid_dir.is_dir() or sid_dir.name in project_sids:
                     continue
                 seg_dir = sid_dir / "segments"
@@ -4370,6 +4663,14 @@ def _merge_archived_daily_entry(target: dict[str, Any], source: dict[str, Any]) 
     for lbl in s_labels:
         if isinstance(lbl, str) and lbl and lbl not in t_labels and len(t_labels) < 4:
             t_labels.append(lbl)
+    t_srcs = [s for s in target.get("sourceDigests", []) if isinstance(s, str)] if isinstance(target.get("sourceDigests"), list) else []
+    s_srcs = [s for s in source.get("sourceDigests", []) if isinstance(s, str)] if isinstance(source.get("sourceDigests"), list) else []
+    if t_srcs or s_srcs:
+        target["sourceDigests"] = sorted(set(t_srcs) | set(s_srcs))
+
+
+def _source_digest(source_key: str) -> str:
+    return hashlib.sha256(source_key.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
 def _migrate_archived_agy_aliases(by_tz_all: dict[str, Any]) -> None:
@@ -4485,173 +4786,114 @@ def collect_summary(
     pricing_catalog = _sync_pricing_catalog(force=refresh) if sync_pricing else _get_pricing_catalog()
     pricing_digest = str(pricing_catalog.get("digest") or "")
 
-    archive = _load_daily_archive()
-    seeded_tzs: list[str] = archive.setdefault("seededTimezones", [])
-    by_tz_all: dict[str, Any] = archive.setdefault("byTz", {})
-    tz_archive: dict[str, dict[str, Any]] = by_tz_all.setdefault(resolved_tz_key, {})
-    pricing_changed = bool(pricing_digest) and archive.get("pricingDigest") != pricing_digest
-    archive_rev_changed = archive.get("scannerRev") != SCANNER_REV
-    raw_tz_revs = archive.get("scannerRevByTz")
-    if archive_rev_changed or not isinstance(raw_tz_revs, dict):
-        scanner_revs: dict[str, int] = {}
-        if archive_rev_changed:
-            archive["scannerRevByTz"] = scanner_revs
-    else:
-        scanner_revs = raw_tz_revs
-    scanner_changed = archive_rev_changed or (
-        isinstance(raw_tz_revs, dict) and scanner_revs.get(resolved_tz_key) != SCANNER_REV
-    )
-
-    if archive_rev_changed:
-        _migrate_archived_agy_aliases(by_tz_all)
-
-    if pricing_changed or archive_rev_changed:
-        for tz_days in by_tz_all.values():
-            if not isinstance(tz_days, dict):
-                continue
-            for day_models in tz_days.values():
-                if not isinstance(day_models, dict):
-                    continue
-                for arch_entry in day_models.values():
-                    if isinstance(arch_entry, dict):
-                        _reprice_archived_entry(arch_entry, pricing_catalog)
-
-    rolling_30d_start = today_start - dt.timedelta(days=29)
-    rolling_30d_start_key = rolling_30d_start.strftime("%Y-%m-%d")
-    rolling_30d_cutoff_ms = int(rolling_30d_start.timestamp() * 1000)
-    if resolved_tz_key not in seeded_tzs or norm_period == "all" or refresh or pricing_changed or scanner_changed:
-        scan_cutoff_ms = 0
-    else:
-        scan_cutoff_ms = min(period_cutoff_ms, rolling_30d_cutoff_ms)
-
-    scan_cache = {"version": CACHE_VERSION, "files": {}} if (refresh or scanner_changed) else _load_scan_cache()
-    cache_files = scan_cache.setdefault("files", {})
-    home = Path.home()
-
-    records: list[dict[str, Any]] = []
-    records.extend(_scan_codex(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_claude(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_antigravity(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_opencode(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_pi(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_deepseek(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_kimi(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_grok(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_qoder(home, cache_files, scan_cutoff_ms))
-    records.extend(_scan_codebuddy(home, cache_files, scan_cutoff_ms))
-
-    for dead_key in [
-        k for k in list(cache_files.keys())
-        if not isinstance(k, str) or not os.path.exists(_cache_key_path(k))
-    ]:
-        cache_files.pop(dead_key, None)
-
-    _save_scan_cache(scan_cache)
-
-    scan_start_day_key = (
-        ""
-        if scan_cutoff_ms <= 0
-        else dt.datetime.fromtimestamp(scan_cutoff_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
-    )
-
-    live_daily: dict[str, dict[str, dict[str, Any]]] = {}
-    priced_records: list[tuple[dict[str, Any], dt.datetime, dict[str, Any]]] = []
-
-    for rec in records:
-        ts_ms = rec["timestampMs"]
-        if ts_ms < scan_cutoff_ms or ts_ms > now_ms + 3_600_000:
-            continue
-        priced = _price_record(rec, catalog=pricing_catalog)
-        tot_tok = priced["totalTokens"]
-        if tot_tok <= 0:
-            continue
-        rec_dt = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz)
-        if hourly and ts_ms >= period_cutoff_ms:
-            priced_records.append((rec, rec_dt, priced))
-
-        day_key = rec_dt.strftime("%Y-%m-%d")
-        if scan_start_day_key and day_key < scan_start_day_key:
-            continue
-        cli = rec["cli"]
-        model = rec["model"]
-        m_key = f"{cli}::{model}"
-        day_slot = live_daily.setdefault(day_key, {})
-        d_entry = day_slot.setdefault(
-            m_key,
-            {
-                "cli": cli,
-                "model": model,
-                "events": 0,
-                "uncachedInputTokens": 0,
-                "cachedInputTokens": 0,
-                "cacheCreationTokens": 0,
-                "cacheWrite1hTokens": 0,
-                "outputTokens": 0,
-                "reasoningTokens": 0,
-                "totalTokens": 0,
-                "costUsd": 0.0,
-                "providerReportedCostUsd": 0.0,
-                "modelPricedCostUsd": 0.0,
-                "unpricedEvents": 0,
-                "unpricedTokens": 0,
-                "cacheSavingsUsd": 0.0,
-                "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
-                "uiLabels": [],
-                "fixedReported": {
-                    "events": 0,
-                    "tokens": 0,
-                    "costUsd": 0.0,
-                    "cacheSavingsUsd": 0.0,
-                    "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
-                },
-                "repriceBuckets": {},
-            },
-        )
-        cost_usd = priced["costUsd"]
-        cost_src = priced["costSource"]
-        d_entry["events"] += 1
-        d_entry["uncachedInputTokens"] += rec["uncachedInputTokens"]
-        d_entry["cachedInputTokens"] += rec["cachedInputTokens"]
-        d_entry["cacheCreationTokens"] += rec["cacheCreationTokens"]
-        d_entry["cacheWrite1hTokens"] = _safe_int(d_entry.get("cacheWrite1hTokens")) + _safe_int(rec.get("cacheWrite1hTokens"))
-        d_entry["outputTokens"] += rec["outputTokens"]
-        d_entry["reasoningTokens"] += rec["reasoningTokens"]
-        d_entry["totalTokens"] += tot_tok
-        d_entry["costUsd"] += cost_usd
-        d_entry["cacheSavingsUsd"] += priced["cacheSavingsUsd"]
-        for ck in ("input", "cacheRead", "cacheWrite", "output"):
-            d_entry["categoryCostUsd"][ck] += priced["categoryCostUsd"][ck]
-        if cost_src == "providerReported":
-            d_entry["providerReportedCostUsd"] += cost_usd
-            fr = d_entry["fixedReported"]
-            fr["events"] += 1
-            fr["tokens"] += tot_tok
-            fr["costUsd"] += cost_usd
-            fr["cacheSavingsUsd"] += priced["cacheSavingsUsd"]
-            for ck in ("input", "cacheRead", "cacheWrite", "output"):
-                fr["categoryCostUsd"][ck] += priced["categoryCostUsd"][ck]
+    with _file_lock(_cache_dir() / ".usage-summary.lock"):
+        archive = _load_daily_archive()
+        seeded_tzs: list[str] = archive.setdefault("seededTimezones", [])
+        by_tz_all: dict[str, Any] = archive.setdefault("byTz", {})
+        tz_archive: dict[str, dict[str, Any]] = by_tz_all.setdefault(resolved_tz_key, {})
+        pricing_changed = bool(pricing_digest) and archive.get("pricingDigest") != pricing_digest
+        archive_rev_changed = archive.get("scannerRev") != SCANNER_REV
+        raw_tz_revs = archive.get("scannerRevByTz")
+        if archive_rev_changed or not isinstance(raw_tz_revs, dict):
+            scanner_revs: dict[str, int] = {}
+            if archive_rev_changed:
+                archive["scannerRevByTz"] = scanner_revs
         else:
-            if cost_src == "modelPriced":
-                d_entry["modelPricedCostUsd"] += cost_usd
-            else:
-                d_entry["unpricedEvents"] += 1
-                d_entry["unpricedTokens"] += tot_tok
-            prompt_tok = (
-                rec["uncachedInputTokens"]
-                + rec["cachedInputTokens"]
-                + rec["cacheCreationTokens"]
-            )
-            tier_band = (
-                0 if prompt_tok <= 128_000 else (1 if prompt_tok <= 200_000 else (2 if prompt_tok <= 272_000 else 3))
-            )
-            rate_obj = _lookup_model_rate_in_catalog(model, pricing_catalog)
-            cat_above = 1 if (rate_obj is not None and rate_obj[4] is not None and prompt_tok > rate_obj[4][0]) else 0
-            speed_str = str(rec.get("speed") or "")
-            rb_key = f"{speed_str}|{tier_band}|{cat_above}"
-            rb = d_entry["repriceBuckets"].setdefault(
-                rb_key,
+            scanner_revs = raw_tz_revs
+        scanner_changed = archive_rev_changed or (
+            isinstance(raw_tz_revs, dict) and scanner_revs.get(resolved_tz_key) != SCANNER_REV
+        )
+
+        if archive_rev_changed:
+            _migrate_archived_agy_aliases(by_tz_all)
+
+        if pricing_changed or archive_rev_changed:
+            for tz_days in by_tz_all.values():
+                if not isinstance(tz_days, dict):
+                    continue
+                for day_models in tz_days.values():
+                    if not isinstance(day_models, dict):
+                        continue
+                    for arch_entry in day_models.values():
+                        if isinstance(arch_entry, dict):
+                            _reprice_archived_entry(arch_entry, pricing_catalog)
+
+        rolling_30d_start = today_start - dt.timedelta(days=29)
+        rolling_30d_start_key = rolling_30d_start.strftime("%Y-%m-%d")
+        rolling_30d_cutoff_ms = int(rolling_30d_start.timestamp() * 1000)
+        if resolved_tz_key not in seeded_tzs or norm_period == "all" or refresh or pricing_changed or scanner_changed:
+            scan_cutoff_ms = 0
+        else:
+            scan_cutoff_ms = min(period_cutoff_ms, rolling_30d_cutoff_ms)
+
+        prev_cache_files: dict[str, Any] = {}
+        if scanner_changed:
+            prev_cache = _load_scan_cache()
+            if isinstance(prev_cache.get("files"), dict):
+                prev_cache_files = prev_cache["files"]
+        scan_cache = {"version": CACHE_VERSION, "files": {}} if (refresh or scanner_changed) else _load_scan_cache()
+        cache_files = scan_cache.setdefault("files", {})
+        home = Path.home()
+
+        records: list[dict[str, Any]] = []
+        for scanner in (
+            _scan_codex,
+            _scan_claude,
+            _scan_antigravity,
+            _scan_opencode,
+            _scan_pi,
+            _scan_deepseek,
+            _scan_kimi,
+            _scan_grok,
+            _scan_qoder,
+            _scan_codebuddy,
+        ):
+            try:
+                records.extend(scanner(home, cache_files, scan_cutoff_ms))
+            except Exception:
+                continue
+
+        for dead_key in [
+            k for k in list(cache_files.keys())
+            if not isinstance(k, str) or not os.path.exists(_cache_key_path(k))
+        ]:
+            cache_files.pop(dead_key, None)
+
+        _save_scan_cache(scan_cache)
+
+        scan_start_day_key = (
+            ""
+            if scan_cutoff_ms <= 0
+            else dt.datetime.fromtimestamp(scan_cutoff_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        )
+
+        live_daily: dict[str, dict[str, dict[str, Any]]] = {}
+        priced_records: list[tuple[dict[str, Any], dt.datetime, dict[str, Any]]] = []
+
+        for rec in records:
+            ts_ms = rec["timestampMs"]
+            if ts_ms < scan_cutoff_ms or ts_ms > now_ms + 3_600_000:
+                continue
+            priced = _price_record(rec, catalog=pricing_catalog)
+            tot_tok = priced["totalTokens"]
+            if tot_tok <= 0:
+                continue
+            rec_dt = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz)
+            if hourly and ts_ms >= period_cutoff_ms:
+                priced_records.append((rec, rec_dt, priced))
+
+            day_key = rec_dt.strftime("%Y-%m-%d")
+            if scan_start_day_key and day_key < scan_start_day_key:
+                continue
+            cli = rec["cli"]
+            model = rec["model"]
+            m_key = f"{cli}::{model}"
+            day_slot = live_daily.setdefault(day_key, {})
+            d_entry = day_slot.setdefault(
+                m_key,
                 {
-                    "speed": speed_str or None,
+                    "cli": cli,
+                    "model": model,
                     "events": 0,
                     "uncachedInputTokens": 0,
                     "cachedInputTokens": 0,
@@ -4659,41 +4901,175 @@ def collect_summary(
                     "cacheWrite1hTokens": 0,
                     "outputTokens": 0,
                     "reasoningTokens": 0,
+                    "totalTokens": 0,
+                    "costUsd": 0.0,
+                    "providerReportedCostUsd": 0.0,
+                    "modelPricedCostUsd": 0.0,
+                    "unpricedEvents": 0,
+                    "unpricedTokens": 0,
+                    "cacheSavingsUsd": 0.0,
+                    "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
+                    "uiLabels": [],
+                    "fixedReported": {
+                        "events": 0,
+                        "tokens": 0,
+                        "costUsd": 0.0,
+                        "cacheSavingsUsd": 0.0,
+                        "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
+                    },
+                    "repriceBuckets": {},
                 },
             )
-            rb["events"] += 1
-            rb["uncachedInputTokens"] += rec["uncachedInputTokens"]
-            rb["cachedInputTokens"] += rec["cachedInputTokens"]
-            rb["cacheCreationTokens"] += rec["cacheCreationTokens"]
-            rb["cacheWrite1hTokens"] = _safe_int(rb.get("cacheWrite1hTokens")) + _safe_int(rec.get("cacheWrite1hTokens"))
-            rb["outputTokens"] += rec["outputTokens"]
-            rb["reasoningTokens"] += rec["reasoningTokens"]
-        ui_lbl = rec.get("uiLabel")
-        if isinstance(ui_lbl, str) and ui_lbl and ui_lbl not in d_entry["uiLabels"] and len(d_entry["uiLabels"]) < 4:
-            d_entry["uiLabels"].append(ui_lbl)
+            cost_usd = priced["costUsd"]
+            cost_src = priced["costSource"]
+            d_entry["events"] += 1
+            d_entry["uncachedInputTokens"] += rec["uncachedInputTokens"]
+            d_entry["cachedInputTokens"] += rec["cachedInputTokens"]
+            d_entry["cacheCreationTokens"] += rec["cacheCreationTokens"]
+            d_entry["cacheWrite1hTokens"] = _safe_int(d_entry.get("cacheWrite1hTokens")) + _safe_int(rec.get("cacheWrite1hTokens"))
+            d_entry["outputTokens"] += rec["outputTokens"]
+            d_entry["reasoningTokens"] += rec["reasoningTokens"]
+            d_entry["totalTokens"] += tot_tok
+            d_entry["costUsd"] += cost_usd
+            d_entry["cacheSavingsUsd"] += priced["cacheSavingsUsd"]
+            for ck in ("input", "cacheRead", "cacheWrite", "output"):
+                d_entry["categoryCostUsd"][ck] += priced["categoryCostUsd"][ck]
+            if cost_src == "providerReported":
+                d_entry["providerReportedCostUsd"] += cost_usd
+                fr = d_entry["fixedReported"]
+                fr["events"] += 1
+                fr["tokens"] += tot_tok
+                fr["costUsd"] += cost_usd
+                fr["cacheSavingsUsd"] += priced["cacheSavingsUsd"]
+                for ck in ("input", "cacheRead", "cacheWrite", "output"):
+                    fr["categoryCostUsd"][ck] += priced["categoryCostUsd"][ck]
+            else:
+                if cost_src == "modelPriced":
+                    d_entry["modelPricedCostUsd"] += cost_usd
+                else:
+                    d_entry["unpricedEvents"] += 1
+                    d_entry["unpricedTokens"] += tot_tok
+                prompt_tok = (
+                    rec["uncachedInputTokens"]
+                    + rec["cachedInputTokens"]
+                    + rec["cacheCreationTokens"]
+                )
+                tier_band = (
+                    0 if prompt_tok <= 128_000 else (1 if prompt_tok <= 200_000 else (2 if prompt_tok <= 272_000 else 3))
+                )
+                rate_obj = _lookup_model_rate_in_catalog(model, pricing_catalog)
+                cat_above = 1 if (rate_obj is not None and rate_obj[4] is not None and prompt_tok > rate_obj[4][0]) else 0
+                speed_str = str(rec.get("speed") or "")
+                rb_key = f"{speed_str}|{tier_band}|{cat_above}"
+                rb = d_entry["repriceBuckets"].setdefault(
+                    rb_key,
+                    {
+                        "speed": speed_str or None,
+                        "events": 0,
+                        "uncachedInputTokens": 0,
+                        "cachedInputTokens": 0,
+                        "cacheCreationTokens": 0,
+                        "cacheWrite1hTokens": 0,
+                        "outputTokens": 0,
+                        "reasoningTokens": 0,
+                    },
+                )
+                rb["events"] += 1
+                rb["uncachedInputTokens"] += rec["uncachedInputTokens"]
+                rb["cachedInputTokens"] += rec["cachedInputTokens"]
+                rb["cacheCreationTokens"] += rec["cacheCreationTokens"]
+                rb["cacheWrite1hTokens"] = _safe_int(rb.get("cacheWrite1hTokens")) + _safe_int(rec.get("cacheWrite1hTokens"))
+                rb["outputTokens"] += rec["outputTokens"]
+                rb["reasoningTokens"] += rec["reasoningTokens"]
+            ui_lbl = rec.get("uiLabel")
+            if isinstance(ui_lbl, str) and ui_lbl and ui_lbl not in d_entry["uiLabels"] and len(d_entry["uiLabels"]) < 4:
+                d_entry["uiLabels"].append(ui_lbl)
 
-    for day_key, live_models in live_daily.items():
-        arch_day = tz_archive.setdefault(day_key, {})
-        for m_key, live_entry in live_models.items():
-            existing = arch_day.get(m_key)
-            if (
-                scanner_changed
-                or not isinstance(existing, dict)
-                or _safe_int(live_entry.get("totalTokens")) >= _safe_int(existing.get("totalTokens"))
-            ):
-                arch_day[m_key] = live_entry
+        live_sources_by_day_model: dict[tuple[str, str], set[str]] = {}
+        for src_key, c_entry in cache_files.items():
+            if not isinstance(src_key, str) or not isinstance(c_entry, dict):
+                continue
+            c_recs = c_entry.get("records")
+            if not isinstance(c_recs, list) or not c_recs:
+                continue
+            src_dig = _source_digest(src_key)
+            for rec in c_recs:
+                if not isinstance(rec, dict):
+                    continue
+                ts_ms = rec.get("timestampMs")
+                if not isinstance(ts_ms, (int, float)) or ts_ms < scan_cutoff_ms or ts_ms > now_ms + 3_600_000:
+                    continue
+                cli = rec.get("cli")
+                model = rec.get("model")
+                if not cli or not model:
+                    continue
+                day_k = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+                if scan_start_day_key and day_k < scan_start_day_key:
+                    continue
+                live_sources_by_day_model.setdefault((day_k, f"{cli}::{model}"), set()).add(src_dig)
 
-    prune_before_key = (today_start - dt.timedelta(days=400)).strftime("%Y-%m-%d")
-    for dk in [k for k in tz_archive.keys() if k < prune_before_key]:
-        tz_archive.pop(dk, None)
-    if resolved_tz_key not in seeded_tzs:
-        seeded_tzs.append(resolved_tz_key)
-    if pricing_digest:
-        archive["pricingDigest"] = pricing_digest
-    scanner_revs[resolved_tz_key] = SCANNER_REV
-    archive["scannerRevByTz"] = scanner_revs
-    archive["scannerRev"] = SCANNER_REV
-    _save_daily_archive(archive)
+        missing_prev_day_models: set[tuple[str, str]] = set()
+        if scanner_changed and prev_cache_files:
+            for src_key, c_entry in prev_cache_files.items():
+                if not isinstance(src_key, str) or os.path.exists(_cache_key_path(src_key)):
+                    continue
+                if not isinstance(c_entry, dict):
+                    continue
+                c_recs = c_entry.get("records")
+                if not isinstance(c_recs, list):
+                    continue
+                for rec in c_recs:
+                    if not isinstance(rec, dict):
+                        continue
+                    ts_ms = rec.get("timestampMs")
+                    cli = rec.get("cli")
+                    model = rec.get("model")
+                    if not isinstance(ts_ms, (int, float)) or not cli or not model:
+                        continue
+                    day_k = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+                    missing_prev_day_models.add((day_k, f"{cli}::{model}"))
+
+        for day_key, live_models in live_daily.items():
+            arch_day = tz_archive.setdefault(day_key, {})
+            for m_key, live_entry in live_models.items():
+                live_srcs = sorted(live_sources_by_day_model.get((day_key, m_key), ()))
+                if live_srcs:
+                    live_entry["sourceDigests"] = live_srcs
+                existing = arch_day.get(m_key)
+                if not isinstance(existing, dict):
+                    arch_day[m_key] = live_entry
+                    continue
+                live_tok = _safe_int(live_entry.get("totalTokens"))
+                existing_tok = _safe_int(existing.get("totalTokens"))
+                if live_tok >= existing_tok:
+                    if live_tok == existing_tok:
+                        prev_srcs = existing.get("sourceDigests")
+                        if isinstance(prev_srcs, list) and prev_srcs:
+                            merged_srcs = sorted({s for s in prev_srcs if isinstance(s, str)} | set(live_srcs))
+                            if merged_srcs:
+                                live_entry["sourceDigests"] = merged_srcs
+                    arch_day[m_key] = live_entry
+                elif scanner_changed:
+                    existing_srcs = existing.get("sourceDigests")
+                    if isinstance(existing_srcs, list) and existing_srcs:
+                        existing_set = {s for s in existing_srcs if isinstance(s, str)}
+                        can_replace = bool(existing_set) and existing_set.issubset(set(live_srcs))
+                    else:
+                        can_replace = day_key >= today_key and (day_key, m_key) not in missing_prev_day_models
+                    if can_replace:
+                        arch_day[m_key] = live_entry
+
+        prune_before_key = (today_start - dt.timedelta(days=400)).strftime("%Y-%m-%d")
+        for dk in [k for k in tz_archive.keys() if k < prune_before_key]:
+            tz_archive.pop(dk, None)
+        if resolved_tz_key not in seeded_tzs:
+            seeded_tzs.append(resolved_tz_key)
+        if pricing_digest:
+            archive["pricingDigest"] = pricing_digest
+        scanner_revs[resolved_tz_key] = SCANNER_REV
+        archive["scannerRevByTz"] = scanner_revs
+        archive["scannerRev"] = SCANNER_REV
+        _save_daily_archive(archive)
 
     rolling_30d_cost_by_cli: dict[str, float] = {}
     for dk, m_map in tz_archive.items():
@@ -5237,6 +5613,7 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                 text=True,
                 start_new_session=True,
             )
+            _register_probe_proc(proc)
             try:
                 deadline = time.monotonic() + 3.0
                 pending = bytearray()
@@ -5263,6 +5640,8 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                             if "error" in message or not isinstance(result, dict):
                                 raise ValueError("Codex quota RPC failed")
                             return result
+                        if len(pending) > MAX_PROBE_RPC_BUFFER_BYTES:
+                            raise ValueError("Codex quota RPC response too large")
                         if not select.select([proc.stdout], [], [], remaining)[0]:
                             raise TimeoutError("Codex quota RPC timed out")
                         chunk = os.read(proc.stdout.fileno(), 65536)
@@ -5306,6 +5685,7 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                         "credits": None,
                     }
             finally:
+                _unregister_probe_proc(proc)
                 for pipe in (proc.stdin, proc.stdout):
                     if pipe is not None:
                         try:
@@ -5803,6 +6183,7 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
     env = dict(os.environ)
     env["HOME"] = str(home)
     proc: subprocess.Popen[bytes] | None = None
+    timed_out = False
     try:
         proc = subprocess.Popen(
             [agy_bin, "-p", "/usage", "--output-format", "json"],
@@ -5813,20 +6194,10 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
             env=env,
             start_new_session=True,
         )
+        _register_probe_proc(proc)
         out_bytes, err_bytes = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
+        timed_out = True
         return {
             "cli": "Antigravity",
             "planType": "Antigravity CLI",
@@ -5848,6 +6219,17 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
             "windows": [],
             "credits": None,
         }
+    finally:
+        if proc is not None:
+            _unregister_probe_proc(proc)
+            if timed_out or proc.poll() is None:
+                _kill_probe_proc(proc.pid, proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     out_text = out_bytes.decode("utf-8", errors="replace")
     err_text = err_bytes.decode("utf-8", errors="replace")
@@ -6047,12 +6429,27 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
 
     proc: subprocess.Popen[bytes] | None = None
     deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    buf = bytearray()
 
     def _read_rpc_response(target_id: int) -> dict[str, Any]:
         assert proc is not None and proc.stdout is not None
         fd = proc.stdout.fileno()
-        buf = b""
         while True:
+            while b"\n" in buf:
+                nl = buf.index(b"\n")
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == target_id:
+                    return msg
+            if len(buf) > MAX_PROBE_RPC_BUFFER_BYTES:
+                raise ValueError("Grok RPC response too large")
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError("Grok RPC timed out")
@@ -6064,29 +6461,19 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
             chunk = os.read(fd, 65536)
             if not chunk:
                 raise EOFError("Grok RPC closed stdout")
-            buf += chunk
-            while b"\n" in buf:
-                raw_line, buf = buf.split(b"\n", 1)
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(msg, dict) and msg.get("id") == target_id:
-                    return msg
+            buf.extend(chunk)
 
     try:
         proc = subprocess.Popen(
             [grok_bin, "--no-auto-update", "agent", "--no-leader", "stdio"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             cwd=str(home),
             env=env,
             start_new_session=True,
         )
+        _register_probe_proc(proc)
         assert proc.stdin is not None
         init_req = {
             "jsonrpc": "2.0",
@@ -6178,6 +6565,7 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
         }
     finally:
         if proc is not None:
+            _unregister_probe_proc(proc)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -6311,7 +6699,8 @@ def _probe_deepseek_limits(home: Path) -> dict[str, Any]:
             last_exc = exc
 
     platform_token = auth.get("platformToken") or ""
-    safe_issuer = _validate_http_url(auth.get("platformIssuer") or "https://platform.deepseek.com")
+    raw_issuer = auth.get("platformIssuer") or "https://platform.deepseek.com"
+    safe_issuer = _validate_http_url(raw_issuer) if _is_trusted_deepseek_origin(raw_issuer) else None
     if platform_token and safe_issuer is not None:
         platform_issuer = safe_issuer.rstrip("/")
         try:
@@ -6960,8 +7349,117 @@ _DEFAULT_HAS_OPENCODE_GO_AUTH = _has_opencode_go_auth
 _DEFAULT_PROBE_OPENCODE_LIMITS = _probe_opencode_limits
 
 
+def _has_limit_snapshot_data(item: Any) -> bool:
+    if not isinstance(item, dict) or item.get("status") != "ok":
+        return False
+    windows = item.get("windows")
+    has_win = isinstance(windows, list) and len(windows) > 0
+    return has_win or isinstance(item.get("credits"), dict)
+
+
+def _normalize_limit_snapshot_entry(item: dict[str, Any], lang: str, fallback_iso: str) -> dict[str, Any]:
+    raw_windows = item.get("windows")
+    windows = [dict(w) for w in raw_windows if isinstance(w, dict)] if isinstance(raw_windows, list) else []
+    raw_credits = item.get("credits")
+    credits = dict(raw_credits) if isinstance(raw_credits, dict) else None
+    updated_at = item.get("updatedAt")
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        updated_at = fallback_iso
+    return {
+        "cli": str(item.get("cli") or ""),
+        "planType": item.get("planType") if isinstance(item.get("planType"), str) and item.get("planType") else None,
+        "updatedAt": updated_at.strip(),
+        "windows": windows,
+        "credits": credits,
+        "lang": lang,
+    }
+
+
+def _load_limit_snapshots_archive(cache_dir: Path) -> tuple[dict[str, dict[str, Any]], bool]:
+    archive_path = cache_dir / "usage-limits-snapshots-v1.json"
+    entries: dict[str, dict[str, Any]] = {}
+    dirty = False
+    if archive_path.is_file():
+        try:
+            raw = json.loads(archive_path.read_text("utf-8"))
+            raw_entries = raw.get("entries") if isinstance(raw, dict) else None
+            if isinstance(raw_entries, dict):
+                for key, val in raw_entries.items():
+                    if isinstance(key, str) and isinstance(val, dict) and _has_limit_snapshot_data({**val, "status": "ok"}):
+                        entries[key] = val
+        except Exception:
+            pass
+    if not entries:
+        for legacy_name in (
+            "usage-limits-cache-v5.json",
+            "usage-limits-cache-v4.json",
+            "usage-limits-cache-v3.json",
+            "usage-limits-cache-v2.json",
+            "usage-limits-cache-v1.json",
+        ):
+            legacy_path = cache_dir / legacy_name
+            if not legacy_path.is_file():
+                continue
+            try:
+                legacy = json.loads(legacy_path.read_text("utf-8"))
+                if not isinstance(legacy, dict):
+                    continue
+                legacy_lang = str(legacy.get("lang") or "zh")
+                fallback_iso = str(legacy.get("generatedAt") or dt.datetime.now(dt.timezone.utc).isoformat())
+                providers = legacy.get("providers")
+                if not isinstance(providers, list):
+                    continue
+                for p in providers:
+                    if not _has_limit_snapshot_data(p):
+                        continue
+                    cli_name = str(p.get("cli") or "").strip()
+                    if not cli_name:
+                        continue
+                    slot_key = f"{cli_name}::{legacy_lang}"
+                    norm = _normalize_limit_snapshot_entry(p, legacy_lang, fallback_iso)
+                    prev = entries.get(slot_key)
+                    if prev is None or (_parse_ts_ms(norm.get("updatedAt")) or 0) > (_parse_ts_ms(prev.get("updatedAt")) or 0):
+                        entries[slot_key] = norm
+                        dirty = True
+            except Exception:
+                continue
+    return entries, dirty
+
+
+def _lookup_limit_snapshot(entries: dict[str, dict[str, Any]], cli: str, lang: str) -> dict[str, Any] | None:
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for key, val in entries.items():
+        if not isinstance(val, dict) or val.get("cli") != cli:
+            continue
+        ts_ms = _parse_ts_ms(val.get("updatedAt")) or 0
+        same_lang = 1 if val.get("lang") == lang or key == f"{cli}::{lang}" else 0
+        candidates.append((ts_ms, same_lang, val))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    return candidates[-1][2]
+
+
+def _build_historical_limit_result(cli: str, snap: dict[str, Any], fallback_iso: str) -> dict[str, Any]:
+    raw_windows = snap.get("windows")
+    windows = [dict(w) for w in raw_windows if isinstance(w, dict)] if isinstance(raw_windows, list) else []
+    raw_credits = snap.get("credits")
+    credits = dict(raw_credits) if isinstance(raw_credits, dict) else None
+    return {
+        "cli": cli,
+        "planType": snap.get("planType") if isinstance(snap.get("planType"), str) and snap.get("planType") else None,
+        "updatedAt": str(snap.get("updatedAt") or fallback_iso),
+        "source": "session_fallback",
+        "status": "ok",
+        "message": None,
+        "windows": windows,
+        "credits": credits,
+    }
+
+
 def collect_limits(fresh: bool = False, probe_timeout: float = 20.0) -> dict[str, Any]:
-    cache_path = _cache_dir() / "usage-limits-cache-v5.json"
+    cache_dir = _cache_dir()
+    cache_path = cache_dir / "usage-limits-cache-v5.json"
     now_sec = time.time()
     lang = _lang_code()
     if not fresh and cache_path.is_file():
@@ -7015,8 +7513,17 @@ def collect_limits(fresh: bool = False, probe_timeout: float = 20.0) -> dict[str
     results_map: dict[str, dict[str, Any]] = {}
     timed_out = False
     if active_probes:
+        run_state: dict[str, Any] = {"cancelled": False, "procs": {}}
+
+        def _run_scoped_probe(fn: Any) -> Any:
+            _PROBE_RUN_PROCS.state = run_state
+            try:
+                return fn(home)
+            finally:
+                _PROBE_RUN_PROCS.state = None
+
         task_res = _run_daemon_tasks(
-            {name: (lambda p=p: p(home)) for name, p in active_probes},
+            {name: (lambda p=p: _run_scoped_probe(p)) for name, p in active_probes},
             timeout=probe_timeout,
         )
         for name, _ in active_probes:
@@ -7048,6 +7555,50 @@ def collect_limits(fresh: bool = False, probe_timeout: float = 20.0) -> dict[str
                         "windows": [],
                         "credits": None,
                     }
+        if timed_out:
+            with _PROBE_PGIDS_LOCK:
+                run_state["cancelled"] = True
+                dangling = list(run_state["procs"].items())
+                run_state["procs"].clear()
+                for pid, proc in dangling:
+                    if _ACTIVE_PROBE_PROCS.get(pid) is proc:
+                        _ACTIVE_PROBE_PROCS.pop(pid, None)
+            for pid, proc in dangling:
+                _kill_probe_proc(pid, proc)
+
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    snapshots, snapshots_dirty = _load_limit_snapshots_archive(cache_dir)
+    for name, _ in active_probes:
+        cur = results_map.get(name)
+        if not isinstance(cur, dict) or cur.get("status") == "unconfigured":
+            continue
+        hist = _lookup_limit_snapshot(snapshots, name, lang)
+        if _has_limit_snapshot_data(cur):
+            cur_ts = _parse_ts_ms(cur.get("updatedAt")) or 0
+            hist_ts = (_parse_ts_ms(hist.get("updatedAt")) or 0) if hist else 0
+            if cur.get("source") == "session_fallback" and hist is not None and hist_ts > cur_ts:
+                results_map[name] = _build_historical_limit_result(name, hist, now_iso)
+            else:
+                slot_key = f"{name}::{lang}"
+                prev = snapshots.get(slot_key)
+                prev_ts = (_parse_ts_ms(prev.get("updatedAt")) or 0) if isinstance(prev, dict) else -1
+                if cur.get("source") == "live" or prev is None or cur_ts > prev_ts:
+                    norm = _normalize_limit_snapshot_entry(cur, lang, now_iso)
+                    if prev != norm:
+                        snapshots[slot_key] = norm
+                        snapshots_dirty = True
+        elif hist is not None:
+            results_map[name] = _build_historical_limit_result(name, hist, now_iso)
+
+    if snapshots_dirty:
+        try:
+            _atomic_write_text(
+                cache_dir / "usage-limits-snapshots-v1.json",
+                json.dumps({"version": 1, "entries": snapshots}, ensure_ascii=False),
+                mode=0o600,
+            )
+        except Exception:
+            pass
 
     def _provider_sort_rank(item: dict[str, Any]) -> int:
         has_data = bool(item.get("windows")) or item.get("credits") is not None

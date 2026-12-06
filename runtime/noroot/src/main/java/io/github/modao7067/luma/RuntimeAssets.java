@@ -131,7 +131,12 @@ final class RuntimeAssets {
             write(launcher,("#!/bin/sh\nexec /opt/luma/pnpm/node_modules/@pnpm/exe.linux-arm64/pnpm "+(command.equals("pnpx")?"dlx ":"")+"\"$@\"\n").getBytes(StandardCharsets.UTF_8));
             Os.chmod(launcher.getAbsolutePath(),0755);
         }
-        write(new File(directory(c),"socket-name"),(LinuxEnvironment.socketName(c)+"\n").getBytes(StandardCharsets.UTF_8));
+        LinuxEnvironment.writeSocketNameFile(c);
+    }
+    static synchronized void syncProfileSocket(Context c)throws IOException {
+        File root=LinuxEnvironment.root(c);
+        File profileDir=new File(root,"etc/profile.d");
+        if(profileDir.isDirectory())write(new File(profileDir,"luma.sh"),profileScript(c,root).getBytes(StandardCharsets.UTF_8));
     }
     static synchronized void ensureGuest(Context c)throws Exception {
         File root=LinuxEnvironment.root(c);

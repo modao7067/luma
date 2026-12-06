@@ -2,7 +2,9 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 import unicodedata
 import uuid
@@ -11,8 +13,50 @@ from .base import Session, item, parse_ts_ms, text, user_text
 from .i18n import tr
 from .transport import Rejected
 from .metrics import cache_ratio, claude_result, claude_context, estimate_cost, number
+from .task_plan import (
+    apply_claude_task_tool,
+    build_task_plan,
+    claude_tasks_to_entries,
+    new_claude_task_state,
+    parse_todo_write,
+    rebind_claude_task_result,
+)
 from .claude_history import (_sanitize_path, _parse_transcript_entries, _build_conversation_chain,
                              _is_visible_message, _is_internal_message, _is_human_turn)
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_CLAUDE_HELP_LOCK = threading.Lock()
+_CLAUDE_HELP_CACHE = {}
+
+def claude_help_output(binary=None, cwd=None):
+    cmd_bin = binary or "claude"
+    cache_key = None
+    if subprocess.run is _ORIG_SUBPROCESS_RUN:
+        resolved = cmd_bin if os.path.sep in cmd_bin else shutil.which(cmd_bin)
+        if resolved:
+            try:
+                real = os.path.realpath(resolved)
+                st = os.stat(real)
+                cache_key = (real, st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = None
+        if cache_key is not None:
+            with _CLAUDE_HELP_LOCK:
+                cached = _CLAUDE_HELP_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+    try:
+        kwargs = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "timeout": 10}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        result = subprocess.run([cmd_bin, "--help"], **kwargs)
+        help_output = result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        help_output = ""
+    if cache_key is not None and help_output:
+        with _CLAUDE_HELP_LOCK:
+            _CLAUDE_HELP_CACHE[cache_key] = help_output
+    return help_output
 
 def _permission_modes():
     return [
@@ -106,12 +150,7 @@ class ClaudeProjectionMixin:
     permission_revision = 0
 
     def detect_permissions(self):
-        try:
-            result = subprocess.run(["claude", "--help"], cwd=self.config["cwd"], capture_output=True,
-                                    encoding="utf-8", errors="replace", timeout=10)
-            help_output = result.stdout if result.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            help_output = ""
+        help_output = claude_help_output(getattr(self, "_binary", None) or None, cwd=self.config["cwd"])
         self.permission_modes, self.allow_bypass = permission_options(help_output, os.geteuid() == 0)
 
     def validate_permission(self, value):
@@ -195,6 +234,7 @@ class ClaudeProjectionMixin:
             prev_rows = dict(self.rows)
             self.rows.clear()
             self.usage_message = {}
+            self._reset_claude_task_plan()
             for e in chain:
                 if _is_visible_message(e) and e.get("uuid") not in local_cmd_uuids:
                     self.project(e)
@@ -240,7 +280,15 @@ class ClaudeProjectionMixin:
                     last_m = next((m for m, _ in reversed(list(by_msg.values())) if m), self.data.get("model"))
                     self.usage_rows = (
                         cache_ratio(tot_read, tot_in + tot_read + tot_write, tr("累计输入缓存命中", "Total input cache hit"))
-                        + estimate_cost(last_m, uncached_input=tot_in, cache_read=tot_read, cache_write=tot_write, output=tot_out, cache_write_1h=tot_write_1h)
+                        + estimate_cost(
+                            last_m,
+                            uncached_input=tot_in,
+                            cache_read=tot_read,
+                            cache_write=tot_write,
+                            output=tot_out,
+                            cache_write_1h=tot_write_1h,
+                            event_count=len(by_msg),
+                        )
                     )
             self.publish_usage()
         self._discover_history_subagents(content)
@@ -452,6 +500,64 @@ class ClaudeProjectionMixin:
             if fields:
                 self.subagent(aid, **fields)
 
+    def _reset_claude_task_plan(self):
+        self._claude_task_state = new_claude_task_state()
+        self.set_task_plan(None)
+
+    def _apply_claude_plan_tool(self, tool_name, raw_input, key, tool_use_id=""):
+        if tool_name == "TodoWrite":
+            ok, entries = parse_todo_write(raw_input, allow_description=False)
+            if not ok:
+                return False
+            self.set_task_plan(
+                build_task_plan(
+                    "claudeTodo",
+                    entries,
+                    self.current_user_turn_ordinal(),
+                    source_item_id=key,
+                )
+            )
+            return True
+        if tool_name in ("TaskCreate", "TaskUpdate"):
+            state = getattr(self, "_claude_task_state", None)
+            if state is None:
+                state = new_claude_task_state()
+                self._claude_task_state = state
+            if not apply_claude_task_tool(state, tool_name, raw_input, tool_use_id=tool_use_id):
+                return False
+            entries = claude_tasks_to_entries(state)
+            self.set_task_plan(
+                build_task_plan(
+                    "claudeTask",
+                    entries,
+                    self.current_user_turn_ordinal(),
+                    source_item_id=key,
+                )
+            )
+            return True
+        return False
+
+    def _handle_claude_plan_result(self, key, tool_use_id, outcome_text, is_error):
+        old = self.rows.get(key)
+        if not old:
+            return
+        if is_error:
+            if old.get("kind") == "task_plan":
+                self.row({**old, "kind": "tool"})
+            return
+        if old.get("toolName") == "TaskCreate":
+            state = getattr(self, "_claude_task_state", None)
+            if state is not None and rebind_claude_task_result(state, tool_use_id, outcome_text):
+                entries = claude_tasks_to_entries(state)
+                self.set_task_plan(
+                    build_task_plan(
+                        "claudeTask",
+                        entries,
+                        self.current_user_turn_ordinal(),
+                        source_item_id=key,
+                    )
+                )
+
     def project(self, e):
         if _is_internal_message(e): return
         message = e.get("message", {})
@@ -484,8 +590,13 @@ class ClaudeProjectionMixin:
             elif kind == "tool_use":
                 key = "tool-" + b["id"]
                 old = self.rows.get(key, {})
-                self.row(item(key, "tool", b.get("name", tr("工具", "Tool")), kind="tool", toolName=b.get("name", ""),
-                              input=json.dumps(b.get("input", {}), ensure_ascii=False),
+                tname = b.get("name", "")
+                tinput = b.get("input", {})
+                row_kind = "tool"
+                if old.get("status") != "failed" and self._apply_claude_plan_tool(tname, tinput, key, tool_use_id=b["id"]):
+                    row_kind = "task_plan"
+                self.row(item(key, "tool", tname or tr("工具", "Tool"), kind=row_kind, toolName=tname,
+                              input=json.dumps(tinput, ensure_ascii=False),
                               status=old.get("status", "running"), outcome=old.get("outcome", ""), media=old.get("media", []),
                               timestampMs=old.get("timestampMs") or ts, completedAtMs=old.get("completedAtMs", 0)))
             elif kind == "tool_result":
@@ -493,16 +604,20 @@ class ClaudeProjectionMixin:
                 old = self.rows.get(key, item(key, "tool", tr("工具", "Tool"), kind="tool"))
                 keep_bg = not b.get("is_error") and key in getattr(self, "background_tasks", {}).values()
                 next_status = "failed" if b.get("is_error") else ("running" if keep_bg else "completed")
+                outcome_text = text(b.get("content", ""))
                 updates = {
-                    "outcome": text(b.get("content", "")),
+                    "outcome": outcome_text,
                     "media": self.media(b.get("content")),
                     "status": next_status,
                 }
+                if b.get("is_error") and old.get("kind") == "task_plan":
+                    updates["kind"] = "tool"
                 if not old.get("timestampMs") and ts:
                     updates["timestampMs"] = ts
                 if ts and next_status != "running":
                     updates["completedAtMs"] = ts
                 self.row({**old, **updates})
+                self._handle_claude_plan_result(key, b["tool_use_id"], outcome_text, bool(b.get("is_error")))
 
             elif kind in ("image", "document"):
                 if role != "user" or _is_human_turn(e):

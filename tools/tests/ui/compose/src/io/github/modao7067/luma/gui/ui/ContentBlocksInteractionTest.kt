@@ -152,7 +152,7 @@ class ContentBlocksInteractionTest {
             }
         } }
         val narrowLayouts = mutableListOf<TextLayoutResult>()
-        rule.onNodeWithText("edit · Message.kt", useUnmergedTree = true)
+        rule.onNodeWithText("Message.kt", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(narrowLayouts) }
         assertTrue(narrowLayouts.isNotEmpty())
         assertEquals(1, narrowLayouts.single().lineCount)
@@ -161,7 +161,7 @@ class ContentBlocksInteractionTest {
 
         rule.runOnIdle { cardWidth = 300.dp }
         val widerLayouts = mutableListOf<TextLayoutResult>()
-        rule.onNodeWithText("edit · Message.kt", useUnmergedTree = true)
+        rule.onNodeWithText("Message.kt", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(widerLayouts) }
         assertTrue(widerLayouts.isNotEmpty())
         assertEquals(1, widerLayouts.single().lineCount)
@@ -181,8 +181,13 @@ class ContentBlocksInteractionTest {
         } }
         val title = rule.onNodeWithText("Message.kt", useUnmergedTree = true)
         val bounds = title.fetchSemanticsNode().boundsInRoot
-        assertBodyScrollsBothWays()
+        assertBodyScrollsHorizontallyWithoutNestedVerticalScroll()
         assertEquals(bounds, title.fetchSemanticsNode().boundsInRoot)
+        rule.onAllNodesWithText("message60", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithText("显示全部 60 行", useUnmergedTree = true).assertIsDisplayed().performClick()
+        rule.onNodeWithText("message60", substring = true, useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("收起", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("打开 Message.kt (L1-60)", useUnmergedTree = true).assertExists()
         rule.onAllNodesWithContentDescription("复制").assertCountEquals(0)
     }
 
@@ -196,10 +201,16 @@ class ContentBlocksInteractionTest {
                 ProcessEditCardGroup(listOf(item), "OpenCode", rememberSaveableStateHolder(), item.id, false, null)
             }
         } }
-        val title = rule.onNodeWithText("edit · Message.kt", useUnmergedTree = true)
+        val title = rule.onNodeWithText("Message.kt", useUnmergedTree = true)
         val bounds = title.fetchSemanticsNode().boundsInRoot
-        assertBodyScrollsBothWays()
+        assertBodyScrollsHorizontallyWithoutNestedVerticalScroll()
         assertEquals(bounds, title.fetchSemanticsNode().boundsInRoot)
+        rule.onAllNodesWithText("message59", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithText("显示全部 60 行", useUnmergedTree = true).assertIsDisplayed().performClick()
+        rule.onNodeWithText("message59", substring = true, useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("收起", useUnmergedTree = true).assertExists()
+        rule.onAllNodesWithText("查看完整差异", useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithText("打开 Message.kt", useUnmergedTree = true).assertExists()
     }
 
     @Test fun terminalCommandDisplaysAndCopiesTheUnwrappedScript() {
@@ -215,10 +226,12 @@ class ContentBlocksInteractionTest {
                 }
             }
         } }
-        rule.onNodeWithText("bash").assertIsDisplayed()
-        rule.onNodeWithText(script).assertIsDisplayed()
-        rule.onNodeWithContentDescription("复制").performClick()
-        assertEquals(script, copied?.text)
+        rule.onAllNodesWithText("bash", useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithText("Parameters", useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithContentDescription("复制").assertCountEquals(0)
+        rule.onNodeWithTag("process-tool-input", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextEquals(script)
         assertEquals(command, item.input)
     }
 
@@ -241,37 +254,96 @@ class ContentBlocksInteractionTest {
                 }
             }
         } }
-        rule.onAllNodesWithText("Output").assertCountEquals(0)
-        rule.onAllNodesWithText("output").assertCountEquals(0)
-        rule.onNodeWithContentDescription("复制").performClick()
-        assertEquals(inputText, copied?.text)
-        val inputNode = rule.onNodeWithText(inputText, useUnmergedTree = true)
-        val outputNode = rule.onNodeWithText(outputText, useUnmergedTree = true)
+        rule.onAllNodesWithText("Output", useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithText("output", useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithText("Parameters", useUnmergedTree = true).assertCountEquals(0)
+        rule.onAllNodesWithContentDescription("复制").assertCountEquals(0)
+        val inputNode = rule.onNodeWithTag("process-tool-input", useUnmergedTree = true)
+        val outputNode = rule.onNodeWithTag("process-tool-output", useUnmergedTree = true)
+        inputNode.assertIsDisplayed().assertTextEquals(inputText)
+        outputNode.assertIsDisplayed().assertTextEquals(outputText)
         val inputBounds = inputNode.fetchSemanticsNode().boundsInRoot
         val outputBounds = outputNode.fetchSemanticsNode().boundsInRoot
-        val inputLayouts = mutableListOf<TextLayoutResult>()
-        val outputLayouts = mutableListOf<TextLayoutResult>()
-        inputNode.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(inputLayouts) }
-        outputNode.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(outputLayouts) }
-        val inputLayout = inputLayouts.single()
-        val outputLayout = outputLayouts.single()
-        val lineStepPx = inputLayout.getLineBaseline(1) - inputLayout.getLineBaseline(0)
-        val inputLastBaseline = inputBounds.top + inputLayout.getLineBaseline(1)
-        val outputFirstBaseline = outputBounds.top + outputLayout.getLineBaseline(0)
-        assertEquals(2f * lineStepPx, outputFirstBaseline - inputLastBaseline, 1.5f)
+        assertTrue("output section must sit below input section", outputBounds.top >= inputBounds.bottom)
     }
 
-    private fun assertBodyScrollsBothWays() {
-        val verticalAxis = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
-        val vertical = rule.onNode(verticalAxis, useUnmergedTree = true)
-        vertical.performTouchInput { swipeUp() }
-        assertTrue(vertical.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value() > 0f)
-        val horizontal = rule.onNode(
-            SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and hasAnyAncestor(verticalAxis),
+    @Test fun singleTapOnExpandedReadAndDiffBodiesFoldsExpandedLinesBeforeCollapsingCard() {
+        val readItem = contentBlockReadFixture("tap-read", "Message.kt").copy(
+            input = """{"path":"/project/src/Message.kt","offset":1,"limit":40}""",
+            detail = (1..40).joinToString("\n") { "$it: val readLine$it = \"${"long-segment ".repeat(24)}\"" },
+        )
+        val editItem = contentBlockEditFixture.first().copy(detail = buildString {
+            appendLine("@@ -1,40 +1,40 @@")
+            repeat(40) { appendLine(" val diffLine$it = \"${"long-diff ".repeat(24)}\"") }
+        })
+        rule.setContent { MaterialTheme {
+            Column(Modifier.width(300.dp)) {
+                ProcessGroup(listOf(readItem), cli = "OpenCode", initiallyExpanded = true, initiallyOpenItem = readItem.id)
+                ProcessEditCardGroup(listOf(editItem), "OpenCode", rememberSaveableStateHolder(), editItem.id, false, null)
+            }
+        } }
+        rule.waitForIdle()
+
+        rule.onAllNodesWithText("显示全部 40 行", useUnmergedTree = true)[0].performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("readLine40", substring = true, useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithText("readLine1 =", substring = true, useUnmergedTree = true)
+            .performTouchInput { click(center) }
+        rule.mainClock.advanceTimeBy(300L)
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(500L)
+        rule.waitForIdle()
+        rule.onAllNodesWithText("readLine40", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "收起read")).assertExists()
+
+        rule.onNodeWithText("readLine1 =", substring = true, useUnmergedTree = true)
+            .performTouchInput { click(center) }
+        rule.mainClock.advanceTimeBy(300L)
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(500L)
+        rule.waitForIdle()
+        rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "展开read")).assertExists()
+
+        assertBodyScrollsHorizontallyWithoutNestedVerticalScroll()
+        rule.mainClock.advanceTimeBy(400L)
+        rule.waitForIdle()
+        rule.onNodeWithTag("process-edit-detail-card", useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithText("显示全部 40 行", useUnmergedTree = true).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("diffLine39", substring = true, useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithTag("process-edit-detail-card", useUnmergedTree = true)
+            .performTouchInput { click(topCenter + androidx.compose.ui.geometry.Offset(0f, 18f)) }
+        rule.mainClock.advanceTimeBy(300L)
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(500L)
+        rule.waitForIdle()
+        rule.onAllNodesWithText("diffLine39", substring = true, useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithTag("process-edit-detail-card", useUnmergedTree = true).assertExists()
+
+        rule.onNodeWithTag("process-edit-detail-card", useUnmergedTree = true)
+            .performTouchInput { click(topCenter + androidx.compose.ui.geometry.Offset(0f, 18f)) }
+        rule.mainClock.advanceTimeBy(300L)
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(500L)
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("process-edit-detail-card", useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    private fun assertBodyScrollsHorizontallyWithoutNestedVerticalScroll() {
+        rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange), useUnmergedTree = true)
+            .assertCountEquals(0)
+        val horizontalNodes = rule.onAllNodes(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange),
             useUnmergedTree = true,
         )
-        val horizontalRange = horizontal.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange]
-        assertTrue("fixture must overflow horizontally", horizontalRange.maxValue() > 0f)
+        val overflowingIndex = horizontalNodes.fetchSemanticsNodes().indexOfFirst { node ->
+            node.config[SemanticsProperties.HorizontalScrollAxisRange].maxValue() > 0f
+        }
+        assertTrue("fixture must overflow horizontally", overflowingIndex >= 0)
+        val horizontal = horizontalNodes[overflowingIndex]
         horizontal.performTouchInput { swipeLeft() }
         assertTrue(horizontal.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].value() > 0f)
     }

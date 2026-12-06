@@ -319,6 +319,10 @@ final class TaskRegistry implements AutoCloseable {
             throw new IOException(com.termux.terminal.LumaLang.tr("非法探测路径", "Invalid probe path"));
         }
         String probeOkStatus = probe != null ? probe.optString("okStatus", "any") : req.optString("probeOkStatus", "any");
+        probeOkStatus = probeOkStatus == null ? "" : probeOkStatus.trim();
+        if (!isValidProbeOkStatus(probeOkStatus)) {
+            throw new IOException(com.termux.terminal.LumaLang.tr("非法探测状态码规则：", "Invalid probe status rule: ") + probeOkStatus);
+        }
         String regexStr = probe != null ? probe.optString("regex", "") : req.optString("probeRegex", "");
         Pattern probeRegex = regexStr.isEmpty() ? null : Pattern.compile(regexStr);
         long startupTimeoutMs = Math.max(1000L, Math.min(600_000L,
@@ -621,6 +625,8 @@ final class TaskRegistry implements AutoCloseable {
 
     private void runProbeLoop(ManagedTask task, Process proc, int pid, long starttime, String token) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(task.startupTimeoutMs);
+        long[] retryDelaysMs = {25L, 50L, 100L, 200L};
+        int retryStep = 0;
         try {
             if ("none".equals(task.probeType)) Thread.sleep(150);
             while (!closed && task.process == proc && proc.isAlive() && !task.stopRequested) {
@@ -652,7 +658,9 @@ final class TaskRegistry implements AutoCloseable {
                             TimeUnit.NANOSECONDS.timedWait(task.stateLock, remaining);
                         }
                     } else {
-                        long retryAt = System.nanoTime() + Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(200));
+                        long waitMs = retryDelaysMs[retryStep];
+                        if (retryStep + 1 < retryDelaysMs.length) retryStep++;
+                        long retryAt = System.nanoTime() + Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(waitMs));
                         long delay;
                         while (!closed && !task.stopRequested && task.process == proc && "starting".equals(task.phase)
                                 && (delay = retryAt - System.nanoTime()) > 0L) {
@@ -747,12 +755,45 @@ final class TaskRegistry implements AutoCloseable {
             String[] parts = statusLine.split(" ");
             if (parts.length < 2) return false;
             int status = Integer.parseInt(parts[1].trim());
-            if ("2xx".equals(task.probeOkStatus)) return status >= 200 && status < 300;
-            if ("<500".equals(task.probeOkStatus)) return status >= 100 && status < 500;
-            return status >= 100 && status < 600;
+            return matchesProbeStatus(task.probeOkStatus, status);
         } catch (Exception e) {
             return false;
         }
+    }
+
+    static boolean isValidProbeOkStatus(String spec) {
+        if (spec == null) return false;
+        String trimmed = spec.trim();
+        if (trimmed.isEmpty()) return false;
+        if ("any".equals(trimmed) || "2xx".equals(trimmed) || "<500".equals(trimmed)) return true;
+        String[] parts = trimmed.split(",", -1);
+        for (String raw : parts) {
+            String item = raw.trim();
+            if (item.length() != 3) return false;
+            for (int i = 0; i < 3; i++) {
+                char c = item.charAt(i);
+                if (c < '0' || c > '9') return false;
+            }
+            int code = Integer.parseInt(item);
+            if (code < 100 || code > 599) return false;
+        }
+        return parts.length > 0;
+    }
+
+    static boolean matchesProbeStatus(String spec, int status) {
+        if (status < 100 || status >= 600 || spec == null) return false;
+        String trimmed = spec.trim();
+        if ("any".equals(trimmed)) return true;
+        if ("2xx".equals(trimmed)) return status >= 200 && status < 300;
+        if ("<500".equals(trimmed)) return status >= 100 && status < 500;
+        for (String raw : trimmed.split(",", -1)) {
+            String item = raw.trim();
+            if (item.length() != 3) continue;
+            try {
+                if (Integer.parseInt(item) == status) return true;
+            } catch (NumberFormatException ignored) {}
+        }
+        return false;
     }
 
     boolean isTaskHealthy(String id, long timeoutMs) {
@@ -925,17 +966,25 @@ final class TaskRegistry implements AutoCloseable {
 
     String readTailLog(String id, int maxBytes) {
         ManagedTask task = tasks.get(id);
-        if (task == null || !task.logFile.isFile()) return "";
-        try (RandomAccessFile raf = new RandomAccessFile(task.logFile, "r")) {
-            long len = raf.length();
-            if (len <= 0) return "";
-            int count = (int) Math.min(len, Math.max(512, maxBytes));
-            byte[] buf = new byte[count];
-            raf.seek(len - count);
-            raf.readFully(buf);
-            return new String(buf, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "";
+        if (task == null) return "";
+        synchronized (task.logLock) {
+            if (!task.logFile.isFile()) return "";
+            try (RandomAccessFile raf = new RandomAccessFile(task.logFile, "r")) {
+                long len = raf.length();
+                if (len <= 0) return "";
+                int count = (int) Math.min(len, Math.max(512, maxBytes));
+                byte[] buf = new byte[count];
+                raf.seek(len - count);
+                int read = 0;
+                while (read < count) {
+                    int n = raf.read(buf, read, count - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                return read > 0 ? new String(buf, 0, read, StandardCharsets.UTF_8) : "";
+            } catch (Exception e) {
+                return "";
+            }
         }
     }
 
@@ -1078,12 +1127,21 @@ final class TaskRegistry implements AutoCloseable {
                             && !task.startupLogMatched && "starting".equals(task.phase) && !closed);
                         if ("starting".equals(task.phase) && !task.startupLogMatched) return;
                     }
-                    byte[] tail = new byte[(int) KEEP_LOG_BYTES];
-                    log.seek(length - KEEP_LOG_BYTES);
-                    log.readFully(tail);
+                    long start = Math.max(0L, log.length() - KEEP_LOG_BYTES);
+                    log.seek(start);
+                    ByteArrayOutputStream captured = new ByteArrayOutputStream((int) KEEP_LOG_BYTES + 4096);
+                    byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = log.read(chunk)) > 0) {
+                        captured.write(chunk, 0, n);
+                        if (captured.size() > MAX_LOG_BYTES) break;
+                    }
+                    byte[] all = captured.toByteArray();
+                    int keep = (int) Math.min(all.length, KEEP_LOG_BYTES);
+                    int offset = all.length - keep;
                     log.seek(0L);
-                    log.write(tail);
-                    log.setLength(KEEP_LOG_BYTES);
+                    log.write(all, offset, keep);
+                    log.setLength(keep);
                     task.logGeneration++;
                 }
             } catch (IOException ignored) {}

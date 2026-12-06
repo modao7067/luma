@@ -23,8 +23,8 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                shape = LumaCardShape(14.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                shape = LumaCardShape(22.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
                     when {
@@ -74,50 +74,55 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
             MenuSectionReveal(
                 expanded = section == name,
                 containerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f),
-                cornerRadius = 16.dp,
-                horizontalPadding = 10.dp,
-                verticalPadding = 4.dp,
+                cornerRadius = 22.dp,
+                horizontalPadding = 6.dp,
+                verticalPadding = 3.dp,
             ) {
-                val options = when (name) {
-                    "模型" -> remember(state.models) { state.models.distinctBy { it.id }.map { RequestChoice(it.id, it.label) } }
-                    "思考强度" -> remember(model?.efforts) { model?.efforts.orEmpty().distinct().map { RequestChoice(it, it) } }
-                    else -> remember(model?.speeds) { model?.speeds.orEmpty().distinctBy { it.id } }
-                }
-                if (options.isEmpty()) {
-                    Text(
-                        tr("CLI 未提供可选项", "No options provided by CLI"),
-                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    MenuChoiceList(options, key = { it.id }) { option ->
-                        val selected = when (name) {
-                            "模型" -> view.summary.model
-                            "思考强度" -> view.effort
-                            else -> selectedSpeed
-                        }
-                        val providerId = if (name == "模型" && '/' in option.id) option.id.substringBefore('/') else ""
-                        ActionMenuItem(
-                            label = option.label,
-                            icon = icon,
-                            badge = providerId,
-                            selected = option.id == selected,
-                            selectionAtStart = name == "模型",
-                            enabled = idle,
-                            onClick = {
-                                when (name) {
-                                    "模型" -> actions.configure(
-                                        option.id,
-                                        view.effort.takeIf { it in state.models.find { m -> m.id == option.id }?.efforts.orEmpty() }
-                                            ?: state.models.find { it.id == option.id }?.defaultEffort.orEmpty(),
-                                    )
-                                    "思考强度" -> actions.configure(view.summary.model, option.id)
-                                    else -> actions.configureSpeed(option.id)
-                                }
-                                dismiss()
-                            },
+                CompositionLocalProvider(
+                    LocalMenuItemCornerRadius provides 18.dp,
+                    LocalMenuItemHorizontalPadding provides 4.dp,
+                ) {
+                    val options = when (name) {
+                        "模型" -> remember(state.models) { state.models.distinctBy { it.id }.map { RequestChoice(it.id, it.label) } }
+                        "思考强度" -> remember(model?.efforts) { model?.efforts.orEmpty().distinct().map { RequestChoice(it, it) } }
+                        else -> remember(model?.speeds) { model?.speeds.orEmpty().distinctBy { it.id } }
+                    }
+                    if (options.isEmpty()) {
+                        Text(
+                            tr("CLI 未提供可选项", "No options provided by CLI"),
+                            Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    } else {
+                        MenuChoiceList(options, key = { it.id }) { option ->
+                            val selected = when (name) {
+                                "模型" -> view.summary.model
+                                "思考强度" -> view.effort
+                                else -> selectedSpeed
+                            }
+                            val providerId = if (name == "模型" && '/' in option.id) option.id.substringBefore('/') else ""
+                            ActionMenuItem(
+                                label = option.label,
+                                icon = icon,
+                                badge = providerId,
+                                selected = option.id == selected,
+                                selectionAtStart = name == "模型",
+                                enabled = idle,
+                                onClick = {
+                                    when (name) {
+                                        "模型" -> actions.configure(
+                                            option.id,
+                                            view.effort.takeIf { it in state.models.find { m -> m.id == option.id }?.efforts.orEmpty() }
+                                                ?: state.models.find { it.id == option.id }?.defaultEffort.orEmpty(),
+                                        )
+                                        "思考强度" -> actions.configure(view.summary.model, option.id)
+                                        else -> actions.configureSpeed(option.id)
+                                    }
+                                    dismiss()
+                                },
+                            )
+                        }
                     }
                 }
             }

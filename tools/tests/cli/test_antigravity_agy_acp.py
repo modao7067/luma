@@ -1282,6 +1282,8 @@ class AntigravityAgyAcpTests(unittest.TestCase):
             self.wait(lambda: (
                 s.config.get("receipts", {}).get("sub-steer") == "accepted"
                 and s.config.get("consumedSubmissions", {}).get("sub-steer") is True
+                and s.current_submission == "sub-steer"
+                and s.steer_submission is None
                 and "tool-call_real_2" in s.rows
             ))
             snap = s.snapshot()
@@ -1551,6 +1553,129 @@ class AntigravityAgyAcpTests(unittest.TestCase):
             self.assertEqual(final["model"], "claude-opus-5-5")
             self.assertEqual(final["effort"], "high")
             self.assertEqual(final["permission"], "always-proceed")
+
+    def test_initial_permission_starts_new_session_in_yolo_or_native_mode_without_relaunch(self):
+        with patch.dict(os.environ, self.env()):
+            manager = Manager(self.root / "state-initial-perm")
+            s_yolo = manager.connect({
+                "id": "init-yolo",
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "permission": "always-proceed",
+            })
+            self.sessions.append(s_yolo)
+            self.assertTrue(s_yolo.data["connected"])
+            self.assertEqual(s_yolo.data["permission"], "always-proceed")
+            self.assertTrue(s_yolo.data["skipPermissionsActive"])
+            self.assertTrue(s_yolo.config["skipPermissions"])
+            self.assertEqual(s_yolo.config["selectedPermission"], "always-proceed")
+
+            s_yolo.submit({"submissionId": "turn-yolo", "text": "run_cmd"})
+            self.wait(lambda: not s_yolo.data["running"])
+            self.assertEqual(s_yolo.data["requests"], [])
+            self.assertEqual([r["text"] for r in s_yolo.rows.values() if r["role"] == "assistant"][-1], "CMD=AUTO")
+
+            invocations = [json.loads(line)["skip"] for line in (self.store / "invocations.jsonl").read_text().splitlines()]
+            self.assertEqual(invocations, [True])
+            manager.release("init-yolo", {"nativeId": s_yolo.data["nativeId"], "nativeProtocol": AGY_ACP_PROTOCOL})
+
+            s_edit = manager.connect({
+                "id": "init-edit",
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "permission": "accept-edits",
+            })
+            self.sessions.append(s_edit)
+            self.assertTrue(s_edit.data["connected"])
+            self.assertEqual(s_edit.data["permission"], "accept-edits")
+            self.assertFalse(s_edit.data["skipPermissionsActive"])
+            existing_native = s_edit.data["nativeId"]
+            manager.release("init-edit", {"nativeId": existing_native, "nativeProtocol": AGY_ACP_PROTOCOL})
+
+            s_unknown = manager.connect({
+                "id": "init-unknown",
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "permission": "removed-mode",
+            })
+            self.sessions.append(s_unknown)
+            self.assertTrue(s_unknown.data["connected"])
+            self.assertEqual(s_unknown.data["permission"], "default")
+            self.assertFalse(s_unknown.data["skipPermissionsActive"])
+            manager.release("init-unknown", {"nativeId": s_unknown.data["nativeId"], "nativeProtocol": AGY_ACP_PROTOCOL})
+
+            s_plan = manager.connect({
+                "id": "init-plan",
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "permission": "plan",
+            })
+            self.sessions.append(s_plan)
+            self.assertTrue(s_plan.data["connected"])
+            self.assertEqual(s_plan.data["permission"], "default")
+            self.assertFalse(s_plan.data["planMode"])
+            manager.release("init-plan", {"nativeId": s_plan.data["nativeId"], "nativeProtocol": AGY_ACP_PROTOCOL})
+
+            attached = manager.connect({
+                "id": "attach-existing",
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeId": existing_native,
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "permission": "always-proceed",
+            })
+            self.sessions.append(attached)
+            self.assertFalse(attached.data["skipPermissionsActive"])
+            self.assertNotEqual(attached.data["permission"], "always-proceed")
+
+            invocations_all = [json.loads(line)["skip"] for line in (self.store / "invocations.jsonl").read_text().splitlines()]
+            self.assertEqual(invocations_all, [True, False, False, False, False])
+
+    def test_initial_yolo_permission_claims_prewarmed_yolo_standby(self):
+        from luma_cli.antigravity_agy_acp import _standby_pool_for, close_agy_standby, has_live_agy_standby
+
+        state_dir = self.root / "state-standby-yolo"
+        env = {**self.env(), "LUMA_AGY_STANDBY_TTL_SEC": "60"}
+        try:
+            with patch.dict(os.environ, env):
+                with Manager(state_dir) as manager:
+                    res = manager.prewarm({
+                        "cli": "Antigravity",
+                        "cwd": str(self.root),
+                        "skipPermissions": True,
+                        "replace": True,
+                    })
+                    self.assertTrue(res["prewarmed"])
+                    self.assertTrue(res["skipPermissions"])
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        pool = _standby_pool_for(state_dir, create=False)
+                        if pool and pool.entry and pool.entry.ready:
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue(has_live_agy_standby(state_dir))
+
+                    sess = manager.connect({
+                        "id": "warm-yolo",
+                        "cli": "Antigravity",
+                        "cwd": str(self.root),
+                        "nativeProtocol": AGY_ACP_PROTOCOL,
+                        "permission": "always-proceed",
+                        "standby": True,
+                    }, background=False)
+                    self.assertTrue(sess.data["connected"])
+                    self.assertEqual(sess.data["permission"], "always-proceed")
+                    self.assertTrue(sess.data["skipPermissionsActive"])
+                    self.assertFalse(has_live_agy_standby(state_dir))
+
+                    invocations = [json.loads(line)["skip"] for line in (self.store / "invocations.jsonl").read_text().splitlines()]
+                    self.assertEqual(invocations, [True])
+        finally:
+            close_agy_standby(state_dir)
 
 class SwarmProjectionAcpTests(unittest.TestCase):
     def setUp(self):
@@ -2510,6 +2635,198 @@ class SwarmProjectionAcpTests(unittest.TestCase):
             self.assertEqual(s.rows["tool-tc-bg"]["status"], "completed")
             self.assertEqual(s.rows["tool-tc-bg"]["outcome"], "download ok")
             self.assertNotIn("s-bg/task-233", s.background_task_logs)
+
+    def test_discover_binary_caches_version_by_stat_and_bypasses_when_mocked(self):
+        counter_file = self.root / "ver_count.txt"
+        mode_file = self.root / "ver_mode.txt"
+        mode_file.write_text("1.5.20", encoding="utf-8")
+        probe_bin = self.root / "agy_cached"
+        script_body = (
+            "#!/usr/bin/python3\n"
+            "import pathlib, sys\n"
+            f"cf = pathlib.Path({str(counter_file)!r})\n"
+            f"mf = pathlib.Path({str(mode_file)!r})\n"
+            "n = int(cf.read_text()) if cf.exists() else 0\n"
+            "cf.write_text(str(n + 1))\n"
+            "val = mf.read_text().strip()\n"
+            "if val == 'fail':\n"
+            "    sys.exit(1)\n"
+            "sys.stdout.write(val + '\\n')\n"
+        )
+        probe_bin.write_text(script_body, encoding="utf-8")
+        probe_bin.chmod(0o700)
+        s = AntigravityAgyAcpSession(
+            {"cli": "Antigravity", "cwd": str(self.root), "nativeProtocol": AGY_ACP_PROTOCOL},
+            lambda: None,
+        )
+        s.argv = [str(probe_bin), "acp", "--stdio"]
+        s.discover_binary()
+        s.discover_binary()
+        self.assertEqual(int(counter_file.read_text()), 1)
+
+        with patch("luma_cli.antigravity_agy_acp.subprocess.run", return_value=type("R", (), {"returncode": 0, "stdout": b"1.4.1\n"})()):
+            with self.assertRaisesRegex(Rejected, "1.5.0"):
+                s.discover_binary()
+        self.assertEqual(int(counter_file.read_text()), 1)
+
+        probe_bin.write_text(script_body + "\n", encoding="utf-8")
+        probe_bin.chmod(0o700)
+        mode_file.write_text("fail", encoding="utf-8")
+        with self.assertRaisesRegex(Rejected, "1.5.0"):
+            s.discover_binary()
+        self.assertEqual(int(counter_file.read_text()), 2)
+
+        mode_file.write_text("1.6.1", encoding="utf-8")
+        s.discover_binary()
+        self.assertEqual(int(counter_file.read_text()), 3)
+        s.discover_binary()
+        self.assertEqual(int(counter_file.read_text()), 3)
+
+    def test_memory_bounds_streaming_media_incremental_full_log_and_cleanup(self):
+        import base64
+        from luma_cli.antigravity_cli import _CHILD_MAX_MESSAGES, _CHILD_TOOL_TEXT_LIMIT, _PARENT_TOOL_TEXT_LIMIT
+
+        sid = "99999999-9999-4999-8999-999999999999"
+        child_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        log_dir = self.gemini_home / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        child_log = self.gemini_home / "antigravity-cli" / "brain" / child_id / ".system_generated" / "logs" / "transcript.jsonl"
+        child_log.parent.mkdir(parents=True, exist_ok=True)
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc```\xf8\x0f\x00\x01\x04\x01\x00"
+            b"\x80\x1d\x1e\x1f\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        img_path = self.root / "shot.png"
+        img_path.write_bytes(png_bytes)
+
+        state_dir = self.root / "mem-state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        s = AntigravityAgyAcpSession(
+            {
+                "cli": "Antigravity",
+                "cwd": str(self.root),
+                "nativeId": sid,
+                "nativeProtocol": AGY_ACP_PROTOCOL,
+                "ownerDirectory": str(state_dir / "s1.native"),
+            },
+            lambda: None,
+        )
+        s.update(nativeId=sid)
+
+        inline_res = s.media([{"type": "image", "mimeType": "image/png", "data": base64.b64encode(png_bytes).decode()}])
+        self.assertEqual(len(inline_res), 1)
+        for k in s.media_files:
+            self.assertEqual(len(k), 64)
+            self.assertFalse(k.startswith("data:"))
+
+        first_media = s._resolve_transcript_media([{"mime_type": "image/png", "uri": str(img_path)}])
+        second_media = s._resolve_transcript_media([{"mime_type": "image/png", "uri": str(img_path)}])
+        self.assertEqual(first_media[0]["source"], second_media[0]["source"])
+        self.assertTrue(pathlib.Path(first_media[0]["source"]).is_file())
+        self.assertEqual(pathlib.Path(first_media[0]["source"]).read_bytes(), png_bytes)
+
+        giant_cmd = "x" * (_PARENT_TOOL_TEXT_LIMIT + 8000)
+        giant_out = "o" * (_PARENT_TOOL_TEXT_LIMIT + 12000)
+        long_plan = "# Plan\n" + ("p" * (_PARENT_TOOL_TEXT_LIMIT + 4000))
+        compact_steps = [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": json.dumps("truncated")}},
+                    {"name": "exit_plan_mode", "args": {"plan": json.dumps("truncated")}},
+                ],
+            },
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "truncated_fields": ["content"], "content": "short"},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Plan mode is off."},
+        ]
+        full_steps = [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": json.dumps(giant_cmd)}},
+                    {"name": "exit_plan_mode", "args": {"plan": json.dumps(long_plan)}},
+                ],
+            },
+            {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": giant_out},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Plan mode is off."},
+        ]
+        (log_dir / "transcript.jsonl").write_text("".join(json.dumps(x) + "\n" for x in compact_steps), encoding="utf-8")
+        (log_dir / "transcript_full.jsonl").write_text("".join(json.dumps(x) + "\n" for x in full_steps), encoding="utf-8")
+
+        with patch.dict(os.environ, {"GEMINI_HOME": str(self.gemini_home)}):
+            s.refresh_parent_log(hydrate_history=True)
+            cmd_row = s.rows["agy-hist:0:tool:0"]
+            plan_row = s.rows["agy-hist:0:tool:1"]
+            self.assertLessEqual(len(cmd_row["input"]), _PARENT_TOOL_TEXT_LIMIT)
+            self.assertIsInstance(json.loads(cmd_row["input"]), dict)
+            self.assertLessEqual(len(cmd_row["outcome"]), _PARENT_TOOL_TEXT_LIMIT)
+            self.assertEqual(plan_row["outcome"], long_plan)
+            self.assertGreater(s.parent_full_offset, 0)
+            self.assertEqual(s.parent_full_last_index, 1)
+
+            s.row({"id": "tool-inv-1", "role": "tool", "text": "invoke_subagent", "toolName": "invoke_subagent"})
+            s.register_child(child_id, "tool-inv-1", "t1", "worker", "helper", "do work", f"file://{child_log}")
+            self.assertNotIn(child_id, s.child_call_args)
+
+            child_steps = []
+            for idx in range(140):
+                child_steps.append({
+                    "step_index": idx * 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("a" * 6000)}}],
+                })
+                child_steps.append({
+                    "step_index": idx * 2 + 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "b" * 7000,
+                })
+            child_log.write_text("".join(json.dumps(x) + "\n" for x in child_steps), encoding="utf-8")
+            s.refresh_child_log(child_id, str(child_log))
+            msgs = s.subagents[child_id]["messages"]
+            self.assertLessEqual(len(msgs), _CHILD_MAX_MESSAGES)
+            self.assertLessEqual(len(msgs[-1]["outcome"]), _CHILD_TOOL_TEXT_LIMIT)
+            self.assertIsInstance(json.loads(msgs[-1]["input"]), dict)
+            self.assertLessEqual(len(msgs[-1]["input"]), _CHILD_TOOL_TEXT_LIMIT)
+            prev_projector = s._child_tail_states[str(child_log)]["projector"]
+
+            with child_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 280, "type": "PLANNER_RESPONSE", "status": "RUNNING", "content": "partial"}) + "\n")
+            s.refresh_child_log(child_id, str(child_log))
+            self.assertIs(s._child_tail_states[str(child_log)]["projector"], prev_projector)
+            self.assertEqual(s.subagents[child_id]["status"], "running")
+
+            rewritten = child_steps[-4:] + [
+                {"step_index": 280, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "final rewritten reply with extra content"},
+            ]
+            child_log.write_text("".join(json.dumps(x) + "\n" for x in rewritten), encoding="utf-8")
+            s.refresh_child_log(child_id, str(child_log))
+            self.assertIsNot(s._child_tail_states[str(child_log)]["projector"], prev_projector)
+            self.assertEqual(s.subagents[child_id]["status"], "succeeded")
+            self.assertEqual(s.subagents[child_id]["detail"], "final rewritten reply with extra content")
+
+        for idx in range(160):
+            s._record_autonomous_row(f"auto-{idx}", {"kind": "assistant", "text": f"msg-{idx}", "matched": ""})
+        self.assertLessEqual(len(s.autonomous_catchup), 128)
+
+        s.destroy_resources()
+        self.assertEqual(s.rows, {})
+        self.assertEqual(s.subagents, {})
+        self.assertEqual(s.media_files, {})
+        self.assertEqual(s.pending_requests, {})
+        self.assertEqual(s.autonomous_catchup, [])
+        self.assertEqual(s.autonomous_row_ids, [])
+        self.assertEqual(s.parent_calls, [])
+        self.assertEqual(s.parent_full_offset, 0)
+        self.assertEqual(s._child_tail_states, {})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

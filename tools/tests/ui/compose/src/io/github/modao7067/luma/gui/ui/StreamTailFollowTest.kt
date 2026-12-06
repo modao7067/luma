@@ -17,12 +17,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -306,7 +303,13 @@ class StreamTailFollowTest {
             replyAfter.bottom < listBounds.bottom - listBounds.height * 0.4f)
     }
 
-    @Test fun collapsingExpandedToolAtBottomTriggersSmoothSecondStageSettleInsteadOfTeleport() {
+    @Test fun collapsingExpandedToolAtBottomTriggersSmoothSecondStageSettleInsteadOfTeleport() =
+        checkBottomToolCollapse(fromBody = false)
+
+    @Test fun bodyTapAtBottomKeepsVisibleToolHeaderInPlace() =
+        checkBottomToolCollapse(fromBody = true)
+
+    private fun checkBottomToolCollapse(fromBody: Boolean) {
         val history = (1..24).map { i ->
             ConversationItem("h-$i", if (i % 2 == 1) "user" else "assistant", "历史消息 $i：用于占满历史滚动空间")
         }
@@ -343,7 +346,14 @@ class StreamTailFollowTest {
 
         val beforeCollapseTop = rule.onNodeWithText("执行检查", substring = true).fetchSemanticsNode().boundsInRoot.top
         rule.mainClock.autoAdvance = false
-        rule.onNodeWithText("执行检查", substring = true).performClick()
+        val output = rule.onNodeWithTag("process-tool-output", useUnmergedTree = true)
+        if (fromBody) {
+            val toolbarBottom = rule.onNodeWithContentDescription("打开会话侧边栏").fetchSemanticsNode().boundsInRoot.bottom
+            assertTrue("Tool header must be visible to exercise in-place collapse", beforeCollapseTop >= toolbarBottom)
+            output.performTouchInput { click(center) }
+        } else {
+            rule.onNodeWithText("执行检查", substring = true).performClick()
+        }
 
         val tops = mutableListOf<Float>()
         repeat(80) {
@@ -354,6 +364,12 @@ class StreamTailFollowTest {
         rule.mainClock.autoAdvance = true
         rule.waitForIdle()
         val finalTop = rule.onNodeWithText("执行检查", substring = true).fetchSemanticsNode().boundsInRoot.top
+        if (fromBody) {
+            output.assertDoesNotExist()
+            val maxDrift = (tops + finalTop).maxOf { abs(it - beforeCollapseTop) }
+            assertTrue("Body collapse at the tail must not move a visible title: $maxDrift", maxDrift <= 2f)
+            return
+        }
         val totalTravel = finalTop - beforeCollapseTop
         assertTrue("Collapsing at bottom must pull tool header downward toward new tail: before=$beforeCollapseTop final=$finalTop", totalTravel > 80f)
         val maxSingleFrameJump = (listOf(beforeCollapseTop) + tops).zipWithNext().maxOf { (a, b) -> abs(b - a) }
@@ -432,5 +448,201 @@ class StreamTailFollowTest {
         val reversals = deltas.filter { abs(it) > 1.5f }.zipWithNext().count { (d1, d2) -> (d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f) }
         assertTrue("Mid-collapse across reading-space threshold must not jump in one frame: maxStep=$maxStep tops=$tops", maxStep < 80f)
         assertEquals("Collapse + settle must not bounce/twitch direction: deltas=$deltas", 0, reversals)
+    }
+
+    @Test fun viewportNeverScrollsDuringToolCollapseAndDebouncesSettleAcrossRapidSequentialTaps() {
+        val history = (1..24).map { i ->
+            ConversationItem("h-$i", if (i % 2 == 1) "user" else "assistant", "历史消息 $i：用于占满历史滚动空间")
+        }
+        val toolOneOutput = (1..18).joinToString("\n") { "tool one line $it: body output" }
+        val toolTwoOutput = (1..14).joinToString("\n") { "tool two line $it: sibling output" }
+        val view = SessionView(
+            summary = SessionSummary("debounce-collapse-session", "测试会话", "noroot", "/workspace", cli = "Codex"),
+            connected = true,
+            loading = false,
+            messages = history + listOf(
+                ConversationItem("t-1", "tool", text = "执行检查一", kind = "commandExecution", input = "echo one", detail = toolOneOutput, outcome = "succeeded"),
+                ConversationItem("t-2", "tool", text = "执行检查二", kind = "commandExecution", input = "echo two", detail = toolTwoOutput, outcome = "succeeded"),
+            ),
+        )
+        rule.setContent {
+            MaterialTheme {
+                SessionDetail(CockpitState(selected = view), view, previewActions, onPickImages = {})
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("2 步", substring = true).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("conversation-list").performTouchInput {
+            swipe(center, center - Offset(0f, 240f), 140)
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("执行检查一", substring = true).performClick()
+        rule.waitForIdle()
+        repeat(4) {
+            rule.onNodeWithTag("conversation-list").performTouchInput {
+                swipe(topCenter + Offset(0f, 220f), topCenter + Offset(0f, 40f), 140)
+            }
+            rule.waitForIdle()
+        }
+
+        val beforeTop = rule.onNodeWithText("执行检查一", substring = true).fetchSemanticsNode().boundsInRoot.top
+        rule.mainClock.autoAdvance = false
+        rule.onNodeWithText("执行检查一", substring = true).performClick()
+
+        repeat(12) {
+            rule.mainClock.advanceTimeBy(16L)
+            rule.waitForIdle()
+            val curTop = rule.onNodeWithText("执行检查一", substring = true).fetchSemanticsNode().boundsInRoot.top
+            assertEquals("Viewport must not scroll concurrently while tool collapse is animating", beforeTop, curTop, 1.5f)
+        }
+
+        rule.mainClock.advanceTimeBy(180L)
+        rule.waitForIdle()
+        val duringDebounceTop = rule.onNodeWithText("执行检查一", substring = true).fetchSemanticsNode().boundsInRoot.top
+        assertEquals("Settle must wait for 120ms debounce before scrolling", beforeTop, duringDebounceTop, 1.5f)
+
+        rule.onNodeWithText("执行检查二", substring = true).performClick()
+        repeat(20) {
+            rule.mainClock.advanceTimeBy(16L)
+            rule.waitForIdle()
+            val curTop = rule.onNodeWithText("执行检查一", substring = true).fetchSemanticsNode().boundsInRoot.top
+            assertEquals("Rapid sequential open during debounce must cancel settle cleanly", beforeTop, curTop, 1.5f)
+        }
+
+        rule.onNodeWithText("执行检查二", substring = true).performClick()
+        repeat(80) {
+            rule.mainClock.advanceTimeBy(16L)
+            rule.waitForIdle()
+        }
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        val finalTop = rule.onNodeWithText("执行检查一", substring = true).fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Post-collapse settle must complete once user stops operating: before=$beforeTop final=$finalTop", finalTop > beforeTop + 60f)
+    }
+
+    @Test fun offScreenHeaderBodyTapReturnsToToolbarWhileVisibleHeaderStaysInPlace() {
+        val leading = (1..12).map { i ->
+            ConversationItem("lead-$i", if (i % 2 == 1) "user" else "assistant", "前置消息 $i：提供向上滚动空间")
+        }
+        val longThought = (1..48).joinToString("\n\n") { "第 $it 段深度分析内容，用于制造超高展开块以便验证滚出顶栏后的锚定收起。" }
+        val trailing = (1..10).map { i ->
+            ConversationItem("trail-$i", if (i % 2 == 1) "user" else "assistant", "后续消息 $i：保持收起后列表下方有足够内容")
+        }
+        val view = SessionView(
+            summary = SessionSummary("anchor-collapse-session", "测试会话", "noroot", "/workspace", cli = "Codex"),
+            connected = true,
+            loading = false,
+            messages = leading +
+                ConversationItem("t-think", "tool", text = "深度分析架构", detail = longThought, kind = "reasoning", outcome = "succeeded") +
+                trailing,
+        )
+        rule.setContent {
+            MaterialTheme {
+                SessionDetail(CockpitState(selected = view), view, previewActions, onPickImages = {})
+            }
+        }
+        rule.waitForIdle()
+
+        var foundGroup = false
+        repeat(10) {
+            if (!foundGroup) {
+                if (runCatching { rule.onNodeWithText("已思考", substring = true).fetchSemanticsNode() }.isSuccess) {
+                    foundGroup = true
+                } else {
+                    rule.onNodeWithTag("conversation-list").performTouchInput {
+                        swipe(center, center + Offset(0f, 320f), 140)
+                    }
+                    rule.waitForIdle()
+                }
+            }
+        }
+        assertTrue("ProcessGroup header should be reachable by scrolling up", foundGroup)
+        val collapsedThoughtHeader = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "展开thought")
+        val expandedThoughtHeader = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "收起thought")
+        rule.onNodeWithText("已思考", substring = true).performClick()
+        rule.waitForIdle()
+        rule.onNode(collapsedThoughtHeader).performClick()
+        rule.waitForIdle()
+
+        val listBounds = rule.onNodeWithTag("conversation-list").fetchSemanticsNode().boundsInRoot
+        val toolbarBottom = rule.onNodeWithContentDescription("打开会话侧边栏").fetchSemanticsNode().boundsInRoot.bottom
+        val targetY = toolbarBottom + with(rule.density) { FloatingChromeTopContentGap.toPx() }
+        val thoughtHeader = expandedThoughtHeader or collapsedThoughtHeader
+        var headerTop = rule.onNode(expandedThoughtHeader).fetchSemanticsNode().boundsInRoot.top
+        repeat(4) {
+            if (headerTop < listBounds.top + 140f) {
+                rule.onNodeWithTag("conversation-list").performTouchInput {
+                    swipe(center, center + Offset(0f, 220f), 140)
+                }
+                rule.waitForIdle()
+                headerTop = rule.onNode(expandedThoughtHeader).fetchSemanticsNode().boundsInRoot.top
+            }
+        }
+        assertTrue("Header should be visible below top bar before visible tap: $headerTop", headerTop > toolbarBottom)
+        rule.mainClock.autoAdvance = false
+        rule.onNodeWithText("第 2 段深度分析内容", substring = true).performTouchInput { click(center) }
+        repeat(75) {
+            rule.mainClock.advanceTimeByFrame()
+            rule.waitForIdle()
+            val currentTop = rule.onNode(thoughtHeader).fetchSemanticsNode().boundsInRoot.top
+            assertEquals("Visible header must stay in place throughout collapse", headerTop, currentTop, 2f)
+        }
+        rule.mainClock.autoAdvance = true
+        rule.onNode(collapsedThoughtHeader).assertExists()
+
+        rule.onNode(collapsedThoughtHeader).performClick()
+        rule.waitForIdle()
+        repeat(6) {
+            val curTop = rule.onNode(expandedThoughtHeader).fetchSemanticsNode().boundsInRoot.top
+            if (curTop >= toolbarBottom) {
+                rule.onNodeWithTag("conversation-list").performTouchInput {
+                    swipe(center, center - Offset(0f, 340f), 140)
+                }
+                rule.waitForIdle()
+            }
+        }
+        val offScreenNode = rule.onNode(expandedThoughtHeader).fetchSemanticsNode()
+        val offScreenTop = offScreenNode.boundsInRoot.top
+        val offScreenPosY = offScreenNode.positionInRoot.y
+        assertTrue("Header must have scrolled above the toolbar before tapping: $offScreenTop", offScreenPosY < toolbarBottom)
+
+        val tapY = listBounds.top + listBounds.height * 0.5f
+        assertTrue("Tap must be well away from the toolbar target", tapY - targetY > 150f)
+        rule.mainClock.autoAdvance = false
+        rule.onNodeWithTag("conversation-list").performTouchInput {
+            click(Offset(center.x, tapY - listBounds.top))
+        }
+        val glidePositions = mutableListOf(offScreenPosY)
+        var collapsedDuringEarlyGlide = false
+        repeat(80) {
+            rule.mainClock.advanceTimeBy(16L)
+            rule.waitForIdle()
+            val curPosY = rule.onNode(thoughtHeader).fetchSemanticsNode().positionInRoot.y
+            glidePositions += curPosY
+            if (curPosY > offScreenPosY + 5f && curPosY < targetY - 8f &&
+                rule.onAllNodes(collapsedThoughtHeader).fetchSemanticsNodes().isNotEmpty()
+            ) {
+                collapsedDuringEarlyGlide = true
+            }
+        }
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        rule.onNode(collapsedThoughtHeader).assertExists()
+        val anchoredTop = rule.onNode(collapsedThoughtHeader).fetchSemanticsNode().boundsInRoot.top
+        assertEquals("Off-screen header must land just below the toolbar, not at the tap", targetY, anchoredTop, 4f)
+        val totalTravel = anchoredTop - offScreenPosY
+        assertTrue("Expected meaningful off-screen anchor travel: totalTravel=$totalTravel (from=$offScreenPosY to=$anchoredTop)", totalTravel > 30f)
+        val maxSingleFrameJump = glidePositions.zipWithNext().maxOf { (a, b) -> abs(b - a) }
+        assertTrue(
+            "Off-screen anchor glide must animate smoothly without a one-frame teleport: maxJump=$maxSingleFrameJump total=$totalTravel positions=$glidePositions",
+            maxSingleFrameJump < totalTravel * 0.40f,
+        )
+        val intermediateFrames = glidePositions.count { it > offScreenPosY + totalTravel * 0.10f && it < anchoredTop - totalTravel * 0.10f }
+        assertTrue(
+            "Off-screen anchor glide must pass through multiple intermediate frames (count=$intermediateFrames, positions=$glidePositions)",
+            intermediateFrames >= 3,
+        )
+        assertFalse("Collapse must wait until smooth anchor glide reaches the toolbar", collapsedDuringEarlyGlide)
     }
 }

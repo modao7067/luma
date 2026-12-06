@@ -295,10 +295,97 @@ internal data class StructuredApprovalBody(
 
 private val commandTitlePrefixRegex =
     Regex("^(?:Run|Execute|Bash|Shell|Command|Read|Write|Edit)\\s*:?\\s*(.+)$", RegexOption.IGNORE_CASE)
-private val fencedBodyWithOptionalLeadRegex =
-    Regex("^(?:([\\s\\S]*?)\\n\\s*\\n)?```[^\\n]*\\n([\\s\\S]*?)\\n```\\s*$")
 private val machineQuestionKeyRegex =
     Regex("^(?:\\d+|(?:q|question|item|step|field|prop)_?\\d+)$", RegexOption.IGNORE_CASE)
+
+private fun parseFencedBodyWithOptionalLead(trimmed: String): Pair<String, String>? {
+    if (!trimmed.endsWith("\n```")) return null
+    val closeFenceStart = trimmed.length - 4
+    if (trimmed.startsWith("```")) {
+        val infoEnd = trimmed.indexOf('\n', 3)
+        if (infoEnd < 0 || infoEnd >= closeFenceStart) return null
+        return "" to trimmed.substring(infoEnd + 1, closeFenceStart)
+    }
+    var searchFrom = 0
+    while (searchFrom < closeFenceStart) {
+        val nlBeforeFence = trimmed.indexOf("\n```", searchFrom)
+        if (nlBeforeFence < 0 || nlBeforeFence >= closeFenceStart) return null
+        var blankScan = nlBeforeFence - 1
+        var sawBlankLine = false
+        while (blankScan >= 0) {
+            val ch = trimmed[blankScan]
+            if (ch == '\n') {
+                sawBlankLine = true
+                break
+            }
+            if (ch != ' ' && ch != '\t' && ch != '\r') break
+            blankScan--
+        }
+        if (sawBlankLine) {
+            val openStart = nlBeforeFence + 1
+            val infoEnd = trimmed.indexOf('\n', openStart + 3)
+            if (infoEnd in (openStart + 3) until closeFenceStart) {
+                return trimmed.substring(0, blankScan) to trimmed.substring(infoEnd + 1, closeFenceStart)
+            }
+        }
+        searchFrom = nlBeforeFence + 4
+    }
+    return null
+}
+
+private fun jsonWithinPrettyBounds(
+    root: Any,
+    maxDepth: Int = 32,
+    maxNodes: Int = 4096,
+    maxStringChars: Int = LIBRARY_HIGHLIGHT_LIMIT * 2,
+): Boolean {
+    val stack = ArrayDeque<Pair<Any, Int>>()
+    stack.addLast(root to 0)
+    var nodes = 0
+    var chars = 0
+    while (stack.isNotEmpty()) {
+        val (value, depth) = stack.removeLast()
+        nodes++
+        if (nodes > maxNodes) return false
+        when (value) {
+            is String -> {
+                chars += value.length
+                if (chars > maxStringChars) return false
+            }
+            is JSONObject -> {
+                if (depth >= maxDepth) return false
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    chars += key.length
+                    if (chars > maxStringChars) return false
+                    val child = value.opt(key)
+                    if (child != null && child !== JSONObject.NULL) {
+                        stack.addLast(child to (depth + 1))
+                    }
+                }
+            }
+            is JSONArray -> {
+                if (depth >= maxDepth) return false
+                for (i in 0 until value.length()) {
+                    val child = value.opt(i)
+                    if (child != null && child !== JSONObject.NULL) {
+                        stack.addLast(child to (depth + 1))
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+private fun boundedPrettyJsonObject(obj: JSONObject, fallback: String): String {
+    if (!jsonWithinPrettyBounds(obj)) return safeUtf16Prefix(fallback, LIBRARY_HIGHLIGHT_LIMIT)
+    return runCatching {
+        val pretty = obj.toString(2)
+        if (pretty.length <= LIBRARY_HIGHLIGHT_LIMIT * 2) pretty else safeUtf16Prefix(pretty, LIBRARY_HIGHLIGHT_LIMIT * 2)
+    }.getOrElse { safeUtf16Prefix(fallback, LIBRARY_HIGHLIGHT_LIMIT) }
+}
 private val bareApprovalToolNames = setOf(
     "bash", "sh", "zsh", "pwsh", "shell", "exec", "execute", "run", "run_command", "run_code",
     "write", "write_file", "edit", "edit_file", "str_replace_editor", "patch", "apply_patch",
@@ -384,7 +471,7 @@ internal fun parseStructuredApprovalBody(title: String, rawBody: String): Pair<S
                 val key = keys.next()
                 if (key !in ignoredKeys) rest.put(key, obj.opt(key))
             }
-            val restPretty = if (rest.length() > 0) formatMultilineJsonObject(rest) ?: rest.toString(2) else ""
+            val restPretty = if (rest.length() > 0) formatMultilineJsonObject(rest) ?: boundedPrettyJsonObject(rest, trimmed) else ""
             val combinedExtra = listOf(restPretty, trailingDisplay).filter { it.isNotBlank() }.joinToString("\n\n")
             val primaryTarget = command.ifEmpty { filePath }
             val kindHint = when {
@@ -434,7 +521,7 @@ internal fun parseStructuredApprovalBody(title: String, rawBody: String): Pair<S
                     .joinToString("\n")
                 val baseCode = when {
                     restPretty.isNotEmpty() -> restPretty
-                    lead.isEmpty() -> formatMultilineJsonObject(obj) ?: obj.toString(2)
+                    lead.isEmpty() -> formatMultilineJsonObject(obj) ?: boundedPrettyJsonObject(obj, trimmed)
                     else -> ""
                 }
                 val code = listOf(baseCode, trailingDisplay).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -455,15 +542,27 @@ internal fun parseStructuredApprovalBody(title: String, rawBody: String): Pair<S
     }
 
     if (trimmed.startsWith("[")) {
-        val prettyArray = runCatching { JSONArray(trimmed).toString(2) }.getOrDefault(trimmed)
+        val prettyArray = if (trimmed.length <= LIBRARY_HIGHLIGHT_LIMIT) {
+            runCatching {
+                val arr = JSONArray(trimmed)
+                if (jsonWithinPrettyBounds(arr)) {
+                    val pretty = arr.toString(2)
+                    if (pretty.length <= LIBRARY_HIGHLIGHT_LIMIT * 2) pretty else safeUtf16Prefix(pretty, LIBRARY_HIGHLIGHT_LIMIT * 2)
+                } else {
+                    trimmed
+                }
+            }.getOrDefault(trimmed)
+        } else {
+            safeUtf16Prefix(trimmed, LIBRARY_HIGHLIGHT_LIMIT)
+        }
         val header = cleanTitle.ifEmpty { tr("工具权限确认", "Tool permission") }.let { if (it.length > 80) it.take(80) + "…" else it }
         return header to StructuredApprovalBody(codeBlock = prettyArray)
     }
 
-    val fencedMatch = fencedBodyWithOptionalLeadRegex.matchEntire(trimmed)
+    val fencedMatch = parseFencedBodyWithOptionalLead(trimmed)
     if (fencedMatch != null) {
-        val rawLead = fencedMatch.groupValues[1].trim().replace("`", "")
-        val fencedCode = fencedMatch.groupValues[2].trimEnd()
+        val rawLead = fencedMatch.first.trim().replace("`", "")
+        val fencedCode = fencedMatch.second.trimEnd()
         val repeats = titleRepeatsTarget(cleanTitle, fencedCode)
         val header = when {
             repeats || cleanTitle.isEmpty() || cleanTitle == "工具授权" || cleanTitle.equals("Tool authorization", ignoreCase = true) -> tr("执行终端命令", "Run terminal command")

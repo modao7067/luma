@@ -32,4 +32,22 @@ class LumaApplication : Application() {
         io.github.modao7067.luma.gui.i18n.LumaI18n.onConfigurationChanged(newConfig)
         if (sessionsReady) sessions.onLocaleChanged()
     }
+    private fun clearUiCaches() {
+        io.github.modao7067.luma.gui.ui.MediaFrameCache.clear()
+        io.github.modao7067.luma.gui.ui.clearFormulaBitmapCache()
+        io.github.modao7067.luma.gui.ui.clearTypesetCache()
+        io.github.modao7067.luma.gui.ui.clearEditPreviewCache()
+        io.github.modao7067.luma.gui.ui.clearCodeHighlightCaches()
+    }
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            clearUiCaches()
+        }
+    }
+    override fun onLowMemory() {
+        super.onLowMemory()
+        clearUiCaches()
+    }
 }

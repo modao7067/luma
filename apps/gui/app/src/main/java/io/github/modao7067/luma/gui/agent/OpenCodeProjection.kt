@@ -115,9 +115,10 @@ object OpenCodeProjection {
                         val tEnd = if (settled) pTime.epochMs("end", "completed").let {
                             if (it > 0L) it else sTime.epochMs("end", "completed").let { s -> if (s > 0L) s else if (done) mCompleted else 0L }
                         } else 0L
+                        val parsedTodo = part.optString("name") == "todowrite" && status != "error" && parseTodoEntries(state) != null
                         ConversationItem("$id:tool:${part.getString("id")}", "tool", part.optString("name"),
                             detail = listOf(primaryDetail, state.optJSONObject("error")?.optString("message").orEmpty()).filter { it.isNotBlank() }.joinToString("\n"),
-                            status = status, media = MediaProjection.blocks(state.opt("content")), kind = "tool", input = state.optJSONObject("input")?.toString(2).orEmpty(),
+                            status = status, media = MediaProjection.blocks(state.opt("content")), kind = if (parsedTodo) "task_plan" else "tool", input = state.optJSONObject("input")?.toString(2).orEmpty(),
                             toolName = part.stringOrNull("name").orEmpty(),
                             outcome = when (status) { "completed" -> "succeeded"; "error" -> "failed"; else -> "running" },
                             timestampMs = tStart, completedAtMs = tEnd)
@@ -302,6 +303,57 @@ object OpenCodeProjection {
             })
         }
         return obj("answer" to answer)
+    }
+    private fun parseTodoEntries(state: JSONObject): List<TaskPlanEntry>? {
+        val rawTodos = state.optJSONObject("metadata")?.optJSONArray("todos")
+            ?: state.optJSONObject("output")?.optJSONArray("todos")
+            ?: state.optJSONObject("input")?.optJSONArray("todos")
+            ?: return null
+        val entries = ArrayList<TaskPlanEntry>(rawTodos.length())
+        for (i in 0 until rawTodos.length()) {
+            val row = rawTodos.optJSONObject(i) ?: return null
+            val text = (row.stringOrNull("content") ?: row.stringOrNull("title") ?: row.stringOrNull("description"))?.trim().orEmpty()
+            if (text.isEmpty()) return null
+            entries.add(
+                TaskPlanEntry(
+                    text = text,
+                    status = NativeCliProjection.parseTaskPlanStatus(row.stringOrNull("status")),
+                    priority = row.stringOrNull("priority").orEmpty(),
+                ),
+            )
+        }
+        return entries
+    }
+    fun taskPlan(messages: List<JSONObject>, previous: TaskPlan? = null): TaskPlan? {
+        var userOrdinal = 0
+        var latest: TaskPlan? = null
+        messages.forEach { message ->
+            when (message.optString("type")) {
+                "user" -> {
+                    if (message.optJSONObject("metadata")?.optString("source") != "subagent") {
+                        userOrdinal++
+                    }
+                }
+                "assistant" -> {
+                    val messageId = message.optString("id")
+                    message.optJSONArray("content")?.objects().orEmpty().forEach { part ->
+                        if (part.optString("type") != "tool" || part.optString("name") != "todowrite") return@forEach
+                        val state = part.optJSONObject("state") ?: return@forEach
+                        if (state.optString("status") == "error") return@forEach
+                        val entries = parseTodoEntries(state) ?: return@forEach
+                        latest = if (entries.isEmpty()) null else TaskPlan(
+                            source = "openCodeTodo",
+                            entries = entries,
+                            sourceItemId = "$messageId:tool:${part.optString("id")}",
+                            turnOrdinal = userOrdinal,
+                            knownStatus = true,
+                        )
+                    }
+                }
+            }
+        }
+        val fresh = latest ?: return null
+        return if (previous != null && previous == fresh) previous else fresh
     }
     fun metrics(session: JSONObject, messages: List<JSONObject> = emptyList(), models: JSONArray = JSONArray()): List<Metric> =
         OpenCodeUsage.metrics(session, messages, models)

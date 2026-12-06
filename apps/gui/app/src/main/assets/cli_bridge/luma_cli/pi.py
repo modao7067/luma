@@ -180,8 +180,21 @@ class PiSession(Session):
         if self.config.get("effort") and not has_saved_file:
             argv += ["--thinking", self.config["effort"]]
         self.start(argv)
-        self.refresh()
-        commands = self.call("get_commands").get("commands", [])
+        self._prefetched_commands = None
+        if self._can_parallel_rpc():
+            self._collect_commands_in_refresh = True
+            try:
+                self.refresh()
+            finally:
+                self._collect_commands_in_refresh = False
+            commands_res = self._prefetched_commands
+            self._prefetched_commands = None
+            if commands_res is None:
+                commands_res = self.call("get_commands")
+        else:
+            self.refresh()
+            commands_res = self.call("get_commands")
+        commands = commands_res.get("commands", [])
         skills = []
         for command in commands:
             if command.get("source") == "skill":
@@ -248,9 +261,10 @@ class PiSession(Session):
     def _record_session_file(self, sf):
         if not sf or not Path(sf).is_file():
             return
-        if self.config.get("sessionFile") != sf:
-            self.config["sessionFile"] = sf
-            self.save()
+        with self.lock:
+            if self.config.get("sessionFile") != sf:
+                self.config["sessionFile"] = sf
+                self.save()
 
     def _schedule_post_turn_sync(self):
         if not isinstance(getattr(self, "peer", None), Peer) or self.peer.closed:
@@ -267,9 +281,31 @@ class PiSession(Session):
                 pass
         threading.Thread(target=worker, daemon=True, name="LumaPiPostTurnSync").start()
 
+    def _can_parallel_rpc(self):
+        return isinstance(getattr(self, "peer", None), Peer) and "call" not in self.__dict__
+
+    def _call_batch(self, methods):
+        results = {}
+        errors = {}
+        def run_one(method):
+            try:
+                results[method] = self.call(method)
+            except BaseException as exc:
+                errors[method] = exc
+        threads = [threading.Thread(target=run_one, args=(m,), daemon=True, name=f"LumaPiRpc-{m}") for m in methods]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for m in methods:
+            if m in errors:
+                raise errors[m]
+        return results
+
     def refresh(self):
         revision = getattr(self, "run_revision", 0)
         state = self.call("get_state")
+        self._last_refresh_state = state
         self.update(nativeQueuePending=bool(state.get("pendingMessageCount", 0)))
         self.queue_readable = getattr(self, "queue_readable", False) or "queuedMessages" in state
         self.apply_running(state, revision)
@@ -279,31 +315,64 @@ class PiSession(Session):
         self._record_session_file(state.get("sessionFile"))
         model = state.get("model") or {}
         key = model.get("provider", "") + "/" + model["id"] if model.get("id") else ""
-        levels = self.call("get_available_thinking_levels").get("levels", [])
         self.supports_images = "image" in model.get("input", [])
-        models = []
-        for m in self.call("get_available_models").get("models", []):
-            ident = m["provider"] + "/" + m["id"]
-            models.append({"id": ident, "label": m.get("name", ident),
-                           "efforts": _pi_model_efforts(m, levels, ident == key),
-                           "supportsImages": "image" in m.get("input", [])})
-        self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
-                    models=models)
-        msg_rev = getattr(self, "message_revision", 0)
-        messages = self.call("get_messages").get("messages", [])
-        with self.lock:
-            if getattr(self, "message_revision", 0) == msg_rev:
-                if not self.data["running"]:
-                    self.rows.clear()
-                    self.active_message = None
-                    self.active_stream_rows = set()
-                for n, message in enumerate(messages):
-                    self.project(message, f"message-{n}")
-        if "queuedMessages" in state:
-            self.project_queue(state["queuedMessages"])
-        elif state.get("pendingMessageCount", 0) == 0:
-            self.update(queue=[])
-        stats = self.call("get_session_stats")
+        if self._can_parallel_rpc():
+            msg_rev = getattr(self, "message_revision", 0)
+            batch_methods = ["get_available_thinking_levels", "get_available_models", "get_messages", "get_session_stats"]
+            want_commands = getattr(self, "_collect_commands_in_refresh", False)
+            if want_commands:
+                batch_methods.append("get_commands")
+            batch = self._call_batch(batch_methods)
+            levels = batch["get_available_thinking_levels"].get("levels", [])
+            models = []
+            for m in batch["get_available_models"].get("models", []):
+                ident = m["provider"] + "/" + m["id"]
+                models.append({"id": ident, "label": m.get("name", ident),
+                               "efforts": _pi_model_efforts(m, levels, ident == key),
+                               "supportsImages": "image" in m.get("input", [])})
+            self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
+                        models=models)
+            messages = batch["get_messages"].get("messages", [])
+            with self.lock:
+                if getattr(self, "message_revision", 0) == msg_rev:
+                    if not self.data["running"]:
+                        self.rows.clear()
+                        self.active_message = None
+                        self.active_stream_rows = set()
+                    for n, message in enumerate(messages):
+                        self.project(message, f"message-{n}")
+            if "queuedMessages" in state:
+                self.project_queue(state["queuedMessages"])
+            elif state.get("pendingMessageCount", 0) == 0:
+                self.update(queue=[])
+            stats = batch["get_session_stats"]
+            if want_commands:
+                self._prefetched_commands = batch["get_commands"]
+        else:
+            levels = self.call("get_available_thinking_levels").get("levels", [])
+            models = []
+            for m in self.call("get_available_models").get("models", []):
+                ident = m["provider"] + "/" + m["id"]
+                models.append({"id": ident, "label": m.get("name", ident),
+                               "efforts": _pi_model_efforts(m, levels, ident == key),
+                               "supportsImages": "image" in m.get("input", [])})
+            self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
+                        models=models)
+            msg_rev = getattr(self, "message_revision", 0)
+            messages = self.call("get_messages").get("messages", [])
+            with self.lock:
+                if getattr(self, "message_revision", 0) == msg_rev:
+                    if not self.data["running"]:
+                        self.rows.clear()
+                        self.active_message = None
+                        self.active_stream_rows = set()
+                    for n, message in enumerate(messages):
+                        self.project(message, f"message-{n}")
+            if "queuedMessages" in state:
+                self.project_queue(state["queuedMessages"])
+            elif state.get("pendingMessageCount", 0) == 0:
+                self.update(queue=[])
+            stats = self.call("get_session_stats")
         metrics = pi_usage(stats, state)
         self.update(metrics=metrics, capabilities={**self.data["capabilities"], "images": self.supports_images})
         return {}
@@ -520,21 +589,27 @@ class PiSession(Session):
                     self._drop_stale_stream_rows(new_rows)
                     self.active_stream_rows = new_rows
         elif t in ("tool_execution_start", "tool_execution_update", "tool_execution_end"):
-            with self.lock:
-                self.message_revision = getattr(self, "message_revision", 0) + 1
-            ident = "tool-" + e["toolCallId"]; old = self.rows.get(ident, {})
-            resolved_name = e.get("toolName") or old.get("toolName", "")
-            encoded_input = json.dumps(e["args"], ensure_ascii=False) if "args" in e else old.get("input", "")
-            label = _pi_tool_title(resolved_name, e["args"] if "args" in e else encoded_input) if resolved_name else old.get("text", tr("工具", "Tool"))
+            ts = parse_ts_ms(e.get("timestamp"))
             has_result = bool(e.get("result") or e.get("partialResult"))
             result = e.get("result") or e.get("partialResult") or {}
-            outcome = _tool_patch_or_text(result) if has_result else old.get("outcome", "")
-            media = self.media(result.get("content")) if has_result else old.get("media", [])
-            self.row(item(ident, "tool", label, kind="tool",
-                          toolName=resolved_name,
-                          input=encoded_input,
-                          outcome=outcome, detail=outcome, media=media,
-                          status=("failed" if e.get("isError") else "completed") if t.endswith("end") else "running"))
+            media_items = self.media(result.get("content")) if has_result else None
+            with self.lock:
+                self.message_revision = getattr(self, "message_revision", 0) + 1
+                ident = "tool-" + e["toolCallId"]
+                old = self.rows.get(ident, {})
+                resolved_name = e.get("toolName") or old.get("toolName", "")
+                encoded_input = json.dumps(e["args"], ensure_ascii=False) if "args" in e else old.get("input", "")
+                label = _pi_tool_title(resolved_name, e["args"] if "args" in e else encoded_input) if resolved_name else old.get("text", tr("工具", "Tool"))
+                outcome = _tool_patch_or_text(result) if has_result else old.get("outcome", "")
+                media = media_items if has_result else old.get("media", [])
+                start_ts = old.get("timestampMs") or ts
+                done_ts = (ts or old.get("completedAtMs", 0)) if t.endswith("end") else old.get("completedAtMs", 0)
+                self.row(item(ident, "tool", label, kind="tool",
+                              toolName=resolved_name,
+                              input=encoded_input,
+                              outcome=outcome, detail=outcome, media=media,
+                              status=("failed" if e.get("isError") else "completed") if t.endswith("end") else "running",
+                              timestampMs=start_ts, completedAtMs=done_ts))
         elif t == "queue_update": self.project_queue(e)
         elif t == "extension_ui_request": self.ui_request(e)
 
@@ -598,19 +673,25 @@ class PiSession(Session):
         method, ident = e["method"], str(e.get("id", ""))
         if method == "cancel": self.answered(str(e.get("targetId", ident))); return
         if method == "setTitle": return
-        if method == "notify": self.update(permissionNotice=e.get("message", "")); return
+        if method == "notify": self.update(permissionNotice=e.get("message") if isinstance(e.get("message"), str) else ""); return
         choices = []; questions = []
+        raw_title = e.get("title")
+        clean_title = raw_title if isinstance(raw_title, str) and raw_title else ""
         if method == "confirm": choices = [{"id": "yes", "label": tr("确认", "Confirm")}, {"id": "no", "label": tr("拒绝", "Deny")}]
         elif method == "select": choices = [{"id": str(i), "label": value} for i, value in enumerate(e.get("options", []))]
         elif method in ("input", "editor"):
-            prompt_text = e.get("placeholder") if e.get("placeholder") is not None else e.get("prefill", "")
-            questions = [{"id": "value", "header": e.get("title", tr("输入", "Input")), "prompt": prompt_text, "secret": e.get("secret", False)}]
+            placeholder = e.get("placeholder")
+            prefill = e.get("prefill")
+            prompt_text = placeholder if isinstance(placeholder, str) else (prefill if isinstance(prefill, str) else "")
+            questions = [{"id": "value", "header": clean_title or tr("输入", "Input"), "prompt": prompt_text, "secret": bool(e.get("secret", False))}]
         elif method == "ask":
             questions = [{"id": q["id"], "header": q.get("header", ""), "prompt": q["question"],
                           "options": [o["label"] for o in q.get("options", [])], "multiple": q.get("multi", False)} for q in e["questions"]]
         else: return
         choices.append({"id": "cancel", "label": tr("取消", "Cancel")})
-        self.request(ident, e, e.get("title", "Answer" if questions else tr("CLI 请求", "CLI request")), e.get("message", ""), choices, questions, submit_choice="submit", skip_choice="cancel")
+        title = clean_title or ("Answer" if questions else tr("CLI 请求", "CLI request"))
+        message = e.get("message") if isinstance(e.get("message"), str) else ""
+        self.request(ident, e, title, message, choices, questions, submit_choice="submit", skip_choice="cancel")
 
     def answer(self, p):
         raw = self.pending_requests.get(p["id"])

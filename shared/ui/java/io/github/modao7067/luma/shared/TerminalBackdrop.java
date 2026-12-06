@@ -7,7 +7,7 @@ import com.termux.terminal.TextStyle;
 
 final class TerminalBackdrop {
     static int color(TerminalEmulator emulator,int topRow){
-        if(emulator==null)return Color.TRANSPARENT;
+        if(emulator==null || emulator.isEmulatorDisposed())return Color.TRANSPARENT;
         int[] palette=emulator.mColors.mCurrentColors;
         if(emulator.isReverseVideo())return palette[TextStyle.COLOR_INDEX_FOREGROUND];
         int defaultColor=palette[TextStyle.COLOR_INDEX_BACKGROUND];

@@ -185,24 +185,27 @@ internal object RootBackgroundNotifications {
                     }
                 }
                 if (launchCmd == null || armGeneration.get() != myGeneration) return@runCatching
+                val devNull = File("/dev/null")
                 val process = ProcessBuilder(DebianRootMode.suExecutable(), "-c", "exec $launchCmd")
-                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                    .redirectError(ProcessBuilder.Redirect.to(devNull))
                     .start()
                 process.outputStream.close()
-                process.inputStream.close()
                 if (!process.waitFor(8, TimeUnit.SECONDS)) process.destroy()
             }
         }
     }
 
     internal val watcherScript = """
-import base64,ctypes,fcntl,json,os,pathlib,select,socket,struct,subprocess,sys,time,urllib.request
+import base64,ctypes,fcntl,json,os,pathlib,select,socket,stat,struct,subprocess,sys,time,urllib.request
 
 base=pathlib.Path(sys.argv[1])
 lock_path=base/'bg-watch.lock'
 log_path=base/'bg-watch.log'
 
-lock_fd=os.open(str(lock_path),os.O_RDWR|os.O_CREAT,0o600)
+lock_fd=os.open(str(lock_path),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+    os.close(lock_fd);sys.exit(1)
 try:
     fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 except BlockingIOError:
@@ -216,15 +219,23 @@ if os.fork()>0:
 
 devnull=os.open(os.devnull,os.O_RDWR)
 os.dup2(devnull,0)
+log_fd=-1
 try:
-    log_fd=os.open(str(log_path),os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
+    log_fd=os.open(str(log_path),os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    st_log=os.fstat(log_fd)
+    if not stat.S_ISREG(st_log.st_mode):
+        raise OSError('non-regular log')
     try:
-        if os.fstat(log_fd).st_size>65536:os.ftruncate(log_fd,0)
+        if st_log.st_size>65536:os.ftruncate(log_fd,0)
     except OSError:
         pass
     os.dup2(log_fd,1);os.dup2(log_fd,2)
     if log_fd>2:os.close(log_fd)
+    log_fd=-1
 except OSError:
+    if log_fd>=0:
+        try:os.close(log_fd)
+        except OSError:pass
     os.dup2(devnull,1);os.dup2(devnull,2)
 if devnull>2:os.close(devnull)
 
@@ -237,12 +248,24 @@ event_wait_sec=float(os.environ.get('LUMA_BG_EVENT_WAIT_SEC','30.0'))
 idle_exit_sec=float(os.environ.get('LUMA_BG_IDLE_EXIT_SEC','15.0'))
 
 def read_text(path):
-    try:return path.read_text(encoding='utf-8').strip()
+    fd=-1
+    try:
+        fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):return ''
+        with os.fdopen(fd,'r',encoding='utf-8') as f:
+            fd=-1
+            return f.read(1048576).strip()
     except OSError:return ''
+    finally:
+        if fd>=0:
+            try:os.close(fd)
+            except OSError:pass
 
 def read_json(path):
-    try:return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError,ValueError):return {}
+    raw=read_text(path)
+    if not raw:return {}
+    try:return json.loads(raw)
+    except ValueError:return {}
 
 def http_json(url,headers):
     req=urllib.request.Request(url,headers=headers,method='GET')
@@ -371,6 +394,8 @@ class WsCodexMonitor:
         self.sock=None;self.buf=bytearray();self.seq=0
         self.threads={}
         self.pending_resume={}
+        self.frag_opcode=None
+        self.frag_buf=bytearray()
 
     def close(self):
         if self.sock is not None:
@@ -378,6 +403,7 @@ class WsCodexMonitor:
             except OSError:pass
             self.sock=None
         self.buf.clear();self.pending_resume.clear()
+        self.frag_opcode=None;self.frag_buf.clear()
         for st in self.threads.values():st['resumed']=False
 
     def _send_frame(self,payload_bytes,opcode=1):
@@ -389,7 +415,19 @@ class WsCodexMonitor:
         else:header.append(0x80|127);header.extend(struct.pack('!Q',n))
         header.extend(mask)
         masked=bytes(b^mask[i&3] for i,b in enumerate(payload_bytes))
-        self.sock.sendall(bytes(header)+masked)
+        wire=memoryview(bytes(header)+masked)
+        sent=0
+        deadline=time.monotonic()+2.5
+        while sent<len(wire):
+            try:
+                chunk=self.sock.send(wire[sent:])
+                if chunk<=0:raise OSError('ws send closed')
+                sent+=chunk
+            except BlockingIOError:
+                rem=deadline-time.monotonic()
+                if rem<=0:raise OSError('ws send timeout')
+                _,w,_=select.select([],[self.sock],[],rem)
+                if not w:raise OSError('ws send timeout')
 
     def _send_json(self,obj):
         self._send_frame(json.dumps(obj).encode('utf-8'))
@@ -397,7 +435,7 @@ class WsCodexMonitor:
     def _pop_frame(self):
         if len(self.buf)<2:return None
         b0,b1=self.buf[0],self.buf[1]
-        opcode=b0&0x0f;masked=(b1&0x80)!=0;length=b1&0x7f;idx=2
+        fin=(b0&0x80)!=0;opcode=b0&0x0f;masked=(b1&0x80)!=0;length=b1&0x7f;idx=2
         if length==126:
             if len(self.buf)<4:return None
             length=struct.unpack('!H',self.buf[2:4])[0];idx=4
@@ -412,7 +450,31 @@ class WsCodexMonitor:
             m=self.buf[idx-4:idx]
             payload=bytes(b^m[i&3] for i,b in enumerate(payload))
         del self.buf[:idx+length]
-        return (opcode,payload)
+        return (fin,opcode,payload)
+
+    def _next_message(self):
+        while True:
+            frame=self._pop_frame()
+            if frame is None:return None
+            fin,opcode,payload=frame
+            if opcode>=8:
+                if not fin or len(payload)>125:raise OSError('invalid ws control frame')
+                return (opcode,payload)
+            if opcode==0:
+                if self.frag_opcode is None:raise OSError('unexpected ws continuation')
+                if len(self.frag_buf)+len(payload)>4*1024*1024:raise OSError('ws message too large')
+                self.frag_buf.extend(payload)
+                if fin:
+                    op=self.frag_opcode;data=bytes(self.frag_buf)
+                    self.frag_opcode=None;self.frag_buf.clear()
+                    return (op,data)
+                continue
+            if opcode in (1,2):
+                if self.frag_opcode is not None:raise OSError('interrupted ws fragment')
+                if fin:return (opcode,payload)
+                self.frag_opcode=opcode;self.frag_buf=bytearray(payload)
+                continue
+            raise OSError('unsupported ws opcode')
 
     def ensure_connected(self):
         if self.sock is not None:return True
@@ -449,7 +511,7 @@ class WsCodexMonitor:
             deadline=time.monotonic()+2.5
             init_ok=False
             while time.monotonic()<deadline and not init_ok:
-                frame=self._pop_frame()
+                frame=self._next_message()
                 if frame is None:
                     chunk=self.sock.recv(16384)
                     if not chunk:raise OSError('closed during init')
@@ -505,7 +567,7 @@ class WsCodexMonitor:
         except OSError:self.close();return
 
         while True:
-            try:frame=self._pop_frame()
+            try:frame=self._next_message()
             except OSError:self.close();return
             if frame is None:break
             opcode,payload=frame

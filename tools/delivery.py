@@ -23,8 +23,9 @@ def require(condition, message):
 def output(*args):
     return subprocess.check_output(list(map(str, args)), text=True)
 
-def package_info(apk):
-    badging = output(AAPT2, 'dump', 'badging', apk)
+def package_info(apk, badging=None):
+    if badging is None:
+        badging = output(AAPT2, 'dump', 'badging', apk)
     package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging)
     require(package is not None, 'Cannot read APK package/version')
     return dict(zip(('package', 'versionCode', 'version'), package.groups()))
@@ -38,7 +39,9 @@ def packaged_assets(apk):
 def validate(name, policy, assets):
     apk = REPO / policy['apk']
     require(apk.is_file(), f'{name}: build APK first: {apk}')
-    info = package_info(apk)
+    badging = output(AAPT2, 'dump', 'badging', apk)
+    require(re.search(r'^application-debuggable\b', badging, re.MULTILINE) is None, f'{name}: APK is debuggable')
+    info = package_info(apk, badging)
     require(info['package'] == policy['package'], f'{name}: package changed')
     gradle = (REPO / policy['project'] / 'app/build.gradle').read_text()
     require(info['versionCode'] == re.search(r'versionCode\s+(\d+)', gradle)[1], f'{name}: versionCode differs from source')

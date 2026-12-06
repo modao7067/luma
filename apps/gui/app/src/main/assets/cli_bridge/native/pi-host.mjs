@@ -104,9 +104,14 @@ transport=hostServer(options,identity,async p=>{
    const payload={message:p.message,images:p.images??[],streamingBehavior:p.streamingBehavior};
    const {receipt,fresh}=book.begin(p.submissionId,payload);if(!fresh)return {state:receipt.state};
    return await new Promise(resolve=>{
-    void submissionScope.run(p.submissionId,()=>s.prompt(p.message,{images:p.images,source:'rpc',streamingBehavior:p.streamingBehavior,preflightResult:disposition=>{book.settle(p.submissionId,'accepted',{disposition,...(disposition==='handled'?{consumed:true}:{})});resolve({state:'accepted',disposition});}}))
-    .then(()=>{if(receipt.state==='pending'){book.settle(p.submissionId,'unknown');resolve({state:'unknown'});}})
-    .catch(error=>{if(receipt.state!=='accepted'){book.settle(p.submissionId,'rejected',{error:String(error)});resolve({state:'rejected',error:String(error)});}});
+    const onError=error=>{if(receipt.state!=='accepted'){book.settle(p.submissionId,'rejected',{error:String(error)});resolve({state:'rejected',error:String(error)});}};
+    try{
+     void Promise.resolve(submissionScope.run(p.submissionId,()=>s.prompt(p.message,{images:p.images,source:'rpc',streamingBehavior:p.streamingBehavior,preflightResult:disposition=>{book.settle(p.submissionId,'accepted',{disposition,...(disposition==='handled'?{consumed:true}:{})});resolve({state:'accepted',disposition});}})))
+     .then(()=>{if(receipt.state==='pending'){book.settle(p.submissionId,'unknown');resolve({state:'unknown'});}})
+     .catch(onError);
+    }catch(error){
+     onError(error);
+    }
    });
   }
   case 'extension_ui_response':{
@@ -126,7 +131,19 @@ async function shutdown(code=0){
  if(closing)return;closing=true;
  try{tui.stop();}catch{}
  try{await runtime?.dispose();}catch{}
- try{transport?.detach();}catch{}
+ if(transport){
+  try{
+   const wasListening=Boolean(transport.server?.listening);
+   transport.detach();
+   if(wasListening){
+    await new Promise(resolve=>{
+     const timer=setTimeout(resolve,500);
+     timer.unref?.();
+     transport.server.once('close',()=>{clearTimeout(timer);resolve();});
+    });
+   }
+  }catch{}
+ }
  process.exit(code);
 }
 process.on('SIGTERM',()=>void shutdown(143));

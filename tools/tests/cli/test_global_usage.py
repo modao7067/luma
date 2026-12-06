@@ -1846,7 +1846,7 @@ sys.stdin.read()
         http_exc = urllib.error.HTTPError("https://api.example.com", 401, "Unauthorized", {}, None)
         with (
             patch.object(http_exc, "close", wraps=http_exc.close) as close_mock,
-            patch.object(balances.urllib.request, "urlopen", side_effect=http_exc),
+            patch.object(balances, "_open_url", side_effect=http_exc),
         ):
             payload, err = balances._fetch_json("https://api.example.com/bal", {})
         self.assertIsNone(payload)
@@ -1864,13 +1864,13 @@ sys.stdin.read()
             def __exit__(self, *args):
                 return False
 
-        with patch.object(balances.urllib.request, "urlopen", return_value=_BytesResp(b"[]")):
+        with patch.object(balances, "_open_url", return_value=_BytesResp(b"[]")):
             payload, err = balances._fetch_json("https://api.example.com/bal", {})
         self.assertIsNone(payload)
         self.assertIn("Invalid JSON", err)
 
         oversized = b"{" + (b" " * (balances.MAX_RESPONSE_BYTES + 16)) + b"}"
-        with patch.object(balances.urllib.request, "urlopen", return_value=_BytesResp(oversized)):
+        with patch.object(balances, "_open_url", return_value=_BytesResp(oversized)):
             payload, err = balances._fetch_json("https://api.example.com/bal", {})
         self.assertIsNone(payload)
         self.assertIn("too large", err)
@@ -1881,11 +1881,11 @@ sys.stdin.read()
         self.assertEqual(balances._amount(-0.0001), "0.00")
         self.assertEqual(balances._money("USD", "-0.0001"), "$0.00")
 
-        with patch.object(balances.urllib.request, "urlopen", return_value=_BytesResp(b'{"balance_infos": "bad", "is_available": true}')):
+        with patch.object(balances, "_open_url", return_value=_BytesResp(b'{"balance_infos": "bad", "is_available": true}')):
             off = balances._official("DEEPSEEK_API_KEY: sk-bad\n")
         self.assertEqual(off, {"status": "ready", "available": True, "wallets": []})
 
-        with patch.object(balances.urllib.request, "urlopen", return_value=_BytesResp(b'{"data": "bad"}')):
+        with patch.object(balances, "_open_url", return_value=_BytesResp(b'{"data": "bad"}')):
             acc = balances._account("deepseek-account-platform/default:\n  token: tok\n")
         self.assertEqual(acc, {"status": "ready", "wallets": [], "bonus": [], "spent": []})
 
@@ -3482,6 +3482,275 @@ sys.stdin.read()
             self.assertEqual(recs[4]["model"], "claude-opus-5-5-max")
             self.assertEqual(recs[5]["model"], "gemini-4-neon")
             self.assertEqual(recs[6]["model"], "claude-opus-5-5-max")
+
+    def test_collect_limits_preserves_historical_snapshots_across_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache_dir = home / ".cache"
+            cache_dir.mkdir()
+            kimi_cred = home / ".kimi-code" / "credentials" / "kimi-code.json"
+            kimi_cred.parent.mkdir(parents=True)
+            kimi_cred.write_text(json.dumps({"access_token": "tok-valid", "expires_at": time.time() + 3600}), "utf-8")
+            claude_cred = home / ".claude" / ".credentials.json"
+            claude_cred.parent.mkdir(parents=True)
+            claude_cred.write_text(json.dumps({"claudeAiOauth": {"accessToken": "cl-tok"}}), "utf-8")
+
+            kimi_live = {
+                "cli": "Kimi Code",
+                "planType": "Kimi Code",
+                "updatedAt": "2026-11-20T15:59:59Z",
+                "source": "live",
+                "status": "ok",
+                "message": None,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "7d 窗口",
+                        "usedPercent": 22.0,
+                        "remainingPercent": 78.0,
+                        "resetsAt": "2026-11-27T00:00:00Z",
+                        "windowDurationMs": 604_800_000,
+                    }
+                ],
+                "credits": None,
+            }
+            claude_live = {
+                "cli": "Claude Code",
+                "planType": "Max",
+                "updatedAt": "2026-11-29T10:30:05Z",
+                "source": "live",
+                "status": "ok",
+                "message": None,
+                "windows": [],
+                "credits": {"label": "额外用量", "used": 4.0, "limit": 50.0, "remaining": 46.0, "unit": "USD"},
+            }
+            with (
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(gu, "_probe_kimi_limits", return_value=kimi_live),
+                patch.object(gu, "_probe_claude_limits", return_value=claude_live),
+            ):
+                ok_res = gu.collect_limits(fresh=True)
+            by_cli = {p["cli"]: p for p in ok_res["providers"]}
+            self.assertEqual(by_cli["Kimi Code"]["source"], "live")
+            self.assertEqual(by_cli["Claude Code"]["source"], "live")
+            self.assertTrue((cache_dir / "usage-limits-snapshots-v1.json").is_file())
+
+            kimi_cred.write_text(json.dumps({"access_token": "tok-expired", "expires_at": 1700000000}), "utf-8")
+            claude_err = {
+                "cli": "Claude Code",
+                "planType": None,
+                "updatedAt": "2026-11-30T04:45:00Z",
+                "source": "unavailable",
+                "status": "error",
+                "message": "HTTP 429",
+                "windows": [],
+                "credits": None,
+            }
+            with (
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+            ):
+                fb_res = gu.collect_limits(fresh=True)
+            fb_by_cli = {p["cli"]: p for p in fb_res["providers"]}
+            self.assertEqual(fb_by_cli["Kimi Code"]["status"], "ok")
+            self.assertEqual(fb_by_cli["Kimi Code"]["source"], "session_fallback")
+            self.assertIsNone(fb_by_cli["Kimi Code"]["message"])
+            self.assertEqual(fb_by_cli["Kimi Code"]["updatedAt"], "2026-11-20T15:59:59Z")
+            self.assertEqual(fb_by_cli["Kimi Code"]["windows"][0]["remainingPercent"], 78.0)
+
+            self.assertEqual(fb_by_cli["Claude Code"]["status"], "ok")
+            self.assertEqual(fb_by_cli["Claude Code"]["source"], "session_fallback")
+            self.assertIsNone(fb_by_cli["Claude Code"]["message"])
+            self.assertEqual(fb_by_cli["Claude Code"]["updatedAt"], "2026-11-29T10:30:05Z")
+            self.assertEqual(fb_by_cli["Claude Code"]["credits"]["remaining"], 46.0)
+
+            kimi_cred.unlink()
+            with (
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+            ):
+                after_logout = gu.collect_limits(fresh=True)
+            self.assertNotIn("Kimi Code", {p["cli"] for p in after_logout["providers"]})
+
+            legacy_cache = home / ".legacy-cache"
+            legacy_cache.mkdir()
+            kimi_cred.write_text(json.dumps({"access_token": "tok-expired", "expires_at": 1700000000}), "utf-8")
+            (legacy_cache / "usage-limits-cache-v5.json").write_text(
+                json.dumps({"generatedAt": "2026-11-20T15:59:59Z", "lang": "zh", "providers": [kimi_live]}),
+                "utf-8",
+            )
+            with (
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(gu, "_cache_dir", return_value=legacy_cache),
+                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+            ):
+                migrated = gu.collect_limits(fresh=True)
+            mig_by_cli = {p["cli"]: p for p in migrated["providers"]}
+            self.assertEqual(mig_by_cli["Kimi Code"]["status"], "ok")
+            self.assertEqual(mig_by_cli["Kimi Code"]["source"], "session_fallback")
+            self.assertEqual(mig_by_cli["Kimi Code"]["updatedAt"], "2026-11-20T15:59:59Z")
+            self.assertEqual(mig_by_cli["Claude Code"]["status"], "error")
+
+    def test_scanner_rev_change_preserves_complete_archive_against_partial_logs(self):
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(minute=15, second=0, microsecond=0)
+        today_key = now_utc.strftime("%Y-%m-%d")
+        yesterday_dt = now_utc - dt.timedelta(days=1)
+        yesterday_key = yesterday_dt.strftime("%Y-%m-%d")
+
+        def tok_line(ts, in_tok, out_tok):
+            return {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+                        "last_token_usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+                    },
+                },
+            }
+
+        def make_entry(total_in, total_out, events=1, source_digests=None):
+            entry = {
+                "cli": "Codex",
+                "model": "gpt-5",
+                "events": events,
+                "uncachedInputTokens": total_in,
+                "cachedInputTokens": 0,
+                "cacheCreationTokens": 0,
+                "outputTokens": total_out,
+                "reasoningTokens": 0,
+                "totalTokens": total_in + total_out,
+                "costUsd": 0.01,
+                "providerReportedCostUsd": 0.0,
+                "modelPricedCostUsd": 0.01,
+                "unpricedEvents": 0,
+                "unpricedTokens": 0,
+                "cacheSavingsUsd": 0.0,
+                "categoryCostUsd": {"input": 0.005, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.005},
+                "uiLabels": [],
+            }
+            if source_digests is not None:
+                entry["sourceDigests"] = source_digests
+            return entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache_dir = home / ".cache-ret"
+            cache_dir.mkdir(parents=True)
+            sess_dir = home / ".codex" / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+
+            partial_old = sess_dir / "partial-yesterday.jsonl"
+            partial_old.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"type": "session_meta", "timestamp": yesterday_dt.isoformat(), "payload": {"id": "s-old-1", "model": "gpt-5"}},
+                    {"type": "turn_context", "timestamp": yesterday_dt.isoformat(), "payload": {"turn_id": "t-old-1", "model": "gpt-5"}},
+                    tok_line(yesterday_dt.isoformat(), 90, 10),
+                ]) + "\n",
+                "utf-8",
+            )
+            legacy_archive = {
+                "version": gu.ARCHIVE_VERSION,
+                "scannerRev": gu.SCANNER_REV - 1,
+                "seededTimezones": ["UTC"],
+                "byTz": {"UTC": {yesterday_key: {"Codex::gpt-5": make_entry(900, 100, events=5)}}},
+            }
+            with (
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
+            ):
+                gu._save_daily_archive(legacy_archive)
+                summary = gu.collect_summary(period="all", tz_name="UTC", refresh=False, sync_pricing=False)
+                self.assertEqual(summary["totals"]["totalTokens"], 1000)
+
+                log_a = sess_dir / "today-a.jsonl"
+                log_b = sess_dir / "today-b.jsonl"
+                log_a.write_text(
+                    "\n".join(json.dumps(x) for x in [
+                        {"type": "session_meta", "timestamp": now_utc.isoformat(), "payload": {"id": "s-a", "model": "gpt-5"}},
+                        {"type": "turn_context", "timestamp": now_utc.isoformat(), "payload": {"turn_id": "t-a", "model": "gpt-5"}},
+                        tok_line(now_utc.isoformat(), 810, 90),
+                    ]) + "\n",
+                    "utf-8",
+                )
+                log_b.write_text(
+                    "\n".join(json.dumps(x) for x in [
+                        {"type": "session_meta", "timestamp": now_utc.isoformat(), "payload": {"id": "s-b", "model": "gpt-5"}},
+                        {"type": "turn_context", "timestamp": now_utc.isoformat(), "payload": {"turn_id": "t-b", "model": "gpt-5"}},
+                        tok_line(now_utc.isoformat(), 90, 10),
+                    ]) + "\n",
+                    "utf-8",
+                )
+                today_full = gu.collect_summary(period="today", tz_name="UTC", refresh=True, sync_pricing=False)
+                self.assertEqual(today_full["totals"]["totalTokens"], 1000)
+                arch = gu._load_daily_archive()
+                self.assertEqual(len(arch["byTz"]["UTC"][today_key]["Codex::gpt-5"].get("sourceDigests", [])), 2)
+
+                log_a.unlink()
+                arch["scannerRev"] = gu.SCANNER_REV - 1
+                arch.pop("scannerRevByTz", None)
+                gu._save_daily_archive(arch)
+                today_after_delete = gu.collect_summary(period="today", tz_name="UTC", refresh=False, sync_pricing=False)
+                self.assertEqual(today_after_delete["totals"]["totalTokens"], 1000)
+
+                partial_old.unlink()
+                p_log = sess_dir / "hist-parent.jsonl"
+                c_log = sess_dir / "hist-child.jsonl"
+                p_log.write_text(
+                    "\n".join(json.dumps(x) for x in [
+                        {"type": "session_meta", "timestamp": yesterday_dt.isoformat(), "payload": {"id": "p-1", "model": "gpt-5"}},
+                        {"type": "turn_context", "timestamp": yesterday_dt.isoformat(), "payload": {"turn_id": "pt-1", "model": "gpt-5"}},
+                        tok_line(yesterday_dt.isoformat(), 3000, 300),
+                    ]) + "\n",
+                    "utf-8",
+                )
+                c_log.write_text(
+                    "\n".join(json.dumps(x) for x in [
+                        {"type": "session_meta", "timestamp": yesterday_dt.isoformat(), "payload": {"id": "c-1", "forked_from_id": "p-1", "model": "gpt-5"}},
+                        {"type": "turn_context", "timestamp": yesterday_dt.isoformat(), "payload": {"turn_id": "pt-1", "model": "gpt-5"}},
+                        tok_line(yesterday_dt.isoformat(), 3000, 300),
+                        {"type": "event_msg", "timestamp": yesterday_dt.isoformat(), "payload": {"type": "task_started", "turn_id": "ct-1"}},
+                        {
+                            "type": "event_msg",
+                            "timestamp": yesterday_dt.isoformat(),
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "total_token_usage": {"input_tokens": 3500, "output_tokens": 340},
+                                    "last_token_usage": {"input_tokens": 500, "output_tokens": 40},
+                                },
+                            },
+                        },
+                    ]) + "\n",
+                    "utf-8",
+                )
+                complete_arch = {
+                    "version": gu.ARCHIVE_VERSION,
+                    "scannerRev": gu.SCANNER_REV - 1,
+                    "seededTimezones": ["UTC"],
+                    "byTz": {
+                        "UTC": {
+                            yesterday_key: {
+                                "Codex::gpt-5": make_entry(
+                                    6500,
+                                    640,
+                                    events=3,
+                                    source_digests=sorted([gu._source_digest(str(p_log)), gu._source_digest(str(c_log))]),
+                                )
+                            }
+                        }
+                    },
+                }
+                gu._save_daily_archive(complete_arch)
+                corrected = gu.collect_summary(period="all", tz_name="UTC", refresh=False, sync_pricing=False)
+                updated_arch = gu._load_daily_archive()
+                self.assertEqual(updated_arch["byTz"]["UTC"][yesterday_key]["Codex::gpt-5"]["totalTokens"], 3840)
+                self.assertEqual(corrected["totals"]["totalTokens"], 3940)
 
 
 if __name__ == "__main__":

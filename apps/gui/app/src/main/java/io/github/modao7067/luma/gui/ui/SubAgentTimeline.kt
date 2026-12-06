@@ -9,6 +9,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,20 +23,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import io.github.modao7067.luma.gui.session.CockpitActions
 import io.github.modao7067.luma.gui.session.ConversationItem
@@ -95,16 +97,22 @@ internal fun SubAgentEntry(
     val colors = MaterialTheme.colorScheme
     val palette = remember(colors) { processRowPalette(colors) }
     val running = item.outcome == "running" || item.outcome == "pending"
-    val labelColor = palette.emphasis
-    val contextColor = palette.text
-    val sepColor = palette.separator
+    val failed = item.outcome == "failed"
+    val labelColor = if (failed) palette.error else palette.emphasis
+    val contextColor = if (failed) palette.error.copy(alpha = 0.82f) else palette.text
     val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val anchorHost = LocalConversationViewportAnchor.current
     val haptic = LocalHapticFeedback.current
+    val headerCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    DisposableEffect(Unit) {
+        onDispose { headerCoords[0] = null }
+    }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .onGloballyPositioned { headerCoords[0] = it }
+                .clip(RoundedCornerShape(8.dp))
                 .blockHorizontalPageSwipe(allowVerticalScroll = true)
                 .clickable {
                     haptic.tick()
@@ -112,10 +120,12 @@ internal fun SubAgentEntry(
                     if (onToggle != null) onToggle() else localExpanded = !localExpanded
                 }
                 .semantics {
+                    this[ProcessRowIconKey] = MenuSymbol.MODEL
+                    this[ProcessRowTintKey] = labelColor
                     stateDescription = "${item.status} · ${if (expanded) tr("收起子代理详情", "Collapse sub-agent details") else tr("展开子代理详情", "Expand sub-agent details")}"
                 }
                 .processRowShimmer(active = running, shimmerPeak = palette.shimmerPeak)
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -125,22 +135,17 @@ internal fun SubAgentEntry(
             Row(
                 Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     item.text,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                     color = labelColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (item.toolName.isNotBlank()) {
-                    Text(
-                        " · ",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = sepColor,
-                        maxLines = 1,
-                    )
                     Text(
                         item.toolName,
                         style = MaterialTheme.typography.bodyMedium,
@@ -151,108 +156,191 @@ internal fun SubAgentEntry(
                 }
             }
         }
-        TopReveal(expanded, previewFraction = previewDetailFraction) {
+        ProcessDetailReveal(expanded, previewFraction = previewDetailFraction) {
             Box(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp, bottom = 8.dp),
             ) {
-                SubAgentDetails(item.input, item.detail, item.outcome, item.toolKind)
+                SubAgentDetails(
+                    task = item.input,
+                    detail = item.detail,
+                    status = item.outcome,
+                    id = item.toolKind,
+                    bodyTapEnabled = expanded,
+                    onCollapse = { inlineFolds ->
+                        collapseProcessBody(anchorHost, onManualLayoutToggle, headerCoords, inlineFolds) {
+                            if (onToggle != null) onToggle() else localExpanded = !localExpanded
+                        }
+                    },
+                )
             }
         }
     }
 }
 
 @Composable
-internal fun SubAgentDetails(task: String, detail: String, status: String, id: String) {
-    val colors = MaterialTheme.colorScheme
-    val dark = codePaletteDark(colors)
-    val blockColors = contentBlockColors(colors)
-    val copiedTint = if (dark) Color(0xFF34D399) else Color(0xFF10B981)
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(2200)
-            copied = false
+private fun FoldedSubAgentMarkdown(
+    text: String,
+    foldKey: String,
+    cardColors: ProcessCardColors,
+    viewerTitle: String,
+    leadingIcon: MenuSymbol? = null,
+    leadingIconTint: Color = cardColors.primaryText,
+    inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
+) {
+    val fold = remember(text) { computeProcessTextFold(text) }
+    var expanded by rememberSaveable(foldKey) { mutableStateOf(false) }
+    val canExpandInline = fold.truncated && !fold.exceedsInlineLimit
+    val latestInlineExpanded by rememberUpdatedState(canExpandInline && expanded)
+    if (inlineFolds != null) {
+        DisposableEffect(inlineFolds, foldKey) {
+            val entry = ProcessInlineFoldEntry(
+                isExpanded = { latestInlineExpanded },
+                collapse = { expanded = false },
+            )
+            inlineFolds.add(entry)
+            onDispose { inlineFolds.remove(entry) }
         }
     }
-    val hasTask = task.isNotBlank()
-    val hasDetail = detail.isNotBlank()
-    val dividerHeightDp = rememberLineDividerHeightDp(MaterialTheme.typography.bodyLarge)
-    val dividerColor = colors.outlineVariant.copy(alpha = 0.45f)
-    Surface(
-        shape = LumaCardShape(12.dp),
-        color = blockColors.surface,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            if (hasTask) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(30.dp)
-                        .background(blockColors.header)
-                        .padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Task",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = colors.onSurfaceVariant,
-                        fontFamily = terminalFont(),
-                    )
-                    Box(
-                        Modifier
-                            .size(28.dp)
-                            .clip(LumaCardShape(8.dp))
-                            .clickable {
-                                runCatching {
-                                    clipboard.setText(AnnotatedString(safeUtf16Prefix(task, 262_144)))
-                                }.onSuccess {
-                                    copied = true
-                                }
-                            }
-                            .semantics { contentDescription = tr("复制", "Copy") },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CompositionLocalProvider(LocalContentColor provides if (copied) copiedTint else colors.onSurfaceVariant) {
-                            ComposerGlyph(if (copied) "check" else "copy")
+    val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val viewerActions = LocalProcessViewerActions.current
+
+    Column(Modifier.fillMaxWidth()) {
+        ProcessFoldHeightContainer(expanded = canExpandInline && expanded) { showFullContent ->
+            val displayedText = if (!fold.truncated || showFullContent) text else fold.foldedText
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                if (leadingIcon != null) {
+                    Box(Modifier.padding(top = 3.dp)) {
+                        CompositionLocalProvider(LocalContentColor provides leadingIconTint) {
+                            MenuIcon(leadingIcon, size = 14.dp)
                         }
                     }
                 }
-            }
-            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                if (hasTask) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                        NativeMarkdown(task)
-                    }
+                Box(Modifier.weight(1f)) {
+                    NativeMarkdown(displayedText)
                 }
-                if (hasTask && hasDetail) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                            .height(dividerHeightDp)
-                            .drawBehind {
-                                val y = size.height / 2f
-                                drawLine(dividerColor, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
-                            },
+            }
+        }
+        if (fold.truncated) {
+            if (!fold.exceedsInlineLimit) {
+                ProcessCardFooterButton(
+                    label = if (expanded) {
+                        tr("收起", "Collapse")
+                    } else {
+                        tr("显示全部 ${fold.totalLines} 行", "Show all ${fold.totalLines} lines")
+                    },
+                    tint = cardColors.secondaryText,
+                    dividerColor = cardColors.divider,
+                    modifier = Modifier.testTag("subagent-fold-toggle"),
+                    onClick = {
+                        onManualLayoutToggle?.invoke()
+                        expanded = !expanded
+                    },
+                )
+            } else {
+                ProcessCardFooterButton(
+                    label = tr(
+                        "在查看器中查看全部 ${fold.totalLines} 行",
+                        "View all ${fold.totalLines} lines in viewer",
+                    ),
+                    tint = cardColors.linkText,
+                    dividerColor = cardColors.divider,
+                    background = cardColors.footerSurface,
+                    icon = MenuSymbol.OPEN_EXTERNAL,
+                    trailingChevron = true,
+                    modifier = Modifier.testTag("subagent-fold-open-viewer"),
+                    onClick = {
+                        viewerActions?.previewTextContent(
+                            title = viewerTitle,
+                            subtitle = "",
+                            text = text,
+                            languageHint = "md",
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SubAgentDetails(
+    task: String,
+    detail: String,
+    status: String,
+    id: String,
+    bodyTapEnabled: Boolean = false,
+    onCollapse: (List<ProcessInlineFoldEntry>) -> Unit = {},
+) {
+    val colors = MaterialTheme.colorScheme
+    val cardColors = remember(colors) { processCardColors(colors) }
+    val hasTask = task.isNotBlank()
+    val hasDetail = detail.isNotBlank()
+    val failed = status == "failed"
+    val outputBg = if (failed) cardColors.errorOutputSurface else cardColors.outputSurface
+    val inlineFolds = remember(id) { ArrayList<ProcessInlineFoldEntry>() }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (hasTask) cardColors.inputSurface else outputBg,
+        border = BorderStroke(0.5.dp, cardColors.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tapToCollapseToolBody(enabled = bodyTapEnabled) { onCollapse(inlineFolds) }
+            .testTag("subagent-detail-card"),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            if (hasTask) {
+                Box(Modifier.fillMaxWidth().background(cardColors.inputSurface)) {
+                    FoldedSubAgentMarkdown(
+                        text = task,
+                        foldKey = "subagent:$id:task",
+                        cardColors = cardColors,
+                        viewerTitle = tr("任务", "Task"),
+                        inlineFolds = inlineFolds,
                     )
                 }
-                if (hasDetail) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                        NativeMarkdown(detail)
+            }
+            if (hasTask && hasDetail) {
+                HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+            }
+            if (hasDetail) {
+                Box(Modifier.fillMaxWidth().background(outputBg)) {
+                    FoldedSubAgentMarkdown(
+                        text = detail,
+                        foldKey = "subagent:$id:detail",
+                        cardColors = cardColors,
+                        viewerTitle = if (failed) tr("错误", "Error") else tr("结果", "Result"),
+                        leadingIcon = if (failed) MenuSymbol.WARNING else null,
+                        leadingIconTint = cardColors.errorText,
+                        inlineFolds = inlineFolds,
+                    )
+                }
+            } else if (!hasTask) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(outputBg)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (failed) {
+                        CompositionLocalProvider(LocalContentColor provides cardColors.errorText) {
+                            MenuIcon(MenuSymbol.WARNING, size = 14.dp)
+                        }
                     }
-                } else if (!hasTask) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                        Text(
-                            subAgentStatus(status),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        subAgentStatus(status),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (failed) cardColors.errorText else cardColors.secondaryText,
+                    )
                 }
             }
         }
@@ -338,15 +426,40 @@ internal fun SubAgentDetailScreen(
     val tailFollow = anchoring.tailFollow
     val arrivingRowIds = anchoring.arrivingRowIds
     val rowHeights = anchoring.rowHeights
+    val measuredRowHeights = anchoring.measuredRowHeights
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     val colors = MaterialTheme.colorScheme
     val task = detail.agent.task.trim()
     val showTask = task.isNotBlank() && detail.messages.firstOrNull()?.let { it.role == "user" && it.text.trim() == task } != true
     val summary = detail.agent.detail.trim()
     val showSummary = summary.isNotBlank() && detail.messages.lastOrNull()?.text?.trim() != summary
     val parentMediaContext = LocalMediaContext.current
-    CompositionLocalProvider(LocalMediaContext provides MediaContext(detail.parentSessionId, detail.cwd.ifBlank { parentMediaContext.cwd.orEmpty() }),
-        LocalOverScrollState provides tailFollow.overscrollState) {
+    val processViewerActions = rememberProcessViewerActions(actions)
+    val turnLayoutReaders = remember(identity) { ObservableReaderSet<() -> Any?>() }
+    val turnAnimatingReaders = remember(identity) { ObservableReaderSet<() -> Boolean>() }
+    val listWindowBoundsY = remember(identity) { FloatArray(2) }
+    var lazyViewportHeightPx by rememberSaveable(identity) { mutableIntStateOf(0) }
+    val isListScrolling = list.isScrollInProgress
+    LaunchedEffect(tailFollow, turnAnimatingReaders) {
+        snapshotFlow {
+            turnAnimatingReaders.revision
+            turnAnimatingReaders.any { it.invoke() }
+        }.collect { animating ->
+            if (tailFollow.anyRevealAnimating != animating) {
+                tailFollow.anyRevealAnimating = animating
+            }
+        }
+    }
+    CompositionLocalProvider(
+        LocalMediaContext provides MediaContext(detail.parentSessionId, detail.cwd.ifBlank { parentMediaContext.cwd.orEmpty() }),
+        LocalProcessViewerActions provides processViewerActions,
+        LocalConversationScrolling provides isListScrolling,
+        LocalOverScrollState provides tailFollow.overscrollState,
+        LocalManualLayoutToggle provides tailFollow::notifyManualLayoutToggle,
+        LocalTurnLayoutReaders provides turnLayoutReaders,
+        LocalTurnAnimatingReaders provides turnAnimatingReaders,
+    ) {
     Surface(Modifier.fillMaxSize(), color = colors.background) {
         LiquidScaffold(
             floatingBottomClearance = floatingConversationClearance(false),
@@ -375,82 +488,202 @@ internal fun SubAgentDetailScreen(
                 )
             },
         ) { padding ->
-            LazyColumn(
-                state = list,
-                overscrollEffect = null,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("subagent-detail-list")
-                    .nestedScroll(tailFollow.nestedScrollConnection)
-                    .overScrollVertical(),
-                contentPadding = PaddingValues(
-                    start = 18.dp,
-                    end = 18.dp,
-                    top = padding.calculateTopPadding(),
-                    bottom = padding.calculateBottomPadding(),
-                ),
-                verticalArrangement = Arrangement.Top,
-            ) {
-                if (showTask) {
-                    item(key = "subagent-task:$identity") {
-                        SubAgentTaskBlock(identity, task, actions::previewFile)
-                    }
+            val topPadPx = with(density) { padding.calculateTopPadding().roundToPx() }
+            val bottomPadPx = with(density) { padding.calculateBottomPadding().roundToPx() }
+            val usableViewportPx = (lazyViewportHeightPx - topPadPx - bottomPadPx).coerceAtLeast(0)
+            val latestTopPadPx by rememberUpdatedState(topPadPx)
+            val latestBottomPadPx by rememberUpdatedState(bottomPadPx)
+            val viewportAnchorHost = remember(list, tailFollow, scope, identity, density) {
+                ConversationViewportAnchorHost(
+                    list = list,
+                    tailFollow = tailFollow,
+                    scope = scope,
+                    viewportTopWindowY = { listWindowBoundsY[0] + latestTopPadPx },
+                    viewportBottomWindowY = { listWindowBoundsY[1] - latestBottomPadPx },
+                    topChromeGapPx = with(density) { FloatingChromeTopContentGap.roundToPx() },
+                )
+            }
+            val currentItemKeys = remember(rows, anchoring, showTask, showSummary, identity) {
+                HashSet<String>(rows.size * 2 + 4).apply {
+                    if (showTask) add("subagent-task:$identity")
+                    rows.forEach { add(anchoring.key(it.id)) }
+                    if (showSummary) add("subagent-summary:$identity")
                 }
-                itemsIndexed(rows, key = { _, it -> anchoring.key(it.id) }) { index, row ->
-                    val rowKey = anchoring.key(row.id)
-                    val topSpacing = if (index > 0 || showTask) 16.dp else 0.dp
-                    val animateRowArrival = remember(rowKey) { rowKey in arrivingRowIds }
-                    SideEffect { anchoring.markRowComposed(rowKey) }
-                    if (row.process) {
-                        ConversationProcessRowItem(
-                            identity = identity,
-                            rowKey = rowKey,
-                            animateArrival = animateRowArrival,
-                            topSpacing = topSpacing,
-                            entries = row.entries,
-                            cli = cli,
-                            fallbackDurationMs = nativeProcessDurations[row.id],
-                            turnOpen = row.id == openProcessRowId,
-                            expansionState = anchoring.processExpansionState(rowKey),
-                        )
-                    } else {
-                        val entry = row.entries.first()
-                        val animateMessagePop = animateRowArrival && entry.role == "user"
-                        val isAssistantComplete = detail.agent.status != "running" || detail.messages.lastOrNull { it.role == "assistant" }?.id != entry.id
-                        val displayedEntry = entry.copy(delivery = "")
-                        SmoothTailGrowth(
-                            rowId = "$identity:$rowKey",
-                            knownHeights = rowHeights,
-                            animateArrival = animateRowArrival,
-                            animatePop = animateMessagePop,
-                            topSpacing = topSpacing,
-                        ) {
-                            StreamingConversationRowMessage(
-                                identity = "$identity:$rowKey",
-                                entry = displayedEntry,
-                                complete = isAssistantComplete,
-                                actions = actions,
-                                cli = cli,
-                            )
+            }
+            measuredRowHeights.keys.retainAll(currentItemKeys)
+            @Composable
+            fun MeasuredSubAgentItem(itemKey: String, isTrailing: Boolean, content: @Composable () -> Unit) {
+                Box(
+                    Modifier.layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints.copy(minHeight = 0))
+                        val prevMeasured = measuredRowHeights.put(itemKey, placeable.height)
+                        if (prevMeasured == null && (tailFollow.anyRevealAnimating || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
+                            tailFollow.heldTotalPx += placeable.height
                         }
-                    }
+                        val extraBottomPx = if (isTrailing && usableViewportPx > 0) {
+                            tailFollow.manualLayoutPulse.intValue
+                            turnLayoutReaders.revision
+                            turnAnimatingReaders.revision
+                            turnLayoutReaders.forEach { it.invoke() }
+                            val currentlyAnimating = turnAnimatingReaders.any { it.invoke() }
+                            val wasAnimating = tailFollow.anyRevealAnimating
+                            tailFollow.readingSpaceActive = false
+                            val naturalTotalPx = measuredRowHeights.values.sum()
+                            val holdPx = when {
+                                currentlyAnimating -> {
+                                    if (tailFollow.heldTotalPx < naturalTotalPx) {
+                                        tailFollow.heldTotalPx = naturalTotalPx
+                                    }
+                                    val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
+                                    if (tailFollow.collapseHoldPx != computedHold) {
+                                        tailFollow.collapseHoldPx = computedHold
+                                    }
+                                    computedHold
+                                }
+                                wasAnimating && tailFollow.heldTotalPx > naturalTotalPx -> {
+                                    val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
+                                    if (tailFollow.collapseHoldPx != computedHold) {
+                                        tailFollow.collapseHoldPx = computedHold
+                                    }
+                                    computedHold
+                                }
+                                tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0 -> {
+                                    val prevNatural = (tailFollow.heldTotalPx - tailFollow.collapseHoldPx).coerceAtLeast(0)
+                                    val growth = (naturalTotalPx - prevNatural).coerceAtLeast(0)
+                                    val adjustedHold = (tailFollow.collapseHoldPx - growth).coerceAtLeast(0)
+                                    if (tailFollow.collapseHoldPx != adjustedHold) {
+                                        tailFollow.collapseHoldPx = adjustedHold
+                                    }
+                                    tailFollow.heldTotalPx = naturalTotalPx + adjustedHold
+                                    adjustedHold
+                                }
+                                else -> {
+                                    tailFollow.heldTotalPx = naturalTotalPx
+                                    0
+                                }
+                            }
+                            if (tailFollow.anyRevealAnimating != currentlyAnimating) {
+                                tailFollow.anyRevealAnimating = currentlyAnimating
+                            }
+                            holdPx
+                        } else {
+                            if (!isTrailing && !tailFollow.anyRevealAnimating && !tailFollow.collapseSettling && tailFollow.collapseHoldPx == 0) {
+                                tailFollow.heldTotalPx = measuredRowHeights.values.sum()
+                            }
+                            0
+                        }
+                        if (isTrailing) {
+                            tailFollow.readingSpaceBottomPx = extraBottomPx
+                        }
+                        val totalHeight = (placeable.height + extraBottomPx).coerceIn(constraints.minHeight, constraints.maxHeight)
+                        layout(placeable.width, totalHeight) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    },
+                ) {
+                    content()
                 }
-                if (showSummary) {
-                    item(key = "subagent-summary:$identity") {
-                        val topSpacing = if (showTask || rows.isNotEmpty()) 16.dp else 0.dp
-                        val failed = detail.agent.status == "failed"
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(top = topSpacing),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                if (failed) tr("错误", "Error") else tr("结果", "Result"),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (failed) colors.error else colors.onSurfaceVariant,
-                            )
-                            NativeMarkdown(summary, actions::previewFile)
+            }
+            CompositionLocalProvider(LocalConversationViewportAnchor provides viewportAnchorHost) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                val topY = coords.positionInWindow().y
+                                listWindowBoundsY[0] = topY
+                                listWindowBoundsY[1] = topY + coords.size.height
+                            }
+                        }
+                        .onSizeChanged { lazyViewportHeightPx = it.height },
+                ) {
+                    LazyColumn(
+                        state = list,
+                        overscrollEffect = null,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("subagent-detail-list")
+                            .nestedScroll(tailFollow.nestedScrollConnection)
+                            .overScrollVertical(),
+                        contentPadding = PaddingValues(
+                            start = 18.dp,
+                            end = 18.dp,
+                            top = padding.calculateTopPadding(),
+                            bottom = padding.calculateBottomPadding(),
+                        ),
+                        verticalArrangement = Arrangement.Top,
+                    ) {
+                        if (showTask) {
+                            val taskItemKey = "subagent-task:$identity"
+                            item(key = taskItemKey) {
+                                MeasuredSubAgentItem(itemKey = taskItemKey, isTrailing = rows.isEmpty() && !showSummary) {
+                                    SubAgentTaskBlock(identity, task, actions::previewFile)
+                                }
+                            }
+                        }
+                        itemsIndexed(rows, key = { _, it -> anchoring.key(it.id) }) { index, row ->
+                            val rowKey = anchoring.key(row.id)
+                            val topSpacing = if (index > 0 || showTask) 16.dp else 0.dp
+                            val animateRowArrival = remember(rowKey) { rowKey in arrivingRowIds }
+                            SideEffect { anchoring.markRowComposed(rowKey) }
+                            val isTrailing = !showSummary && index == rows.lastIndex
+                            MeasuredSubAgentItem(itemKey = rowKey, isTrailing = isTrailing) {
+                                if (row.process) {
+                                    ConversationProcessRowItem(
+                                        identity = identity,
+                                        rowKey = rowKey,
+                                        animateArrival = animateRowArrival,
+                                        topSpacing = topSpacing,
+                                        entries = row.entries,
+                                        cli = cli,
+                                        fallbackDurationMs = nativeProcessDurations[row.id],
+                                        turnOpen = row.id == openProcessRowId,
+                                        expansionState = anchoring.processExpansionState(rowKey),
+                                    )
+                                } else {
+                                    val entry = row.entries.first()
+                                    val animateMessagePop = animateRowArrival && entry.role == "user"
+                                    val isAssistantComplete = detail.agent.status != "running" || detail.messages.lastOrNull { it.role == "assistant" }?.id != entry.id
+                                    val displayedEntry = entry.copy(delivery = "")
+                                    SmoothTailGrowth(
+                                        rowId = "$identity:$rowKey",
+                                        knownHeights = rowHeights,
+                                        animateArrival = animateRowArrival,
+                                        animatePop = animateMessagePop,
+                                        topSpacing = topSpacing,
+                                    ) {
+                                        StreamingConversationRowMessage(
+                                            identity = "$identity:$rowKey",
+                                            entry = displayedEntry,
+                                            complete = isAssistantComplete,
+                                            actions = actions,
+                                            cli = cli,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (showSummary) {
+                            val summaryItemKey = "subagent-summary:$identity"
+                            item(key = summaryItemKey) {
+                                MeasuredSubAgentItem(itemKey = summaryItemKey, isTrailing = true) {
+                                    val topSpacing = if (showTask || rows.isNotEmpty()) 16.dp else 0.dp
+                                    val failed = detail.agent.status == "failed"
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = topSpacing),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            if (failed) tr("错误", "Error") else tr("结果", "Result"),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (failed) colors.error else colors.onSurfaceVariant,
+                                        )
+                                        NativeMarkdown(summary, actions::previewFile)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -490,9 +723,11 @@ internal fun SubAgentTaskBlock(
             )
             if (collapsible) {
                 val haptic = LocalHapticFeedback.current
+                val onManualLayoutToggle = LocalManualLayoutToggle.current
                 TextButton(
                     onClick = {
                         haptic.tick()
+                        onManualLayoutToggle?.invoke()
                         expanded = !expanded
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -506,7 +741,7 @@ internal fun SubAgentTaskBlock(
             }
         }
         if (collapsible) {
-            TopReveal(
+            ProcessDetailReveal(
                 expanded = expanded,
                 collapsedContent = { NativeMarkdown(excerpt, onFileLink) },
             ) {
@@ -541,7 +776,19 @@ internal fun SubAgentPopupItems(
     if (history.isNotEmpty()) {
         ActionMenuItem(label = tr("历史", "History"), icon = MenuSymbol.FOLDER, badge = history.size.toString(),
             trailing = if (historyExpanded) MenuSymbol.UP else MenuSymbol.DOWN, enabled = enabled, onClick = onToggleHistory)
-        AnimatedVisibility(historyExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        AnimatedVisibility(
+            visible = historyExpanded,
+            enter = expandVertically(
+                animationSpec = spatialSizeSpring(),
+                expandFrom = Alignment.Top,
+                clip = true,
+            ) + fadeIn(revealSpring()),
+            exit = shrinkVertically(
+                animationSpec = spatialSizeSpring(),
+                shrinkTowards = Alignment.Top,
+                clip = true,
+            ) + fadeOut(revealSpring()),
+        ) {
             CompositionLocalProvider(LocalMenuActive provides (menuActive && enabled && historyExpanded)) {
                 MenuChoiceList(history, key = { it.id }) { AgentRow(it) }
             }

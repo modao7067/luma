@@ -103,25 +103,52 @@ class Server:
         if client.sock.fileno() < 0:
             return
         self.clients.pop(client.sock.fileno(), None)
-        self.selector.unregister(client.sock)
-        client.sock.close()
+        try:
+            self.selector.unregister(client.sock)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
         for _, fd in client.output:
             if fd is not None:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         client.output.clear()
-        for fd in client.rights:os.close(fd)
+        for fd in client.rights:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         client.rights.clear()
         window = self.windows.get(client.lease)
         if window is not None and window.owner is client:
             window.owner = None
             if window.mode_state is not None:window.mode_state.load()
             if window.fd >= 0:
-                self.selector.register(window.fd, selectors.EVENT_READ, window)
+                try:
+                    self.selector.register(window.fd, selectors.EVENT_READ, window)
+                except (KeyError, ValueError, OSError):
+                    pass
 
     def publish(self, value):
-        for client in list(self.clients.values()):
+        for client in list(getattr(self, 'clients', {}).values()):
             if client.auth and client.role == 'control':
                 self.send(client, value)
+
+    def _notify_close(self, client, value, broadcast_always=False):
+        has_clients = hasattr(self, 'clients')
+        sock = getattr(client, 'sock', None)
+        client_alive = (not has_clients) or (sock is not None and sock.fileno() >= 0)
+        if client_alive:
+            self.send(client, value)
+        if has_clients and (broadcast_always or not client_alive):
+            for other in list(self.clients.values()):
+                if other is not client and other.auth and other.role == 'control':
+                    self.send(other, value)
 
     @staticmethod
     def dimensions(value):
@@ -237,7 +264,9 @@ class Server:
             self.send(client, dict(event='info', id=ident, window=window.info()))
         elif op == 'close':
             if window.closing is not None:
-                raise ValueError('Window is already closing')
+                deadline, owned, _, _, killed, finish_deadline = window.closing
+                window.closing = (deadline, owned, client, serial, killed, finish_deadline)
+                return
             owned = self.owned(window)
             if self.signal_owned(owned, signal.SIGTERM):
                 raise PermissionError(_tr('无法终止窗口中的进程，窗口已保留', 'Unable to terminate processes in window; window kept'))
@@ -308,8 +337,8 @@ class Server:
             if not killed:
                 if self.signal_owned(known, signal.SIGKILL):
                     window.closing = None
-                    self.send(client, dict(event='error', id=ident, request=serial,
-                                           message=_tr('无法终止窗口中的进程，窗口已保留', 'Unable to terminate processes in window; window kept')))
+                    self._notify_close(client, dict(event='error', id=ident, request=serial,
+                                       message=_tr('无法终止窗口中的进程，窗口已保留', 'Unable to terminate processes in window; window kept')))
                 else:
                     window.closing = (time.monotonic()+.05, known, client, serial, True, time.monotonic()+2)
                 continue
@@ -318,16 +347,19 @@ class Server:
                     window.closing = (time.monotonic()+.05, known, client, serial, True, finish_deadline)
                 else:
                     window.closing = None
-                    self.send(client, dict(event='error', id=ident, request=serial,
-                                           message=_tr('进程尚未退出，窗口保留，请稍后重试', 'Processes still exiting; window kept, retry shortly')))
+                    self._notify_close(client, dict(event='error', id=ident, request=serial,
+                                       message=_tr('进程尚未退出，窗口保留，请稍后重试', 'Processes still exiting; window kept, retry shortly')))
                 continue
             if window.fd >= 0:
                 self.stop_drain(window)
-                os.close(window.fd)
+                try:
+                    os.close(window.fd)
+                except OSError:
+                    pass
                 window.fd = -1
             if window.mode_state is not None:window.mode_state.close()
             del self.windows[ident]
-            self.send(client, dict(event='closed', id=ident, request=serial))
+            self._notify_close(client, dict(event='closed', id=ident, request=serial), broadcast_always=True)
 
     def run(self):
         while True:
@@ -344,12 +376,21 @@ class Server:
             for key, events in self.selector.select(timeout):
                 obj = key.data
                 if obj == 'listen':
-                    conn, _ = self.sock.accept()
-                    uid = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
-                    if uid not in (0, self.uid):
-                        conn.close()
+                    conn = None
+                    try:
+                        conn, _ = self.sock.accept()
+                        uid = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                        if uid not in (0, self.uid):
+                            conn.close()
+                            continue
+                        conn.setblocking(False)
+                    except OSError:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
                         continue
-                    conn.setblocking(False)
                     client = Client(conn)
                     self.clients[conn.fileno()] = client
                     self.selector.register(conn, selectors.EVENT_READ, client)
@@ -365,16 +406,17 @@ class Server:
                         data = os.read(obj.fd, 65536)
                     except BlockingIOError:
                         continue
-                    except OSError as failure:
-                        if failure.errno != errno.EIO:
-                            raise
+                    except OSError:
                         data = b''
                     if data:
                         obj.drained_bytes += len(data)
                         if obj.mode_state is not None:obj.mode_state.feed(data)
                     else:
                         self.stop_drain(obj)
-                        os.close(obj.fd)
+                        try:
+                            os.close(obj.fd)
+                        except OSError:
+                            pass
                         obj.fd = -1
                 else:
                     client = obj
@@ -388,7 +430,7 @@ class Server:
                                 self.disconnect(client);continue
                         except BlockingIOError:
                             continue
-                        except ConnectionResetError:
+                        except OSError:
                             self.disconnect(client)
                             continue
                         if not data:
@@ -429,10 +471,10 @@ class Server:
                                     client.output.popleft()
                             if not client.output:
                                 self.selector.modify(client.sock, selectors.EVENT_READ, client)
-                        except (BrokenPipeError, ConnectionResetError):
-                            self.disconnect(client)
                         except BlockingIOError:
                             pass
+                        except OSError:
+                            self.disconnect(client)
 
 def main():
     signal.pthread_sigmask(signal.SIG_SETMASK, [])

@@ -37,7 +37,11 @@ internal val previewActions = object : CockpitActions {
     override fun closeFiles() {}
     override fun referenceFile(path: String) {}
     override fun previewFile(path: String) {}
+    override fun previewFile(path: String, focusLine: Int?, focusEndLine: Int?, diffOverlay: String?) {}
     override fun previewDiff() {}
+    override fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource?) {}
+    override fun previewTextContent(title: String, subtitle: String, text: String, languageHint: String) {}
+    override fun retryPreview() {}
     override fun closePreview() {}
     override fun dismissError() {}
 }

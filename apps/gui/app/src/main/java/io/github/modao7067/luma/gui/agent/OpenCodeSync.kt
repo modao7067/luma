@@ -65,6 +65,8 @@ internal class OpenCodeSync(
     private var closed = false
     private var paused = false
     private var retryDelayMs = 1_000L
+    private var lastDisconnectNs: Long? = null
+    private var refreshInProgress = false
     private var streamEpoch = 0
     private var worker: Job? = null
     private var retryJob: Job? = null
@@ -78,7 +80,10 @@ internal class OpenCodeSync(
             retryJob?.cancel()
             retryJob = null
         } else if (!closed && !outage.terminal) {
+            retryJob?.cancel()
+            retryJob = null
             retryDelayMs = 1_000L
+            lastDisconnectNs = null
             if (outage.active || !streamConnected()) {
                 invalidate(all = true)
             }
@@ -88,7 +93,28 @@ internal class OpenCodeSync(
     fun invalidate(all: Boolean = false, ids: List<String> = emptyList(), models: Boolean = false) {
         if (closed || outage.terminal) return
         full = full || all; catalog = catalog || models; dirtyMessages.addAll(ids)
-        if (!paused) signals.trySend(Unit)
+        if (!paused && retryJob?.isActive != true) signals.trySend(Unit)
+    }
+
+    private fun scheduleRetry() {
+        if (closed || outage.terminal || paused) return
+        full = true
+        if (retryJob?.isActive == true) return
+        val waitMs = retryDelayMs
+        retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
+        retryJob = scope.launch {
+            try {
+                delay(waitMs)
+                if (!closed && !outage.terminal && !paused) {
+                    retryJob = null
+                    invalidate(all = true)
+                }
+            } finally {
+                if (retryJob === currentCoroutineContext()[Job]) {
+                    retryJob = null
+                }
+            }
+        }
     }
 
     fun start() {
@@ -99,7 +125,7 @@ internal class OpenCodeSync(
                 signals.receive()
                 if (paused) continue
                 delay(100)
-                if (paused) continue
+                if (paused || retryJob?.isActive == true) continue
                 try {
                     if (!streamConnected()) {
                         full = true
@@ -107,8 +133,19 @@ internal class OpenCodeSync(
                         subscribe { failure -> scope.launch {
                             if (!closed && epoch == streamEpoch) {
                                 streamEpoch++
+                                val wasInOutage = outage.active
+                                val nowNs = System.nanoTime()
+                                val rapidRepeat = lastDisconnectNs?.let { nowNs - it < 5_000_000_000L } == true
+                                lastDisconnectNs = nowNs
                                 failed(failure)
-                                if (!paused) invalidate(all = true)
+                                if (!outage.terminal && !paused && !refreshInProgress) {
+                                    if (!wasInOutage && !rapidRepeat) {
+                                        retryDelayMs = 1_000L
+                                        invalidate(all = true)
+                                    } else {
+                                        scheduleRetry()
+                                    }
+                                }
                             }
                         } }
                     }
@@ -117,11 +154,15 @@ internal class OpenCodeSync(
                     val models = catalog
                     val ids = dirtyMessages.toList()
                     full = false; catalog = false; dirtyMessages.clear()
+                    refreshInProgress = true
                     try { refresh(all, ids, models) }
                     catch (failure: Exception) { catalog = catalog || models; throw failure }
+                    finally { refreshInProgress = false }
                     if (!streamConnected() || epoch != streamEpoch) throw IOException(tr("OpenCode 事件连接已断开", "OpenCode event stream disconnected"))
                     if (all) {
-                        retryDelayMs = 1_000L
+                        if (lastDisconnectNs == null || System.nanoTime() - lastDisconnectNs!! >= 5_000_000_000L) {
+                            retryDelayMs = 1_000L
+                        }
                         outage.recovered(); noticeTimer?.cancel(); noticeTimer = null
                         changed(State(connected = true, recovering = false, notice = null))
                     }
@@ -129,16 +170,7 @@ internal class OpenCodeSync(
                 catch (failure: Exception) {
                     failed(failure)
                     if (!outage.terminal) {
-                        full = true
-                        if (!paused) {
-                            val waitMs = retryDelayMs
-                            retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
-                            retryJob?.cancel()
-                            retryJob = scope.launch {
-                                delay(waitMs)
-                                if (!closed && !outage.terminal && !paused) invalidate(all = true)
-                            }
-                        }
+                        scheduleRetry()
                     }
                 }
             }

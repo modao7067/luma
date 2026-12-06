@@ -110,18 +110,17 @@ class CodeBlockLongOutputTest {
         }
         rule.waitForIdle()
 
-        fun layoutOf(text: String): TextLayoutResult {
+        fun layoutOf(node: SemanticsNodeInteraction): TextLayoutResult {
             val layouts = mutableListOf<TextLayoutResult>()
-            rule.onNodeWithText(text, useUnmergedTree = true)
-                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
             return layouts.single()
         }
 
         rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
             .assertCountEquals(0)
-        val narrowCodeLayout = layoutOf(codeBlockText)
-        val narrowCmdLayout = layoutOf(toolCommand)
-        val narrowOutLayout = layoutOf(toolOutput)
+        val narrowCodeLayout = layoutOf(rule.onNodeWithText(codeBlockText, useUnmergedTree = true))
+        val narrowCmdLayout = layoutOf(rule.onNodeWithTag("process-tool-input", useUnmergedTree = true))
+        val narrowOutLayout = layoutOf(rule.onNodeWithTag("process-tool-output", useUnmergedTree = true))
         for (layout in listOf(narrowCodeLayout, narrowCmdLayout, narrowOutLayout)) {
             assertTrue(layout.layoutInput.softWrap)
             assertEquals(LineBreak.Simple, layout.layoutInput.style.lineBreak)
@@ -131,16 +130,15 @@ class CodeBlockLongOutputTest {
         assertTrue(narrowCmdLayout.layoutInput.constraints.maxWidth > 0)
         val newlineLine = narrowOutLayout.getLineForOffset("short-head\n".length)
         assertFalse(isSoftWrappedVisualLine(narrowOutLayout, newlineLine))
-        rule.onAllNodesWithContentDescription("复制")[0].performClick()
+        rule.onAllNodesWithContentDescription("复制").assertCountEquals(1)
+        rule.onNodeWithContentDescription("复制").performClick()
         assertEquals(codeBlockText, copied?.text)
-        rule.onAllNodesWithContentDescription("复制")[1].performClick()
-        assertEquals(toolCommand, copied?.text)
 
         rule.runOnIdle { viewportWidth = 390.dp }
         rule.waitForIdle()
-        val wideCodeLayout = layoutOf(codeBlockText)
-        val wideCmdLayout = layoutOf(toolCommand)
-        val wideOutLayout = layoutOf(toolOutput)
+        val wideCodeLayout = layoutOf(rule.onNodeWithText(codeBlockText, useUnmergedTree = true))
+        val wideCmdLayout = layoutOf(rule.onNodeWithTag("process-tool-input", useUnmergedTree = true))
+        val wideOutLayout = layoutOf(rule.onNodeWithTag("process-tool-output", useUnmergedTree = true))
         val codeWidthDelta = wideCodeLayout.layoutInput.constraints.maxWidth - narrowCodeLayout.layoutInput.constraints.maxWidth
         val cmdWidthDelta = wideCmdLayout.layoutInput.constraints.maxWidth - narrowCmdLayout.layoutInput.constraints.maxWidth
         val outWidthDelta = wideOutLayout.layoutInput.constraints.maxWidth - narrowOutLayout.layoutInput.constraints.maxWidth

@@ -87,6 +87,39 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn(str(ndk_dir), calls[0])
         self.assertIn(str(zig_bin), calls[0])
 
+    def test_cmd_fetch_builds_service_launch_with_zig_fallback_on_non_aarch64(self):
+        calls = []
+
+        def fake_run(command, env=None, check=False):
+            calls.append((command, env))
+            return subprocess.CompletedProcess(command, 0)
+
+        fake_uname = type('U', (), {'machine': 'x86_64'})()
+        args = argparse.Namespace(no_native=False)
+        env_clean = {k: v for k, v in os.environ.items() if k not in ('LUMA_MUSL_GCC', 'LUMA_ZIG', 'ZIG')}
+        with (
+            patch.object(bootstrap, 'missing', side_effect=lambda p: ['so'] if p == 'build:service-launch' else []),
+            patch.object(bootstrap.shutil, 'which', return_value=None),
+            patch.object(bootstrap.os, 'uname', return_value=fake_uname),
+            patch.object(bootstrap, 'resolve_zig', return_value=Path('/tmp/zig-0.16.0/zig')),
+            patch.object(bootstrap.subprocess, 'run', side_effect=fake_run),
+            patch.dict(os.environ, env_clean, clear=True),
+        ):
+            rc = bootstrap.cmd_fetch(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0][1].endswith('runtime/root/scripts/build-service-launch.sh'))
+        self.assertEqual(calls[0][1].get('LUMA_ZIG'), '/tmp/zig-0.16.0/zig')
+
+        calls.clear()
+        with (
+            patch.object(bootstrap, 'missing', side_effect=lambda p: ['so'] if p == 'build:service-launch' else []),
+            patch.object(bootstrap.subprocess, 'run', side_effect=fake_run),
+        ):
+            rc2 = bootstrap.cmd_fetch(argparse.Namespace(no_native=True))
+        self.assertEqual(rc2, 0)
+        self.assertEqual(calls, [])
+
     def test_cmd_import_validates_elf_sections_and_rejects_copy_or_digest_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -146,6 +179,52 @@ class BootstrapTest(unittest.TestCase):
             ):
                 rc = bootstrap.cmd_import(args)
             self.assertEqual(rc, 1)
+
+    def test_download_verifies_temp_file_before_replacing_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'artifact.bin'
+            target.write_bytes(b'good-old')
+            with (
+                patch.object(bootstrap.urllib.request, 'urlopen', return_value=io.BytesIO(b'corrupted')),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit):
+                    bootstrap.download('https://example.test/artifact.bin', target, hashlib.sha256(b'expected').hexdigest())
+            self.assertEqual(target.read_bytes(), b'good-old')
+            self.assertEqual(list(Path(tmp).glob('*.tmp')), [])
+
+    def test_elf_digest_rejects_corrupt_bounds_and_matches_real_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'bad.so'
+            bad.write_bytes(b'\x7fELF\x02\x01' + b'\x00' * 58)
+            with self.assertRaises(ValueError):
+                bootstrap.elf_digest(bad)
+        real_so = REPO / 'shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so'
+        if real_so.is_file():
+            lock = json.loads((REPO / 'tools/artifacts.lock.json').read_text())
+            expected = lock['artifacts']['shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so']['sha256']
+            self.assertEqual(bootstrap.elf_digest(real_so), expected)
+
+    def test_proot_wrapper_quotes_paths_with_shell_metacharacters(self):
+        builder = load_module('build-native-proot')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dir with 'quote' $(id)"
+            prebuilt = root / 'ndk/toolchains/llvm/prebuilt/linux-x86_64'
+            (prebuilt / 'sysroot').mkdir(parents=True)
+            (prebuilt / 'lib/clang/18/lib').mkdir(parents=True)
+            host_res = root / 'host-res'
+            (host_res / 'include').mkdir(parents=True)
+            build_dir = root / 'build'
+            with (
+                patch.object(builder.platform, 'machine', return_value='aarch64'),
+                patch.object(builder.shutil, 'which', side_effect=lambda name: f'/usr/bin/{name}'),
+                patch.object(builder.subprocess, 'check_output', return_value=str(host_res) + '\n'),
+                patch.dict(os.environ, {'HOST_CLANG': '/usr/bin/clang'}, clear=False),
+            ):
+                _, tools = builder.prepare_toolchain(root / 'ndk', build_dir)
+            text = Path(tools['CC']).read_text()
+            self.assertNotIn('"$(id)"', text)
+            self.assertIn("'\"'\"'", text)
 
 
 class VerifyScopeTest(unittest.TestCase):

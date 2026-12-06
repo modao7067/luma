@@ -12,15 +12,30 @@ internal object ManagedSessionPolicy {
             throw ProtocolUpdateRequired(tr("当前托管服务未声明 $protocol，已停止接入以免混用协议；请在现有任务结束后更新 CLI 桥服务再接入", "Running CLI bridge does not advertise $protocol; update the CLI bridge after active tasks finish before attaching"))
         }
     }
-    fun newRecord(id: String, cli: String, title: String, environment: String, cwd: String, model: String, threadId: String?, nativeProtocol: String? = null, externalSocket: String? = null): SessionRecord {
+    fun newRecord(
+        id: String,
+        cli: String,
+        title: String,
+        environment: String,
+        cwd: String,
+        model: String,
+        threadId: String?,
+        nativeProtocol: String? = null,
+        externalSocket: String? = null,
+        initialPermission: String = "",
+    ): SessionRecord {
         io.github.modao7067.luma.gui.runtime.ExternalCodexPolicy.validateAttachment(cli, environment, threadId, externalSocket)
         val nativeTitle = title.isBlank()
         if (nativeProtocol != null) require(nativeProtocol in CliCatalog.nativeProtocols[cli].orEmpty()) { tr("此 CLI 未提供该原生协议", "This CLI does not support that native protocol") }
         val protocol = nativeProtocol ?: "antigravity-agy-acp".takeIf { cli == "Antigravity" && threadId == null }
+        val normalizedPermission = initialPermission.trim().takeIf {
+            threadId == null && cli == "Antigravity" && protocol == "antigravity-agy-acp" && it.isNotEmpty() && it != "plan"
+        }.orEmpty()
         return SessionRecord(id, title.trim().ifEmpty { SessionTitlePolicy.unnamed }, environment, cwd.trim(), model,
             threadId = threadId, needsName = externalSocket == null && (threadId == null || !nativeTitle),
             requireLoaded = threadId != null, cli = cli, useNativeTitle = nativeTitle,
-            manualTitle = title.trim().takeIf { it.isNotEmpty() }, nativeProtocol = protocol, externalSocket = externalSocket)
+            manualTitle = title.trim().takeIf { it.isNotEmpty() }, nativeProtocol = protocol, externalSocket = externalSocket,
+            initialPermission = normalizedPermission)
     }
 
     fun acceptLoaded(record: SessionRecord, loaded: Set<String>) {

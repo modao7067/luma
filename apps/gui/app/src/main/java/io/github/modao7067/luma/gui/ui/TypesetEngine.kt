@@ -1074,18 +1074,17 @@ internal object TypesetEngine {
             if (w <= emergencyLimit || slice.end - slice.start <= 1) {
                 out.add(slice)
             } else {
+                val graphemeEnds = collectGraphemeEnds(text, slice.start, slice.end)
                 var cur = slice.start
+                var idx = 0
                 var first = true
-                while (cur < slice.end) {
-                    var nxt = nextGraphemeEnd(text, cur, slice.end)
-                    while (nxt < slice.end) {
-                        val candidate = nextGraphemeEnd(text, nxt, slice.end)
-                        if (measurer.measureWidth(text, cur, candidate, styleId) > emergencyLimit) break
-                        nxt = candidate
-                    }
+                while (idx < graphemeEnds.size) {
+                    val endIdx = findChunkEndIndex(text, cur, graphemeEnds, idx, styleId, measurer, emergencyLimit)
+                    val nxt = graphemeEnds[endIdx]
                     out.add(CodeSlice(cur, nxt, if (first) slice.breakPenaltyBefore else 240f))
                     first = false
                     cur = nxt
+                    idx = endIdx + 1
                 }
             }
         }
@@ -1149,14 +1148,12 @@ internal object TypesetEngine {
                 addBox(lastBox)
             } else if (maxWidthPx.isFinite() && segWidth > maxWidthPx * 0.90f && segE - segS > 1) {
                 val limit = maxWidthPx * 0.88f
+                val graphemeEnds = collectGraphemeEnds(text, segS, segE)
                 var cur = segS
-                while (cur < segE) {
-                    var nxt = nextGraphemeEnd(text, cur, segE)
-                    while (nxt < segE) {
-                        val candidate = nextGraphemeEnd(text, nxt, segE)
-                        if (measurer.measureWidth(text, cur, candidate, styleId) > limit) break
-                        nxt = candidate
-                    }
+                var idx = 0
+                while (idx < graphemeEnds.size) {
+                    val endIdx = findChunkEndIndex(text, cur, graphemeEnds, idx, styleId, measurer, limit)
+                    val nxt = graphemeEnds[endIdx]
                     val cw = measurer.measureWidth(text, cur, nxt, styleId)
                     val box = KpBox(cw, cur, nxt, styleId, TypesetSpanKind.NORMAL, AtomClass.LATIN)
                     if (!emittedFirst) {
@@ -1169,6 +1166,7 @@ internal object TypesetEngine {
                     }
                     addBox(box)
                     cur = nxt
+                    idx = endIdx + 1
                 }
             } else {
                 val box = KpBox(segWidth, segS, segE, styleId, TypesetSpanKind.NORMAL, AtomClass.LATIN)
@@ -1922,25 +1920,88 @@ internal object TypesetEngine {
         }
     }
 
+    private fun collectGraphemeEnds(text: String, start: Int, end: Int): IntArray {
+        val out = IntArray((end - start).coerceAtLeast(0))
+        var count = 0
+        var pos = start
+        while (pos < end) {
+            val nxt = nextGraphemeEnd(text, pos, end)
+            val safeNext = if (nxt > pos) nxt else pos + 1
+            out[count++] = safeNext
+            pos = safeNext
+        }
+        return if (count == out.size) out else out.copyOf(count)
+    }
+
+    private fun findChunkEndIndex(
+        text: String,
+        cur: Int,
+        graphemeEnds: IntArray,
+        startIdx: Int,
+        styleId: Int,
+        measurer: TypesetMeasurer,
+        limit: Float,
+    ): Int {
+        val lastIdx = graphemeEnds.size - 1
+        if (startIdx >= lastIdx) return lastIdx
+        var best = startIdx
+        var step = 1
+        var hi = lastIdx
+        while (true) {
+            val probe = if (step > lastIdx - startIdx) lastIdx else startIdx + step
+            if (measurer.measureWidth(text, cur, graphemeEnds[probe], styleId) <= limit) {
+                best = probe
+                if (probe == lastIdx) return lastIdx
+                step = step shl 1
+            } else {
+                hi = probe - 1
+                break
+            }
+        }
+        var lo = best + 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (measurer.measureWidth(text, cur, graphemeEnds[mid], styleId) <= limit) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    private fun codePointAtBounded(text: String, index: Int, limit: Int): Int {
+        val c1 = text[index]
+        if (Character.isHighSurrogate(c1) && index + 1 < limit) {
+            val c2 = text[index + 1]
+            if (Character.isLowSurrogate(c2)) {
+                return Character.toCodePoint(c1, c2)
+            }
+        }
+        return c1.code
+    }
+
     internal fun graphemeEnd(text: String, index: Int, limit: Int): Int =
         nextGraphemeEnd(text, index, limit)
 
     private fun nextGraphemeEnd(text: String, index: Int, limit: Int): Int {
-        if (index >= limit) return limit
-        val firstCp = Character.codePointAt(text, index)
+        val safeLimit = limit.coerceAtMost(text.length)
+        if (index >= safeLimit) return safeLimit
+        val firstCp = codePointAtBounded(text, index, safeLimit)
         var end = index + Character.charCount(firstCp)
-        if (firstCp in 0x1F1E6..0x1F1FF && end < limit) {
-            val secondCp = Character.codePointAt(text, end)
+        if (firstCp in 0x1F1E6..0x1F1FF && end < safeLimit) {
+            val secondCp = codePointAtBounded(text, end, safeLimit)
             if (secondCp in 0x1F1E6..0x1F1FF) {
                 end += Character.charCount(secondCp)
             }
         }
-        while (end < limit) {
+        while (end < safeLimit) {
             val ch = text[end]
             if (ch == '\u200D') {
                 end++
-                if (end < limit) {
-                    val nextCp = Character.codePointAt(text, end)
+                if (end < safeLimit) {
+                    val nextCp = codePointAtBounded(text, end, safeLimit)
                     end += Character.charCount(nextCp)
                 }
                 continue
@@ -1953,7 +2014,7 @@ internal object TypesetEngine {
                 end++
                 continue
             }
-            if (Character.isHighSurrogate(ch) && end + 1 < limit) {
+            if (Character.isHighSurrogate(ch) && end + 1 < safeLimit) {
                 val cp = Character.toCodePoint(ch, text[end + 1])
                 if (cp in 0x1F3FB..0x1F3FF || cp in 0xE0100..0xE01EF) {
                     end += 2
@@ -1962,7 +2023,7 @@ internal object TypesetEngine {
             }
             break
         }
-        return end
+        return end.coerceAtMost(safeLimit)
     }
 
     private fun classifyCodePoint(cp: Int): AtomClass {

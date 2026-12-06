@@ -511,14 +511,18 @@ class AgyTests(unittest.TestCase):
         directory=self.root/'state';m=Manager(directory)
         s=m.connect({'id':'new','cli':'Antigravity','cwd':str(self.root),'nativeProtocol':PROTOCOL});self.sessions.append(s)
         self.assertEqual(s.snapshot()['nativeProtocol'],PROTOCOL)
-        self.send(s);native=s.data['nativeId'];s.peer.close()
+        self.send(s);native=s.data['nativeId'];expected_texts=[r['text'] for r in s.rows.values()];s.peer.close();m.close()
         cached=json.loads((directory/'new.json').read_text())
         self.assertEqual(cached['localProjection']['nativeId'],native)
-        restored=Manager(directory).connect({'id':'new','cli':'Antigravity','cwd':str(self.root),'nativeId':native})
-        self.sessions.append(restored)
-        self.assertEqual(restored.data['nativeId'],native);self.assertEqual(restored.data['historySource'],'luma-observed')
-        self.assertEqual([r['text'] for r in restored.rows.values()],[r['text'] for r in s.rows.values()])
-        self.assertEqual(len(self.prompts()),1)
+        m2=Manager(directory)
+        try:
+            restored=m2.connect({'id':'new','cli':'Antigravity','cwd':str(self.root),'nativeId':native})
+            self.sessions.append(restored)
+            self.assertEqual(restored.data['nativeId'],native);self.assertEqual(restored.data['historySource'],'luma-observed')
+            self.assertEqual([r['text'] for r in restored.rows.values()],expected_texts)
+            self.assertEqual(len(self.prompts()),1)
+        finally:
+            m2.close()
 
     def test_persisted_unmarked_and_imported_native_reference_still_use_acp(self):
         directory=self.root/'state';directory.mkdir()
@@ -617,5 +621,39 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(s.rows['agy:t1:5:agent_response']['text'],'hello ')
         s.step({'step_index':5,'step_type':'agent_response','state':'DONE','text_delta':'world'})
         self.assertEqual(s.rows['agy:t1:5:agent_response']['text'],'hello world')
+
+    def test_discover_caches_version_probe_by_stat_and_bypasses_when_mocked(self):
+        counter_file = self.root / 'cli_ver_count.txt'
+        probe_bin = self.root / 'agy_cli_cached'
+        script_body = (
+            '#!/usr/bin/python3\n'
+            'import pathlib, sys\n'
+            f'cf = pathlib.Path({str(counter_file)!r})\n'
+            'if sys.argv[1:] == ["--version"]:\n'
+            '    n = int(cf.read_text()) if cf.exists() else 0\n'
+            '    cf.write_text(str(n + 1))\n'
+            '    print("1.4.12")\n'
+            '    sys.exit(0)\n'
+            'if sys.argv[1:] == ["models"]:\n'
+            '    print("opaque/high\\tNative high")\n'
+            '    sys.exit(0)\n'
+        )
+        probe_bin.write_text(script_body, encoding='utf-8')
+        probe_bin.chmod(0o700)
+        s = AntigravityCliSession({'cli': 'Antigravity', 'cwd': str(self.root), 'nativeProtocol': PROTOCOL}, lambda: None)
+        s.argv = [str(probe_bin)]
+        s.discover()
+        s.discover()
+        self.assertEqual(int(counter_file.read_text()), 1)
+
+        with patch('luma_cli.antigravity_cli.subprocess.run', return_value=type('R', (), {'returncode': 0, 'stdout': b'1.1.14\n'})()):
+            with self.assertRaisesRegex(Rejected, '1.1.15'):
+                s.discover()
+        self.assertEqual(int(counter_file.read_text()), 1)
+
+        probe_bin.write_text(script_body + '\n', encoding='utf-8')
+        probe_bin.chmod(0o700)
+        s.discover()
+        self.assertEqual(int(counter_file.read_text()), 2)
 
 if __name__=='__main__':unittest.main(verbosity=2)

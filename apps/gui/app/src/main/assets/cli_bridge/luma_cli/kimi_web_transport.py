@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import select
 import shutil
 import socket
 import struct
@@ -28,8 +27,9 @@ def _server_version_tuple(raw):
     return tuple(int(p) for p in parts[:3]) if parts else ()
 
 class KimiWebRejected(Rejected):
-    def __init__(self, code, message):
+    def __init__(self, code, message, status=None):
         self.code = code
+        self.status = status
         super().__init__(message)
 
 class KimiWebIncompatible(Rejected):
@@ -56,11 +56,21 @@ class KimiWebHttp:
                 return raw, response.getheader("Content-Type", "application/octet-stream")
             if response.status == 204 and not raw:
                 return {}
-            result = json.loads(raw)
             if response.status >= 500:
                 raise ConnectionError(tr("Kimi Web 服务错误，结果需同步", "Kimi Web server error; resync required"))
+            try:
+                result = json.loads(raw)
+            except ValueError as error:
+                if not 200 <= response.status < 300:
+                    detail = raw.decode("utf-8", errors="replace").strip()
+                    raise KimiWebRejected(response.status, detail or ("Kimi Web HTTP " + str(response.status)), status=response.status) from error
+                raise
+            if not isinstance(result, dict):
+                if not 200 <= response.status < 300:
+                    raise KimiWebRejected(response.status, "Kimi Web HTTP " + str(response.status), status=response.status)
+                raise ValueError(tr("Kimi Web 响应格式无效", "Invalid Kimi Web response format"))
             if not 200 <= response.status < 300 or result.get("code") != 0:
-                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)))
+                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)), status=response.status)
             return result["data"]
         finally:
             connection.close()
@@ -82,11 +92,21 @@ class KimiWebHttp:
             raw = response.read(MAX_RESPONSE + 1)
             if len(raw) > MAX_RESPONSE:
                 raise ValueError(tr("Kimi Web 响应过大", "Kimi Web response too large"))
-            result = json.loads(raw)
             if response.status >= 500:
                 raise ConnectionError(tr("Kimi Web 服务错误，结果需同步", "Kimi Web server error; resync required"))
+            try:
+                result = json.loads(raw)
+            except ValueError as error:
+                if not 200 <= response.status < 300:
+                    detail = raw.decode("utf-8", errors="replace").strip()
+                    raise KimiWebRejected(response.status, detail or ("Kimi Web HTTP " + str(response.status)), status=response.status) from error
+                raise
+            if not isinstance(result, dict):
+                if not 200 <= response.status < 300:
+                    raise KimiWebRejected(response.status, "Kimi Web HTTP " + str(response.status), status=response.status)
+                raise ValueError(tr("Kimi Web 响应格式无效", "Invalid Kimi Web response format"))
             if not 200 <= response.status < 300 or result.get("code") != 0:
-                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)))
+                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)), status=response.status)
             return result["data"]
         finally:
             connection.close()
@@ -287,25 +307,46 @@ class KimiWebGateway:
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
-        proc = spawn_process([binary, "web", "--no-open", "--host", "127.0.0.1", "--port", str(port)],
-            cwd="/", env=os.environ.copy(), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.directory, 0o700)
+        except OSError:
+            pass
+        log_path = self.directory / "gateway.log"
+        log_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        log_fd = os.open(str(log_path), log_flags, 0o600)
+        try:
+            os.fchmod(log_fd, 0o600)
+            proc = spawn_process([binary, "web", "--no-open", "--host", "127.0.0.1", "--port", str(port)],
+                cwd="/", env=os.environ.copy(), stdin=subprocess.DEVNULL,
+                stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            os.close(log_fd)
         raw = bytearray()
+        offset = 0
         deadline = time.monotonic() + 40
         try:
             match = None
-            while proc.poll() is None and time.monotonic() < deadline:
-                ready, _, _ = select.select([proc.stdout], [], [], .2)
-                if not ready:
-                    continue
-                block = os.read(proc.stdout.fileno(), 8192)
-                if not block:
+            while time.monotonic() < deadline:
+                exited = proc.poll() is not None
+                try:
+                    read_fd = os.open(str(log_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(read_fd, "rb") as log_in:
+                        log_in.seek(offset)
+                        block = log_in.read(65536)
+                        while block:
+                            offset += len(block)
+                            raw.extend(block)
+                            del raw[:-65536]
+                            match = re.search(rb"http://127\.0\.0\.1:(\d+)/?#token=([A-Za-z0-9_-]+)", raw)
+                            if match:
+                                break
+                            block = log_in.read(65536)
+                except OSError:
+                    pass
+                if match or exited:
                     break
-                raw.extend(block)
-                del raw[:-65536]
-                match = re.search(rb"http://127\.0\.0\.1:(\d+)/?#token=([A-Za-z0-9_-]+)", raw)
-                if match:
-                    break
+                time.sleep(.05)
             if not match:
                 raise KimiWebIncompatible(tr("Kimi Web 未返回已认证的本地入口", "Kimi Web did not return an authenticated local endpoint"))
             self.handle = {"pid": proc.pid, "processStart": process_start(proc.pid),
@@ -320,16 +361,8 @@ class KimiWebGateway:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-            proc.stdout.close()
             raise
-        def drain():
-            try:
-                while proc.stdout.read(8192):
-                    pass
-            finally:
-                proc.stdout.close()
-                proc.wait()
-        threading.Thread(target=drain, daemon=True, name="LumaKimiWebGateway").start()
+        threading.Thread(target=proc.wait, daemon=True, name="LumaKimiWebGateway").start()
 
     def detach(self, ident):
         with self.lock:
@@ -364,7 +397,7 @@ class KimiWebGateway:
                 if connections["connections"]:
                     return False
             except KimiWebRejected as error:
-                if error.code != 404:
+                if error.code != 404 and error.status != 404:
                     raise
                 use_if_idle = True
         result = self.api.request("POST", "/shutdown?if_idle=true" if use_if_idle else "/shutdown", {})

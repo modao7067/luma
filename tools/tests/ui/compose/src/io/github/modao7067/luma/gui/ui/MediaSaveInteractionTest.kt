@@ -74,11 +74,20 @@ class MediaSaveInteractionTest {
             override suspend fun saveMedia(resource: MediaResource): String { calls += resource; return "/sdcard/Download/Luma/large.md" }
         }
         rule.setContent { MaterialTheme { Box(Modifier.width(393.dp).height(852.dp)) { FilePreviewScreen(preview, actions) } } }
-        rule.onNodeWithContentDescription("保存原文件").assertIsEnabled().performClick()
+        rule.onNodeWithContentDescription("更多").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("保存原文件").assertIsEnabled().performClick()
+        rule.waitForIdle()
         rule.runOnIdle { assertEquals("large.md", calls.single().source); preview = FilePreview("changes.diff", "", loading = true) }
-        rule.onNodeWithContentDescription("保存原文件").assertIsNotEnabled()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("更多").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("保存原文件").assertDoesNotExist()
         rule.runOnIdle { preview = preview.copy(loading = false, text = "+new", sourceResource = MediaResource("data:text/plain;base64,K25ldw==", "changes.patch", "text/plain")) }
-        rule.onNodeWithContentDescription("保存原文件").assertIsEnabled()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("更多").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("保存原文件").assertIsEnabled()
     }
     @Test fun everyMediaKindOffersSavingEvenWhenThePreviewCannotRender() {
         var resource by mutableStateOf(source)

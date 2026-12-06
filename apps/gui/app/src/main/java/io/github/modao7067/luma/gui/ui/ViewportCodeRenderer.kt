@@ -17,14 +17,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -36,6 +39,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -48,6 +52,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.packInts
 import androidx.compose.ui.util.unpackInt1
 import androidx.compose.ui.util.unpackInt2
@@ -62,7 +67,82 @@ internal const val CODE_CHUNK_LINES = 16
 internal const val CODE_CHUNK_MAX_CHARS = 4_096
 internal const val CODE_WINDOW_THRESHOLD_LINES = 32
 internal const val CODE_WINDOW_THRESHOLD_CHARS = 3_000
+internal const val MAX_SAFE_CONSTRAINTS_HEIGHT_PX = 200_000
+private const val MAX_SAFE_CONSTRAINTS_WIDE_HEIGHT_PX = 60_000
+private const val MAX_SAFE_CONSTRAINTS_WIDTH_PX = 200_000
+private const val CONSTRAINTS_SMALL_AXIS_THRESHOLD_PX = 8_000
 private val EMPTY_CHUNK_RANGE = packInts(-1, -1)
+
+internal fun clampSafeLayoutWidthPx(widthPx: Int): Int =
+    widthPx.coerceIn(0, MAX_SAFE_CONSTRAINTS_WIDTH_PX)
+
+internal fun clampSafeLayoutHeightPx(heightPx: Long, widthPx: Int = 0): Int {
+    val safeWidth = clampSafeLayoutWidthPx(widthPx)
+    val maxHeight = when {
+        safeWidth <= CONSTRAINTS_SMALL_AXIS_THRESHOLD_PX -> MAX_SAFE_CONSTRAINTS_HEIGHT_PX
+        safeWidth <= 30_000 -> MAX_SAFE_CONSTRAINTS_WIDE_HEIGHT_PX
+        safeWidth <= 60_000 -> 30_000
+        else -> 8_000
+    }
+    return heightPx.coerceIn(0L, maxHeight.toLong()).toInt()
+}
+
+internal fun clampSafeLayoutHeightPx(heightPx: Int, widthPx: Int = 0): Int =
+    clampSafeLayoutHeightPx(heightPx.toLong(), widthPx)
+
+internal val LocalCodeSelectionEnabled = compositionLocalOf { true }
+internal val LocalCodeViewportFrozen = compositionLocalOf { false }
+
+@Composable
+internal fun ConditionalLumaSelectionContainer(
+    modifier: Modifier = Modifier,
+    enabled: Boolean = LocalCodeSelectionEnabled.current,
+    allowSelectAll: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val latestContent by rememberUpdatedState(content)
+    val movable = remember {
+        movableContentOf { latestContent() }
+    }
+    if (enabled) {
+        LumaSelectionContainer(modifier = modifier, allowSelectAll = allowSelectAll) {
+            movable()
+        }
+    } else {
+        Box(modifier = modifier, propagateMinConstraints = true) {
+            movable()
+        }
+    }
+}
+
+internal fun codeLineHeightSp(fontSizeSp: Int): TextUnit =
+    maxOf(fontSizeSp * 1.48f, fontSizeSp + 4.5f).sp
+
+internal fun codeGutterFontSizeSp(fontSizeSp: Int): TextUnit =
+    (fontSizeSp * 0.84f).coerceAtLeast(8f).sp
+
+internal fun codeGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
+    val digits = maxLineNumber.coerceAtLeast(1).toString().length.coerceAtLeast(2)
+    val scale = fontSizeSp.coerceIn(8, 24) / 14f
+    return (digits * 6.8f * scale + (10f * scale).coerceAtLeast(8f)).dp
+}
+
+internal fun diffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
+    val digits = maxLineNumber.coerceAtLeast(1).toString().length.coerceAtLeast(2)
+    val scale = fontSizeSp.coerceIn(8, 24) / 14f
+    return (digits * 2f * 6.4f * scale + (12f * scale).coerceAtLeast(10f)).dp
+}
+
+internal fun fullFileDiffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
+    val scale = fontSizeSp.coerceIn(8, 24) / 14f
+    return codeGutterWidthDp(maxLineNumber, fontSizeSp) + (12f * scale).coerceAtLeast(10f).dp
+}
+
+internal fun codeFocusHighlightColor(colors: ColorScheme): Color =
+    if (codePaletteDark(colors)) Color(0xFF2A78D6).copy(alpha = 0.20f) else Color(0xFF2A78D6).copy(alpha = 0.12f)
+
+internal fun codeFocusBarColor(colors: ColorScheme): Color =
+    if (codePaletteDark(colors)) Color(0xFF6DA7EC) else Color(0xFF2A78D6)
 
 internal class CodeChunk(
     val index: Int,
@@ -300,12 +380,12 @@ internal fun rememberCodeTextMetrics(style: TextStyle): CodeTextMetrics {
         synchronized(codeTextMetricsCache) { codeTextMetricsCache[key] } ?: run {
             val measurer = TextMeasurer(fontFamilyResolver, density, layoutDirection, cacheSize = 4)
             val one = measurer.measure("0123456789", style = style, softWrap = false, maxLines = 1)
-            val two = measurer.measure("M\nM", style = style, softWrap = false)
+            val four = measurer.measure("M\nM\nM\nM", style = style, softWrap = false)
             val oneLinePx = one.size.height.coerceAtLeast(1)
-            val lineStepPx = if (two.lineCount >= 2) {
-                (two.getLineTop(1) - two.getLineTop(0)).roundToInt().coerceAtLeast(1)
-            } else {
-                (two.size.height - oneLinePx).coerceAtLeast(1)
+            val lineStepPx = when {
+                four.lineCount >= 3 -> (four.getLineTop(2) - four.getLineTop(1)).roundToInt().coerceAtLeast(1)
+                four.lineCount >= 2 -> (four.getLineTop(1) - four.getLineTop(0)).roundToInt().coerceAtLeast(1)
+                else -> oneLinePx
             }
             val charWidthPx = (one.size.width / 10f).coerceAtLeast(1f)
             val metrics = CodeTextMetrics(oneLinePx, lineStepPx, charWidthPx)
@@ -335,11 +415,15 @@ internal fun rememberCodeTokenIndex(
     }
     var readyIndex by remember(normalized) { mutableStateOf(immediate) }
     var lastCompletedAtMs by remember(normalized) { mutableLongStateOf(0L) }
-    if (immediate != null && readyIndex !== immediate) {
-        readyIndex = immediate
+    val activeIndex = immediate ?: readyIndex
+    SideEffect {
+        mountedCode = code
+        if (immediate != null && readyIndex !== immediate) {
+            readyIndex = immediate
+        }
     }
-    SideEffect { mountedCode = code }
-    LaunchedEffect(code, normalized, streaming) {
+    LaunchedEffect(code, normalized, streaming, immediate) {
+        if (immediate != null) return@LaunchedEffect
         if (readyIndex?.code == code && readyIndex?.language == normalized) return@LaunchedEffect
         val cached = cachedCodeTokenIndex(code, normalized)
         if (cached != null) {
@@ -359,11 +443,10 @@ internal fun rememberCodeTokenIndex(
         lastCompletedAtMs = System.nanoTime() / 1_000_000L
         readyIndex = computed
     }
-    val current = readyIndex
     return when {
-        current == null -> null
-        current.code == code -> current
-        code.startsWith(current.code) -> current
+        activeIndex == null -> null
+        activeIndex.code == code -> activeIndex
+        code.startsWith(activeIndex.code) -> activeIndex
         else -> null
     }
 }
@@ -561,7 +644,7 @@ internal class WrappedChunkLayoutState(
 
 @Composable
 internal fun ViewportWrappedCode(
-    code: String,
+    lineTable: CodeLineTable,
     visibleEnd: Int,
     language: String,
     colors: ColorScheme,
@@ -574,10 +657,16 @@ internal fun ViewportWrappedCode(
     contentPaddingStart: Dp,
     contentPaddingEnd: Dp,
     modifier: Modifier = Modifier,
+    textColor: Color = Color.Unspecified,
+    textTag: String? = null,
+    showSoftWrapGutter: Boolean = true,
 ) {
+    val drawSoftWrapIndicators = showSoftWrapIndicators && showSoftWrapGutter
+    val effectivePadStart = if (showSoftWrapGutter) contentPaddingStart else 0.dp
+    val effectivePadEnd = if (showSoftWrapGutter) contentPaddingEnd else 0.dp
     val dark = codePaletteDark(colors)
     val palette = codePalette(dark)
-    val lineTable = remember(code) { buildCodeLineTable(code) }
+    val code = lineTable.code
     val tokenIndex = rememberCodeTokenIndex(code, language, streamingHint)
 
     if (lineTable.isShort) {
@@ -595,7 +684,7 @@ internal fun ViewportWrappedCode(
             modifier
                 .fillMaxWidth()
                 .then(
-                    if (showSoftWrapIndicators) {
+                    if (drawSoftWrapIndicators) {
                         Modifier.drawBehind {
                             drawSoftWrapIndicators(layoutResult, wrapIndicatorColor, wrapPath, 0f, size.height)
                         }
@@ -603,15 +692,18 @@ internal fun ViewportWrappedCode(
                         Modifier
                     },
                 )
-                .padding(start = contentPaddingStart, end = contentPaddingEnd),
+                .padding(start = effectivePadStart, end = effectivePadEnd),
         ) {
             Text(
                 text = annotated,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .let { if (textTag != null) it.testTag(textTag) else it },
+                color = textColor,
                 fontFamily = style.fontFamily,
                 style = style,
                 softWrap = true,
-                onTextLayout = { layoutResult = it },
+                onTextLayout = { if (drawSoftWrapIndicators) layoutResult = it },
             )
         }
         return
@@ -619,11 +711,15 @@ internal fun ViewportWrappedCode(
 
     val metrics = rememberCodeTextMetrics(style)
     val density = LocalDensity.current
-    val padStartPx = with(density) { contentPaddingStart.roundToPx() }
-    val padEndPx = with(density) { contentPaddingEnd.roundToPx() }
+    val padStartPx = with(density) { effectivePadStart.roundToPx() }
+    val padEndPx = with(density) { effectivePadEnd.roundToPx() }
     val previousStateRef = remember { arrayOfNulls<WrappedChunkLayoutState>(1) }
 
-    BoxWithConstraints(modifier.fillMaxWidth()) {
+    BoxWithConstraints(
+        modifier
+            .fillMaxWidth()
+            .let { if (textTag != null) it.testTag(textTag) else it },
+    ) {
         val maxWidthPx = if (constraints.hasBoundedWidth) {
             constraints.maxWidth
         } else {
@@ -664,10 +760,11 @@ internal fun ViewportWrappedCode(
                                 tokenIndex = tokenIndex,
                                 dark = dark,
                                 style = style,
-                                showSoftWrapIndicators = showSoftWrapIndicators,
+                                textColor = textColor,
+                                showSoftWrapIndicators = drawSoftWrapIndicators,
                                 wrapIndicatorColor = wrapIndicatorColor,
-                                contentPaddingStart = contentPaddingStart,
-                                contentPaddingEnd = contentPaddingEnd,
+                                contentPaddingStart = effectivePadStart,
+                                contentPaddingEnd = effectivePadEnd,
                             )
                         }
                     }
@@ -693,10 +790,14 @@ internal fun ViewportWrappedCode(
                     placeable
                 }
             }
-            val totalHeight = layoutState.totalRevealedHeightPx(visibleEnd)
-            layout(targetWidth, totalHeight) {
+            val safeWidth = clampSafeLayoutWidthPx(targetWidth)
+            val totalHeight = clampSafeLayoutHeightPx(layoutState.totalRevealedHeightPx(visibleEnd), safeWidth)
+            layout(safeWidth, totalHeight) {
                 for (i in placeables.indices) {
-                    placeables[i].placeRelative(0, layoutState.chunkTopPx(firstChunk + i))
+                    val y = layoutState.chunkTopPx(firstChunk + i)
+                    if (y < totalHeight) {
+                        placeables[i].placeRelative(0, y)
+                    }
                 }
             }
         }
@@ -711,6 +812,7 @@ private fun ViewportWrappedCodeChunk(
     tokenIndex: CodeTokenIndex?,
     dark: Boolean,
     style: TextStyle,
+    textColor: Color,
     showSoftWrapIndicators: Boolean,
     wrapIndicatorColor: Color,
     contentPaddingStart: Dp,
@@ -746,10 +848,11 @@ private fun ViewportWrappedCodeChunk(
         Text(
             text = annotated,
             modifier = Modifier.fillMaxWidth(),
+            color = textColor,
             fontFamily = style.fontFamily,
             style = style,
             softWrap = true,
-            onTextLayout = { layoutResult = it },
+            onTextLayout = { if (showSoftWrapIndicators) layoutResult = it },
         )
     }
 }
@@ -802,6 +905,120 @@ internal fun computeUniformVisibleChunkRange(
     return packInts(firstChunk, lastChunk)
 }
 
+private class UniformChunkLayoutState(
+    val totalLines: Int,
+    initialLineStepPx: Int,
+    initialOneLinePx: Int,
+) {
+    val chunkCount: Int = if (totalLines <= 0) 0 else (totalLines + CODE_CHUNK_LINES - 1) / CODE_CHUNK_LINES
+    var layoutVersion by mutableIntStateOf(0)
+        private set
+    private val lineCounts = IntArray(chunkCount) { c ->
+        val start = c * CODE_CHUNK_LINES
+        minOf(CODE_CHUNK_LINES, totalLines - start)
+    }
+    private val estimatedHeights = IntArray(chunkCount) { c ->
+        val lines = lineCounts[c]
+        ((lines - 1).coerceAtLeast(0) * initialLineStepPx + initialOneLinePx).coerceAtLeast(1)
+    }
+    private val measuredHeights = IntArray(chunkCount) { -1 }
+    private val prefixTops = IntArray(chunkCount + 1)
+    private var calibratedFullChunkHeightPx: Int = -1
+
+    init {
+        rebuildPrefixTops(0)
+    }
+
+    private fun heightAt(chunkIdx: Int): Int {
+        val measured = measuredHeights[chunkIdx]
+        return if (measured >= 0) measured else estimatedHeights[chunkIdx]
+    }
+
+    private fun rebuildPrefixTops(fromChunk: Int) {
+        var acc = prefixTops[fromChunk]
+        for (i in fromChunk until chunkCount) {
+            acc += heightAt(i)
+            prefixTops[i + 1] = acc
+        }
+    }
+
+    fun chunkTopPx(chunkIdx: Int): Int = prefixTops[chunkIdx]
+
+    fun chunkHeightPx(chunkIdx: Int): Int {
+        layoutVersion
+        return heightAt(chunkIdx)
+    }
+
+    fun totalHeightPx(): Int {
+        layoutVersion
+        return if (chunkCount <= 0) 0 else prefixTops[chunkCount]
+    }
+
+    fun recordMeasured(chunkIdx: Int, heightPx: Int) {
+        val clamped = heightPx.coerceAtLeast(1)
+        val isFullChunk = lineCounts[chunkIdx] == CODE_CHUNK_LINES
+        if (isFullChunk && calibratedFullChunkHeightPx != clamped) {
+            calibratedFullChunkHeightPx = clamped
+            measuredHeights[chunkIdx] = clamped
+            for (i in 0 until chunkCount) {
+                if (measuredHeights[i] < 0) {
+                    val lines = lineCounts[i]
+                    estimatedHeights[i] = if (lines == CODE_CHUNK_LINES) {
+                        clamped
+                    } else {
+                        ((clamped.toFloat() / CODE_CHUNK_LINES) * lines).roundToInt().coerceAtLeast(1)
+                    }
+                }
+            }
+            rebuildPrefixTops(0)
+            layoutVersion++
+            return
+        }
+        val oldHeight = heightAt(chunkIdx)
+        if (measuredHeights[chunkIdx] != clamped) {
+            measuredHeights[chunkIdx] = clamped
+            if (clamped != oldHeight) {
+                rebuildPrefixTops(chunkIdx)
+                layoutVersion++
+            }
+        }
+    }
+
+    fun visibleRange(visTop: Float, visBottom: Float): Long {
+        layoutVersion
+        if (chunkCount <= 0) return EMPTY_CHUNK_RANGE
+        val totalH = prefixTops[chunkCount].toFloat()
+        if (visBottom <= 0f || visTop >= totalH) return EMPTY_CHUNK_RANGE
+        val clampedTop = visTop.coerceAtLeast(0f)
+        val clampedBottom = visBottom.coerceAtMost(totalH)
+        var lo = 0
+        var hi = chunkCount - 1
+        var first = chunkCount - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (prefixTops[mid + 1] > clampedTop) {
+                first = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        lo = first
+        hi = chunkCount - 1
+        var last = first
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (prefixTops[mid] < clampedBottom) {
+                last = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return packInts(first, last)
+    }
+}
+
 @Composable
 internal fun ViewportNoWrapCodeBlock(
     code: String,
@@ -822,7 +1039,26 @@ internal fun ViewportNoWrapCodeBlock(
     contentPaddingHorizontal: Dp = 12.dp,
     contentPaddingVertical: Dp = 8.dp,
     modifier: Modifier = Modifier,
+    fontSizeSp: Int? = null,
+    startLineNumber: Int = 1,
+    focusLineRange: IntRange? = null,
+    focusHighlightColor: Color = codeFocusHighlightColor(colors),
+    focusBarColor: Color = codeFocusBarColor(colors),
 ) {
+    val effectiveStyle = remember(style, fontSizeSp) {
+        if (fontSizeSp != null) style.copy(fontSize = fontSizeSp.sp, lineHeight = codeLineHeightSp(fontSizeSp)) else style
+    }
+    val effectiveGutterStyle = remember(gutterTextStyle, effectiveStyle, fontSizeSp) {
+        val baseSp = fontSizeSp ?: if (effectiveStyle.fontSize.isSp) effectiveStyle.fontSize.value.roundToInt() else 14
+        gutterTextStyle.copy(
+            fontSize = codeGutterFontSizeSp(baseSp),
+            lineHeight = effectiveStyle.lineHeight,
+            fontFeatureSettings = "tnum",
+        )
+    }
+    val focusGutterStyle = remember(effectiveGutterStyle, focusBarColor) {
+        effectiveGutterStyle.copy(color = focusBarColor)
+    }
     val dark = codePaletteDark(colors)
     val palette = codePalette(dark)
     val effectiveCode = remember(code, visibleEnd) {
@@ -843,15 +1079,16 @@ internal fun ViewportNoWrapCodeBlock(
                 AnnotatedString(effectiveCode)
             }
         }
-        var codeLayout by remember(effectiveCode) { mutableStateOf<TextLayoutResult?>(null) }
-        val metrics = rememberCodeTextMetrics(style)
+        var codeLayout by remember(effectiveCode, effectiveStyle) { mutableStateOf<TextLayoutResult?>(null) }
+        val metrics = rememberCodeTextMetrics(effectiveStyle)
         Row(modifier.fillMaxWidth()) {
             if (hasGutter) {
                 val dividerDp = if (showDivider) 1.dp else 0.dp
                 val density = LocalDensity.current
                 val totalHeightDp = remember(codeLayout, lineTable.lineCount, metrics.lineStepPx, contentPaddingVertical, density) {
-                    val textH = codeLayout?.size?.height ?: (lineTable.lineCount * metrics.lineStepPx)
-                    with(density) { textH.toDp() } + contentPaddingVertical * 2
+                    val textH = codeLayout?.size?.height?.toLong() ?: (lineTable.lineCount.toLong() * metrics.lineStepPx.toLong())
+                    val padTotalPx = with(density) { (contentPaddingVertical * 2).roundToPx().toLong() }
+                    with(density) { clampSafeLayoutHeightPx(textH + padTotalPx).toDp() }
                 }
                 Spacer(
                     Modifier
@@ -861,15 +1098,29 @@ internal fun ViewportNoWrapCodeBlock(
                             val gutterW = gutterWidth.toPx()
                             val padV = contentPaddingVertical.toPx()
                             val padH = gutterPadEnd.toPx()
+                            val barW = 2.dp.toPx()
                             val fallbackH = metrics.lineStepPx.toFloat()
                             if (gutterBg.alpha > 0f) {
                                 drawRect(gutterBg, Offset.Zero, Size(gutterW, size.height))
                             }
                             val layout = codeLayout
                             for (idx in 0 until lineTable.lineCount) {
+                                val focused = focusLineRange != null && (startLineNumber + idx) in focusLineRange
+                                val top = if (layout != null && idx < layout.lineCount) padV + layout.getLineTop(idx) else padV + idx * fallbackH
+                                val bottom = if (layout != null && idx < layout.lineCount) padV + layout.getLineBottom(idx) else top + fallbackH
+                                if (focused) {
+                                    val rowH = (bottom - top).coerceAtLeast(1f)
+                                    drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                    drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                                }
                                 val label = lineNumberAt!!(idx)
                                 if (label.isEmpty()) continue
-                                val m = gutterMeasurer.measure(label, style = gutterTextStyle, softWrap = false, maxLines = 1)
+                                val m = gutterMeasurer.measure(
+                                    label,
+                                    style = if (focused) focusGutterStyle else effectiveGutterStyle,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                )
                                 val x = (gutterW - padH - m.size.width).coerceAtLeast(2f)
                                 val y = if (layout != null && idx < layout.lineCount) {
                                     padV + layout.getLineBaseline(idx) - m.firstBaseline
@@ -887,16 +1138,33 @@ internal fun ViewportNoWrapCodeBlock(
             Box(
                 Modifier
                     .weight(1f)
+                    .then(
+                        if (focusLineRange != null) {
+                            Modifier.drawBehind {
+                                val padV = contentPaddingVertical.toPx()
+                                val fallbackH = metrics.lineStepPx.toFloat()
+                                val layout = codeLayout
+                                for (idx in 0 until lineTable.lineCount) {
+                                    if ((startLineNumber + idx) !in focusLineRange) continue
+                                    val top = if (layout != null && idx < layout.lineCount) padV + layout.getLineTop(idx) else padV + idx * fallbackH
+                                    val bottom = if (layout != null && idx < layout.lineCount) padV + layout.getLineBottom(idx) else top + fallbackH
+                                    drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, (bottom - top).coerceAtLeast(1f)))
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .padding(horizontal = contentPaddingHorizontal, vertical = contentPaddingVertical),
             ) {
-                LumaSelectionContainer {
+                ConditionalLumaSelectionContainer {
                     Text(
                         text = annotated,
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(hScroll),
-                        fontFamily = style.fontFamily,
-                        style = style,
+                        fontFamily = effectiveStyle.fontFamily,
+                        style = effectiveStyle,
                         softWrap = false,
                         onTextLayout = { codeLayout = it },
                     )
@@ -906,7 +1174,7 @@ internal fun ViewportNoWrapCodeBlock(
         return
     }
 
-    val metrics = rememberCodeTextMetrics(style)
+    val metrics = rememberCodeTextMetrics(effectiveStyle)
     val density = LocalDensity.current
     val padHPx = with(density) { contentPaddingHorizontal.roundToPx() }
     val padVPx = with(density) { contentPaddingVertical.roundToPx() }
@@ -915,9 +1183,8 @@ internal fun ViewportNoWrapCodeBlock(
     val lineStepPx = metrics.lineStepPx
     val oneLinePx = metrics.oneLinePx
     val totalLines = lineTable.lineCount
-    val totalHeightPx = padVPx * 2 + if (totalLines <= 0) 0 else (totalLines - 1) * lineStepPx + oneLinePx
-    val widestLineWidthPx = rememberWidestLineWidthPx(lineTable, style)
-    val chunkLayouts = remember(lineTable) { mutableStateMapOf<Int, TextLayoutResult>() }
+    val widestLineWidthPx = rememberWidestLineWidthPx(lineTable, effectiveStyle)
+    val chunkLayouts = remember(lineTable, effectiveStyle) { mutableStateMapOf<Int, TextLayoutResult>() }
     val uniformChunks = remember(lineTable) {
         val count = (lineTable.lineCount + CODE_CHUNK_LINES - 1) / CODE_CHUNK_LINES
         List(count) { c ->
@@ -932,20 +1199,15 @@ internal fun ViewportNoWrapCodeBlock(
             )
         }
     }
-    val activeRange by remember(totalLines, uniformChunks.size, lineStepPx, oneLinePx, padVPx) {
+    val layoutState = remember(totalLines, lineStepPx, oneLinePx, effectiveStyle) {
+        UniformChunkLayoutState(totalLines, lineStepPx, oneLinePx)
+    }
+    val activeRange by remember(layoutState, lineStepPx, padVPx) {
         derivedStateOf {
             val top = viewportTopPx()
             val viewH = viewportHeightPx().coerceAtLeast(lineStepPx * 4f)
             val overscan = maxOf(viewH * 0.75f, lineStepPx * 8f)
-            computeUniformVisibleChunkRange(
-                totalLines = totalLines,
-                chunkCount = uniformChunks.size,
-                lineStepPx = lineStepPx,
-                oneLinePx = oneLinePx,
-                padTopPx = padVPx.toFloat(),
-                visTop = top - overscan,
-                visBottom = top + viewH + overscan,
-            )
+            layoutState.visibleRange(top - overscan - padVPx, top + viewH + overscan - padVPx)
         }
     }
     val firstChunk = unpackInt1(activeRange)
@@ -960,7 +1222,7 @@ internal fun ViewportNoWrapCodeBlock(
                             val chunk = uniformChunks[chunkIdx]
                             key(chunkIdx) {
                                 val chunkLayout = chunkLayouts[chunkIdx]
-                                val chunkHeightPx = (chunk.lineCount - 1).coerceAtLeast(0) * lineStepPx + oneLinePx
+                                val chunkHeightPx = clampSafeLayoutHeightPx(layoutState.chunkHeightPx(chunkIdx))
                                 Spacer(
                                     Modifier
                                         .width(gutterWidth)
@@ -968,12 +1230,26 @@ internal fun ViewportNoWrapCodeBlock(
                                         .drawBehind {
                                             val gutterW = gutterWidth.toPx()
                                             val padH = gutterPadEnd.toPx()
+                                            val barW = 2.dp.toPx()
                                             val fallbackH = lineStepPx.toFloat()
                                             for (localIdx in 0 until chunk.lineCount) {
                                                 val globalIdx = chunk.startLine + localIdx
+                                                val focused = focusLineRange != null && (startLineNumber + globalIdx) in focusLineRange
+                                                val top = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineTop(localIdx) else localIdx * fallbackH
+                                                val bottom = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineBottom(localIdx) else top + fallbackH
+                                                if (focused) {
+                                                    val rowH = (bottom - top).coerceAtLeast(1f)
+                                                    drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                                    drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                                                }
                                                 val label = lineNumberAt!!(globalIdx)
                                                 if (label.isEmpty()) continue
-                                                val m = gutterMeasurer.measure(label, style = gutterTextStyle, softWrap = false, maxLines = 1)
+                                                val m = gutterMeasurer.measure(
+                                                    label,
+                                                    style = if (focused) focusGutterStyle else effectiveGutterStyle,
+                                                    softWrap = false,
+                                                    maxLines = 1,
+                                                )
                                                 val x = (gutterW - padH - m.size.width).coerceAtLeast(2f)
                                                 val y = if (chunkLayout != null && localIdx < chunkLayout.lineCount) {
                                                     chunkLayout.getLineBaseline(localIdx) - m.firstBaseline
@@ -997,11 +1273,16 @@ internal fun ViewportNoWrapCodeBlock(
                     }
                 },
             ) { measurables, _ ->
+                val safeGutterWidth = clampSafeLayoutWidthPx(gutterWidthPx + dividerWidthPx)
+                val heightWidthHint = maxOf(safeGutterWidth, widestLineWidthPx + padHPx * 2)
+                val totalHeightPx = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), heightWidthHint)
                 val placeables = measurables.map { it.measure(Constraints(maxWidth = gutterWidthPx)) }
-                layout(gutterWidthPx + dividerWidthPx, totalHeightPx) {
+                layout(safeGutterWidth, totalHeightPx) {
                     for (i in placeables.indices) {
-                        val chunk = uniformChunks[firstChunk + i]
-                        placeables[i].placeRelative(0, padVPx + chunk.startLine * lineStepPx)
+                        val y = padVPx + layoutState.chunkTopPx(firstChunk + i)
+                        if (y < totalHeightPx) {
+                            placeables[i].placeRelative(0, y)
+                        }
                     }
                 }
             }
@@ -1015,7 +1296,7 @@ internal fun ViewportNoWrapCodeBlock(
                     .fillMaxWidth()
                     .horizontalScroll(hScroll),
             ) {
-                LumaSelectionContainer {
+                ConditionalLumaSelectionContainer(allowSelectAll = false) {
                     Layout(
                         content = {
                             if (firstChunk >= 0 && lastChunk >= firstChunk) {
@@ -1037,14 +1318,36 @@ internal fun ViewportNoWrapCodeBlock(
                                         }
                                         Text(
                                             text = annotated,
-                                            fontFamily = style.fontFamily,
-                                            style = style,
+                                            fontFamily = effectiveStyle.fontFamily,
+                                            style = effectiveStyle,
                                             softWrap = false,
                                             onTextLayout = { chunkLayouts[chunkIdx] = it },
                                         )
                                     }
                                 }
                             }
+                        },
+                        modifier = if (focusLineRange != null) {
+                            Modifier.drawBehind {
+                                layoutState.layoutVersion
+                                if (firstChunk >= 0 && lastChunk >= firstChunk) {
+                                    val fallbackH = lineStepPx.toFloat()
+                                    for (chunkIdx in firstChunk..lastChunk) {
+                                        val chunk = uniformChunks[chunkIdx]
+                                        val chunkOriginY = padVPx.toFloat() + layoutState.chunkTopPx(chunkIdx).toFloat()
+                                        val layout = chunkLayouts[chunkIdx]
+                                        for (localIdx in 0 until chunk.lineCount) {
+                                            val globalIdx = chunk.startLine + localIdx
+                                            if ((startLineNumber + globalIdx) !in focusLineRange) continue
+                                            val top = chunkOriginY + if (layout != null && localIdx < layout.lineCount) layout.getLineTop(localIdx) else localIdx * fallbackH
+                                            val bottom = chunkOriginY + if (layout != null && localIdx < layout.lineCount) layout.getLineBottom(localIdx) else (localIdx + 1) * fallbackH
+                                            drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, (bottom - top).coerceAtLeast(1f)))
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
                         },
                     ) { measurables, _ ->
                         val childConstraints = Constraints(
@@ -1054,16 +1357,21 @@ internal fun ViewportNoWrapCodeBlock(
                             maxHeight = Constraints.Infinity,
                         )
                         var widestMeasured = minInnerTextWidthPx
-                        val placeables = measurables.map { measurable ->
+                        val placeables = measurables.mapIndexed { offset, measurable ->
+                            val chunkIdx = firstChunk + offset
                             val p = measurable.measure(childConstraints)
                             if (p.width > widestMeasured) widestMeasured = p.width
+                            layoutState.recordMeasured(chunkIdx, p.height)
                             p
                         }
-                        val finalWidth = maxOf(contentWidthPx, widestMeasured + padHPx * 2)
-                        layout(finalWidth, totalHeightPx) {
+                        val finalWidth = clampSafeLayoutWidthPx(maxOf(contentWidthPx, widestMeasured + padHPx * 2))
+                        val finalHeight = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), finalWidth)
+                        layout(finalWidth, finalHeight) {
                             for (i in placeables.indices) {
-                                val chunk = uniformChunks[firstChunk + i]
-                                placeables[i].placeRelative(padHPx, padVPx + chunk.startLine * lineStepPx)
+                                val y = padVPx + layoutState.chunkTopPx(firstChunk + i)
+                                if (y < finalHeight) {
+                                    placeables[i].placeRelative(padHPx, y)
+                                }
                             }
                         }
                     }
@@ -1112,6 +1420,123 @@ internal fun rememberDiffWidestLineWidthPx(
     }
 }
 
+private fun isDiffLineFocused(line: DiffLine, focusLineRange: IntRange?): Boolean {
+    if (focusLineRange == null) return false
+    val target = line.newLine ?: line.oldLine ?: return false
+    return target in focusLineRange
+}
+
+private fun computeDiffChunkLineOffsets(
+    diffLines: List<DiffLine>,
+    startLine: Int,
+    endLine: Int,
+): Pair<IntArray, IntArray> {
+    val count = (endLine - startLine).coerceAtLeast(0)
+    val starts = IntArray(count)
+    val ends = IntArray(count)
+    var pos = 0
+    for (localIdx in 0 until count) {
+        if (localIdx > 0) pos += 1
+        starts[localIdx] = pos
+        pos += 2 + diffLines[startLine + localIdx].text.length
+        ends[localIdx] = pos
+    }
+    return starts to ends
+}
+
+private class WrappedDiffChunkLayoutState(
+    val diffLines: List<DiffLine>,
+    val colsPerLine: Int,
+    val lineStepPx: Int,
+) {
+    val chunkCount: Int = if (diffLines.isEmpty()) 0 else (diffLines.size + CODE_CHUNK_LINES - 1) / CODE_CHUNK_LINES
+    var layoutVersion by mutableIntStateOf(0)
+        private set
+    private val estimatedHeights = IntArray(chunkCount)
+    private val measuredHeights = IntArray(chunkCount) { -1 }
+    private val prefixTops = IntArray(chunkCount + 1)
+
+    init {
+        for (c in 0 until chunkCount) {
+            val startLine = c * CODE_CHUNK_LINES
+            val endLine = minOf(startLine + CODE_CHUNK_LINES, diffLines.size)
+            var visualLines = 0
+            for (idx in startLine until endLine) {
+                val cols = estimateVisualColumns(diffLines[idx].text, 0, diffLines[idx].text.length) + 2
+                visualLines += if (cols <= colsPerLine) 1 else ((cols - 1) / colsPerLine) + 1
+            }
+            estimatedHeights[c] = (visualLines.coerceAtLeast(1) * lineStepPx).coerceAtLeast(lineStepPx)
+        }
+        rebuildPrefixTops(0)
+    }
+
+    private fun heightAt(chunkIdx: Int): Int {
+        val measured = measuredHeights[chunkIdx]
+        return if (measured >= 0) measured else estimatedHeights[chunkIdx]
+    }
+
+    private fun rebuildPrefixTops(fromChunk: Int) {
+        var acc = prefixTops[fromChunk]
+        for (i in fromChunk until chunkCount) {
+            acc += heightAt(i)
+            prefixTops[i + 1] = acc
+        }
+    }
+
+    fun chunkTopPx(chunkIdx: Int): Int = prefixTops[chunkIdx]
+
+    fun totalHeightPx(): Int {
+        layoutVersion
+        return if (chunkCount <= 0) 0 else prefixTops[chunkCount]
+    }
+
+    fun recordMeasured(chunkIdx: Int, heightPx: Int) {
+        val clamped = heightPx.coerceAtLeast(lineStepPx)
+        val oldHeight = heightAt(chunkIdx)
+        if (measuredHeights[chunkIdx] != clamped) {
+            measuredHeights[chunkIdx] = clamped
+            if (clamped != oldHeight) {
+                rebuildPrefixTops(chunkIdx)
+                layoutVersion++
+            }
+        }
+    }
+
+    fun visibleRange(visTop: Float, visBottom: Float): Long {
+        layoutVersion
+        if (chunkCount <= 0) return EMPTY_CHUNK_RANGE
+        val totalH = prefixTops[chunkCount].toFloat()
+        if (visBottom <= 0f || visTop >= totalH) return EMPTY_CHUNK_RANGE
+        val clampedTop = visTop.coerceAtLeast(0f)
+        val clampedBottom = visBottom.coerceAtMost(totalH)
+        var lo = 0
+        var hi = chunkCount - 1
+        var first = chunkCount - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (prefixTops[mid + 1] > clampedTop) {
+                first = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        lo = first
+        hi = chunkCount - 1
+        var last = first
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (prefixTops[mid] < clampedBottom) {
+                last = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return packInts(first, last)
+    }
+}
+
 @Composable
 internal fun ViewportDiffHunkView(
     diffLines: List<DiffLine>,
@@ -1135,10 +1560,53 @@ internal fun ViewportDiffHunkView(
     viewportHeightPx: () -> Float,
     gutterMeasurer: TextMeasurer,
     modifier: Modifier = Modifier,
+    softWrap: Boolean = false,
+    fontSizeSp: Int? = null,
+    focusLineRange: IntRange? = null,
+    focusHighlightColor: Color = codeFocusHighlightColor(colors),
+    focusBarColor: Color = codeFocusBarColor(colors),
 ) {
+    val effectiveCodeStyle = remember(codeStyle, fontSizeSp) {
+        if (fontSizeSp != null) codeStyle.copy(fontSize = fontSizeSp.sp, lineHeight = codeLineHeightSp(fontSizeSp)) else codeStyle
+    }
+    val effectiveGutterStyle = remember(gutterNumStyle, effectiveCodeStyle, fontSizeSp) {
+        val baseSp = fontSizeSp ?: if (effectiveCodeStyle.fontSize.isSp) effectiveCodeStyle.fontSize.value.roundToInt() else 14
+        gutterNumStyle.copy(
+            fontSize = codeGutterFontSizeSp(baseSp),
+            lineHeight = effectiveCodeStyle.lineHeight,
+            fontFeatureSettings = "tnum",
+        )
+    }
+    if (softWrap) {
+        ViewportWrappedDiffHunkView(
+            diffLines = diffLines,
+            language = language,
+            colors = colors,
+            codeStyle = effectiveCodeStyle,
+            gutterNumStyle = effectiveGutterStyle,
+            gutterWidthDp = gutterWidthDp,
+            gutterDefaultBg = gutterDefaultBg,
+            borderColor = borderColor,
+            addGutterBg = addGutterBg,
+            addRowBg = addRowBg,
+            addBarColor = addBarColor,
+            delGutterBg = delGutterBg,
+            delRowBg = delRowBg,
+            delBarColor = delBarColor,
+            vPad = vPad,
+            viewportTopPx = viewportTopPx,
+            viewportHeightPx = viewportHeightPx,
+            gutterMeasurer = gutterMeasurer,
+            focusLineRange = focusLineRange,
+            focusHighlightColor = focusHighlightColor,
+            focusBarColor = focusBarColor,
+            modifier = modifier,
+        )
+        return
+    }
     val dark = codePaletteDark(colors)
     val palette = codePalette(dark)
-    val metrics = rememberCodeTextMetrics(codeStyle)
+    val metrics = rememberCodeTextMetrics(effectiveCodeStyle)
     val density = LocalDensity.current
     val lineStepPx = metrics.lineStepPx
     val totalLines = diffLines.size
@@ -1154,10 +1622,11 @@ internal fun ViewportDiffHunkView(
         val annotated = remember(diffLines, diffIndex, dark) {
             diffIndex?.sliceLines(0, diffLines.size, palette) ?: plainDiffAnnotated(diffLines, 0, diffLines.size)
         }
-        var codeLayout by remember(diffLines) { mutableStateOf<TextLayoutResult?>(null) }
+        var codeLayout by remember(diffLines, effectiveCodeStyle) { mutableStateOf<TextLayoutResult?>(null) }
         val totalHeightDp = remember(codeLayout, totalLines, lineStepPx, vPad, density) {
-            val textH = codeLayout?.size?.height ?: (totalLines * lineStepPx)
-            with(density) { textH.toDp() } + vPad * 2
+            val textH = codeLayout?.size?.height?.toLong() ?: (totalLines.toLong() * lineStepPx.toLong())
+            val padTotalPx = with(density) { (vPad * 2).roundToPx().toLong() }
+            with(density) { clampSafeLayoutHeightPx(textH + padTotalPx).toDp() }
         }
         Row(modifier.fillMaxWidth()) {
             Spacer(
@@ -1169,8 +1638,8 @@ internal fun ViewportDiffHunkView(
                         val barW = 2.dp.toPx()
                         val gutterW = gutterWidthDp.toPx()
                         val dividerW = 1.dp.toPx()
-                        val colPad = 4.dp.toPx()
-                        val colGap = 4.dp.toPx()
+                        val colPad = 3.dp.toPx()
+                        val colGap = 3.dp.toPx()
                         val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
                         val fallbackH = lineStepPx.toFloat()
                         val layout = codeLayout
@@ -1192,14 +1661,18 @@ internal fun ViewportDiffHunkView(
                                 }
                                 DiffLineKind.CONTEXT -> Unit
                             }
+                            if (isDiffLineFocused(dLine, focusLineRange)) {
+                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                            }
                             dLine.oldLine?.let { oldNum ->
-                                val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                val m = gutterMeasurer.measure(oldNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
                                 val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                 drawText(m, topLeft = Offset(x, y))
                             }
                             dLine.newLine?.let { newNum ->
-                                val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                val m = gutterMeasurer.measure(newNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
                                 val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                 drawText(m, topLeft = Offset(x, y))
@@ -1210,13 +1683,13 @@ internal fun ViewportDiffHunkView(
             )
             BoxWithConstraints(Modifier.weight(1f)) {
                 val viewportCodeWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else with(density) { 260.dp.roundToPx() }
-                val minWidthDp = with(density) { maxOf(viewportCodeWidthPx, minCodeContentWidthPx + padHPx * 2).toDp() }
+                val minWidthDp = with(density) { clampSafeLayoutWidthPx(maxOf(viewportCodeWidthPx, minCodeContentWidthPx + padHPx * 2)).toDp() }
                 Box(
                     Modifier
                         .fillMaxWidth()
                         .horizontalScroll(hScroll),
                 ) {
-                    LumaSelectionContainer {
+                    ConditionalLumaSelectionContainer {
                         Box(
                             Modifier
                                 .widthIn(min = minWidthDp)
@@ -1225,22 +1698,28 @@ internal fun ViewportDiffHunkView(
                                     val fallbackH = lineStepPx.toFloat()
                                     val layout = codeLayout
                                     for (idx in diffLines.indices) {
-                                        val rowBg = when (diffLines[idx].kind) {
+                                        val dLine = diffLines[idx]
+                                        val focused = isDiffLineFocused(dLine, focusLineRange)
+                                        val rowBg = when (dLine.kind) {
                                             DiffLineKind.ADDITION -> addRowBg
                                             DiffLineKind.DELETION -> delRowBg
-                                            DiffLineKind.CONTEXT -> continue
+                                            DiffLineKind.CONTEXT -> if (focused) focusHighlightColor else continue
                                         }
                                         val top = if (layout != null && idx < layout.lineCount) padPx + layout.getLineTop(idx) else padPx + idx * fallbackH
                                         val bottom = if (layout != null && idx < layout.lineCount) padPx + layout.getLineBottom(idx) else top + fallbackH
-                                        drawRect(rowBg, Offset(0f, top), Size(size.width, (bottom - top).coerceAtLeast(1f)))
+                                        val rowH = (bottom - top).coerceAtLeast(1f)
+                                        drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
+                                        if (focused && dLine.kind != DiffLineKind.CONTEXT) {
+                                            drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                        }
                                     }
                                 }
                                 .padding(horizontal = 8.dp, vertical = vPad),
                         ) {
                             Text(
                                 text = annotated,
-                                fontFamily = codeStyle.fontFamily,
-                                style = codeStyle,
+                                fontFamily = effectiveCodeStyle.fontFamily,
+                                style = effectiveCodeStyle,
                                 softWrap = false,
                                 onTextLayout = { codeLayout = it },
                             )
@@ -1253,23 +1732,16 @@ internal fun ViewportDiffHunkView(
     }
 
     val oneLinePx = metrics.oneLinePx
-    val totalHeightPx = padVPx * 2 + if (totalLines <= 0) 0 else (totalLines - 1) * lineStepPx + oneLinePx
-    val chunkCount = (totalLines + CODE_CHUNK_LINES - 1) / CODE_CHUNK_LINES
-    val chunkLayouts = remember(diffLines) { mutableStateMapOf<Int, TextLayoutResult>() }
-    val activeRange by remember(totalLines, chunkCount, lineStepPx, oneLinePx, padVPx) {
+    val chunkLayouts = remember(diffLines, effectiveCodeStyle) { mutableStateMapOf<Int, TextLayoutResult>() }
+    val layoutState = remember(totalLines, lineStepPx, oneLinePx, effectiveCodeStyle) {
+        UniformChunkLayoutState(totalLines, lineStepPx, oneLinePx)
+    }
+    val activeRange by remember(layoutState, lineStepPx, padVPx) {
         derivedStateOf {
             val top = viewportTopPx()
             val viewH = viewportHeightPx().coerceAtLeast(lineStepPx * 4f)
             val overscan = maxOf(viewH * 0.75f, lineStepPx * 8f)
-            computeUniformVisibleChunkRange(
-                totalLines = totalLines,
-                chunkCount = chunkCount,
-                lineStepPx = lineStepPx,
-                oneLinePx = oneLinePx,
-                padTopPx = padVPx.toFloat(),
-                visTop = top - overscan,
-                visBottom = top + viewH + overscan,
-            )
+            layoutState.visibleRange(top - overscan - padVPx, top + viewH + overscan - padVPx)
         }
     }
     val firstChunk = unpackInt1(activeRange)
@@ -1283,7 +1755,7 @@ internal fun ViewportDiffHunkView(
                         val startLine = chunkIdx * CODE_CHUNK_LINES
                         val endLine = minOf(startLine + CODE_CHUNK_LINES, totalLines)
                         val chunkLinesCount = endLine - startLine
-                        val chunkHeightPx = (chunkLinesCount - 1).coerceAtLeast(0) * lineStepPx + oneLinePx
+                        val chunkHeightPx = clampSafeLayoutHeightPx(layoutState.chunkHeightPx(chunkIdx))
                         key(chunkIdx) {
                             val chunkLayout = chunkLayouts[chunkIdx]
                             Spacer(
@@ -1293,8 +1765,8 @@ internal fun ViewportDiffHunkView(
                                     .drawBehind {
                                         val barW = 2.dp.toPx()
                                         val gutterW = gutterWidthDp.toPx()
-                                        val colPad = 4.dp.toPx()
-                                        val colGap = 4.dp.toPx()
+                                        val colPad = 3.dp.toPx()
+                                        val colGap = 3.dp.toPx()
                                         val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
                                         val fallbackH = lineStepPx.toFloat()
                                         for (localIdx in 0 until chunkLinesCount) {
@@ -1314,14 +1786,18 @@ internal fun ViewportDiffHunkView(
                                                 }
                                                 DiffLineKind.CONTEXT -> Unit
                                             }
+                                            if (isDiffLineFocused(dLine, focusLineRange)) {
+                                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                                            }
                                             dLine.oldLine?.let { oldNum ->
-                                                val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                                val m = gutterMeasurer.measure(oldNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
                                                 val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
                                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                                 drawText(m, topLeft = Offset(x, y))
                                             }
                                             dLine.newLine?.let { newNum ->
-                                                val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                                val m = gutterMeasurer.measure(newNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
                                                 val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
                                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                                 drawText(m, topLeft = Offset(x, y))
@@ -1338,11 +1814,16 @@ internal fun ViewportDiffHunkView(
                 drawRect(borderColor, Offset(gutterWidthPx.toFloat(), 0f), Size(dividerWidthPx.toFloat(), size.height))
             },
         ) { measurables, _ ->
+            val safeGutterW = clampSafeLayoutWidthPx(gutterWidthPx + dividerWidthPx)
+            val heightWidthHint = maxOf(safeGutterW, minCodeContentWidthPx + padHPx * 2)
+            val totalHeightPx = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), heightWidthHint)
             val placeables = measurables.map { it.measure(Constraints(maxWidth = gutterWidthPx)) }
-            layout(gutterWidthPx + dividerWidthPx, totalHeightPx) {
+            layout(safeGutterW, totalHeightPx) {
                 for (i in placeables.indices) {
-                    val startLine = (firstChunk + i) * CODE_CHUNK_LINES
-                    placeables[i].placeRelative(0, padVPx + startLine * lineStepPx)
+                    val y = padVPx + layoutState.chunkTopPx(firstChunk + i)
+                    if (y < totalHeightPx) {
+                        placeables[i].placeRelative(0, y)
+                    }
                 }
             }
         }
@@ -1354,7 +1835,7 @@ internal fun ViewportDiffHunkView(
                     .fillMaxWidth()
                     .horizontalScroll(hScroll),
             ) {
-                LumaSelectionContainer {
+                ConditionalLumaSelectionContainer {
                     Layout(
                         content = {
                             if (firstChunk >= 0 && lastChunk >= firstChunk) {
@@ -1376,22 +1857,28 @@ internal fun ViewportDiffHunkView(
                                                 .drawBehind {
                                                     val fallbackH = lineStepPx.toFloat()
                                                     for (localIdx in 0 until chunkLinesCount) {
-                                                        val rowBg = when (diffLines[startLine + localIdx].kind) {
+                                                        val dLine = diffLines[startLine + localIdx]
+                                                        val focused = isDiffLineFocused(dLine, focusLineRange)
+                                                        val rowBg = when (dLine.kind) {
                                                             DiffLineKind.ADDITION -> addRowBg
                                                             DiffLineKind.DELETION -> delRowBg
-                                                            DiffLineKind.CONTEXT -> continue
+                                                            DiffLineKind.CONTEXT -> if (focused) focusHighlightColor else continue
                                                         }
                                                         val top = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineTop(localIdx) else localIdx * fallbackH
                                                         val bottom = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineBottom(localIdx) else top + fallbackH
-                                                        drawRect(rowBg, Offset(0f, top), Size(size.width, (bottom - top).coerceAtLeast(1f)))
+                                                        val rowH = (bottom - top).coerceAtLeast(1f)
+                                                        drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
+                                                        if (focused && dLine.kind != DiffLineKind.CONTEXT) {
+                                                            drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                                        }
                                                     }
                                                 }
                                                 .padding(horizontal = 8.dp),
                                         ) {
                                             Text(
                                                 text = annotated,
-                                                fontFamily = codeStyle.fontFamily,
-                                                style = codeStyle,
+                                                fontFamily = effectiveCodeStyle.fontFamily,
+                                                style = effectiveCodeStyle,
                                                 softWrap = false,
                                                 onTextLayout = { chunkLayouts[chunkIdx] = it },
                                             )
@@ -1408,16 +1895,363 @@ internal fun ViewportDiffHunkView(
                             maxHeight = Constraints.Infinity,
                         )
                         var widestMeasured = minContentWidthPx
-                        val placeables = measurables.map { measurable ->
+                        val placeables = measurables.mapIndexed { offset, measurable ->
+                            val chunkIdx = firstChunk + offset
                             val p = measurable.measure(childConstraints)
                             if (p.width > widestMeasured) widestMeasured = p.width
+                            layoutState.recordMeasured(chunkIdx, p.height)
                             p
                         }
-                        val finalWidth = maxOf(minContentWidthPx, widestMeasured)
-                        layout(finalWidth, totalHeightPx) {
+                        val finalWidth = clampSafeLayoutWidthPx(maxOf(minContentWidthPx, widestMeasured))
+                        val finalHeight = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), finalWidth)
+                        layout(finalWidth, finalHeight) {
                             for (i in placeables.indices) {
-                                val startLine = (firstChunk + i) * CODE_CHUNK_LINES
-                                placeables[i].placeRelative(0, padVPx + startLine * lineStepPx)
+                                val y = padVPx + layoutState.chunkTopPx(firstChunk + i)
+                                if (y < finalHeight) {
+                                    placeables[i].placeRelative(0, y)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewportWrappedDiffHunkView(
+    diffLines: List<DiffLine>,
+    language: String,
+    colors: ColorScheme,
+    codeStyle: TextStyle,
+    gutterNumStyle: TextStyle,
+    gutterWidthDp: Dp,
+    gutterDefaultBg: Color,
+    borderColor: Color,
+    addGutterBg: Color,
+    addRowBg: Color,
+    addBarColor: Color,
+    delGutterBg: Color,
+    delRowBg: Color,
+    delBarColor: Color,
+    vPad: Dp,
+    viewportTopPx: () -> Float,
+    viewportHeightPx: () -> Float,
+    gutterMeasurer: TextMeasurer,
+    focusLineRange: IntRange?,
+    focusHighlightColor: Color,
+    focusBarColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val dark = codePaletteDark(colors)
+    val palette = codePalette(dark)
+    val metrics = rememberCodeTextMetrics(codeStyle)
+    val density = LocalDensity.current
+    val lineStepPx = metrics.lineStepPx
+    val totalLines = diffLines.size
+    val totalChars = remember(diffLines) { diffLines.sumOf { it.text.length + 3 } }
+    val diffIndex = rememberDiffTokenIndex(diffLines, language)
+    val padVPx = with(density) { vPad.roundToPx() }
+    val padHPx = with(density) { 8.dp.roundToPx() }
+    val gutterWidthPx = with(density) { gutterWidthDp.roundToPx() }
+    val dividerWidthPx = with(density) { 1.dp.roundToPx().coerceAtLeast(1) }
+    val isShort = totalLines <= CODE_WINDOW_THRESHOLD_LINES && totalChars <= CODE_WINDOW_THRESHOLD_CHARS
+
+    if (isShort) {
+        val annotated = remember(diffLines, diffIndex, dark) {
+            diffIndex?.sliceLines(0, diffLines.size, palette) ?: plainDiffAnnotated(diffLines, 0, diffLines.size)
+        }
+        val (lineStarts, lineEnds) = remember(diffLines) { computeDiffChunkLineOffsets(diffLines, 0, diffLines.size) }
+        var codeLayout by remember(diffLines, codeStyle) { mutableStateOf<TextLayoutResult?>(null) }
+        val totalHeightDp = remember(codeLayout, totalLines, lineStepPx, vPad, density) {
+            val textH = codeLayout?.size?.height?.toLong() ?: (totalLines.toLong() * lineStepPx.toLong())
+            val padTotalPx = with(density) { (vPad * 2).roundToPx().toLong() }
+            with(density) { clampSafeLayoutHeightPx(textH + padTotalPx).toDp() }
+        }
+        Row(modifier.fillMaxWidth()) {
+            Spacer(
+                Modifier
+                    .width(gutterWidthDp + 1.dp)
+                    .height(totalHeightDp)
+                    .drawBehind {
+                        val padPx = vPad.toPx()
+                        val barW = 2.dp.toPx()
+                        val gutterW = gutterWidthDp.toPx()
+                        val dividerW = 1.dp.toPx()
+                        val colPad = 3.dp.toPx()
+                        val colGap = 3.dp.toPx()
+                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                        val fallbackH = lineStepPx.toFloat()
+                        val layout = codeLayout
+                        val hasLayout = layout != null && layout.lineCount > 0
+                        val textLen = annotated.length
+                        drawRect(gutterDefaultBg, Offset.Zero, Size(gutterW, size.height))
+                        for (idx in diffLines.indices) {
+                            val dLine = diffLines[idx]
+                            val startOff = lineStarts[idx].coerceIn(0, textLen)
+                            val endOff = (lineEnds[idx] - 1).coerceIn(startOff, textLen)
+                            val firstVL = if (hasLayout) layout!!.getLineForOffset(startOff).coerceIn(0, layout.lineCount - 1) else idx
+                            val lastVL = if (hasLayout) layout!!.getLineForOffset(endOff).coerceIn(firstVL, layout.lineCount - 1) else idx
+                            val top = if (hasLayout) padPx + layout!!.getLineTop(firstVL) else padPx + idx * fallbackH
+                            val bottom = if (hasLayout) padPx + layout!!.getLineBottom(lastVL) else top + fallbackH
+                            val rowH = (bottom - top).coerceAtLeast(1f)
+                            val baselineY = if (hasLayout) padPx + layout!!.getLineBaseline(firstVL) else null
+                            when (dLine.kind) {
+                                DiffLineKind.ADDITION -> {
+                                    drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
+                                    drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
+                                }
+                                DiffLineKind.DELETION -> {
+                                    drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
+                                    drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
+                                }
+                                DiffLineKind.CONTEXT -> Unit
+                            }
+                            if (isDiffLineFocused(dLine, focusLineRange)) {
+                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                            }
+                            dLine.oldLine?.let { oldNum ->
+                                val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
+                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
+                                drawText(m, topLeft = Offset(x, y))
+                            }
+                            dLine.newLine?.let { newNum ->
+                                val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
+                                drawText(m, topLeft = Offset(x, y))
+                            }
+                        }
+                        drawRect(borderColor, Offset(gutterW, 0f), Size(dividerW, size.height))
+                    },
+            )
+            Box(Modifier.weight(1f)) {
+                ConditionalLumaSelectionContainer {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .drawBehind {
+                                val padPx = vPad.toPx()
+                                val fallbackH = lineStepPx.toFloat()
+                                val layout = codeLayout
+                                val hasLayout = layout != null && layout.lineCount > 0
+                                val textLen = annotated.length
+                                for (idx in diffLines.indices) {
+                                    val dLine = diffLines[idx]
+                                    val focused = isDiffLineFocused(dLine, focusLineRange)
+                                    val rowBg = when (dLine.kind) {
+                                        DiffLineKind.ADDITION -> addRowBg
+                                        DiffLineKind.DELETION -> delRowBg
+                                        DiffLineKind.CONTEXT -> if (focused) focusHighlightColor else continue
+                                    }
+                                    val startOff = lineStarts[idx].coerceIn(0, textLen)
+                                    val endOff = (lineEnds[idx] - 1).coerceIn(startOff, textLen)
+                                    val firstVL = if (hasLayout) layout!!.getLineForOffset(startOff).coerceIn(0, layout.lineCount - 1) else idx
+                                    val lastVL = if (hasLayout) layout!!.getLineForOffset(endOff).coerceIn(firstVL, layout.lineCount - 1) else idx
+                                    val top = if (hasLayout) padPx + layout!!.getLineTop(firstVL) else padPx + idx * fallbackH
+                                    val bottom = if (hasLayout) padPx + layout!!.getLineBottom(lastVL) else top + fallbackH
+                                    val rowH = (bottom - top).coerceAtLeast(1f)
+                                    drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
+                                    if (focused && dLine.kind != DiffLineKind.CONTEXT) {
+                                        drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = vPad),
+                    ) {
+                        Text(
+                            text = annotated,
+                            modifier = Modifier.fillMaxWidth(),
+                            fontFamily = codeStyle.fontFamily,
+                            style = codeStyle,
+                            softWrap = true,
+                            onTextLayout = { codeLayout = it },
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val totalWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else with(density) { 360.dp.roundToPx() }
+        val codeAreaWidthPx = (totalWidthPx - gutterWidthPx - dividerWidthPx).coerceAtLeast(1)
+        val textWidthPx = (codeAreaWidthPx - padHPx * 2).coerceAtLeast(1)
+        val colsPerLine = (textWidthPx / metrics.charWidthPx).toInt().coerceAtLeast(8)
+        val layoutState = remember(diffLines, colsPerLine, lineStepPx) {
+            WrappedDiffChunkLayoutState(diffLines, colsPerLine, lineStepPx)
+        }
+        val chunkLayouts = remember(diffLines, codeStyle, textWidthPx) { mutableStateMapOf<Int, TextLayoutResult>() }
+        val activeRange by remember(layoutState) {
+            derivedStateOf {
+                val top = viewportTopPx()
+                val viewH = viewportHeightPx().coerceAtLeast(lineStepPx * 4f)
+                val overscan = maxOf(viewH * 0.75f, lineStepPx * 8f)
+                layoutState.visibleRange(top - overscan - padVPx, top + viewH + overscan - padVPx)
+            }
+        }
+        val firstChunk = unpackInt1(activeRange)
+        val lastChunk = unpackInt2(activeRange)
+        val totalHeightPx = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), codeAreaWidthPx)
+
+        Row(Modifier.fillMaxWidth()) {
+            Spacer(
+                Modifier
+                    .width(gutterWidthDp + 1.dp)
+                    .height(with(density) { totalHeightPx.toDp() })
+                    .drawBehind {
+                        layoutState.layoutVersion
+                        val padPx = vPad.toPx()
+                        val barW = 2.dp.toPx()
+                        val gutterW = gutterWidthDp.toPx()
+                        val dividerW = 1.dp.toPx()
+                        val colPad = 3.dp.toPx()
+                        val colGap = 3.dp.toPx()
+                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                        val fallbackH = lineStepPx.toFloat()
+                        drawRect(gutterDefaultBg, Offset.Zero, Size(gutterW, size.height))
+                        if (firstChunk >= 0 && lastChunk >= firstChunk) {
+                            for (chunkIdx in firstChunk..lastChunk) {
+                                val startLine = chunkIdx * CODE_CHUNK_LINES
+                                val endLine = minOf(startLine + CODE_CHUNK_LINES, totalLines)
+                                val chunkTop = padPx + layoutState.chunkTopPx(chunkIdx).toFloat()
+                                val layout = chunkLayouts[chunkIdx]
+                                val hasLayout = layout != null && layout.lineCount > 0
+                                val (starts, ends) = computeDiffChunkLineOffsets(diffLines, startLine, endLine)
+                                val textLen = if (ends.isNotEmpty()) ends.last() else 0
+                                for (localIdx in 0 until (endLine - startLine)) {
+                                    val dLine = diffLines[startLine + localIdx]
+                                    val startOff = starts[localIdx].coerceIn(0, textLen)
+                                    val endOff = (ends[localIdx] - 1).coerceIn(startOff, textLen)
+                                    val firstVL = if (hasLayout) layout!!.getLineForOffset(startOff).coerceIn(0, layout.lineCount - 1) else localIdx
+                                    val lastVL = if (hasLayout) layout!!.getLineForOffset(endOff).coerceIn(firstVL, layout.lineCount - 1) else localIdx
+                                    val top = chunkTop + if (hasLayout) layout!!.getLineTop(firstVL) else localIdx * fallbackH
+                                    val bottom = chunkTop + if (hasLayout) layout!!.getLineBottom(lastVL) else (localIdx + 1) * fallbackH
+                                    val rowH = (bottom - top).coerceAtLeast(1f)
+                                    val baselineY = if (hasLayout) chunkTop + layout!!.getLineBaseline(firstVL) else null
+                                    when (dLine.kind) {
+                                        DiffLineKind.ADDITION -> {
+                                            drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
+                                            drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
+                                        }
+                                        DiffLineKind.DELETION -> {
+                                            drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
+                                            drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
+                                        }
+                                        DiffLineKind.CONTEXT -> Unit
+                                    }
+                                    if (isDiffLineFocused(dLine, focusLineRange)) {
+                                        drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+                                        drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+                                    }
+                                    dLine.oldLine?.let { oldNum ->
+                                        val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                        val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
+                                        val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
+                                        drawText(m, topLeft = Offset(x, y))
+                                    }
+                                    dLine.newLine?.let { newNum ->
+                                        val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
+                                        val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                                        val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
+                                        drawText(m, topLeft = Offset(x, y))
+                                    }
+                                }
+                            }
+                        }
+                        drawRect(borderColor, Offset(gutterW, 0f), Size(dividerW, size.height))
+                    },
+            )
+            Box(Modifier.weight(1f)) {
+                ConditionalLumaSelectionContainer {
+                    Layout(
+                        content = {
+                            if (firstChunk >= 0 && lastChunk >= firstChunk) {
+                                for (chunkIdx in firstChunk..lastChunk) {
+                                    val startLine = chunkIdx * CODE_CHUNK_LINES
+                                    val endLine = minOf(startLine + CODE_CHUNK_LINES, totalLines)
+                                    key(chunkIdx) {
+                                        DisposableEffect(chunkIdx) {
+                                            onDispose { chunkLayouts.remove(chunkIdx) }
+                                        }
+                                        val chunkLayout = chunkLayouts[chunkIdx]
+                                        val annotated = remember(diffLines, startLine, endLine, diffIndex, dark) {
+                                            diffIndex?.sliceLines(startLine, endLine, palette)
+                                                ?: plainDiffAnnotated(diffLines, startLine, endLine)
+                                        }
+                                        val (starts, ends) = remember(diffLines, startLine, endLine) {
+                                            computeDiffChunkLineOffsets(diffLines, startLine, endLine)
+                                        }
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .drawBehind {
+                                                    val fallbackH = lineStepPx.toFloat()
+                                                    val hasLayout = chunkLayout != null && chunkLayout.lineCount > 0
+                                                    val textLen = annotated.length
+                                                    for (localIdx in 0 until (endLine - startLine)) {
+                                                        val dLine = diffLines[startLine + localIdx]
+                                                        val focused = isDiffLineFocused(dLine, focusLineRange)
+                                                        val rowBg = when (dLine.kind) {
+                                                            DiffLineKind.ADDITION -> addRowBg
+                                                            DiffLineKind.DELETION -> delRowBg
+                                                            DiffLineKind.CONTEXT -> if (focused) focusHighlightColor else continue
+                                                        }
+                                                        val startOff = starts[localIdx].coerceIn(0, textLen)
+                                                        val endOff = (ends[localIdx] - 1).coerceIn(startOff, textLen)
+                                                        val firstVL = if (hasLayout) chunkLayout!!.getLineForOffset(startOff).coerceIn(0, chunkLayout.lineCount - 1) else localIdx
+                                                        val lastVL = if (hasLayout) chunkLayout!!.getLineForOffset(endOff).coerceIn(firstVL, chunkLayout.lineCount - 1) else localIdx
+                                                        val top = if (hasLayout) chunkLayout!!.getLineTop(firstVL) else localIdx * fallbackH
+                                                        val bottom = if (hasLayout) chunkLayout!!.getLineBottom(lastVL) else top + fallbackH
+                                                        val rowH = (bottom - top).coerceAtLeast(1f)
+                                                        drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
+                                                        if (focused && dLine.kind != DiffLineKind.CONTEXT) {
+                                                            drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                                        }
+                                                    }
+                                                }
+                                                .padding(horizontal = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = annotated,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                fontFamily = codeStyle.fontFamily,
+                                                style = codeStyle,
+                                                softWrap = true,
+                                                onTextLayout = { chunkLayouts[chunkIdx] = it },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { measurables, childOuterConstraints ->
+                        val targetWidth = if (childOuterConstraints.hasBoundedWidth) childOuterConstraints.maxWidth else codeAreaWidthPx
+                        val childConstraints = Constraints(
+                            minWidth = targetWidth,
+                            maxWidth = targetWidth,
+                            minHeight = 0,
+                            maxHeight = Constraints.Infinity,
+                        )
+                        val placeables = measurables.mapIndexed { offset, measurable ->
+                            val chunkIdx = firstChunk + offset
+                            val p = measurable.measure(childConstraints)
+                            layoutState.recordMeasured(chunkIdx, p.height)
+                            p
+                        }
+                        val safeWidth = clampSafeLayoutWidthPx(targetWidth)
+                        val finalHeight = clampSafeLayoutHeightPx(padVPx.toLong() * 2L + layoutState.totalHeightPx().toLong(), safeWidth)
+                        layout(safeWidth, finalHeight) {
+                            for (i in placeables.indices) {
+                                val y = padVPx + layoutState.chunkTopPx(firstChunk + i)
+                                if (y < finalHeight) {
+                                    placeables[i].placeRelative(0, y)
+                                }
                             }
                         }
                     }

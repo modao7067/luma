@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 from pathlib import Path
@@ -9,12 +10,17 @@ from .acp import AcpSession
 from .i18n import tr
 from .kimi_web_transport import resolve_kimi_binary
 from .media import display_content, display_tool_output
+from .task_plan import build_task_plan, parse_kimi_store_todos, parse_kimi_todo
 from .transport import Rejected
 
 _TERMINAL_AGENT_STATUSES = {"succeeded", "completed", "failed", "cancelled", "closed", "aborted"}
+_SUBAGENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PROMPT_PREFIX_RE = re.compile(r"^(?:\s*<(?:git-context|system-reminder)>[\s\S]*?</(?:git-context|system-reminder)>\s*)+")
 _LAUNCHING_TITLE_RE = re.compile(r"^Launching\s+\S+\s+agent:\s*(.*)$", re.DOTALL)
 _OUTCOME_KV_RE = re.compile(r"^(agent_id|actual_subagent_type|status|stop_reason|task_id):\s*(.*)$")
+
+def _valid_subagent_id(raw):
+    return isinstance(raw, str) and raw != "main" and bool(_SUBAGENT_ID_RE.fullmatch(raw))
 
 def _unwrap_outcome_text(raw):
     if not isinstance(raw, str) or not raw:
@@ -110,23 +116,33 @@ def _kimi_tool_kind(name, display):
     return ""
 
 def _read_jsonl_incremental(path, cursor):
+    reset = False
     try:
-        st = path.stat()
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return [], False
-    reset = False
-    if cursor["inode"] != st.st_ino or st.st_size < cursor["offset"]:
-        cursor["inode"] = st.st_ino
-        cursor["offset"] = 0
-        reset = True
-    if st.st_size == cursor["offset"]:
-        return [], reset
     try:
-        with open(path, "rb") as f:
-            f.seek(cursor["offset"])
-            chunk = f.read()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return [], False
+        if cursor["inode"] != st.st_ino or st.st_size < cursor["offset"]:
+            cursor["inode"] = st.st_ino
+            cursor["offset"] = 0
+            reset = True
+        if st.st_size == cursor["offset"]:
+            return [], reset
+        os.lseek(fd, cursor["offset"], os.SEEK_SET)
+        parts = []
+        while True:
+            part = os.read(fd, 65536)
+            if not part:
+                break
+            parts.append(part)
+        chunk = b"".join(parts)
     except OSError:
         return [], reset
+    finally:
+        os.close(fd)
     last_nl = chunk.rfind(b"\n")
     if last_nl < 0:
         return [], reset
@@ -165,6 +181,7 @@ class KimiSession(AcpSession):
         self._kimi_session_dir_id = ""
         self._last_subagent_sync = 0.0
         self._was_running = False
+        self._wire_user_ordinal = 0
 
     def connect(self):
         with self._subagent_sync_lock:
@@ -212,6 +229,7 @@ class KimiSession(AcpSession):
         call_id = u.get("toolCallId")
         if kind in ("tool_call", "tool_call_update") and isinstance(call_id, str) and call_id:
             self._on_tool_event(call_id)
+            self._handle_todo_tool_event(call_id, u)
 
     def snapshot(self, since=None, touch=True):
         with self.lock:
@@ -294,7 +312,7 @@ class KimiSession(AcpSession):
         return ""
 
     def _bind_call_agent_locked(self, call_id, agent_id, name="", role="", task="", model="", status="", native_status="", detail=""):
-        if not agent_id:
+        if not _valid_subagent_id(agent_id):
             return
         if call_id:
             self._call_to_agent[call_id] = agent_id
@@ -328,6 +346,44 @@ class KimiSession(AcpSession):
         if detail:
             fields["detail"] = detail
         self.subagent(agent_id, **fields)
+
+    def _handle_todo_tool_event(self, call_id, u):
+        row_id = "tool-" + call_id
+        with self.lock:
+            row = dict(self.rows.get(row_id, {}))
+        if not row:
+            return
+        tname = row.get("toolName") or u.get("name") or ""
+        if tname != "TodoList":
+            return
+        if row.get("status") == "failed":
+            if row.get("kind") == "task_plan":
+                self.row({**row, "kind": "tool"})
+            return
+        raw_input = u.get("rawInput") if "rawInput" in u else row.get("input")
+        ok, entries, is_read = parse_kimi_todo(u.get("display"), raw_input)
+        if not ok:
+            return
+        if row.get("kind") != "task_plan":
+            self.row({**row, "kind": "task_plan"})
+        if not is_read:
+            self.set_task_plan(
+                build_task_plan(
+                    "kimiTodo",
+                    entries,
+                    self.current_user_turn_ordinal(),
+                    source_item_id=row_id,
+                )
+            )
+        elif entries and self.data.get("taskPlan") is None:
+            self.set_task_plan(
+                build_task_plan(
+                    "kimiTodo",
+                    entries,
+                    self.current_user_turn_ordinal(),
+                    source_item_id=row_id,
+                )
+            )
 
     def _on_tool_event(self, call_id):
         row_id = "tool-" + call_id
@@ -388,14 +444,19 @@ class KimiSession(AcpSession):
             status, native_status = _map_subagent_status(out_meta.get("status", ""), row.get("status", ""))
             if status == "unknown" and not out_meta.get("status") and not row.get("status"):
                 status, native_status = "running", "running"
-            agent_id = (
-                out_meta.get("agent_id")
-                or (args.get("resume") if isinstance(args.get("resume"), str) else "")
-                or self._call_to_agent.get(call_id, "")
-            )
+            agent_id = ""
+            for candidate in (
+                out_meta.get("agent_id"),
+                args.get("resume") if isinstance(args.get("resume"), str) else "",
+                self._call_to_agent.get(call_id, ""),
+            ):
+                if _valid_subagent_id(candidate):
+                    agent_id = candidate
+                    break
             if not agent_id:
                 self._sync_subagents_locked(force=True)
-                agent_id = self._call_to_agent.get(call_id, "")
+                cand = self._call_to_agent.get(call_id, "")
+                agent_id = cand if _valid_subagent_id(cand) else ""
             if agent_id:
                 self._bind_call_agent_locked(
                     call_id,
@@ -432,10 +493,23 @@ class KimiSession(AcpSession):
         if sdir is None:
             return
         main_wire = sdir / "agents" / "main" / "wire.jsonl"
-        main_records, _ = _read_jsonl_incremental(main_wire, self._main_wire_cursor)
+        main_records, main_reset = _read_jsonl_incremental(main_wire, self._main_wire_cursor)
+        if main_reset:
+            self._wire_user_ordinal = 0
         for rec in main_records:
             rtype = rec.get("type")
-            if rtype == "context.append_loop_event":
+            if rtype == "context.append_message":
+                msg = rec.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    origin = msg.get("origin")
+                    if not isinstance(origin, dict) or origin.get("kind", "user") in ("user", "skill", "skill_activation"):
+                        self._wire_user_ordinal += 1
+            elif rtype == "tools.update_store" and rec.get("key") == "todo":
+                ok_store, store_entries = parse_kimi_store_todos(rec.get("value"))
+                if ok_store:
+                    ordinal = self._wire_user_ordinal or self.current_user_turn_ordinal()
+                    self.set_task_plan(build_task_plan("kimiTodo", store_entries, ordinal))
+            elif rtype == "context.append_loop_event":
                 ev = rec.get("event")
                 if not isinstance(ev, dict) or ev.get("type") != "tool.call":
                     continue
@@ -457,7 +531,7 @@ class KimiSession(AcpSession):
                         }
             elif rtype == "subagent.spawned":
                 aid = rec.get("subagentId")
-                if not isinstance(aid, str) or not aid:
+                if not _valid_subagent_id(aid):
                     continue
                 ptc = rec.get("parentToolCallId") if isinstance(rec.get("parentToolCallId"), str) else ""
                 cached = self._call_meta.get(ptc, {}) if ptc else {}
@@ -481,7 +555,7 @@ class KimiSession(AcpSession):
                 )
             elif rtype == "subagent.completed":
                 aid = rec.get("subagentId")
-                if not isinstance(aid, str) or not aid:
+                if not _valid_subagent_id(aid):
                     continue
                 fields = {"status": "succeeded", "nativeStatus": "completed"}
                 if isinstance(rec.get("resultSummary"), str) and rec["resultSummary"]:
@@ -489,7 +563,7 @@ class KimiSession(AcpSession):
                 self.subagent(aid, **fields)
             elif rtype in ("subagent.failed", "subagent.cancelled"):
                 aid = rec.get("subagentId")
-                if not isinstance(aid, str) or not aid:
+                if not _valid_subagent_id(aid):
                     continue
                 st = "failed" if rtype == "subagent.failed" else "cancelled"
                 fields = {"status": st, "nativeStatus": st}
@@ -513,7 +587,7 @@ class KimiSession(AcpSession):
             agents_map = state_obj.get("agents") if isinstance(state_obj, dict) else None
             if isinstance(agents_map, dict):
                 for aid, meta in agents_map.items():
-                    if aid == "main" or not isinstance(meta, dict) or meta.get("type") == "main":
+                    if not _valid_subagent_id(aid) or not isinstance(meta, dict) or meta.get("type") == "main":
                         continue
                     labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
                     profile = labels.get("profileName") if isinstance(labels.get("profileName"), str) else ""
@@ -524,11 +598,22 @@ class KimiSession(AcpSession):
                     elif profile and not existing.get("role"):
                         self.subagent(aid, role=profile)
 
+        agents_root = (sdir / "agents").resolve()
         with self.lock:
             candidate_ids = [aid for aid in self.subagents if not aid.startswith("pending:")]
         for aid in candidate_ids:
-            wire_path = sdir / "agents" / aid / "wire.jsonl"
-            if not wire_path.is_file():
+            if not _valid_subagent_id(aid):
+                continue
+            agent_dir = sdir / "agents" / aid
+            wire_path = agent_dir / "wire.jsonl"
+            if agent_dir.is_symlink() or wire_path.is_symlink():
+                continue
+            try:
+                resolved_wire = wire_path.resolve(strict=True)
+                resolved_wire.relative_to(agents_root)
+            except (OSError, ValueError):
+                continue
+            if not resolved_wire.is_file():
                 continue
             ws = self._agent_wires.get(aid)
             if ws is None:
@@ -543,7 +628,7 @@ class KimiSession(AcpSession):
                     "last_step_uuid": "",
                 }
                 self._agent_wires[aid] = ws
-            records, reset = _read_jsonl_incremental(wire_path, ws["cursor"])
+            records, reset = _read_jsonl_incremental(resolved_wire, ws["cursor"])
             if reset:
                 ws["model"] = ""
                 ws["messages"] = []

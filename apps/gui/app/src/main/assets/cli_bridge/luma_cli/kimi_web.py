@@ -11,6 +11,7 @@ from .i18n import tr
 from .kimi import _parse_agent_output
 from .kimi_web_transport import PROTOCOL, KimiWebPeer, KimiWebRejected, gateway_for
 from .media import display_content
+from .task_plan import build_task_plan, parse_kimi_todo
 from .metrics import ensure_pricing_catalog_async, kimi_web_metrics
 from .transport import Rejected
 
@@ -351,6 +352,8 @@ class KimiWebSession(Session):
         rows = {}
         tool_frames = {}
         agent_anchors = {}
+        user_ordinal = 0
+        latest_plan = None
         turn_errors = {t["error"] for t in snapshot["items"] if t.get("kind") == "turn" and t.get("error")}
         attachments = {
             a["attachmentId"]: a
@@ -387,6 +390,9 @@ class KimiWebSession(Session):
                     extra = []
                 resources.extend(r for r in extra if not any(old["source"] == r["source"] for old in resources))
             rows[ident] = item(ident, "user", body, origin="native", media=resources, status="completed", turnId=turn_id)
+            nonlocal user_ordinal
+            if not prefix:
+                user_ordinal += 1
         for turn in snapshot["items"]:
             if turn.get("kind") == "marker" and turn.get("marker") == "notice":
                 notice = turn.get("payload") or {}
@@ -425,7 +431,28 @@ class KimiWebSession(Session):
                         inp = raw_input if isinstance(raw_input, dict) else {}
                         disp = frame.get("display")
                         out_text = display_content(frame.get("output"))
-                        rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind="tool",
+                        row_kind = "tool"
+                        if not prefix and tname == "TodoList" and state != "failed":
+                            ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input)
+                            if ok_todo:
+                                row_kind = "task_plan"
+                                if not is_read:
+                                    latest_plan = build_task_plan(
+                                        "kimiTodo",
+                                        todo_entries,
+                                        user_ordinal,
+                                        turn_id=turn_id,
+                                        source_item_id=ident,
+                                    )
+                                elif todo_entries and latest_plan is None:
+                                    latest_plan = build_task_plan(
+                                        "kimiTodo",
+                                        todo_entries,
+                                        user_ordinal,
+                                        turn_id=turn_id,
+                                        source_item_id=ident,
+                                    )
+                        rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind=row_kind,
                             toolName=tname, toolKind=_web_tool_kind(tname, disp),
                             input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else frame.get("inputText", ""),
                             detail=frame.get("error") or out_text,
@@ -454,6 +481,7 @@ class KimiWebSession(Session):
         if not prefix:
             self._last_tool_frames = tool_frames
             self._last_agent_anchors = agent_anchors
+            self._last_task_plan = latest_plan
         return rows
 
     @staticmethod
@@ -484,6 +512,8 @@ class KimiWebSession(Session):
         rows = {}
         tool_frames = {}
         agent_anchors = {}
+        user_ordinal = 0
+        latest_plan = None
         for turn in snapshot.get("turns", []):
             turn_id = prefix + turn["turn_id"]
             turn_state = self._turn_state(turn)
@@ -501,6 +531,8 @@ class KimiWebSession(Session):
                         resources.extend(self._resolve_turn_attachment(att))
                     rows[ident] = item(ident, "user", it.get("text", ""), origin="native",
                         media=resources, status="completed", turnId=turn_id)
+                    if not prefix:
+                        user_ordinal += 1
                 elif itype == "assistant_message":
                     ident = prefix + it["item_id"]
                     rows[ident] = item(ident, "assistant", it.get("text", ""), status=state, turnId=turn_id)
@@ -515,7 +547,28 @@ class KimiWebSession(Session):
                     inp = raw_input if isinstance(raw_input, dict) else {}
                     disp = it.get("display")
                     out_text = display_content(it.get("output"))
-                    rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind="tool",
+                    row_kind = "tool"
+                    if not prefix and tname == "TodoList" and state != "failed":
+                        ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input)
+                        if ok_todo:
+                            row_kind = "task_plan"
+                            if not is_read:
+                                latest_plan = build_task_plan(
+                                    "kimiTodo",
+                                    todo_entries,
+                                    user_ordinal,
+                                    turn_id=turn_id,
+                                    source_item_id=ident,
+                                )
+                            elif todo_entries and latest_plan is None:
+                                latest_plan = build_task_plan(
+                                    "kimiTodo",
+                                    todo_entries,
+                                    user_ordinal,
+                                    turn_id=turn_id,
+                                    source_item_id=ident,
+                                )
+                    rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind=row_kind,
                         toolName=tname, toolKind=_web_tool_kind(tname, disp),
                         input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else it.get("input_text", ""),
                         detail=it.get("error") or out_text,
@@ -561,6 +614,7 @@ class KimiWebSession(Session):
                     status="failed" if lvl == "error" else "completed")
             self._last_tool_frames = tool_frames
             self._last_agent_anchors = agent_anchors
+            self._last_task_plan = latest_plan
         return rows
 
     def refresh(self):
@@ -570,7 +624,9 @@ class KimiWebSession(Session):
                 raise Rejected(tr("Kimi Web 会话身份改变", "Kimi Web session identity changed"))
             native_queue = self.api.request("GET", self.path + "/prompts")
             snapshot = self.fetch_snapshot()
+            self._last_task_plan = None
             rows = self.project(snapshot)
+            self.set_task_plan(self._last_task_plan)
             known = self.config.get("deliveries", {}).keys() | self.config.get("receipts", {}).keys()
             for prompt in ([native_queue["active"]] if native_queue.get("active") else []) + native_queue.get("queued", []):
                 if prompt["prompt_id"] in known:
@@ -916,19 +972,28 @@ class KimiWebSession(Session):
         return "observer" if self.data.get("historyReady") else None
 
     def stop_observation(self):
+        close_error = None
         if self.peer:
-            self.peer.close()
+            try:
+                self.peer.close()
+            except Exception as error:
+                close_error = error
         self.refresh_wake.set()
         worker = getattr(self, "refresh_thread", None)
         if worker and worker is not threading.current_thread():
             worker.join(timeout=35)
             if worker.is_alive():
                 raise OSError(tr("Kimi Web 历史同步尚未停止", "Kimi Web history sync has not stopped"))
+        if close_error is not None:
+            raise close_error
 
     def finish_observer_close(self):
         self.stop_observation()
         super().finish_observer_close()
 
     def destroy_resources(self):
-        self.stop_observation()
+        try:
+            self.stop_observation()
+        except Exception as error:
+            self.diagnostic("kimi-web-destroy-stop-observation", error)
         super().destroy_resources()

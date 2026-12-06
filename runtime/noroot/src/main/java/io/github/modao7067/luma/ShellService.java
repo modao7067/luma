@@ -69,6 +69,7 @@ public final class ShellService extends Service {
         int index=sessions.indexOf(closing);
         if(index<0)return;
         windows.remove(closing);
+        foregroundSessions.values().removeIf(active->active==closing);
         managedSessions.entrySet().removeIf(entry->{if(entry.getValue()!=closing)return false;managedRequests.remove(entry.getKey());return true;});
         session=windows.current();
         closing.finishIfRunning();
@@ -83,10 +84,27 @@ public final class ShellService extends Service {
         void onSessionStateChanged(TerminalSession session);
     }
     private final java.util.IdentityHashMap<Object,Listener> listeners=new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<Object,TerminalSession> foregroundSessions=new java.util.IdentityHashMap<>();
     public void registerListener(Object owner,Listener subscriber){
         listeners.put(java.util.Objects.requireNonNull(owner),java.util.Objects.requireNonNull(subscriber));
     }
-    public void unregisterListener(Object owner){listeners.remove(owner);}
+    public void unregisterListener(Object owner){
+        listeners.remove(owner);
+        foregroundSessions.remove(owner);
+    }
+    public void setForegroundSession(Object owner,TerminalSession active){
+        java.util.Objects.requireNonNull(owner);
+        if(active==null)foregroundSessions.remove(owner);
+        else foregroundSessions.put(owner,active);
+    }
+    public void clearForegroundSession(Object owner){foregroundSessions.remove(owner);}
+    boolean canCopyToClipboard(TerminalSession source){
+        if(source==null || listeners.isEmpty() || !sessions.contains(source) || source!=session)return false;
+        for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
+            if(listeners.containsKey(entry.getKey()) && entry.getValue()==source)return true;
+        }
+        return false;
+    }
     private java.util.List<Listener> listenerSnapshot(){return new ArrayList<>(listeners.values());}
     private final Listener listener=new Listener(){
         public void onScreenChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onScreenChanged(session);}
@@ -323,6 +341,7 @@ public final class ShellService extends Service {
         main.removeCallbacks(notifyStatusRunnable);
         shutdown();
         listeners.clear();
+        foregroundSessions.clear();
         windows.clear();
         session=null;
         super.onDestroy();
@@ -365,7 +384,7 @@ public final class ShellService extends Service {
         public Integer getTerminalCursorStyle(){return 0;}
         public void onBell(TerminalSession s){}
         public void onCopyTextToClipboard(TerminalSession s,String text){
-            if(text==null)return;
+            if(text==null || !canCopyToClipboard(s))return;
             ClipboardManager cm=getSystemService(ClipboardManager.class);
             if(cm==null)return;
             try{

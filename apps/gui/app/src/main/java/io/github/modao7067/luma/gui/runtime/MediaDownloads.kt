@@ -10,11 +10,20 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.Locale
 
 internal object MediaDownloads {
     const val MAX_BYTES = 4096L * 1024 * 1024
     val relativePath = Environment.DIRECTORY_DOWNLOADS + "/Luma/"
+
+    internal fun limitMessage(maxBytes: Long): String =
+        if (maxBytes >= 1024L * 1024) {
+            val mib = maxBytes / (1024 * 1024)
+            tr("附件超过 $mib MiB", "Attachment exceeds $mib MiB")
+        } else {
+            tr("附件超过 $maxBytes 字节", "Attachment exceeds $maxBytes bytes")
+        }
 
     fun name(original: String, mime: String): String {
         var name = original.replace('\\', '/').substringAfterLast('/').trim()
@@ -45,7 +54,21 @@ internal object MediaDownloads {
     }
     fun save(resolver: ContentResolver, original: File, originalName: String, sourceMime: String): String {
         check(original.isFile) { tr("原始文件已不可读", "Source file is no longer readable") }
-        if (original.length() > MAX_BYTES) throw IOException(tr("附件超过 ${MAX_BYTES / (1024 * 1024)} MiB", "Attachment exceeds ${MAX_BYTES / (1024 * 1024)} MiB"))
+        if (original.length() > MAX_BYTES) throw IOException(limitMessage(MAX_BYTES))
+        return original.inputStream().use { save(resolver, it, originalName, sourceMime) }
+    }
+
+    fun save(
+        resolver: ContentResolver,
+        input: InputStream,
+        originalName: String,
+        sourceMime: String,
+        headerPrefix: ByteArray = ByteArray(0),
+        headerLength: Int = headerPrefix.size,
+        maxBytes: Long = MAX_BYTES,
+    ): String {
+        require(headerLength in 0..headerPrefix.size)
+        require(maxBytes >= 0L)
         var mime = sourceMime.substringBefore(';').trim().lowercase(Locale.ROOT)
             .takeIf { Regex("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+").matches(it) } ?: "application/octet-stream"
         if (mime == "text/plain") MimeTypeMap.getSingleton().getMimeTypeFromExtension(originalName.substringAfterLast('.', "").lowercase(Locale.ROOT))
@@ -63,14 +86,23 @@ internal object MediaDownloads {
         try {
             val descriptor = resolver.openFileDescriptor(uri, "w") ?: throw IOException(tr("无法写入下载文件", "Failed to write download file"))
             ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
-                original.inputStream().use { input ->
-                    val buffer = ByteArray(65536); var bytes = 0L
-                    while (true) {
-                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                        val count = input.read(buffer); if (count < 0) break
-                        bytes += count; if (bytes > MAX_BYTES) throw IOException(tr("附件超过 ${MAX_BYTES / (1024 * 1024)} MiB", "Attachment exceeds ${MAX_BYTES / (1024 * 1024)} MiB"))
-                        output.write(buffer, 0, count)
-                    }
+                var bytes = 0L
+                if (headerLength > 0) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    bytes += headerLength
+                    if (bytes > maxBytes) throw IOException(limitMessage(maxBytes))
+                    output.write(headerPrefix, 0, headerLength)
+                }
+                val buffer = ByteArray(65536)
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    val count = input.read(buffer)
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    if (count < 0) break
+                    if (count == 0) continue
+                    bytes += count
+                    if (bytes > maxBytes) throw IOException(limitMessage(maxBytes))
+                    output.write(buffer, 0, count)
                 }
                 output.flush(); output.fd.sync()
             }

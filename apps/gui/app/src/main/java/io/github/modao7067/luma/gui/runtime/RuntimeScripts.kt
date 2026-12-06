@@ -3,9 +3,12 @@ package io.github.modao7067.luma.gui.runtime
 internal object RuntimeScripts {
     val mediaMetadata = """
 import json,mimetypes,os,stat,sys
-def _safe_guest_path(raw,allowed_prefix=None):
-    err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '不允许访问系统伪文件系统路径')
-    err_loops=('Too many levels of symbolic links' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '符号链接层级过深')
+def _open_safe_target(raw,allowed_prefix=None):
+    en=os.environ.get('LUMA_LANG','zh').lower().startswith('en')
+    err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if en else '不允许访问系统伪文件系统路径')
+    err_loops=('Too many levels of symbolic links' if en else '符号链接层级过深')
+    err_reg=('Only regular files can be read' if en else '只能读取普通文件')
+    def forbidden(p):return p in ('/proc','/sys','/dev') or p.startswith(('/proc/','/sys/','/dev/'))
     norm_raw=os.path.normpath(os.path.abspath(raw))
     if allowed_prefix:
         prefix=os.path.normpath(os.path.abspath(allowed_prefix)).rstrip('/')
@@ -14,77 +17,96 @@ def _safe_guest_path(raw,allowed_prefix=None):
         if norm_raw!=prefix and not norm_raw.startswith(prefix+'/'):
             raise ValueError(err_pseudo)
         rel=norm_raw[len(prefix):].lstrip('/')
-        cur=prefix
+        base_path=prefix
+    else:
+        if forbidden(norm_raw):raise ValueError(err_pseudo)
+        rel=norm_raw.lstrip('/')
+        base_path='/'
+    o_dir=getattr(os,'O_DIRECTORY',0)
+    base_fd=os.open(base_path,os.O_RDONLY|o_dir|os.O_CLOEXEC)
+    cur_fd=-1;dir_stack=[];cur_parts=[]
+    try:
+        cur_fd=os.dup(base_fd)
         stack=[s for s in rel.split('/') if s and s!='.']
         hops=0
+        if not stack:
+            return ('dir',base_path,-1)
         while stack:
             seg=stack.pop(0)
             if seg=='..':
-                if cur==prefix:raise ValueError(err_pseudo)
-                cur=os.path.dirname(cur.rstrip('/'))
-                if cur!=prefix and not cur.startswith(prefix+'/'):raise ValueError(err_pseudo)
+                if allowed_prefix and not dir_stack:raise ValueError(err_pseudo)
+                if dir_stack:
+                    os.close(cur_fd);cur_fd=dir_stack.pop();cur_parts.pop()
                 continue
-            nxt=os.path.join(cur,seg)
-            if os.path.islink(nxt):
+            cur_path=(base_path.rstrip('/')+'/'+'/'.join(cur_parts)) if cur_parts else base_path
+            nxt_path=(cur_path.rstrip('/')+'/'+seg) if cur_path!='/' else '/'+seg
+            if not allowed_prefix and forbidden(nxt_path):raise ValueError(err_pseudo)
+            st=os.lstat(seg,dir_fd=cur_fd)
+            if stat.S_ISLNK(st.st_mode):
                 hops+=1
                 if hops>40:raise ValueError(err_loops)
-                target=os.readlink(nxt)
-                joined=target if os.path.isabs(target) else os.path.join(cur,target)
+                target=os.readlink(seg,dir_fd=cur_fd)
+                joined=target if os.path.isabs(target) else os.path.join(cur_path,target)
                 norm_t=os.path.normpath(joined)
-                if norm_t!=prefix and not norm_t.startswith(prefix+'/'):raise ValueError(err_pseudo)
-                cur=prefix
-                rel_t=norm_t[len(prefix):].lstrip('/')
+                if allowed_prefix:
+                    if norm_t!=base_path and not norm_t.startswith(base_path+'/'):raise ValueError(err_pseudo)
+                    rel_t=norm_t[len(base_path):].lstrip('/')
+                else:
+                    if forbidden(norm_t):raise ValueError(err_pseudo)
+                    rel_t=norm_t.lstrip('/')
+                os.close(cur_fd)
+                for dfd in dir_stack:os.close(dfd)
+                dir_stack.clear();cur_parts.clear()
+                cur_fd=os.dup(base_fd)
                 stack=[s for s in rel_t.split('/') if s and s!='.']+stack
+                if not stack:return ('dir',base_path,-1)
+            elif not stack:
+                if stat.S_ISDIR(st.st_mode):
+                    return ('dir',nxt_path,-1)
+                if not stat.S_ISREG(st.st_mode):raise ValueError(err_reg)
+                fd=os.open(seg,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                try:
+                    fst=os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):raise ValueError(err_reg)
+                except BaseException:
+                    os.close(fd);raise
+                return ('file',nxt_path,fd)
             else:
-                cur=nxt
-        if cur!=prefix and not cur.startswith(prefix+'/'):raise ValueError(err_pseudo)
-        return cur
-    cur='/'
-    stack=[s for s in norm_raw.split('/') if s and s!='.']
-    hops=0
-    while stack:
-        seg=stack.pop(0)
-        if seg=='..':
-            cur=os.path.dirname(cur.rstrip('/')) or '/'
-            continue
-        nxt=os.path.join(cur,seg)
-        if nxt in ('/proc','/sys','/dev') or nxt.startswith(('/proc/','/sys/','/dev/')):
-            raise ValueError(err_pseudo)
-        if os.path.islink(nxt):
-            hops+=1
-            if hops>40:raise ValueError(err_loops)
-            target=os.readlink(nxt)
-            joined=target if os.path.isabs(target) else os.path.join(cur,target)
-            norm_t=os.path.normpath(joined)
-            if norm_t in ('/proc','/sys','/dev') or norm_t.startswith(('/proc/','/sys/','/dev/')):
-                raise ValueError(err_pseudo)
-            cur='/'
-            stack=[s for s in norm_t.split('/') if s and s!='.']+stack
-        else:
-            cur=nxt
-    real=os.path.realpath(cur)
-    if real in ('/proc','/sys','/dev') or real.startswith(('/proc/','/sys/','/dev/')):
-        raise ValueError(err_pseudo)
-    return real
+                nxt_fd=os.open(seg,os.O_RDONLY|o_dir|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                dir_stack.append(cur_fd);cur_parts.append(seg);cur_fd=nxt_fd
+        return ('dir',base_path,-1)
+    finally:
+        if cur_fd>=0:
+            try:os.close(cur_fd)
+            except OSError:pass
+        for dfd in dir_stack:
+            try:os.close(dfd)
+            except OSError:pass
+        os.close(base_fd)
+fd=-1
 try:
-    p=_safe_guest_path(sys.argv[1],sys.argv[2] if len(sys.argv)>2 else None)
-    s=os.lstat(p)
+    kind,p,fd=_open_safe_target(sys.argv[1],sys.argv[2] if len(sys.argv)>2 else None)
+    if kind=='dir':
+        print(json.dumps({'size':0,'mime':'inode/directory'}))
+        sys.exit(0)
+    s=os.fstat(fd)
+    m=mimetypes.guess_type(p)[0] or ''
+    if m in ('','application/octet-stream'):
+        try:
+            with os.fdopen(fd,'rb') as f:
+                fd=-1
+                b=f.read(8192)
+            if b and b'\x00' not in b:
+                try:b.decode('utf-8');m='text/plain'
+                except UnicodeDecodeError as e:
+                    if len(b)==8192 and e.start>=len(b)-3:m='text/plain'
+        except OSError:pass
+    print(json.dumps({'size':s.st_size,'mime':m}))
 except (OSError,ValueError) as error:raise SystemExit(str(error))
-if stat.S_ISDIR(s.st_mode):
-    print(json.dumps({'size':0,'mime':'inode/directory'}))
-    sys.exit(0)
-if not stat.S_ISREG(s.st_mode):raise SystemExit(('Only regular files can be read' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '只能读取普通文件'))
-m=mimetypes.guess_type(p)[0] or ''
-if m in ('','application/octet-stream'):
-    try:
-        fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
-        with os.fdopen(fd,'rb') as f:b=f.read(8192)
-        if b and b'\x00' not in b:
-            try:b.decode('utf-8');m='text/plain'
-            except UnicodeDecodeError as e:
-                if len(b)==8192 and e.start>=len(b)-3:m='text/plain'
-    except OSError:pass
-print(json.dumps({'size':s.st_size,'mime':m}))
+finally:
+    if fd>=0:
+        try:os.close(fd)
+        except OSError:pass
 """.trimIndent()
 
     val openCodeServer = """
@@ -126,14 +148,30 @@ except (OSError,ValueError,KeyError,subprocess.TimeoutExpired):
 """.trimIndent()
 
     val rootServer = """
-import fcntl,json,os,pathlib,shutil,socket,subprocess,sys,time,urllib.request
+import fcntl,json,os,pathlib,secrets,shutil,socket,stat,subprocess,sys,time,urllib.request
 base=pathlib.Path(sys.argv[1]); token=base/'capability-token'
-owner=token.stat()
+owner=os.lstat(token)
+if not stat.S_ISREG(owner.st_mode):raise OSError('non-regular token')
+def open_reg(path,flags,mode=0o600):
+    fd=os.open(str(path),flags|os.O_NOFOLLOW,mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):raise OSError('non-regular file')
+        return fd
+    except BaseException:
+        os.close(fd);raise
 def save(path,value):
-    temp=path.with_suffix('.new')
-    temp.write_text(json.dumps(value))
-    os.chmod(temp,0o600); os.chown(temp,owner.st_uid,owner.st_gid)
-    os.replace(temp,path)
+    temp=path.with_name(f'{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+    fd=os.open(str(temp),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        os.fchmod(fd,0o600); os.fchown(fd,owner.st_uid,owner.st_gid)
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            fd=-1; out.write(json.dumps(value)); out.flush()
+        os.replace(temp,path)
+    except BaseException:
+        if fd>=0:os.close(fd)
+        try:os.unlink(temp)
+        except OSError:pass
+        raise
 def stamp(pid):
     try:return pathlib.Path('/proc',str(pid),'stat').read_text().split(') ',1)[1].split()[19]
     except (OSError,IndexError):return None
@@ -142,10 +180,11 @@ def alive(value):
         args=pathlib.Path('/proc',str(value['pid']),'cmdline').read_bytes().split(b'\0')
         return stamp(value['pid'])==value['stamp'] and b'app-server' in args and value['url'].encode() in args
     except (OSError,KeyError):return False
-with (base/'server.lock').open('a') as lock:
+with os.fdopen(open_reg(base/'server.lock',os.O_RDWR|os.O_CREAT),'a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
     state=base/'server.json'
-    try:previous=json.loads(state.read_text())
+    try:
+        with os.fdopen(open_reg(state,os.O_RDONLY),'r',encoding='utf-8') as sf:previous=json.loads(sf.read())
     except (OSError,ValueError):previous={}
     if alive(previous):
         print(json.dumps({'url':previous['url']}));sys.exit(0)
@@ -154,7 +193,7 @@ with (base/'server.lock').open('a') as lock:
     with socket.socket() as listener:
         listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
     url='ws://127.0.0.1:'+str(port)
-    with (base/'server.log').open('ab',buffering=0) as log:
+    with os.fdopen(open_reg(base/'server.log',os.O_WRONLY|os.O_APPEND|os.O_CREAT),'ab',buffering=0) as log:
         proc=subprocess.Popen([codex,'app-server','--listen',url,'--ws-auth','capability-token','--ws-token-file',str(token)],cwd='/workspace',stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
     value={'pid':proc.pid,'stamp':stamp(proc.pid),'url':url};save(state,value)
     deadline=time.monotonic()+25
@@ -170,11 +209,19 @@ with (base/'server.lock').open('a') as lock:
 """.trimIndent()
 
     val rootService = """
-import errno,fcntl,json,os,pathlib,select,shlex,signal,socket,subprocess,sys,time,urllib.request,urllib.error
+import errno,fcntl,json,os,pathlib,secrets,select,shlex,signal,socket,stat,subprocess,sys,time,urllib.request,urllib.error
 from urllib.parse import urlparse
 base=pathlib.Path(sys.argv[1]);name,probe=sys.argv[2:4];template=json.loads(sys.argv[4])
-state=base/(name+'.json');owner=state.stat()
+state=base/(name+'.json');owner=os.lstat(state)
+if not stat.S_ISREG(owner.st_mode):raise OSError('non-regular state')
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def open_reg(path,flags,mode=0o600):
+    fd=os.open(str(path),flags|os.O_NOFOLLOW,mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):raise OSError('non-regular file')
+        return fd
+    except BaseException:
+        os.close(fd);raise
 def stamp(pid):
     try:
         fields=pathlib.Path('/proc',str(pid),'stat').read_text().rsplit(') ',1)[1].split()
@@ -228,16 +275,26 @@ def retire_opencode(previous,port):
             raise SystemExit(('Stalled OpenCode service has not exited yet; try again shortly' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '卡死的 OpenCode 服务未能退出，请稍后重试'))
     finally:os.close(fd)
 def save(value):
-    temp=state.with_suffix('.new');temp.write_text(json.dumps(value))
-    os.chmod(temp,0o600);os.chown(temp,owner.st_uid,owner.st_gid)
-    try:label=os.getxattr(state,'security.selinux')
-    except OSError as error:
-        if error.errno not in (errno.ENODATA,errno.ENOTSUP):raise
-    else:os.setxattr(temp,'security.selinux',label)
-    os.replace(temp,state)
-with (base/(name+'.lock')).open('a') as lock:
+    temp=state.with_name(f'{state.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+    fd=os.open(str(temp),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        os.fchmod(fd,0o600);os.fchown(fd,owner.st_uid,owner.st_gid)
+        try:label=os.getxattr(state,'security.selinux',follow_symlinks=False)
+        except OSError as error:
+            if error.errno not in (errno.ENODATA,errno.ENOTSUP):raise
+        else:os.setxattr(fd,'security.selinux',label)
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            fd=-1;out.write(json.dumps(value));out.flush()
+        os.replace(temp,state)
+    except BaseException:
+        if fd>=0:os.close(fd)
+        try:os.unlink(temp)
+        except OSError:pass
+        raise
+with os.fdopen(open_reg(base/(name+'.lock'),os.O_RDWR|os.O_CREAT),'a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
-    try:previous=json.loads(state.read_text())
+    try:
+        with os.fdopen(open_reg(state,os.O_RDONLY),'r',encoding='utf-8') as sf:previous=json.loads(sf.read())
     except (OSError,ValueError):previous={}
     if previous.get('stamp') and stamp(previous.get('pid'))==previous['stamp']:
         if name!='opencode':
@@ -256,23 +313,31 @@ with (base/(name+'.lock')).open('a') as lock:
     shell+='export LUMA_BROWSER_ROOT='+shlex.quote(str(base/'browser'))+'; '
     shell+='export LUMA_BROWSER_SKILL='+shlex.quote(str(base/'skills/luma-browser/SKILL.md'))+'; '
     shell+='exec '+shlex.join(command)
-    with (base/(name+'.log')).open('ab',buffering=0) as log:
+    with os.fdopen(open_reg(base/(name+'.log'),os.O_WRONLY|os.O_APPEND|os.O_CREAT),'ab',buffering=0) as log:
         proc=subprocess.Popen(['/bin/bash','--login','-c',shell],cwd='/workspace',stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
     try:save({'pid':proc.pid,'stamp':stamp(proc.pid),'url':url,'template':template})
     except BaseException:
         proc.terminate();proc.wait(timeout=5);raise
-    deadline=time.monotonic()+24
+    delays=(.02,.05,.1);step=0;deadline=time.monotonic()+24
     while time.monotonic()<deadline:
         if proc.poll() is not None:raise SystemExit(name+(' failed to start; verify in Root terminal that the CLI is installed, compatible, and signed in' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else ' 启动失败；请在 Root 普通终端确认该 CLI 已安装、版本兼容且已登录'))
         if probed(port,.4):print(json.dumps({'url':url}));sys.exit(0)
-        time.sleep(.1)
+        time.sleep(delays[step]);step=min(step+1,2)
     raise SystemExit(name+(' service is still starting; reconnect shortly (input will not be resent)' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else ' 服务仍在启动，请稍后重连；不会重发会话输入'))
 """.trimIndent()
 
     val cliBridgeStop = """
-import fcntl,json,os,re,select,signal,sys
+import fcntl,json,os,re,select,signal,stat,sys
 from pathlib import Path
 from urllib.parse import urlparse
+
+def open_reg(path,flags,mode=0o600):
+    fd=os.open(str(path),flags|os.O_NOFOLLOW,mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):raise OSError('non-regular file')
+        return fd
+    except BaseException:
+        os.close(fd);raise
 
 def read_stamp(pid):
     try:
@@ -287,9 +352,10 @@ def stop_owned_bridge(base,name,confirmation):
     if confirmation!='confirmed':raise ValueError(('Explicit confirmation is required before stopping the CLI bridge service' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '必须明确确认后才能停止 CLI 桥服务'))
     if name not in {'luma-native-cli-gui','luma-native-cli-gui-v3','luma-antigravity-gui','luma-acp-cli-gui','luma-codebuddy-gui-v1'}:raise ValueError(('Invalid CLI bridge service ID' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '无效 CLI 桥服务标识'))
     base=Path(base)
-    with (base/(name+'.lock')).open('a') as lock:
+    with os.fdopen(open_reg(base/(name+'.lock'),os.O_RDWR|os.O_CREAT),'a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        saved=json.loads((base/(name+'.json')).read_text())
+        with os.fdopen(open_reg(base/(name+'.json'),os.O_RDONLY),'r',encoding='utf-8') as sf:
+            saved=json.loads(sf.read())
         pid=saved.get('pid');stamp=saved.get('stamp');template=saved.get('template')
         if type(pid) is not int or pid<2 or not isinstance(stamp,str) or not stamp.isdigit():
             raise ValueError(('Could not verify CLI bridge process identity; no service stopped' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '无法确认 CLI 桥服务进程身份；未停止任何服务'))
@@ -322,6 +388,14 @@ if __name__=='__main__':
 """.trimIndent()
 
     private val daemonIdleHelpers = """
+def open_reg(path,flags,mode=0o600):
+    fd=os.open(str(path),flags|os.O_NOFOLLOW,mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):raise OSError('non-regular file')
+        return fd
+    except BaseException:
+        os.close(fd);raise
+
 def read_stamp(pid):
     try:
         fields=Path('/proc',str(pid),'stat').read_text().rsplit(')',1)[1].split()
@@ -335,14 +409,16 @@ def read_command(pid):
 def has_established_clients(port):
     v4={f'0100007F:{port:04X}'}
     v6={f'0000000000000000FFFF00000100007F:{port:04X}',f'00000000000000000000000001000000:{port:04X}'}
+    readable=False
     for path,targets in (('/proc/net/tcp',v4),('/proc/net/tcp6',v6)):
         try:lines=Path(path).read_text().splitlines()[1:]
         except OSError:continue
+        readable=True
         for line in lines:
             parts=line.split()
             if len(parts)>=4 and parts[1].upper() in targets and parts[3]=='01':
                 return True
-    return False
+    return not readable
 
 def read_pipes(pid):
     targets=set()
@@ -385,7 +461,7 @@ def non_mcp_background_child_alive(pid):
 """.trimIndent()
 
     val openCodeIdleStop = """
-import base64,fcntl,http.client,json,os,select,signal,sys,urllib.request
+import base64,fcntl,http.client,json,os,select,signal,stat,sys,urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -401,9 +477,10 @@ def stop_if_idle(base_dir):
     base=Path(base_dir)
     state_file=base/'opencode.json'
     if not state_file.is_file():return {'alreadyExited':True}
-    with (base/'opencode.lock').open('a') as lock:
+    with os.fdopen(open_reg(base/'opencode.lock',os.O_RDWR|os.O_CREAT),'a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        try:saved=json.loads(state_file.read_text())
+        try:
+            with os.fdopen(open_reg(state_file,os.O_RDONLY),'r',encoding='utf-8') as sf:saved=json.loads(sf.read())
         except (OSError,ValueError):return {'alreadyExited':True}
         pid=saved.get('pid');stamp=saved.get('stamp')
         url=urlparse(saved.get('url',''))
@@ -411,7 +488,8 @@ def stop_if_idle(base_dir):
         if type(pid) is not int or pid<2 or not isinstance(stamp,str) or not port:return {'alreadyExited':True}
         if read_stamp(pid)!=stamp or not owned_opencode(base,read_command(pid),port):return {'alreadyExited':True}
         if has_established_clients(port):return {'busy':'attached'}
-        try:password=(base/'opencode-password').read_text(encoding='utf-8').strip()
+        try:
+            with os.fdopen(open_reg(base/'opencode-password',os.O_RDONLY),'r',encoding='utf-8') as pf:password=pf.read().strip()
         except OSError:return {'busy':'missing_auth'}
         auth='Basic '+base64.b64encode(('opencode:'+password).encode('utf-8')).decode('ascii')
         req=urllib.request.Request(f'http://127.0.0.1:{port}/api/session/active',headers={'Authorization':auth,'Connection':'close'})
@@ -451,7 +529,7 @@ if __name__=='__main__':
 """.trimIndent()
 
     val codexIdleStop = """
-import fcntl,json,os,select,signal,sys
+import fcntl,json,os,select,signal,stat,sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -474,9 +552,10 @@ def owned_codex(base,args,url_str):
 def stop_one(base,state_name,lock_name):
     state_file=base/state_name
     if not state_file.is_file():return {'alreadyExited':True}
-    with (base/lock_name).open('a') as lock:
+    with os.fdopen(open_reg(base/lock_name,os.O_RDWR|os.O_CREAT),'a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        try:saved=json.loads(state_file.read_text())
+        try:
+            with os.fdopen(open_reg(state_file,os.O_RDONLY),'r',encoding='utf-8') as sf:saved=json.loads(sf.read())
         except (OSError,ValueError):return {'alreadyExited':True}
         pid=saved.get('pid');stamp=saved.get('stamp');url_str=saved.get('url','')
         url=urlparse(url_str)
@@ -597,9 +676,12 @@ except (OSError,ValueError) as error:raise SystemExit(str(error))
 
     val readFile = """
 import os,stat,sys
-def _safe_guest_path(raw,allowed_prefix=None):
-    err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '不允许访问系统伪文件系统路径')
-    err_loops=('Too many levels of symbolic links' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '符号链接层级过深')
+def _open_safe_file(raw,allowed_prefix=None):
+    en=os.environ.get('LUMA_LANG','zh').lower().startswith('en')
+    err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if en else '不允许访问系统伪文件系统路径')
+    err_loops=('Too many levels of symbolic links' if en else '符号链接层级过深')
+    err_reg=('Only regular files can be read' if en else '只能读取普通文件')
+    def forbidden(p):return p in ('/proc','/sys','/dev') or p.startswith(('/proc/','/sys/','/dev/'))
     norm_raw=os.path.normpath(os.path.abspath(raw))
     if allowed_prefix:
         prefix=os.path.normpath(os.path.abspath(allowed_prefix)).rstrip('/')
@@ -608,64 +690,73 @@ def _safe_guest_path(raw,allowed_prefix=None):
         if norm_raw!=prefix and not norm_raw.startswith(prefix+'/'):
             raise ValueError(err_pseudo)
         rel=norm_raw[len(prefix):].lstrip('/')
-        cur=prefix
+        if not rel:raise ValueError(err_reg)
+        base_path=prefix
+    else:
+        if forbidden(norm_raw):raise ValueError(err_pseudo)
+        rel=norm_raw.lstrip('/')
+        if not rel:raise ValueError(err_reg)
+        base_path='/'
+    o_dir=getattr(os,'O_DIRECTORY',0)
+    base_fd=os.open(base_path,os.O_RDONLY|o_dir|os.O_CLOEXEC)
+    cur_fd=-1;dir_stack=[];cur_parts=[]
+    try:
+        cur_fd=os.dup(base_fd)
         stack=[s for s in rel.split('/') if s and s!='.']
         hops=0
         while stack:
             seg=stack.pop(0)
             if seg=='..':
-                if cur==prefix:raise ValueError(err_pseudo)
-                cur=os.path.dirname(cur.rstrip('/'))
-                if cur!=prefix and not cur.startswith(prefix+'/'):raise ValueError(err_pseudo)
+                if allowed_prefix and not dir_stack:raise ValueError(err_pseudo)
+                if dir_stack:
+                    os.close(cur_fd);cur_fd=dir_stack.pop();cur_parts.pop()
                 continue
-            nxt=os.path.join(cur,seg)
-            if os.path.islink(nxt):
+            cur_path=(base_path.rstrip('/')+'/'+'/'.join(cur_parts)) if cur_parts else base_path
+            nxt_path=(cur_path.rstrip('/')+'/'+seg) if cur_path!='/' else '/'+seg
+            if not allowed_prefix and forbidden(nxt_path):raise ValueError(err_pseudo)
+            st=os.lstat(seg,dir_fd=cur_fd)
+            if stat.S_ISLNK(st.st_mode):
                 hops+=1
                 if hops>40:raise ValueError(err_loops)
-                target=os.readlink(nxt)
-                joined=target if os.path.isabs(target) else os.path.join(cur,target)
+                target=os.readlink(seg,dir_fd=cur_fd)
+                joined=target if os.path.isabs(target) else os.path.join(cur_path,target)
                 norm_t=os.path.normpath(joined)
-                if norm_t!=prefix and not norm_t.startswith(prefix+'/'):raise ValueError(err_pseudo)
-                cur=prefix
-                rel_t=norm_t[len(prefix):].lstrip('/')
+                if allowed_prefix:
+                    if norm_t!=base_path and not norm_t.startswith(base_path+'/'):raise ValueError(err_pseudo)
+                    rel_t=norm_t[len(base_path):].lstrip('/')
+                else:
+                    if forbidden(norm_t):raise ValueError(err_pseudo)
+                    rel_t=norm_t.lstrip('/')
+                if not rel_t and not stack:raise ValueError(err_reg)
+                os.close(cur_fd)
+                for dfd in dir_stack:os.close(dfd)
+                dir_stack.clear();cur_parts.clear()
+                cur_fd=os.dup(base_fd)
                 stack=[s for s in rel_t.split('/') if s and s!='.']+stack
+            elif not stack:
+                if not stat.S_ISREG(st.st_mode):raise ValueError(err_reg)
+                fd=os.open(seg,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                try:
+                    fst=os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):raise ValueError(err_reg)
+                except BaseException:
+                    os.close(fd);raise
+                return fd
             else:
-                cur=nxt
-        if cur!=prefix and not cur.startswith(prefix+'/'):raise ValueError(err_pseudo)
-        return cur
-    cur='/'
-    stack=[s for s in norm_raw.split('/') if s and s!='.']
-    hops=0
-    while stack:
-        seg=stack.pop(0)
-        if seg=='..':
-            cur=os.path.dirname(cur.rstrip('/')) or '/'
-            continue
-        nxt=os.path.join(cur,seg)
-        if nxt in ('/proc','/sys','/dev') or nxt.startswith(('/proc/','/sys/','/dev/')):
-            raise ValueError(err_pseudo)
-        if os.path.islink(nxt):
-            hops+=1
-            if hops>40:raise ValueError(err_loops)
-            target=os.readlink(nxt)
-            joined=target if os.path.isabs(target) else os.path.join(cur,target)
-            norm_t=os.path.normpath(joined)
-            if norm_t in ('/proc','/sys','/dev') or norm_t.startswith(('/proc/','/sys/','/dev/')):
-                raise ValueError(err_pseudo)
-            cur='/'
-            stack=[s for s in norm_t.split('/') if s and s!='.']+stack
-        else:
-            cur=nxt
-    real=os.path.realpath(cur)
-    if real in ('/proc','/sys','/dev') or real.startswith(('/proc/','/sys/','/dev/')):
-        raise ValueError(err_pseudo)
-    return real
+                nxt_fd=os.open(seg,os.O_RDONLY|o_dir|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                dir_stack.append(cur_fd);cur_parts.append(seg);cur_fd=nxt_fd
+        raise ValueError(err_reg)
+    finally:
+        if cur_fd>=0:
+            try:os.close(cur_fd)
+            except OSError:pass
+        for dfd in dir_stack:
+            try:os.close(dfd)
+            except OSError:pass
+        os.close(base_fd)
 try:
-    safe_path=_safe_guest_path(os.path.abspath(sys.argv[1]),sys.argv[2] if len(sys.argv)>2 else None)
-    fd=os.open(safe_path,os.O_RDONLY|os.O_NOFOLLOW)
+    fd=_open_safe_file(os.path.abspath(sys.argv[1]),sys.argv[2] if len(sys.argv)>2 else None)
     try:
-        st=os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):raise ValueError(('Only regular files can be read' if os.environ.get('LUMA_LANG','zh').lower().startswith('en') else '只能读取普通文件'))
         with os.fdopen(fd,'rb') as source:
             fd=-1
             data=source.read(524289)

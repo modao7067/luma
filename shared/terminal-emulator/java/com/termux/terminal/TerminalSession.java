@@ -76,7 +76,7 @@ public final class TerminalSession extends TerminalOutput {
     TerminalSessionClient mClient;
 
     /** The pid of the shell process. 0 if not started and -1 if finished running. */
-    int mShellPid;
+    volatile int mShellPid;
 
     /** The exit status of the shell process. Only valid if ${@link #mShellPid} is -1. */
     int mShellExitStatus;
@@ -85,7 +85,7 @@ public final class TerminalSession extends TerminalOutput {
      * The file descriptor referencing the master half of a pseudo-terminal pair, resulting from calling
      * {@link JNI#createSubprocess(String, String, String[], String[], int[], int, int, int, int)}.
      */
-    private int mTerminalFileDescriptor;
+    private int mTerminalFileDescriptor = -1;
 
     /** Set by the application for user identification of session, not by terminal. */
     public String mSessionName;
@@ -254,7 +254,8 @@ public final class TerminalSession extends TerminalOutput {
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
             mPtyProvider.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
-            JNI.setPtyWindowSize(mTerminalFileDescriptor, rows, columns, cellWidthPixels, cellHeightPixels);
+            int fd = mTerminalFileDescriptor;
+            if (fd >= 0) JNI.setPtyWindowSize(fd, rows, columns, cellWidthPixels, cellHeightPixels);
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }
@@ -284,7 +285,24 @@ public final class TerminalSession extends TerminalOutput {
             return;
         }
         int[] processId = new int[1];
-        mTerminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, cellWidthPixels, cellHeightPixels);
+        int fd;
+        try {
+            fd = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, cellWidthPixels, cellHeightPixels);
+        } catch (RuntimeException e) {
+            mTerminalFileDescriptor = -1;
+            mShellPid = -1;
+            disposeEmulator();
+            mEmulator = null;
+            throw e;
+        }
+        if (fd < 0) {
+            mTerminalFileDescriptor = -1;
+            mShellPid = -1;
+            disposeEmulator();
+            mEmulator = null;
+            throw new IllegalStateException("Unable to create PTY subprocess");
+        }
+        mTerminalFileDescriptor = fd;
         mShellPid = processId[0];
         mClient.setTerminalShellPid(this, mShellPid);
 
@@ -295,14 +313,19 @@ public final class TerminalSession extends TerminalOutput {
             try { writeFd = android.os.ParcelFileDescriptor.fromFd(mTerminalFileDescriptor); }
             catch (IOException e) { readFd.close(); throw e; }
         } catch (IOException e) {
-            JNI.close(mTerminalFileDescriptor);
-            mTerminalFileDescriptor = -1;
+            int closeFd;
+            synchronized (this) {
+                closeFd = mTerminalFileDescriptor;
+                mTerminalFileDescriptor = -1;
+            }
+            if (closeFd >= 0) JNI.close(closeFd);
             int pid = mShellPid;
             mShellPid = -1;
             if (pid > 0) {
                 try { mProcessTerminator.terminate(pid); } catch (ErrnoException ignored) {}
             }
             disposeEmulator();
+            mEmulator = null;
             throw new IllegalStateException("Unable to duplicate PTY", e);
         }
 
@@ -450,15 +473,18 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Cleanup resources when the process exits. */
     void cleanupResources(int exitStatus) {
+        int fd;
         synchronized (this) {
             mShellPid = -1;
             mShellExitStatus = exitStatus;
+            fd = mTerminalFileDescriptor;
+            mTerminalFileDescriptor = -1;
         }
 
         // Stop the reader and writer threads, and close the I/O streams
         mTerminalToProcessIOQueue.close();
         mProcessToTerminalIOQueue.close();
-        JNI.close(mTerminalFileDescriptor);
+        if (fd >= 0) JNI.close(fd);
     }
 
     @Override

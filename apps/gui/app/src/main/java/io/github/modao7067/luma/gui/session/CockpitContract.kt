@@ -24,7 +24,9 @@ data class ConversationItem(
     val commandCwd: String = "",
     val timestampMs: Long = 0L,
     val completedAtMs: Long = 0L,
+    val fileEdits: List<ConversationFileEdit> = emptyList(),
 )
+data class ConversationFileEdit(val path: String, val diff: String)
 data class CommandAction(val type: String, val command: String, val path: String = "", val name: String = "")
 data class UserMessageContent(val text: String = "", val attachments: List<String> = emptyList())
 data class SubAgentState(
@@ -56,8 +58,84 @@ data class FileEntry(val name: String, val path: String, val directory: Boolean,
 data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false)
 data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null)
 data class ResolvedMedia(val uri: String, val mimeType: String, val name: String = "", val sizeBytes: Long = 0)
-data class FilePreview(val path: String, val text: String, val loading: Boolean = false, val media: MediaResource? = null, val sessionId: String? = null, val cwd: String? = null, val sourceResource: MediaResource? = null)
+enum class FilePreviewKind { TEXT, MARKDOWN, DIFF, MEDIA }
+data class FilePreview(
+    val path: String,
+    val text: String,
+    val loading: Boolean = false,
+    val media: MediaResource? = null,
+    val sessionId: String? = null,
+    val cwd: String? = null,
+    val sourceResource: MediaResource? = null,
+    val displayPath: String = "",
+    val kind: FilePreviewKind = FilePreviewKind.TEXT,
+    val focusLine: Int? = null,
+    val focusEndLine: Int? = null,
+    val startLineNumber: Int = 1,
+    val error: String? = null,
+    val truncated: Boolean = false,
+    val totalBytes: Long? = null,
+    val languageHint: String = "",
+    val diffOverlay: String? = null,
+    val focusLineUnloaded: Boolean = false,
+)
 data class Metric(val label: String, val value: String)
+enum class TaskPlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Skipped,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+data class TaskPlanEntry(
+    val text: String,
+    val status: TaskPlanEntryStatus,
+    val priority: String = "",
+    val activeText: String = "",
+)
+data class TaskPlan(
+    val source: String = "",
+    val explanation: String = "",
+    val entries: List<TaskPlanEntry> = emptyList(),
+    val turnId: String = "",
+    val sourceItemId: String = "",
+    val turnOrdinal: Int = 0,
+    val knownStatus: Boolean = true,
+) {
+    val settledCount: Int
+        get() = entries.count {
+            it.status == TaskPlanEntryStatus.Completed ||
+                it.status == TaskPlanEntryStatus.Skipped ||
+                it.status == TaskPlanEntryStatus.Cancelled ||
+                it.status == TaskPlanEntryStatus.Failed
+        }
+    val isAllSettled: Boolean
+        get() = entries.isEmpty() || (knownStatus && settledCount == entries.size)
+    val isTerminalSuccess: Boolean
+        get() = entries.isEmpty() || (
+            knownStatus && entries.all {
+                it.status == TaskPlanEntryStatus.Completed ||
+                    it.status == TaskPlanEntryStatus.Skipped ||
+                    it.status == TaskPlanEntryStatus.Cancelled
+            }
+        )
+    val hasFailed: Boolean
+        get() = entries.any { it.status == TaskPlanEntryStatus.Failed }
+    val hasIncomplete: Boolean
+        get() = entries.any {
+            it.status == TaskPlanEntryStatus.Pending ||
+                it.status == TaskPlanEntryStatus.InProgress ||
+                it.status == TaskPlanEntryStatus.Unknown
+        }
+    val completedCount: Int
+        get() = entries.count { it.status == TaskPlanEntryStatus.Completed }
+    val failedCount: Int
+        get() = entries.count { it.status == TaskPlanEntryStatus.Failed }
+    val skippedCount: Int
+        get() = entries.count { it.status == TaskPlanEntryStatus.Skipped }
+}
 data class ReadOnlyEntry(val name: String, val detail: String, val path: String? = null)
 data class DraftSkill(val id: String, val name: String, val path: String)
 data class PluginCatalog(val skills: List<DraftSkill> = emptyList(), val mcp: List<ReadOnlyEntry> = emptyList(), val loading: Boolean = false, val error: String? = null)
@@ -87,6 +165,7 @@ data class SessionView(
     val cliServiceUpdateAvailable: Boolean = false,
     val awaitingHandshake: Boolean = false,
     val processDurations: Map<String, Long> = emptyMap(),
+    val taskPlan: TaskPlan? = null,
 )
 data class BlankSessionView(
     val key: String = "blank", val cli: String = "Codex", val cwd: String = "/workspace", val draft: String = "",
@@ -134,8 +213,12 @@ interface CockpitActions {
     fun referenceFile(path: String)
     fun referenceFiles(paths: List<String>) = paths.forEach(::referenceFile)
     fun previewDiff()
+    fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource? = null) {}
+    fun previewTextContent(title: String, subtitle: String, text: String, languageHint: String = "") {}
     fun previewResource(resource: MediaResource) = previewFile(resource.source)
     fun previewFile(path: String)
+    fun previewFile(path: String, focusLine: Int?, focusEndLine: Int? = null, diffOverlay: String? = null) { previewFile(path) }
+    fun retryPreview() {}
     suspend fun inspectMedia(resource: MediaResource): MediaResource = resource
     suspend fun resolveMedia(resource: MediaResource): ResolvedMedia = throw java.io.IOException(tr("无法读取", "Unable to read"))
     suspend fun resolveMedia(resource: MediaResource, forceRefresh: Boolean): ResolvedMedia = resolveMedia(resource)

@@ -74,6 +74,10 @@ public final class MainActivity extends Activity {
             ForegroundTerminalTracker.clear(this, foregroundToken);
         }
     }
+    private void syncClipboardForeground() {
+        if (service == null) return;
+        service.setForegroundSession(MainActivity.this, resumed ? displayedSession() : null);
+    }
 
     private final ServiceConnection connection = new ServiceConnection() {
         public void onServiceConnected(ComponentName n, IBinder b) {
@@ -114,6 +118,7 @@ public final class MainActivity extends Activity {
                 title.setText(com.termux.terminal.LumaLang.tr("环境准备失败", "Environment setup failed"));
                 Toast.makeText(MainActivity.this, com.termux.terminal.LumaLang.tr("环境准备失败：", "Environment setup failed: ") + service.preparationError, Toast.LENGTH_LONG).show();
             } else title.setText(com.termux.terminal.LumaLang.tr("准备环境…", "Preparing environment…"));
+            syncClipboardForeground();
         }
         public void onServiceDisconnected(ComponentName n) {
             service = null;
@@ -231,7 +236,7 @@ public final class MainActivity extends Activity {
         title.setOnClickListener(v -> showWindows());
         title.setOnLongClickListener(v -> {
             if (!isSessionTerminal() && displayedSession() != null) {
-                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                LumaHapticsPrefs.performIfEnabled(v, HapticFeedbackConstants.LONG_PRESS);
                 renameWindow(displayedSession());
             }
             return true;
@@ -242,7 +247,7 @@ public final class MainActivity extends Activity {
         windowsButton.setOnClickListener(v -> showWindows());
         windowsButton.setOnLongClickListener(v -> {
             if (!isSessionTerminal() && service != null && service.environmentReady) {
-                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                LumaHapticsPrefs.performIfEnabled(v, HapticFeedbackConstants.LONG_PRESS);
                 service.createSession();
                 selectWindow(service.session);
                 Toast.makeText(this, com.termux.terminal.LumaLang.tr("已新建 ", "Created ") + service.session.mSessionName, Toast.LENGTH_SHORT).show();
@@ -274,7 +279,8 @@ public final class MainActivity extends Activity {
 
         extraKeys = new VirtualKeysView(this, null);
         extraKeys.setBackgroundColor(0x0affffff);
-        extraKeys.setButtonColors(0xffe0e8f2, 0xffabefdc, Color.TRANSPARENT, 0x26abefdc);
+        extraKeys.setButtonColors(0xffc3c2b7, 0xff6da7ec, 0x0fffffff, 0x296da7ec);
+        extraKeys.setButtonLegendColor(0xa0898781);
         extraKeys.setVirtualKeysViewClient(new VirtualKeysView.IVirtualKeysView() {
             public void onVirtualKeyButtonClick(View v, VirtualKeyButton info, Button b) {
                 if (displayedSession() == null || displayedSession().getEmulator() == null) return;
@@ -358,7 +364,7 @@ public final class MainActivity extends Activity {
     private void selectWindow(TerminalSession session) {
         if (service == null || !service.allowsSelection(managedTerminalRequest,session)) return;
         if(terminal!=null&&terminal.getCurrentSession()==session){
-            service.selectSession(session);terminal.setVisibility(View.VISIBLE);terminal.setCursorTrailView(cursorTrail);updateTitle();return;
+            service.selectSession(session);terminal.setVisibility(View.VISIBLE);terminal.setCursorTrailView(cursorTrail);updateTitle();syncClipboardForeground();return;
         }
         for(java.util.Iterator<java.util.Map.Entry<TerminalSession,TerminalView>> entries=terminalViews.entrySet().iterator();entries.hasNext();){
             java.util.Map.Entry<TerminalSession,TerminalView> entry=entries.next();
@@ -402,6 +408,7 @@ public final class MainActivity extends Activity {
         getSystemService(InputMethodManager.class).restartInput(terminal);
         updateTerminalBackdrop();
         updateTitle();
+        syncClipboardForeground();
     }
 
     private static String formatWindowTitle(TerminalSession s) {
@@ -1223,6 +1230,7 @@ public final class MainActivity extends Activity {
         resumed = true;
         openTerminalIfReady();
         syncForegroundTerminal();
+        syncClipboardForeground();
         updateTitle();
         if (cursorTrail != null) {
             cursorTrail.setTrailEnabled(TerminalCursorTrailPrefs.isEnabled(this));
@@ -1244,6 +1252,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        syncClipboardForeground();
         if (cursorTrail != null) cursorTrail.setActive(false);
         if (titleDot != null) titleDot.setActivityActive(false);
         for (StatusDot dot : windowDots.values()) dot.setActivityActive(false);

@@ -23,7 +23,7 @@ internal class HydrationBoundary {
         val turnBoundary = turns[params?.stringOrNull("threadId")] ?: turns[null] ?: 0
         val itemBefore = id?.let { items[it]?.before } ?: 0
         return !((method.startsWith("item/") && index < itemBefore) ||
-            ((method.startsWith("turn/") || method == "thread/status/changed") && index < turnBoundary))
+            (((method.startsWith("turn/") && method != "turn/plan/updated") || method == "thread/status/changed") && index < turnBoundary))
     }
     fun replayEvents(
         events: List<JSONObject>,

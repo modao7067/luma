@@ -18,6 +18,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.modao7067.luma.gui.runtime.*
+import kotlinx.coroutines.CancellationException
 
 @Composable
 internal fun SettingsNavigationRow(title: String, symbol: MenuSymbol, detail: String = "", onClick: () -> Unit) {
@@ -130,7 +131,13 @@ internal fun ColumnScope.EnvironmentSettingsContent(suppliedAccess: EnvironmentS
         if (!rootEnabled) {
             rootActive = null
         } else {
-            rootActive = runCatching { access.checkRootActive() }.getOrDefault(false)
+            rootActive = try {
+                access.checkRootActive()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
         }
     }
     fun open(setting: EnvironmentSetting) {

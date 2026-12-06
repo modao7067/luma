@@ -5,19 +5,22 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 import android.net.Uri
 import java.util.IdentityHashMap
+import java.util.Locale
 import kotlin.math.roundToInt
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.SaveableStateHolder
@@ -28,70 +31,83 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.SemanticsPropertyKey
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
 import io.github.modao7067.luma.gui.session.ConversationItem
 import io.github.modao7067.luma.gui.session.MediaResource
 import io.github.modao7067.luma.gui.session.SubAgentState
+import io.github.modao7067.luma.gui.session.TaskPlan
 
-internal data class ConversationRow(val id: String, val entries: List<ConversationItem>, val agents: List<SubAgentState> = emptyList()) {
-    val process: Boolean get() = id.startsWith("process:") || entries.firstOrNull()?.role == "tool" || agents.isNotEmpty()
+internal interface ProcessViewerActions {
+    fun previewFile(path: String, focusLine: Int? = null, focusEndLine: Int? = null, diffOverlay: String? = null)
+    fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource? = null)
+    fun previewTextContent(title: String, subtitle: String, text: String, languageHint: String = "")
+}
+
+internal val LocalProcessViewerActions = compositionLocalOf<ProcessViewerActions?> { null }
+
+internal data class ConversationRow(
+    val id: String,
+    val entries: List<ConversationItem>,
+    val agents: List<SubAgentState> = emptyList(),
+    val taskPlan: TaskPlan? = null,
+    val taskPlanExpandedByDefault: Boolean = false,
+) {
+    val process: Boolean get() = id.startsWith("process:") || entries.firstOrNull()?.role == "tool" || agents.isNotEmpty() || taskPlan != null
 }
 
 internal fun conversationRows(messages: List<ConversationItem>, agents: List<SubAgentState> = emptyList()): List<ConversationRow> {
@@ -105,6 +121,7 @@ internal fun conversationRows(messages: List<ConversationItem>, agents: List<Sub
     }
     messages.forEach { item ->
         if (item.role == "tool") {
+            if (item.kind == "task_plan") return@forEach
             if (item.turnId.isNotBlank() && process.lastOrNull()?.turnId?.let { it.isNotBlank() && it != item.turnId } == true) flush()
             process += item
         }
@@ -148,15 +165,51 @@ internal fun sessionConversationRows(
     agents: List<SubAgentState>,
     loading: Boolean,
     activeTurnId: String?,
+    taskPlan: TaskPlan? = null,
 ): Pair<List<ConversationRow>, String?> {
     val base = conversationRows(messages, agents)
     val tail = base.lastOrNull()
-    val allRows = if (!loading && activeTurnId != null && tail != null && !tail.process &&
+    val withOpen = if (!loading && activeTurnId != null && tail != null && !tail.process &&
         tail.entries.firstOrNull()?.let { it.role == "user" && it.delivery.isEmpty() } == true
     ) {
         base + ConversationRow("process:turn-open:${tail.id}", emptyList())
     } else {
         base
+    }
+    val displayedPlan = resolveDisplayedTaskPlan(messages, taskPlan, activeTurnId, loading)
+    val allRows = if (displayedPlan == null) {
+        withOpen
+    } else {
+        val mutable = withOpen.toMutableList()
+        val userRowIndices = mutable.indices.filter { idx ->
+            val row = mutable[idx]
+            !row.process && row.entries.firstOrNull()?.let { e -> e.role == "user" && e.delivery != "rejected" } == true
+        }
+        val targetOrdinal = displayedPlan.targetUserOrdinal
+        val targetUserPos = if (targetOrdinal > 0 && targetOrdinal <= userRowIndices.size) targetOrdinal - 1 else userRowIndices.lastIndex
+        val turnStartIdx = if (targetUserPos >= 0) userRowIndices[targetUserPos] + 1 else 0
+        val turnEndIdx = if (targetUserPos >= 0 && targetUserPos + 1 < userRowIndices.size) userRowIndices[targetUserPos + 1] else mutable.size
+        val lastProcessIdx = (turnEndIdx - 1 downTo turnStartIdx).firstOrNull { mutable[it].process }
+        if (lastProcessIdx != null) {
+            mutable[lastProcessIdx] = mutable[lastProcessIdx].copy(
+                taskPlan = displayedPlan.plan,
+                taskPlanExpandedByDefault = displayedPlan.expandByDefault,
+            )
+        } else {
+            val firstAssistantIdx = (turnStartIdx until turnEndIdx).firstOrNull { !mutable[it].process && mutable[it].entries.firstOrNull()?.role == "assistant" }
+            val synthetic = ConversationRow(
+                id = "process:task-plan:$targetOrdinal",
+                entries = emptyList(),
+                taskPlan = displayedPlan.plan,
+                taskPlanExpandedByDefault = displayedPlan.expandByDefault,
+            )
+            if (firstAssistantIdx != null) {
+                mutable.add(firstAssistantIdx, synthetic)
+            } else {
+                mutable.add(turnEndIdx, synthetic)
+            }
+        }
+        mutable
     }
     val openProcessRowId = if (!loading && activeTurnId != null) {
         allRows.lastOrNull()?.takeIf { it.process }?.id
@@ -358,43 +411,576 @@ internal class ProcessGroupExpansionState(
 private val nextStandaloneDurationId = AtomicLong(0L)
 private val StaticOneState: State<Float> = object : State<Float> { override val value: Float = 1f }
 private val StaticZeroState: State<Float> = object : State<Float> { override val value: Float = 0f }
+private val jsonScalarNumberRegex = Regex("""^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$""")
 
-private data class LineDividerHeightKey(
-    val fontSize: TextUnit,
-    val lineHeight: TextUnit,
-    val fontFamilyHash: Int,
-    val density: Float,
-    val fontScale: Float,
+internal val ProcessFooterIconKey = SemanticsPropertyKey<MenuSymbol>("ProcessFooterIcon")
+internal val ProcessRowIconKey = SemanticsPropertyKey<MenuSymbol>("ProcessRowIcon")
+internal val ProcessRowTintKey = SemanticsPropertyKey<Color>("ProcessRowTint")
+internal val ProcessBandVisibleKey = SemanticsPropertyKey<Boolean>("ProcessBandVisible")
+private const val TOOL_BODY_TAP_COLLAPSE_GUARD_MS = 220L
+private const val PROCESS_REVEAL_EPSILON = 0.001f
+
+internal class ProcessInlineFoldEntry(
+    val isExpanded: () -> Boolean,
+    val collapse: () -> Unit,
 )
 
-private val lineDividerHeightCache = HashMap<LineDividerHeightKey, Dp>(8)
+internal fun collapseProcessBody(
+    anchorHost: ConversationViewportAnchorHost?,
+    onManualLayoutToggle: (() -> Unit)?,
+    headerCoords: Array<LayoutCoordinates?>,
+    inlineFolds: List<ProcessInlineFoldEntry> = emptyList(),
+    onClose: () -> Unit,
+) {
+    val expandedFolds = inlineFolds.filter { it.isExpanded() }
+    val collapse = if (expandedFolds.isEmpty()) onClose else {
+        { expandedFolds.forEach { it.collapse() } }
+    }
+    if (anchorHost != null) {
+        anchorHost.collapseToolBody(
+            readHeaderTopWindowY = { headerCoords[0]?.takeIf { it.isAttached }?.localToWindow(Offset.Zero)?.y },
+            onCollapse = collapse,
+        )
+    } else {
+        onManualLayoutToggle?.invoke()
+        collapse()
+    }
+}
 
 @Composable
-internal fun rememberLineDividerHeightDp(style: TextStyle): Dp {
-    val density = LocalDensity.current
-    val layoutDirection = LocalLayoutDirection.current
-    val fontFamilyResolver = LocalFontFamilyResolver.current
-    val key = LineDividerHeightKey(
-        fontSize = style.fontSize,
-        lineHeight = style.lineHeight,
-        fontFamilyHash = style.fontFamily?.hashCode() ?: 0,
-        density = density.density,
-        fontScale = density.fontScale,
-    )
-    return remember(key, fontFamilyResolver, layoutDirection) {
-        synchronized(lineDividerHeightCache) { lineDividerHeightCache[key] } ?: run {
-            val measurer = TextMeasurer(fontFamilyResolver, density, layoutDirection, cacheSize = 2)
-            val oneLinePx = measurer.measure("M", style = style, softWrap = false, maxLines = 1).size.height
-            val twoLinePx = measurer.measure("M\nM", style = style, softWrap = false).size.height
-            val lineStepPx = (twoLinePx - oneLinePx).coerceAtLeast(1)
-            val slotPx = (2 * lineStepPx - oneLinePx).coerceAtLeast(with(density) { 1.dp.roundToPx() })
-            val dp = with(density) { slotPx.toDp() }
-            synchronized(lineDividerHeightCache) {
-                if (lineDividerHeightCache.size >= 16) lineDividerHeightCache.clear()
-                lineDividerHeightCache[key] = dp
-            }
-            dp
+internal fun Modifier.tapToCollapseToolBody(
+    enabled: Boolean,
+    onCollapse: () -> Unit,
+): Modifier {
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestOnCollapse by rememberUpdatedState(onCollapse)
+    val anchorHost = LocalConversationViewportAnchor.current
+    val selectionRegistry = LocalActiveTextSelectionRegistry.current
+    val selectionWindow = LocalSelectionWindow.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val pendingCollapse = remember { arrayOfNulls<Job>(1) }
+    val lastTapUpUptime = remember { LongArray(1) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingCollapse[0]?.cancel()
+            pendingCollapse[0] = null
         }
+    }
+    LaunchedEffect(enabled) {
+        if (!enabled) {
+            pendingCollapse[0]?.cancel()
+            pendingCollapse[0] = null
+            lastTapUpUptime[0] = 0L
+        }
+    }
+
+    return this
+        .pointerInput(selectionRegistry, selectionWindow, anchorHost) {
+            fun hasSelection(): Boolean =
+                selectionRegistry?.hasActiveSelection == true ||
+                    selectionWindow?.hasShownToolbar == true
+
+            awaitEachGesture {
+                val downInitial = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                pendingCollapse[0]?.cancel()
+                pendingCollapse[0] = null
+                if (!latestEnabled) return@awaitEachGesture
+
+                val downId = downInitial.id
+                val downUptime = downInitial.uptimeMillis
+                val hadSelectionAtDown = hasSelection()
+                val gestureRevisionAtDown = anchorHost?.gestureRevision
+                val doubleTapWindowMs = maxOf(TOOL_BODY_TAP_COLLAPSE_GUARD_MS, viewConfiguration.doubleTapTimeoutMillis)
+                val isSubsequentRapidTap = lastTapUpUptime[0] > 0L &&
+                    downUptime >= lastTapUpUptime[0] &&
+                    (downUptime - lastTapUpUptime[0]) <= doubleTapWindowMs
+
+                val downFinalEvent = awaitPointerEvent(PointerEventPass.Final)
+                var validTap = !hadSelectionAtDown &&
+                    !isSubsequentRapidTap &&
+                    downFinalEvent.changes.size == 1
+                var movedOrLong = downFinalEvent.changes.size != 1
+                var movement = Offset.Zero
+
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    if (event.changes.size != 1) {
+                        validTap = false
+                        movedOrLong = true
+                    }
+                    val change = event.changes.firstOrNull { it.id == downId } ?: break
+                    movement += change.positionChangeIgnoreConsumed()
+                    if (movement.getDistance() > viewConfiguration.touchSlop) {
+                        validTap = false
+                        movedOrLong = true
+                    }
+                    if (change.uptimeMillis - downUptime >= viewConfiguration.longPressTimeoutMillis) {
+                        validTap = false
+                        movedOrLong = true
+                    }
+                    if (change.changedToUpIgnoreConsumed()) {
+                        val upConsumed = change.isConsumed
+                        val selectionNow = hasSelection()
+                        if (!movedOrLong && !upConsumed && !hadSelectionAtDown) {
+                            lastTapUpUptime[0] = change.uptimeMillis
+                        }
+                        if (validTap && !upConsumed && !selectionNow && latestEnabled &&
+                            anchorHost?.gestureRevision == gestureRevisionAtDown
+                        ) {
+                            pendingCollapse[0] = scope.launch {
+                                delay(TOOL_BODY_TAP_COLLAPSE_GUARD_MS)
+                                pendingCollapse[0] = null
+                                if (latestEnabled && !hasSelection() && anchorHost?.gestureRevision == gestureRevisionAtDown) {
+                                    haptic.tick()
+                                    latestOnCollapse()
+                                }
+                            }
+                        }
+                        break
+                    }
+                    if (!change.pressed) {
+                        break
+                    }
+                }
+            }
+        }
+}
+
+@Composable
+internal fun ProcessFoldHeightContainer(
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable (showFullContent: Boolean) -> Unit,
+) {
+    if (LocalInspectionMode.current) {
+        Box(modifier.fillMaxWidth()) { content(expanded) }
+        return
+    }
+    val parentSelectionEnabled = LocalCodeSelectionEnabled.current
+    val parentViewportFrozen = LocalCodeViewportFrozen.current
+    var showFullContent by remember { mutableStateOf(expanded) }
+    var animating by remember { mutableStateOf(false) }
+    var targetExpanded by remember { mutableStateOf(expanded) }
+    var foldedHeightPx by remember { mutableIntStateOf(0) }
+    var fullHeightPx by remember { mutableIntStateOf(0) }
+    var currentHeightPx by remember { mutableFloatStateOf(-1f) }
+    var toggleEpoch by remember { mutableIntStateOf(0) }
+    val anim = remember { Animatable(0f, Float.VectorConverter, 0.5f) }
+
+    if (expanded != targetExpanded) {
+        targetExpanded = expanded
+        toggleEpoch++
+        if (expanded) {
+            if (!showFullContent) {
+                showFullContent = true
+                fullHeightPx = 0
+            }
+            if (foldedHeightPx > 0) {
+                if (currentHeightPx < 0f) currentHeightPx = foldedHeightPx.toFloat()
+                animating = true
+            }
+        } else {
+            val activeHeight = currentHeightPx.takeIf { it >= 0f } ?: fullHeightPx.toFloat()
+            if (foldedHeightPx > 0 && activeHeight > foldedHeightPx.toFloat()) {
+                currentHeightPx = activeHeight
+                animating = true
+            } else {
+                showFullContent = false
+                animating = false
+                currentHeightPx = -1f
+            }
+        }
+    }
+
+    val turnReaders = LocalTurnLayoutReaders.current
+    if (turnReaders != null) {
+        DisposableEffect(turnReaders) {
+            val reader: () -> Any? = { currentHeightPx }
+            turnReaders.add(reader)
+            onDispose { turnReaders.remove(reader) }
+        }
+    }
+    val turnAnimReaders = LocalTurnAnimatingReaders.current
+    if (turnAnimReaders != null) {
+        DisposableEffect(turnAnimReaders) {
+            val animReader: () -> Boolean = { animating }
+            turnAnimReaders.add(animReader)
+            onDispose { turnAnimReaders.remove(animReader) }
+        }
+    }
+
+    LaunchedEffect(toggleEpoch) {
+        if (!animating) return@LaunchedEffect
+        val goal = if (targetExpanded) {
+            snapshotFlow { fullHeightPx }.first { it > 0 }.toFloat()
+        } else {
+            foldedHeightPx.toFloat()
+        }
+        val start = currentHeightPx.takeIf { it >= 0f } ?: if (targetExpanded) foldedHeightPx.toFloat() else goal
+        if (abs(start - goal) > 0.5f) {
+            anim.snapTo(start)
+            anim.animateTo(goal, revealPxSpring()) {
+                currentHeightPx = value
+            }
+        }
+        currentHeightPx = goal
+        if (!targetExpanded) {
+            showFullContent = false
+        }
+        animating = false
+    }
+
+    Layout(
+        content = {
+            CompositionLocalProvider(
+                LocalCodeSelectionEnabled provides (parentSelectionEnabled && !animating),
+                LocalCodeViewportFrozen provides (parentViewportFrozen || animating),
+            ) {
+                Box(Modifier.fillMaxWidth()) {
+                    content(showFullContent)
+                }
+            }
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .clipToBounds(),
+    ) { measurables, constraints ->
+        toggleEpoch
+        val placeable = measurables.single().measure(constraints.copy(minHeight = 0))
+        if (!animating) {
+            if (showFullContent) {
+                fullHeightPx = placeable.height
+            } else {
+                foldedHeightPx = placeable.height
+            }
+            currentHeightPx = placeable.height.toFloat()
+            layout(placeable.width, constraints.constrainHeight(placeable.height)) {
+                placeable.placeRelative(0, 0)
+            }
+        } else {
+            if (showFullContent) {
+                fullHeightPx = placeable.height
+            }
+            val h = currentHeightPx.roundToInt().coerceIn(0, maxOf(placeable.height, foldedHeightPx))
+            layout(placeable.width, constraints.constrainHeight(h)) {
+                placeable.placeRelative(0, 0)
+            }
+        }
+    }
+}
+
+internal fun processEntryHasAutoBody(item: ConversationItem): Boolean {
+    if (!processEntryRetained(item)) return false
+    if (item.kind == "subAgent") return false
+    return if (item.kind == "reasoning") {
+        item.detail.isNotBlank()
+    } else {
+        sanitizeProcessToolDetail(item.detail).isNotBlank()
+    }
+}
+
+internal fun detectProcessArgumentLanguage(key: String, value: String, fileLanguageHint: String = ""): String {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty()) return "text"
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+        trimmed == "true" ||
+        trimmed == "false" ||
+        trimmed == "null" ||
+        jsonScalarNumberRegex.matches(trimmed)
+    ) {
+        return "json"
+    }
+    val lowerKey = key.lowercase(Locale.ROOT)
+    if (lowerKey in setOf("command", "commandline", "cmd", "script", "shell")) return "bash"
+    if (lowerKey in setOf("diff", "patch")) return "diff"
+    if (fileLanguageHint.isNotBlank() &&
+        lowerKey in setOf("code", "content", "new_string", "old_string", "newstring", "oldstring", "replacement", "target")
+    ) {
+        return fileLanguageHint
+    }
+    return "text"
+}
+
+internal fun detectProcessOutputLanguage(item: ConversationItem, text: String): String {
+    if (item.kind == "fileChange") return "diff"
+    val trimmed = text.trimStart()
+    if (trimmed.startsWith("diff --git ") ||
+        (trimmed.contains("\n@@ -") && (trimmed.contains("\n+++ ") || trimmed.contains("\n--- ")))
+    ) {
+        return "diff"
+    }
+    return "output"
+}
+
+private fun detectProcessRawInputLanguage(item: ConversationItem, cli: String, text: String): String {
+    val trimmed = text.trim()
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+        return "json"
+    }
+    val lang = processInputLanguage(item, cli)
+    return if (lang == "params" || lang == "参数") "text" else lang
+}
+
+internal class WindowViewportTracker(
+    private val fallbackHeightPx: Float,
+) {
+    var windowTopPx by mutableFloatStateOf(0f)
+        private set
+    var windowHeightPx by mutableFloatStateOf(0f)
+        private set
+    private var initialized = false
+    private var lastCoords: LayoutCoordinates? = null
+
+    fun update(coords: LayoutCoordinates, frozen: Boolean) {
+        lastCoords = coords
+        if (!coords.isAttached) return
+        if (frozen && initialized) return
+        applyCoordinates(coords)
+    }
+
+    fun refreshIfAttached() {
+        val coords = lastCoords ?: return
+        if (coords.isAttached) applyCoordinates(coords)
+    }
+
+    private fun applyCoordinates(coords: LayoutCoordinates) {
+        val nextTop = coords.positionInWindow().y
+        val nextHeight = coords.findRootCoordinates().size.height.toFloat()
+        if (!initialized || abs(nextTop - windowTopPx) >= 2f) {
+            windowTopPx = nextTop
+        }
+        if (!initialized || abs(nextHeight - windowHeightPx) >= 2f) {
+            windowHeightPx = nextHeight
+        }
+        initialized = true
+    }
+
+    fun viewportTopPx(): Float = (-windowTopPx).coerceAtLeast(0f)
+
+    fun viewportHeightPx(): Float {
+        val h = if (windowHeightPx > 1f) windowHeightPx else fallbackHeightPx
+        return if (windowTopPx > 0f) (h - windowTopPx).coerceAtLeast(h * 0.25f) else h
+    }
+}
+
+@Composable
+internal fun rememberWindowViewportTracker(): WindowViewportTracker {
+    val density = LocalDensity.current
+    val fallbackHeightPx = with(density) { 640.dp.toPx() }
+    return remember(fallbackHeightPx) { WindowViewportTracker(fallbackHeightPx) }
+}
+
+@Composable
+private fun ProcessSpringReveal(
+    expanded: Boolean,
+    previewFraction: Float? = null,
+    collapsedContent: (@Composable () -> Unit)? = null,
+    fractionProvider: (() -> Float)? = null,
+    keepDetailComposed: Boolean = false,
+    slide: Boolean = true,
+    suspendSelectionAndViewport: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val parentSelectionEnabled = LocalCodeSelectionEnabled.current
+    val parentViewportFrozen = LocalCodeViewportFrozen.current
+    val parentInteractive = LocalSessionInteractive.current
+    var retainedCollapsed by remember { mutableStateOf(collapsedContent) }
+    if (collapsedContent != null) retainedCollapsed = collapsedContent
+    var detailEverVisible by remember {
+        mutableStateOf(expanded || (previewFraction ?: 0f) > 0f)
+    }
+    if (expanded) detailEverVisible = true
+    val animatedState = if (previewFraction == null && fractionProvider == null) {
+        animateFloatAsState(
+            targetValue = if (expanded) 1f else 0f,
+            animationSpec = revealSpring(),
+            label = "process-spring-reveal",
+        )
+    } else null
+    if (!detailEverVisible && !expanded && collapsedContent == null && retainedCollapsed == null && previewFraction == null && fractionProvider == null) {
+        return
+    }
+    val currentFraction: () -> Float = remember(previewFraction, fractionProvider, animatedState) {
+        {
+            (previewFraction ?: fractionProvider?.invoke() ?: revealFraction(animatedState?.value ?: 0f)).coerceIn(0f, 1f)
+        }
+    }
+    val excerptAnim = remember { Animatable(0f, Float.VectorConverter, 0.5f) }
+    var excerptTargetPx by remember { mutableIntStateOf(0) }
+    var excerptCurrentPx by remember { mutableFloatStateOf(0f) }
+    val hasCollapsedNow = collapsedContent != null
+    val excerptVisible = hasCollapsedNow || retainedCollapsed != null
+    val latestCollapsed by rememberUpdatedState(collapsedContent)
+    if (excerptVisible && previewFraction == null) {
+        LaunchedEffect(Unit) {
+            snapshotFlow { (latestCollapsed != null) to excerptTargetPx }
+                .distinctUntilChanged()
+                .collectLatest { (hasCollapsed, targetPx) ->
+                    val targetFloat = if (hasCollapsed) targetPx.toFloat() else 0f
+                    if (abs(excerptAnim.value - excerptCurrentPx) > 1f) {
+                        excerptAnim.snapTo(excerptCurrentPx)
+                    }
+                    if (abs(excerptCurrentPx - targetFloat) > 0.5f) {
+                        excerptAnim.animateTo(targetFloat, revealPxSpring()) {
+                            excerptCurrentPx = value
+                        }
+                    }
+                    excerptCurrentPx = targetFloat
+                    if (!hasCollapsed && excerptCurrentPx <= 0.5f) {
+                        retainedCollapsed = null
+                    }
+                }
+        }
+    }
+    val detailShowing by remember(expanded, previewFraction, currentFraction) {
+        derivedStateOf { spatialContentVisible(expanded, currentFraction()) }
+    }
+    if (detailShowing) detailEverVisible = true
+    val composeDetail = if (keepDetailComposed && detailEverVisible) true else detailShowing
+    val settledVisible by remember(expanded, currentFraction) {
+        derivedStateOf { expanded && currentFraction() >= 0.99f }
+    }
+    val turnReaders = LocalTurnLayoutReaders.current
+    if (turnReaders != null && (composeDetail || excerptVisible)) {
+        DisposableEffect(turnReaders, currentFraction) {
+            val reader: () -> Any? = { currentFraction() + excerptCurrentPx }
+            turnReaders.add(reader)
+            onDispose { turnReaders.remove(reader) }
+        }
+    }
+    val turnAnimReaders = LocalTurnAnimatingReaders.current
+    if (turnAnimReaders != null && (composeDetail || excerptVisible)) {
+        val latestExpanded by rememberUpdatedState(expanded)
+        val latestPreview by rememberUpdatedState(previewFraction)
+        DisposableEffect(turnAnimReaders, currentFraction) {
+            val animReader: () -> Boolean = {
+                if (latestPreview != null) {
+                    false
+                } else {
+                    val targetF = if (latestExpanded) 1f else 0f
+                    val mainAnimating = abs(currentFraction() - targetF) > PROCESS_REVEAL_EPSILON
+                    val targetExcerpt = if (latestCollapsed != null) excerptTargetPx.toFloat() else 0f
+                    val hasExcerpt = latestCollapsed != null || retainedCollapsed != null
+                    val excerptAnimating = hasExcerpt && abs(excerptCurrentPx - targetExcerpt) > 0.5f
+                    mainAnimating || excerptAnimating
+                }
+            }
+            turnAnimReaders.add(animReader)
+            onDispose { turnAnimReaders.remove(animReader) }
+        }
+    }
+    val slideRangePx = remember { IntArray(1) }
+    if (composeDetail || excerptVisible) {
+        Layout(
+            content = {
+                if (composeDetail) {
+                    Box(
+                        Modifier
+                            .layoutId("detail")
+                            .graphicsLayer {
+                                val f = currentFraction()
+                                alpha = if (!excerptVisible) f else ((f - .25f) / .75f).coerceIn(0f, 1f)
+                                translationY = if (slide) -(1f - f) * slideRangePx[0] else 0f
+                            }
+                            .then(if (detailShowing) Modifier else Modifier.clearAndSetSemantics {}),
+                    ) {
+                        if (suspendSelectionAndViewport) {
+                            CompositionLocalProvider(
+                                LocalSessionInteractive provides (parentInteractive && expanded),
+                                LocalCodeSelectionEnabled provides (parentSelectionEnabled && settledVisible),
+                                LocalCodeViewportFrozen provides (parentViewportFrozen || !settledVisible),
+                            ) {
+                                content()
+                            }
+                        } else {
+                            CompositionLocalProvider(
+                                LocalSessionInteractive provides (parentInteractive && expanded),
+                            ) {
+                                content()
+                            }
+                        }
+                    }
+                }
+                val activeCollapsed = collapsedContent ?: retainedCollapsed
+                if (activeCollapsed != null) {
+                    Box(
+                        Modifier
+                            .layoutId("excerpt")
+                            .graphicsLayer {
+                                val f = currentFraction()
+                                val collapseFade = if (!hasCollapsedNow && excerptTargetPx > 0 && previewFraction == null) {
+                                    (excerptCurrentPx / excerptTargetPx.toFloat()).coerceIn(0f, 1f)
+                                } else 1f
+                                alpha = (1f - f / .25f).coerceIn(0f, 1f) * collapseFade
+                            }
+                            .then(if (expanded) Modifier.clearAndSetSemantics {} else Modifier),
+                    ) { activeCollapsed() }
+                }
+            },
+            modifier = Modifier.clipToBounds(),
+        ) { children, constraints ->
+            val loose = constraints.copy(minHeight = 0)
+            val f = currentFraction()
+            val measureDetail = expanded || f > 0f
+            val child = if (measureDetail) children.firstOrNull { it.layoutId == "detail" }?.measure(loose) else null
+            val excerpt = children.firstOrNull { it.layoutId == "excerpt" }?.measure(loose)
+            val measuredExcerptH = excerpt?.height ?: 0
+            if (hasCollapsedNow) {
+                excerptTargetPx = measuredExcerptH
+                excerptCurrentPx = measuredExcerptH.toFloat()
+            }
+            val collapsedHeight = if (previewFraction != null) {
+                if (hasCollapsedNow) measuredExcerptH else 0
+            } else {
+                excerptCurrentPx.roundToInt().coerceIn(0, maxOf(measuredExcerptH, excerptTargetPx))
+            }
+            val detailHeight = child?.height ?: collapsedHeight
+            val height = (collapsedHeight + (detailHeight - collapsedHeight) * f).roundToInt()
+            val width = maxOf(child?.width ?: 0, excerpt?.width ?: 0, constraints.minWidth)
+            val detailAlpha = if (!excerptVisible) f else ((f - .25f) / .75f).coerceIn(0f, 1f)
+            val excerptAlpha = (1f - f / .25f).coerceIn(0f, 1f)
+            val maxSlidePx = if (slide) minOf((detailHeight - collapsedHeight).coerceAtLeast(0), 20.dp.roundToPx()) else 0
+            slideRangePx[0] = maxSlidePx
+            layout(width, constraints.constrainHeight(height)) {
+                if (excerptAlpha > 0f && collapsedHeight > 0) excerpt?.placeRelative(0, 0)
+                if (child != null && (detailAlpha > 0f || (keepDetailComposed && !excerptVisible && f > 0f))) {
+                    child.placeRelative(0, 0)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ProcessDetailReveal(
+    expanded: Boolean,
+    previewFraction: Float? = null,
+    collapsedContent: (@Composable () -> Unit)? = null,
+    externalFractionProvider: (() -> Float)? = null,
+    content: @Composable () -> Unit,
+) {
+    val existingRegistry = LocalActiveTextSelectionRegistry.current
+    val revealBody: @Composable () -> Unit = {
+        ProcessSpringReveal(
+            expanded = expanded,
+            previewFraction = previewFraction,
+            collapsedContent = collapsedContent,
+            fractionProvider = externalFractionProvider,
+            slide = true,
+            suspendSelectionAndViewport = true,
+            content = content,
+        )
+    }
+    if (existingRegistry == null) {
+        val fallbackRegistry = remember { ActiveTextSelectionRegistry() }
+        CompositionLocalProvider(LocalActiveTextSelectionRegistry provides fallbackRegistry) {
+            revealBody()
+        }
+    } else {
+        revealBody()
     }
 }
 
@@ -413,6 +999,9 @@ internal fun ProcessGroup(
     fallbackDurationMs: Long? = null,
     turnOpen: Boolean = false,
     expansionState: ProcessGroupExpansionState? = null,
+    taskPlan: TaskPlan? = null,
+    taskPlanExpandedByDefault: Boolean = false,
+    taskPlanIdentity: String = "",
 ) {
     val expansion = expansionState ?: remember(initiallyExpanded, initiallyOpenItem, previewDetailClosing) {
         ProcessGroupExpansionState(
@@ -433,7 +1022,10 @@ internal fun ProcessGroup(
     val recordedDurationMs = durationMsOverride ?: liveStoreDurationMs ?: fallbackDurationMs
     val summaryEmphasis = if (hasActiveEntries) palette.activeGroupTitle else palette.emphasis
     val summary = remember(entries, cli, langCode, recordedDurationMs, turnOpen, summaryEmphasis) {
-        processSummaryText(processGroupSummary(entries, cli, recordedDurationMs, turnOpen), summaryEmphasis)
+        processSummaryText(
+            processGroupSummary(entries, cli, recordedDurationMs, turnOpen),
+            summaryEmphasis,
+        )
     }
     var groupIntroduced by rememberSaveable { mutableStateOf(!animateInitialArrival) }
     LaunchedEffect(Unit) { groupIntroduced = true }
@@ -442,8 +1034,8 @@ internal fun ProcessGroup(
         animationSpec = revealSpring(),
         label = "process-group-reveal",
     )
-    val groupFractionProvider: () -> Float = {
-        (previewGroupFraction ?: revealFraction(animatedFractionState.value)).coerceIn(0f, 1f)
+    val groupFractionProvider: () -> Float = remember(previewGroupFraction, animatedFractionState) {
+        { (previewGroupFraction ?: revealFraction(animatedFractionState.value)).coerceIn(0f, 1f) }
     }
     val entryRenderKeys = remember(entries) { uniqueProcessRenderKeys(entries.map { it.id }) }
     val entryRenderKeyByRef = remember(entries, entryRenderKeys) {
@@ -509,23 +1101,40 @@ internal fun ProcessGroup(
         }
     }
     val hasPinnedEntries = entries.any { expansion.isItemPinned(it.id) }
-    var childrenEverVisible by remember {
-        mutableStateOf(
-            expanded || (previewGroupFraction ?: 0f) > 0f || hasPinnedEntries || entries.any { processEntryRetained(it) },
-        )
+    val planRetained = taskPlan != null && taskPlanExpandedByDefault
+    val hasManualOpenEntry = entries.any { entry ->
+        val retained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
+        retained && (
+            expansion.isItemExpanded(entry.id) ||
+                (initiallyOpenItem == entry.id && (previewDetailFraction ?: 0f) > 0f)
+            )
     }
-    if (expanded || hasPinnedEntries) childrenEverVisible = true
-    if (!childrenEverVisible) {
-        val childrenVisible by remember(expanded, previewGroupFraction, entries, expansion, entryRenderKeyByRef) {
-            derivedStateOf {
-                val gf = groupFractionProvider()
-                spatialContentVisible(expanded, gf) || entries.any {
-                    processEntryRetained(it) || expansion.isItemPinned(it.id) || revealFraction(retentionStates[renderKeyOf(it)]?.value ?: 0f) > 0f
-                }
+    val bandTargetVisible = expanded || hasManualOpenEntry
+    val bandAlphaState = animateFloatAsState(
+        targetValue = if (bandTargetVisible) 1f else 0f,
+        animationSpec = revealSpring(),
+        label = "process-band-alpha",
+    )
+    val bandAlphaProvider: () -> Float = remember(previewGroupFraction, bandTargetVisible, bandAlphaState) {
+        {
+            if (previewGroupFraction != null) {
+                if (bandTargetVisible) previewGroupFraction.coerceIn(0f, 1f) else 0f
+            } else {
+                bandAlphaState.value.coerceIn(0f, 1f)
             }
         }
-        if (childrenVisible) childrenEverVisible = true
     }
+    val everVisibleHolder = remember { BooleanArray(1) }
+    if (
+        expanded ||
+        (previewGroupFraction ?: 0f) > 0f ||
+        hasPinnedEntries ||
+        entries.any { processEntryRetained(it) } ||
+        planRetained
+    ) {
+        everVisibleHolder[0] = true
+    }
+    val childrenEverVisible = everVisibleHolder[0]
     val onManualLayoutToggle = LocalManualLayoutToggle.current
     val groupBody: @Composable () -> Unit = {
         Column(Modifier.fillMaxWidth()) {
@@ -581,7 +1190,7 @@ internal fun ProcessGroup(
                         allSlices.forEachIndexed { index, slice ->
                             val (retained, retiring, arriving) = sliceSignatures[index]
                             val previous = lastOrNull()
-                            if (!retiring && !arriving && previous != null && previous.first == retained &&
+                            if (!retained && !retiring && !arriving && previous != null && !previous.first &&
                                 !sliceSignatures[index - 1].second && !sliceSignatures[index - 1].third
                             ) {
                                 this[lastIndex] = previous.copy(second = previous.second + slice)
@@ -591,17 +1200,73 @@ internal fun ProcessGroup(
                         }
                     }
                 }
+                val cardColors = remember(colors) { processCardColors(colors) }
+                val bandStrokeDp = with(LocalDensity.current) { 1f.toDp() }
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp),
+                        .testTag("process-group-band")
+                        .semantics { this[ProcessBandVisibleKey] = bandTargetVisible }
+                        .drawBehind {
+                            val alpha = bandAlphaProvider()
+                            if (alpha <= 0.001f || size.width <= 1f || size.height <= 1f) return@drawBehind
+                            val radiusPx = 10.dp.toPx()
+                            val strokePx = bandStrokeDp.toPx()
+                            val half = strokePx / 2f
+                            val rectSize = Size(
+                                (size.width - strokePx).coerceAtLeast(0f),
+                                (size.height - strokePx).coerceAtLeast(0f),
+                            )
+                            drawRoundRect(
+                                color = cardColors.bandSurface.copy(alpha = cardColors.bandSurface.alpha * alpha),
+                                cornerRadius = CornerRadius(radiusPx),
+                            )
+                            drawRoundRect(
+                                color = cardColors.bandBorder.copy(alpha = cardColors.bandBorder.alpha * alpha),
+                                topLeft = Offset(half, half),
+                                size = rectSize,
+                                cornerRadius = CornerRadius((radiusPx - half).coerceAtLeast(0f)),
+                                style = Stroke(width = strokePx),
+                            )
+                        }
+                        .layout { measurable, constraints ->
+                            val hPadPx = 10.dp.roundToPx()
+                            val baseVPadPx = 4.dp.roundToPx()
+                            val innerMaxW = if (constraints.hasBoundedWidth) {
+                                (constraints.maxWidth - hPadPx * 2).coerceAtLeast(0)
+                            } else {
+                                constraints.maxWidth
+                            }
+                            val innerMinW = (constraints.minWidth - hPadPx * 2).coerceAtLeast(0).coerceAtMost(innerMaxW)
+                            val placeable = measurable.measure(
+                                constraints.copy(minWidth = innerMinW, maxWidth = innerMaxW),
+                            )
+                            val totalW = if (constraints.hasBoundedWidth) {
+                                constraints.maxWidth
+                            } else {
+                                placeable.width + hPadPx * 2
+                            }
+                            val vPadPx = if (placeable.height == 0) {
+                                0
+                            } else {
+                                minOf(baseVPadPx, (placeable.height / 4).coerceAtLeast(0))
+                            }
+                            val totalH = if (placeable.height == 0) {
+                                0
+                            } else {
+                                (placeable.height + vPadPx * 2).coerceIn(constraints.minHeight, constraints.maxHeight)
+                            }
+                            layout(totalW, totalH) {
+                                placeable.placeRelative(hPadPx, vPadPx)
+                            }
+                        },
                 ) {
-                    dynamicRuns.forEachIndexed { runIndex, (runRetained, runSlices) ->
+                    dynamicRuns.forEachIndexed { _, (runRetained, runSlices) ->
                         val runEntries = remember(runSlices) { runSlices.flatMap { it.entriesList() } }
                         val firstId = renderKeyOf(runEntries.first())
-                        val isFirstRun = runIndex == 0
                         key(firstId) {
-                            val runFractionProvider = remember(firstId, runEntries, runRetained, previewGroupFraction, entryRenderKeyByRef) {
+                            val runVisible = expanded || runRetained
+                            val runFractionProvider = remember(firstId, runEntries, runRetained, previewGroupFraction, entryRenderKeyByRef, groupFractionProvider) {
                                 {
                                     val gf = groupFractionProvider()
                                     val maxRetention = runEntries.maxOfOrNull { revealFraction(latestRetentionStates[renderKeyOf(it)]?.value ?: 0f) } ?: 0f
@@ -610,13 +1275,15 @@ internal fun ProcessGroup(
                                     (rf * af).coerceIn(0f, 1f)
                                 }
                             }
-                            TopReveal(
-                                expanded = expanded || runRetained,
+                            ProcessSpringReveal(
+                                expanded = runVisible,
                                 previewFraction = previewGroupFraction?.let { runFractionProvider() },
                                 fractionProvider = if (previewGroupFraction == null) runFractionProvider else null,
                                 keepDetailComposed = true,
+                                slide = false,
+                                suspendSelectionAndViewport = true,
                             ) {
-                                Column(Modifier.padding(top = if (isFirstRun) 2.dp else 0.dp)) {
+                                Column(Modifier.fillMaxWidth()) {
                                     runSlices.forEach { slice ->
                                         when (slice) {
                                             is ProcessRunSlice.ReadBatch -> {
@@ -687,17 +1354,61 @@ internal fun ProcessGroup(
                             }
                         }
                     }
+                    if (taskPlan != null) {
+                        val planVisible = expanded || planRetained
+                        val planFractionProvider = remember(planRetained, groupFractionProvider) {
+                            { (if (planRetained) 1f else groupFractionProvider()).coerceIn(0f, 1f) }
+                        }
+                        ProcessSpringReveal(
+                            expanded = planVisible,
+                            previewFraction = previewGroupFraction?.let { planFractionProvider() },
+                            fractionProvider = if (previewGroupFraction == null) planFractionProvider else null,
+                            keepDetailComposed = true,
+                            slide = false,
+                            suspendSelectionAndViewport = false,
+                        ) {
+                            Column(Modifier.fillMaxWidth()) {
+                                TaskPlanTree(
+                                    identity = taskPlanIdentity.ifEmpty { effectiveDurationKey },
+                                    plan = taskPlan,
+                                    expandByDefault = taskPlanExpandedByDefault,
+                                    running = turnOpen,
+                                    indented = false,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     Column(Modifier.fillMaxWidth()) {
         if (animateInitialArrival && previewGroupFraction == null) {
-            TopReveal(expanded = groupIntroduced) { groupBody() }
+            ProcessSpringReveal(
+                expanded = groupIntroduced,
+                slide = false,
+                suspendSelectionAndViewport = false,
+            ) {
+                groupBody()
+            }
         } else {
             groupBody()
         }
         MessageMedia(entries.flatMap(::messageMedia).distinctBy { it.source })
+    }
+}
+
+internal fun processEntrySymbol(item: ConversationItem, category: ProcessCategory): MenuSymbol = when {
+    item.kind == "reasoning" -> MenuSymbol.LIGHTBULB
+    item.kind == "compaction" -> MenuSymbol.COMPRESS
+    else -> when (category) {
+        ProcessCategory.Terminal -> MenuSymbol.TERMINAL
+        ProcessCategory.Edit -> MenuSymbol.EDIT_DOCUMENT
+        ProcessCategory.Read -> MenuSymbol.FILE
+        ProcessCategory.Search -> MenuSymbol.SEARCH
+        ProcessCategory.WebSearch, ProcessCategory.Browse -> MenuSymbol.BROWSER
+        ProcessCategory.Image -> MenuSymbol.IMAGE
+        ProcessCategory.Tool -> MenuSymbol.TOOLBOX
     }
 }
 
@@ -719,23 +1430,13 @@ private fun ProcessEntry(
     val failed = item.outcome == "failed"
     val colors = MaterialTheme.colorScheme
     val palette = remember(colors) { processRowPalette(colors) }
-    val labelColor = palette.emphasis
-    val contextColor = palette.text
-    val sepColor = palette.separator
-    val label = processEntryLabel(item, cli)
-    val symbol = when {
-        reasoning -> MenuSymbol.LIGHTBULB
-        item.kind == "compaction" -> MenuSymbol.COMPRESS
-        else -> when (processCategory(item, cli)) {
-            ProcessCategory.Terminal -> MenuSymbol.TERMINAL
-            ProcessCategory.Edit -> MenuSymbol.EDIT_DOCUMENT
-            ProcessCategory.Read -> MenuSymbol.FILE
-            ProcessCategory.Search -> MenuSymbol.SEARCH
-            ProcessCategory.WebSearch, ProcessCategory.Browse -> MenuSymbol.BROWSER
-            ProcessCategory.Image -> MenuSymbol.IMAGE
-            ProcessCategory.Tool -> MenuSymbol.TOOLBOX
-        }
+    val category = remember(item.kind, item.toolKind, item.toolName, item.commandActions, item.input, cli) {
+        processCategory(item, cli)
     }
+    val labelColor = if (failed) palette.error else palette.emphasis
+    val contextColor = if (failed) palette.error.copy(alpha = 0.82f) else palette.text
+    val label = processEntryLabel(item, cli)
+    val symbol = processEntrySymbol(item, category)
     val cleanTitle = remember(
         item.text,
         if (reasoning) item.detail else "",
@@ -749,13 +1450,38 @@ private fun ProcessEntry(
     ) {
         processEntryContext(item, cli)
     }
+    var detailFits by remember(item.id, cleanTitle) { mutableStateOf(true) }
+    val detailStyle = MaterialTheme.typography.bodyMedium
+    val detailMeasurer = rememberTextMeasurer(cacheSize = 32)
+    val naturalDetailWidthPx = remember(cleanTitle, detailStyle, detailMeasurer) {
+        if (cleanTitle.isBlank() || '\n' in cleanTitle || '\r' in cleanTitle) {
+            0
+        } else {
+            detailMeasurer.measure(
+                text = cleanTitle,
+                style = detailStyle,
+                softWrap = false,
+                maxLines = 1,
+            ).size.width
+        }
+    }
+    val effectiveHeaderDetail = cleanTitle.takeIf { detailFits && it.isNotBlank() && '\n' !in it && '\r' !in it }
     val canExpand = !(reasoning && item.detail.isBlank())
     val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val anchorHost = LocalConversationViewportAnchor.current
+    val headerCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    DisposableEffect(Unit) {
+        onDispose { headerCoords[0] = null }
+    }
+    fun collapseEntry(inlineFolds: List<ProcessInlineFoldEntry> = emptyList()) {
+        collapseProcessBody(anchorHost, onManualLayoutToggle, headerCoords, inlineFolds, onClose = onToggle)
+    }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .onGloballyPositioned { headerCoords[0] = it }
+                .clip(RoundedCornerShape(8.dp))
                 .let { mod ->
                     if (canExpand) {
                         mod
@@ -763,34 +1489,67 @@ private fun ProcessEntry(
                                 onManualLayoutToggle?.invoke()
                                 onToggle()
                             }
-                            .semantics { stateDescription = (if (running) tr("进行中 · ", "Running · ") else "") + if (expanded) tr("收起$label", "Collapse $label") else tr("展开$label", "Expand $label") }
-                    } else if (running) {
-                        mod.semantics { stateDescription = tr("进行中", "Running") }
+                            .semantics {
+                                this[ProcessRowIconKey] = symbol
+                                this[ProcessRowTintKey] = labelColor
+                                stateDescription = (if (running) tr("进行中 · ", "Running · ") else "") + if (expanded) tr("收起$label", "Collapse $label") else tr("展开$label", "Expand $label")
+                            }
                     } else {
-                        mod
+                        mod.semantics {
+                            this[ProcessRowIconKey] = symbol
+                            this[ProcessRowTintKey] = labelColor
+                            if (running) stateDescription = tr("进行中", "Running")
+                        }
                     }
                 }
                 .processRowShimmer(active = running, shimmerPeak = palette.shimmerPeak)
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             CompositionLocalProvider(LocalContentColor provides labelColor) {
                 MenuIcon(symbol, size = 16.dp)
             }
-            Text(
-                buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = labelColor)) { append(label) }
-                    if (cleanTitle.isNotBlank()) {
-                        withStyle(SpanStyle(color = sepColor)) { append(" · ") }
-                        withStyle(SpanStyle(color = contextColor)) { append(cleanTitle) }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (cleanTitle.isBlank()) {
+                Text(
+                    label,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = labelColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        label,
+                        modifier = Modifier.widthIn(max = 160.dp),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = labelColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        cleanTitle,
+                        modifier = Modifier.weight(1f),
+                        style = detailStyle,
+                        color = contextColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { layout ->
+                            val maxWidthPx = layout.layoutInput.constraints.maxWidth
+                            val widthFits = maxWidthPx !in 1 until Int.MAX_VALUE || naturalDetailWidthPx <= maxWidthPx
+                            val lineEndFits = layout.lineCount > 0 && layout.getLineEnd(layout.lineCount - 1) >= cleanTitle.length
+                            val notEllipsized = layout.lineCount == 0 || !layout.isLineEllipsized(0)
+                            detailFits = !layout.hasVisualOverflow && notEllipsized && lineEndFits && widthFits
+                        },
+                    )
+                }
+            }
         }
         val displayDetail = remember(item.detail, reasoning) {
             if (reasoning) item.detail else sanitizeProcessToolDetail(item.detail)
@@ -798,21 +1557,21 @@ private fun ProcessEntry(
         val liveExcerptText = remember(displayDetail, running, retiring) {
             if ((running || retiring) && displayDetail.isNotBlank()) processLiveExcerpt(displayDetail, maxChars = 2400) else ""
         }
-        TopReveal(
+        ProcessDetailReveal(
             expanded = canExpand && expanded,
             previewFraction = previewDetailFraction,
             collapsedContent = if ((running || retiring) && liveExcerptText.isNotBlank()) {
                 {
                     LiveExcerpt(
                         liveExcerptText,
-                        Modifier.padding(start = 30.dp, bottom = 6.dp),
+                        Modifier.padding(start = 28.dp, bottom = 6.dp),
                         fontFamily = if (reasoning) null else terminalFont(),
                         color = contextColor,
                     )
                 }
             } else null,
         ) {
-            val readPreview = if (!reasoning && processCategory(item, cli) == ProcessCategory.Read && !failed && hasProcessReadPreview(item)) {
+            val readPreview = if (!reasoning && category == ProcessCategory.Read && !failed && hasProcessReadPreview(item)) {
                 remember(item, cli) {
                     parseProcessReadPreview(item, cli)
                 }
@@ -832,19 +1591,30 @@ private fun ProcessEntry(
                         Box(
                             Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .tapToCollapseToolBody(enabled = canExpand && expanded) {
+                                    collapseEntry()
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                         ) {
                             NativeMarkdown(item.detail, presentation = reasoningMarkdown)
                         }
                     }
                 } else if (readPreview != null && (readPreview.fileName.isNotBlank() || item.detail.isNotBlank())) {
-                    ProcessSingleReadPreviewCard(item, readPreview)
+                    ProcessSingleReadPreviewCard(
+                        item = item,
+                        preview = readPreview,
+                        bodyTapEnabled = canExpand && expanded,
+                        onCollapse = ::collapseEntry,
+                    )
                 } else {
-                    ProcessMergedToolCard(
+                    ProcessToolDetailCard(
                         item = item,
                         cli = cli,
                         displayDetail = displayDetail,
                         running = running,
+                        headerDetail = effectiveHeaderDetail,
+                        bodyTapEnabled = canExpand && expanded,
+                        onCollapse = ::collapseEntry,
                     )
                 }
             }
@@ -853,50 +1623,366 @@ private fun ProcessEntry(
 }
 
 @Composable
-private fun ProcessMergedToolCard(
+internal fun Modifier.horizontalScrollBoundary(horizontal: ScrollState): Modifier =
+    nestedScroll(remember(horizontal) {
+        CodeBlockScrollBoundary(
+            canScrollVertically = { false },
+            canScrollHorizontally = {
+                horizontal.maxValue < Int.MAX_VALUE && (horizontal.canScrollForward || horizontal.canScrollBackward)
+            },
+            canScrollVerticallyInDirection = { false },
+            canScrollHorizontallyInDirection = { deltaX ->
+                if (horizontal.maxValue == Int.MAX_VALUE) {
+                    false
+                } else if (deltaX < 0f) {
+                    horizontal.canScrollForward
+                } else if (deltaX > 0f) {
+                    horizontal.canScrollBackward
+                } else {
+                    false
+                }
+            },
+        )
+    })
+
+@Composable
+internal fun ProcessCardFooterButton(
+    label: String,
+    tint: Color,
+    dividerColor: Color,
+    background: Color = Color.Transparent,
+    icon: MenuSymbol? = null,
+    trailingChevron: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().background(background)) {
+        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+        Row(
+            modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .semantics { if (icon != null) this[ProcessFooterIconKey] = icon }
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (icon != null) {
+                CompositionLocalProvider(LocalContentColor provides tint) {
+                    MenuIcon(icon, size = 15.dp)
+                }
+            }
+            Text(
+                label,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (trailingChevron) {
+                CompositionLocalProvider(LocalContentColor provides tint.copy(alpha = 0.76f)) {
+                    MenuIcon(MenuSymbol.DOWN, size = 16.dp, rotationDegrees = -90f)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FoldedProcessText(
+    text: String,
+    foldKey: String,
+    style: TextStyle,
+    textColor: Color,
+    cardColors: ProcessCardColors,
+    viewerTitle: String,
+    viewerSubtitle: String = "",
+    viewerLanguage: String = "text",
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+    leadingIcon: MenuSymbol? = null,
+    leadingIconTint: Color = textColor,
+    textTag: String? = null,
+    colors: ColorScheme = MaterialTheme.colorScheme,
+    highlightLanguage: String = viewerLanguage,
+    streaming: Boolean = false,
+    fullFileTarget: ProcessFileTarget? = null,
+    inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
+) {
+    val fold = remember(text) { computeProcessTextFold(text) }
+    var expanded by rememberSaveable(foldKey) { mutableStateOf(false) }
+    val canExpandInline = fold.truncated && !fold.exceedsInlineLimit
+    val latestInlineExpanded by rememberUpdatedState(canExpandInline && expanded)
+    if (inlineFolds != null) {
+        DisposableEffect(inlineFolds, foldKey) {
+            val entry = ProcessInlineFoldEntry(
+                isExpanded = { latestInlineExpanded },
+                collapse = { expanded = false },
+            )
+            inlineFolds.add(entry)
+            onDispose { inlineFolds.remove(entry) }
+        }
+    }
+    val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val viewerActions = LocalProcessViewerActions.current
+    val viewportTracker = rememberWindowViewportTracker()
+    val viewportFrozen = LocalCodeViewportFrozen.current
+    SideEffect {
+        if (!viewportFrozen) viewportTracker.refreshIfAttached()
+    }
+
+    Column(modifier.fillMaxWidth()) {
+        ProcessFoldHeightContainer(expanded = canExpandInline && expanded) { showFullContent ->
+            val displayedText = if (!fold.truncated || showFullContent) text else fold.foldedText
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        viewportTracker.update(coords, frozen = viewportFrozen)
+                    }
+                    .padding(contentPadding),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                if (leadingIcon != null) {
+                    Box(Modifier.padding(top = 2.dp)) {
+                        CompositionLocalProvider(LocalContentColor provides leadingIconTint) {
+                            MenuIcon(leadingIcon, size = 14.dp)
+                        }
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    ConditionalLumaSelectionContainer {
+                        ViewportWrappedCode(
+                            lineTable = remember(displayedText) { buildCodeLineTable(displayedText) },
+                            visibleEnd = displayedText.length,
+                            language = highlightLanguage,
+                            colors = colors,
+                            style = style,
+                            streamingHint = streaming,
+                            viewportTopPx = viewportTracker::viewportTopPx,
+                            viewportHeightPx = viewportTracker::viewportHeightPx,
+                            showSoftWrapIndicators = false,
+                            wrapIndicatorColor = Color.Transparent,
+                            contentPaddingStart = 0.dp,
+                            contentPaddingEnd = 0.dp,
+                            textColor = textColor,
+                            textTag = textTag,
+                            showSoftWrapGutter = false,
+                        )
+                    }
+                }
+            }
+        }
+        if (fold.truncated) {
+            if (!fold.exceedsInlineLimit) {
+                ProcessCardFooterButton(
+                    label = if (expanded) {
+                        tr("收起", "Collapse")
+                    } else {
+                        tr("显示全部 ${fold.totalLines} 行", "Show all ${fold.totalLines} lines")
+                    },
+                    tint = cardColors.secondaryText,
+                    dividerColor = cardColors.divider,
+                    modifier = Modifier.testTag("process-fold-toggle"),
+                    onClick = {
+                        onManualLayoutToggle?.invoke()
+                        expanded = !expanded
+                    },
+                )
+            } else if (fullFileTarget == null) {
+                ProcessCardFooterButton(
+                    label = tr(
+                        "在查看器中查看全部 ${fold.totalLines} 行",
+                        "View all ${fold.totalLines} lines in viewer",
+                    ),
+                    tint = cardColors.linkText,
+                    dividerColor = cardColors.divider,
+                    background = cardColors.footerSurface,
+                    icon = MenuSymbol.OPEN_EXTERNAL,
+                    trailingChevron = true,
+                    modifier = Modifier.testTag("process-fold-open-viewer"),
+                    onClick = {
+                        viewerActions?.previewTextContent(
+                            title = viewerTitle,
+                            subtitle = viewerSubtitle,
+                            text = text,
+                            languageHint = viewerLanguage,
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessToolArgumentsList(
+    entries: List<ProcessToolArgument>,
+    itemId: String,
+    colors: ColorScheme,
+    cardColors: ProcessCardColors,
+    codeStyle: TextStyle,
+    viewerTitle: String,
+    fileLanguageHint: String = "",
+    testTag: String? = null,
+    inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
+) {
+    val maxSingleKeyLen = remember(entries) {
+        entries.filterNot { it.multiline }.maxOfOrNull { it.key.length } ?: 6
+    }
+    val keyColWidth = (maxSingleKeyLen * 7 + 10).coerceIn(56, 108).dp
+    val keyStyle = MaterialTheme.typography.bodySmall.copy(
+        fontWeight = FontWeight.Medium,
+        lineHeight = 19.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.None,
+        ),
+    )
+    val dark = codePaletteDark(colors)
+    val codePal = codePalette(dark)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .let { if (testTag != null) it.testTag(testTag) else it }
+            .padding(vertical = 4.dp),
+    ) {
+        entries.forEach { arg ->
+            val argLanguage = remember(arg.key, arg.value, fileLanguageHint) {
+                detectProcessArgumentLanguage(arg.key, arg.value, fileLanguageHint)
+            }
+            if (!arg.multiline) {
+                val tokenIndex = rememberCodeTokenIndex(arg.value, argLanguage, streamingHint = false)
+                val annotatedValue = remember(arg.value, tokenIndex, dark) {
+                    if (tokenIndex != null) {
+                        tokenIndex.slice(arg.value, 0, arg.value.length, codePal)
+                    } else {
+                        AnnotatedString(arg.value)
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        arg.key,
+                        modifier = Modifier.width(keyColWidth),
+                        style = keyStyle,
+                        color = cardColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(Modifier.weight(1f)) {
+                        ConditionalLumaSelectionContainer {
+                            Text(
+                                text = annotatedValue,
+                                modifier = Modifier.fillMaxWidth(),
+                                fontFamily = codeStyle.fontFamily,
+                                style = codeStyle,
+                                color = cardColors.primaryText,
+                                softWrap = true,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        arg.key,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
+                        style = keyStyle,
+                        color = cardColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    FoldedProcessText(
+                        text = arg.value,
+                        foldKey = "$itemId:arg:${arg.key}",
+                        style = codeStyle,
+                        textColor = cardColors.primaryText,
+                        cardColors = cardColors,
+                        viewerTitle = "$viewerTitle · ${arg.key}",
+                        viewerSubtitle = arg.key,
+                        viewerLanguage = argLanguage,
+                        contentPadding = PaddingValues(start = 20.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
+                        colors = colors,
+                        highlightLanguage = argLanguage,
+                        inlineFolds = inlineFolds,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessToolDetailCard(
     item: ConversationItem,
     cli: String,
     displayDetail: String,
     running: Boolean,
+    headerDetail: String?,
+    bodyTapEnabled: Boolean = false,
+    onCollapse: (List<ProcessInlineFoldEntry>) -> Unit,
 ) {
-    val inputPresentation = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli) {
-        processInputPresentation(item, cli)
-    }
-    val inputCode = inputPresentation.code
-    val hasInput = inputCode.isNotBlank()
+    val failed = item.outcome == "failed"
+    val cancelled = item.outcome == "cancelled"
     val hasOutput = displayDetail.isNotBlank()
-    val showOutputSlot = hasOutput || (hasInput && running) || (!hasInput && messageMedia(item).isEmpty())
-    val showDivider = hasInput && showOutputSlot
-    if (!hasInput && !showOutputSlot) return
-
-    val colors = MaterialTheme.colorScheme
-    val dark = codePaletteDark(colors)
-    val blockColors = contentBlockColors(colors)
-    val copiedTint = if (dark) Color(0xFF34D399) else Color(0xFF10B981)
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(2200)
-            copied = false
+    val viewableFile = remember(item, cli) { processItemViewableFile(item, cli) }
+    val showFileFooter = viewableFile != null && !running
+    val normalizedHeader = headerDetail?.replace("\r\n", "\n")?.replace("\r", "\n")?.trim()?.takeIf { it.isNotEmpty() }
+    val parsedInput = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli, normalizedHeader) {
+        parseProcessToolInput(item, cli, headerDetail = normalizedHeader)
+    }
+    val fallbackInput = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli) {
+        parseProcessToolInput(item, cli, headerDetail = null)
+    }
+    val hasNonInputContent = hasOutput || running || showFileFooter || failed || cancelled
+    val effectiveInput = when (parsedInput) {
+        null -> null
+        is ProcessToolInputBlock.ShellCommand -> {
+            val duplicatesHeader = normalizedHeader != null && parsedInput.command.trim() == normalizedHeader
+            when {
+                !duplicatesHeader -> parsedInput
+                parsedInput.extraArgs.isNotEmpty() -> ProcessToolInputBlock.Arguments(parsedInput.extraArgs)
+                hasNonInputContent -> null
+                else -> parsedInput
+            }
+        }
+        is ProcessToolInputBlock.Arguments -> {
+            when {
+                parsedInput.entries.isNotEmpty() -> parsedInput
+                hasNonInputContent -> null
+                fallbackInput is ProcessToolInputBlock.Arguments && fallbackInput.entries.isNotEmpty() -> fallbackInput
+                else -> null
+            }
+        }
+        is ProcessToolInputBlock.RawText -> {
+            if (normalizedHeader != null && parsedInput.text.trim() == normalizedHeader && hasNonInputContent) {
+                null
+            } else {
+                parsedInput
+            }
         }
     }
-    val headerCaption = if (inputPresentation.caption == inputPresentation.language && inputPresentation.language.isNotBlank()) {
-        inputPresentation.caption.lowercase()
-    } else {
-        inputPresentation.caption
-    }
-    val vScroll = rememberScrollState()
-    val scrollBoundary = remember(vScroll) {
-        CodeBlockScrollBoundary(
-            canScrollVertically = { vScroll.canScrollForward || vScroll.canScrollBackward },
-            canScrollHorizontally = { false },
-            canScrollVerticallyInDirection = { deltaY ->
-                if (deltaY < 0f) vScroll.canScrollForward else if (deltaY > 0f) vScroll.canScrollBackward else false
-            },
-            canScrollHorizontallyInDirection = { false },
-        )
-    }
+    val hasInput = effectiveInput != null
+    val showOutputSection = hasOutput ||
+        (hasInput && running) ||
+        (!hasInput && !showFileFooter && messageMedia(item).isEmpty()) ||
+        failed ||
+        cancelled
+    if (!hasInput && !showOutputSection && !showFileFooter) return
+
+    val colors = MaterialTheme.colorScheme
+    val cardColors = remember(colors) { processCardColors(colors) }
+    val outputBg = if (failed) cardColors.errorOutputSurface else cardColors.outputSurface
     val termFont = terminalFont()
     val codeStyle = MaterialTheme.typography.bodySmall.copy(
         fontFamily = termFont,
@@ -911,136 +1997,178 @@ private fun ProcessMergedToolCard(
             trim = LineHeightStyle.Trim.None,
         ),
     )
-    val singleLineHeightDp = rememberLineDividerHeightDp(codeStyle)
-    val dividerColor = colors.outlineVariant.copy(alpha = 0.45f)
-    val wrapIndicatorColor = colors.onSurfaceVariant.copy(alpha = if (dark) 0.46f else 0.40f)
-    val density = LocalDensity.current
-    val fallbackViewportPx = with(density) { 260.dp.toPx() }
-    val padVPx = with(density) { 8.dp.toPx() }
-    var viewportHeightPx by remember { mutableFloatStateOf(0f) }
-    var outputOffsetY by remember { mutableFloatStateOf(0f) }
-
+    val viewerActions = LocalProcessViewerActions.current
+    val entryLabel = remember(item.kind, item.toolName, item.toolKind, item.outcome, cli) {
+        processEntryLabel(item, cli)
+    }
+    val fileLanguageHint = remember(viewableFile?.path) {
+        viewableFile?.path?.let { resolveFileCodeLanguage(it) }.orEmpty()
+    }
+    val outputLanguage = remember(item.kind, displayDetail) {
+        detectProcessOutputLanguage(item, displayDetail)
+    }
+    val isReadFileTool = remember(item.kind, item.toolKind, item.toolName, item.commandActions, item.input, cli) {
+        processCategory(item, cli) == ProcessCategory.Read
+    }
+    val inlineFolds = remember(item.id) { ArrayList<ProcessInlineFoldEntry>() }
     Surface(
-        shape = LumaCardShape(12.dp),
-        color = blockColors.surface,
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = if (hasInput) cardColors.inputSurface else if (showOutputSection) outputBg else cardColors.footerSurface,
+        border = BorderStroke(0.5.dp, cardColors.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tapToCollapseToolBody(enabled = bodyTapEnabled) { onCollapse(inlineFolds) }
+            .testTag("process-tool-detail-card"),
     ) {
         Column(Modifier.fillMaxWidth()) {
-            if (hasInput) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(30.dp)
-                        .background(blockColors.header)
-                        .padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        headerCaption,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = colors.onSurfaceVariant,
-                        fontFamily = termFont,
-                    )
-                    Box(
-                        Modifier
-                            .size(28.dp)
-                            .clip(LumaCardShape(8.dp))
-                            .clickable {
-                                runCatching {
-                                    clipboard.setText(AnnotatedString(safeUtf16Prefix(inputCode, 262_144)))
-                                }.onSuccess {
-                                    copied = true
+            if (effectiveInput != null) {
+                Box(Modifier.fillMaxWidth().background(cardColors.inputSurface)) {
+                    when (effectiveInput) {
+                        is ProcessToolInputBlock.ShellCommand -> {
+                            Column(Modifier.fillMaxWidth()) {
+                                FoldedProcessText(
+                                    text = effectiveInput.command,
+                                    foldKey = "${item.id}:cmd",
+                                    style = codeStyle,
+                                    textColor = cardColors.primaryText,
+                                    cardColors = cardColors,
+                                    viewerTitle = entryLabel,
+                                    viewerSubtitle = normalizedHeader.orEmpty(),
+                                    viewerLanguage = "bash",
+                                    textTag = "process-tool-input",
+                                    colors = colors,
+                                    highlightLanguage = "bash",
+                                    streaming = running,
+                                    inlineFolds = inlineFolds,
+                                )
+                                if (effectiveInput.extraArgs.isNotEmpty()) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+                                    ProcessToolArgumentsList(
+                                        entries = effectiveInput.extraArgs,
+                                        itemId = item.id,
+                                        colors = colors,
+                                        cardColors = cardColors,
+                                        codeStyle = codeStyle,
+                                        viewerTitle = entryLabel,
+                                        fileLanguageHint = fileLanguageHint,
+                                        inlineFolds = inlineFolds,
+                                    )
                                 }
                             }
-                            .semantics { contentDescription = tr("复制", "Copy") },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CompositionLocalProvider(LocalContentColor provides if (copied) copiedTint else colors.onSurfaceVariant) {
-                            ComposerGlyph(if (copied) "check" else "copy")
+                        }
+                        is ProcessToolInputBlock.Arguments -> {
+                            ProcessToolArgumentsList(
+                                entries = effectiveInput.entries,
+                                itemId = item.id,
+                                colors = colors,
+                                cardColors = cardColors,
+                                codeStyle = codeStyle,
+                                viewerTitle = entryLabel,
+                                fileLanguageHint = fileLanguageHint,
+                                testTag = "process-tool-input",
+                                inlineFolds = inlineFolds,
+                            )
+                        }
+                        is ProcessToolInputBlock.RawText -> {
+                            val rawLang = remember(item.kind, item.toolName, item.input, cli, effectiveInput.text) {
+                                detectProcessRawInputLanguage(item, cli, effectiveInput.text)
+                            }
+                            FoldedProcessText(
+                                text = effectiveInput.text,
+                                foldKey = "${item.id}:raw",
+                                style = codeStyle,
+                                textColor = cardColors.primaryText,
+                                cardColors = cardColors,
+                                viewerTitle = entryLabel,
+                                viewerSubtitle = normalizedHeader.orEmpty(),
+                                viewerLanguage = rawLang,
+                                textTag = "process-tool-input",
+                                colors = colors,
+                                highlightLanguage = rawLang,
+                                streaming = running,
+                                inlineFolds = inlineFolds,
+                            )
                         }
                     }
                 }
             }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 260.dp)
-                    .onSizeChanged { viewportHeightPx = it.height.toFloat() }
-                    .clipToBounds()
-                    .nestedScroll(scrollBoundary)
-                    .verticalScroll(vScroll)
-                    .padding(vertical = 8.dp),
-            ) {
-                Column(Modifier.fillMaxWidth()) {
-                    if (hasInput) {
-                        LumaSelectionContainer {
-                            ViewportWrappedCode(
-                                code = inputCode,
-                                visibleEnd = inputCode.length,
-                                language = inputPresentation.language,
-                                colors = colors,
-                                style = codeStyle,
-                                streamingHint = running && !hasOutput,
-                                viewportTopPx = { vScroll.value.toFloat() - padVPx },
-                                viewportHeightPx = { if (viewportHeightPx > 1f) viewportHeightPx else fallbackViewportPx },
-                                showSoftWrapIndicators = true,
-                                wrapIndicatorColor = wrapIndicatorColor,
-                                contentPaddingStart = SOFT_WRAP_GUTTER_START,
-                                contentPaddingEnd = SOFT_WRAP_GUTTER_END,
+            if (hasInput && showOutputSection) {
+                HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+            }
+            if (showOutputSection) {
+                Box(Modifier.fillMaxWidth().background(outputBg)) {
+                    if (hasOutput) {
+                        FoldedProcessText(
+                            text = displayDetail,
+                            foldKey = "${item.id}:out",
+                            style = codeStyle,
+                            textColor = if (failed) cardColors.errorText else cardColors.primaryText,
+                            cardColors = cardColors,
+                            viewerTitle = entryLabel,
+                            viewerSubtitle = normalizedHeader.orEmpty(),
+                            viewerLanguage = outputLanguage,
+                            leadingIcon = if (failed) MenuSymbol.WARNING else null,
+                            leadingIconTint = cardColors.errorText,
+                            textTag = "process-tool-output",
+                            colors = colors,
+                            highlightLanguage = outputLanguage,
+                            streaming = running,
+                            fullFileTarget = viewableFile.takeIf { showFileFooter && isReadFileTool },
+                            inlineFolds = inlineFolds,
+                        )
+                    } else {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (failed) {
+                                CompositionLocalProvider(LocalContentColor provides cardColors.errorText) {
+                                    MenuIcon(MenuSymbol.WARNING, size = 14.dp)
+                                }
+                            }
+                            Text(
+                                text = when {
+                                    running -> tr("等待工具输出…", "Waiting for tool output…")
+                                    failed -> tr("执行失败。", "Execution failed.")
+                                    cancelled -> tr("已取消。", "Cancelled.")
+                                    else -> tr("工具未返回文本输出。", "Tool returned no text output.")
+                                },
+                                modifier = Modifier.testTag("process-tool-output"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (failed) cardColors.errorText else cardColors.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    if (showDivider) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = SOFT_WRAP_GUTTER_START, end = SOFT_WRAP_GUTTER_END)
-                                .height(singleLineHeightDp)
-                                .drawBehind {
-                                    val y = size.height / 2f
-                                    drawLine(dividerColor, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
-                                },
-                        )
-                    }
-                    if (showOutputSlot) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .onGloballyPositioned { coords -> outputOffsetY = coords.positionInParent().y },
-                        ) {
-                            if (hasOutput) {
-                                LumaSelectionContainer {
-                                    ViewportWrappedCode(
-                                        code = displayDetail,
-                                        visibleEnd = displayDetail.length,
-                                        language = processOutputLanguage(item),
-                                        colors = colors,
-                                        style = codeStyle,
-                                        streamingHint = running,
-                                        viewportTopPx = { vScroll.value.toFloat() - padVPx - outputOffsetY },
-                                        viewportHeightPx = { if (viewportHeightPx > 1f) viewportHeightPx else fallbackViewportPx },
-                                        showSoftWrapIndicators = true,
-                                        wrapIndicatorColor = wrapIndicatorColor,
-                                        contentPaddingStart = SOFT_WRAP_GUTTER_START,
-                                        contentPaddingEnd = SOFT_WRAP_GUTTER_END,
-                                    )
-                                }
-                            } else {
-                                Box(Modifier.padding(start = SOFT_WRAP_GUTTER_START, end = SOFT_WRAP_GUTTER_END)) {
-                                    Text(
-                                        if (running) tr("等待工具输出…", "Waiting for tool output…") else tr("工具未返回文本输出。", "Tool returned no text output."),
-                                        fontFamily = termFont,
-                                        style = codeStyle,
-                                        color = colors.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
+            }
+            if (showFileFooter && viewableFile != null) {
+                val range = formatProcessLineRangeLabel(viewableFile.startLine, viewableFile.endLine)
+                val openLabel = if (range.isNotEmpty()) {
+                    tr("打开 ${viewableFile.fileName} ($range)", "Open ${viewableFile.fileName} ($range)")
+                } else {
+                    tr("打开 ${viewableFile.fileName}", "Open ${viewableFile.fileName}")
+                }
+                ProcessCardFooterButton(
+                    label = openLabel,
+                    tint = cardColors.linkText,
+                    dividerColor = cardColors.divider,
+                    background = cardColors.footerSurface,
+                    icon = mediaFileSymbol(viewableFile.path, viewableFile.fileName),
+                    trailingChevron = true,
+                    modifier = Modifier.testTag("process-open-file"),
+                    onClick = {
+                        viewerActions?.previewFile(
+                            path = viewableFile.path,
+                            focusLine = viewableFile.startLine,
+                            focusEndLine = viewableFile.endLine,
+                        )
+                    },
+                )
             }
         }
     }
@@ -1068,9 +2196,10 @@ internal fun groupProcessRunSlices(
     fun isReasoning(item: ConversationItem) = item.kind == "reasoning"
     fun isMergeableRead(item: ConversationItem) =
         !isReasoning(item) && processCategory(item, cli) == ProcessCategory.Read && item.outcome != "failed" && hasSingleFileReadPreview(item)
-    fun isMergeableEdit(item: ConversationItem) =
+    fun hasEditDetails(item: ConversationItem) =
         !isReasoning(item) && processCategory(item, cli) == ProcessCategory.Edit &&
-            item.outcome != "failed" && item.id != initiallyOpenItem && hasProcessEditPreview(item)
+            item.outcome != "failed" && hasProcessEditPreview(item)
+    fun isMergeableEdit(item: ConversationItem) = item.id != initiallyOpenItem && hasEditDetails(item)
     val result = mutableListOf<ProcessRunSlice>()
     var i = 0
     while (i < entries.size) {
@@ -1099,6 +2228,11 @@ internal fun groupProcessRunSlices(
                 result += ProcessRunSlice.Single(current)
                 i++
             }
+            continue
+        }
+        if (current.id == initiallyOpenItem && current.kind == "fileChange" && hasEditDetails(current)) {
+            result += ProcessRunSlice.EditGroup(listOf(current))
+            i++
             continue
         }
         if (isMergeableEdit(current)) {
@@ -1147,9 +2281,9 @@ private fun ProcessReadBatchEntry(
     val running = entries.any { it.outcome == "running" }
     val colors = MaterialTheme.colorScheme
     val palette = remember(colors) { processRowPalette(colors) }
+    val cardColors = remember(colors) { processCardColors(colors) }
     val labelColor = palette.emphasis
     val contextColor = palette.text
-    val sepColor = palette.separator
     val langCode = LumaI18n.langCode()
     val batchToolLabel = remember(entries, cli, langCode) {
         val labels = entries.map { processEntryLabel(it, cli) }.distinct()
@@ -1159,11 +2293,18 @@ private fun ProcessReadBatchEntry(
         formatProcessReadBatchSummary(entries, cli)
     }
     val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val anchorHost = LocalConversationViewportAnchor.current
+    val headerCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val inlineFolds = remember { ArrayList<ProcessInlineFoldEntry>() }
+    DisposableEffect(Unit) {
+        onDispose { headerCoords[0] = null }
+    }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .onGloballyPositioned { headerCoords[0] = it }
+                .clip(RoundedCornerShape(8.dp))
                 .clickable {
                     onManualLayoutToggle?.invoke()
                     onToggle()
@@ -1172,32 +2313,48 @@ private fun ProcessReadBatchEntry(
                     stateDescription = (if (running) tr("进行中 · ", "Running · ") else "") + if (expanded) tr("收起批量读取", "Collapse batch read") else tr("展开批量读取", "Expand batch read")
                 }
                 .processRowShimmer(active = running, shimmerPeak = palette.shimmerPeak)
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             CompositionLocalProvider(LocalContentColor provides labelColor) {
                 MenuIcon(MenuSymbol.FOLDER, size = 16.dp)
             }
-            Text(
-                buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = labelColor)) {
-                        append(batchToolLabel)
-                    }
-                    if (fileNamesSummary.isNotBlank()) {
-                        withStyle(SpanStyle(color = sepColor)) { append(" · ") }
-                        withStyle(SpanStyle(color = contextColor)) {
-                            append(fileNamesSummary)
-                        }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (fileNamesSummary.isBlank()) {
+                Text(
+                    batchToolLabel,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = labelColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        batchToolLabel,
+                        modifier = Modifier.widthIn(max = 160.dp),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = labelColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        fileNamesSummary,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = contextColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
-        TopReveal(
+        ProcessDetailReveal(
             expanded = expanded,
             previewFraction = previewDetailFraction.takeIf { entries.any { e -> e.id == initiallyOpenItem } },
         ) {
@@ -1238,35 +2395,35 @@ private fun ProcessReadBatchEntry(
                     }
                 }
             }
-            val headerBg = contentBlockColors(colors).header
-            val bodyBg = contentBlockColors(colors).surface
             Box(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp, bottom = 8.dp),
             ) {
                 Surface(
-                    shape = LumaCardShape(12.dp),
-                    color = bodyBg,
+                    shape = RoundedCornerShape(8.dp),
+                    color = cardColors.codeSurface,
+                    border = BorderStroke(0.5.dp, cardColors.border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.fillMaxWidth()) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .background(headerBg)
+                                .background(cardColors.tabBarSurface)
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val tabShape = LumaCardShape(8.dp)
+                            val tabShape = RoundedCornerShape(6.dp)
                             entries.forEachIndexed { idx, entry ->
                                 val h = tabHeaders[idx]
                                 val selected = entry.id == activeEntry.id
                                 Surface(
                                     shape = tabShape,
-                                    color = if (selected) contentBlockColors(colors).selected else contentBlockColors(colors).tab,
+                                    color = if (selected) cardColors.tabSelectedSurface else cardColors.tabSurface,
+                                    border = if (selected) BorderStroke(0.5.dp, cardColors.border) else null,
                                     modifier = Modifier
                                         .clip(tabShape)
                                         .selectable(selected = selected, role = Role.Tab) {
@@ -1286,15 +2443,14 @@ private fun ProcessReadBatchEntry(
                                             style = MaterialTheme.typography.labelMedium.copy(
                                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                             ),
-                                            color = if (selected) colors.onSurface else colors.onSurfaceVariant,
-                                            fontFamily = terminalFont(),
+                                            color = if (selected) cardColors.primaryText else cardColors.secondaryText,
                                             maxLines = 1,
                                         )
                                         if (h.rangeLabel.isNotBlank()) {
                                             Text(
                                                 h.rangeLabel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                                color = cardColors.mutedText,
                                                 fontFamily = terminalFont(),
                                                 maxLines = 1,
                                             )
@@ -1303,27 +2459,24 @@ private fun ProcessReadBatchEntry(
                                 }
                             }
                         }
-                        key(activeEntry.id) {
-                            val (resolvedActivePreview, resolvingActive) = rememberResolvedReadPreview(activePreview)
-                            ProcessReadFileBody(activeEntry, resolvedActivePreview, resolvingActive)
+                        HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .tapToCollapseToolBody(enabled = expanded) {
+                                    collapseProcessBody(anchorHost, onManualLayoutToggle, headerCoords, inlineFolds, onClose = onToggle)
+                                },
+                        ) {
+                            key(activeEntry.id) {
+                                val (resolvedActivePreview, resolvingActive) = rememberResolvedReadPreview(activePreview)
+                                ProcessReadFileBody(activeEntry, resolvedActivePreview, resolvingActive, inlineFolds = inlineFolds)
+                            }
                         }
                     }
                 }
             }
         }
     }
-}
-
-private val rejectedReadPreviewSchemes = setOf("content:", "android.resource:", "http:", "https:", "data:")
-
-internal fun isAllowedReadPreviewSource(rawPath: String): Boolean {
-    val trimmed = rawPath.trim()
-    if (trimmed.isEmpty() || '\u0000' in trimmed) return false
-    val lower = trimmed.lowercase(Locale.ROOT)
-    if (rejectedReadPreviewSchemes.any { lower.startsWith(it) }) return false
-    val schemeMatch = Regex("^[A-Za-z][A-Za-z0-9+.-]*:").find(lower)
-    if (schemeMatch != null && schemeMatch.value !in setOf("file:", "sandbox:")) return false
-    return true
 }
 
 internal fun readBoundedUtf8Text(file: File, maxBytes: Int = MAX_PROCESS_PREVIEW_CHARS): String? {
@@ -1394,10 +2547,26 @@ private fun rememberResolvedReadPreview(
         val loaded = withContext(Dispatchers.IO) {
             try {
                 val resource = MediaResource(basePreview.filePath, basePreview.fileName, "text/plain").inContext(mediaContext)
-                val resolved = runCatching { actions.resolveMedia(resource) }.getOrNull()
-                val localPath = resolved?.uri?.let { Uri.parse(it).path }
-                val rawText = if (!localPath.isNullOrBlank()) {
-                    readBoundedUtf8Text(File(localPath), MAX_PROCESS_PREVIEW_CHARS)
+                val resolved = try {
+                    actions.resolveMedia(resource)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                val resolvedUri = resolved?.uri
+                val rawText = if (!resolvedUri.isNullOrBlank()) {
+                    val pin = SessionMediaResolver.pinUri(resolvedUri)
+                    try {
+                        val localPath = Uri.parse(resolvedUri).path
+                        if (!localPath.isNullOrBlank()) {
+                            readBoundedUtf8Text(File(localPath), MAX_PROCESS_PREVIEW_CHARS)
+                        } else {
+                            null
+                        }
+                    } finally {
+                        SessionMediaResolver.unpinPath(pin)
+                    }
                 } else {
                     null
                 }
@@ -1420,23 +2589,28 @@ private fun rememberResolvedReadPreview(
 private fun ProcessSingleReadPreviewCard(
     item: ConversationItem,
     preview: ProcessReadPreview,
+    bodyTapEnabled: Boolean = false,
+    onCollapse: (List<ProcessInlineFoldEntry>) -> Unit,
 ) {
     val (resolvedPreview, resolvingFile) = rememberResolvedReadPreview(preview)
     val colors = MaterialTheme.colorScheme
-    val headerBg = contentBlockColors(colors).header
-    val bodyBg = contentBlockColors(colors).surface
+    val cardColors = remember(colors) { processCardColors(colors) }
+    val inlineFolds = remember(item.id) { ArrayList<ProcessInlineFoldEntry>() }
     Surface(
-        shape = LumaCardShape(12.dp),
-        color = bodyBg,
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = cardColors.codeSurface,
+        border = BorderStroke(0.5.dp, cardColors.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tapToCollapseToolBody(enabled = bodyTapEnabled) { onCollapse(inlineFolds) },
     ) {
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 30.dp)
-                    .background(headerBg)
-                    .padding(horizontal = 12.dp),
+                    .heightIn(min = 32.dp)
+                    .background(cardColors.tabBarSurface)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1449,17 +2623,15 @@ private fun ProcessSingleReadPreviewCard(
                 ) {
                     Text(
                         resolvedPreview.fileName,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.onSurface,
-                        fontFamily = terminalFont(),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = cardColors.primaryText,
                         maxLines = 1,
                     )
                     if (resolvedPreview.parentDir.isNotBlank()) {
                         Text(
                             resolvedPreview.parentDir,
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.65f),
-                            fontFamily = terminalFont(),
+                            color = cardColors.mutedText,
                             maxLines = 1,
                         )
                     }
@@ -1468,12 +2640,13 @@ private fun ProcessSingleReadPreviewCard(
                     Text(
                         resolvedPreview.rangeLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant.copy(alpha = 0.78f),
+                        color = cardColors.mutedText,
                         fontFamily = terminalFont(),
                     )
                 }
             }
-            ProcessReadFileBody(item, resolvedPreview, resolvingFile)
+            HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+            ProcessReadFileBody(item, resolvedPreview, resolvingFile, inlineFolds = inlineFolds)
         }
     }
 }
@@ -1483,129 +2656,203 @@ private fun ProcessReadFileBody(
     item: ConversationItem,
     preview: ProcessReadPreview,
     resolving: Boolean = false,
+    inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    if (preview.cleanText.isBlank()) {
-        Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text(
-                when {
-                    item.outcome == "running" || resolving -> tr("正在读取文件…", "Reading file…")
-                    !preview.resolveFromFile -> tr("未返回文件内容。", "No file content returned.")
-                    else -> tr("文件为空。", "File is empty.")
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
-        }
-        return
+    val cardColors = remember(colors) { processCardColors(colors) }
+    val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val viewerActions = LocalProcessViewerActions.current
+    val fullFilePath = preview.filePath.takeIf {
+        it.isNotBlank() &&
+            isAllowedReadPreviewSource(it) &&
+            !it.endsWith("/") &&
+            !it.endsWith("\\")
     }
-    if (preview.language in setOf("md", "markdown") && preview.lines.size <= 160) {
-        val vScroll = rememberScrollState()
-        val hScroll = rememberScrollState()
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 240.dp)
-                .clipToBounds()
-                .codeBlockScrollBoundary(vScroll, hScroll)
-                .verticalScroll(vScroll)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            NativeMarkdown(preview.cleanText)
-        }
-        return
-    }
-    val vScroll = rememberScrollState()
-    val hScroll = rememberScrollState()
-    val gutterBg = contentBlockColors(colors).header
-    val borderColor = colors.outlineVariant.copy(alpha = 0.38f)
-    val displayLines = remember(preview.lines) {
-        if (preview.lines.size > MAX_PROCESS_DISPLAY_ROWS) preview.lines.subList(0, MAX_PROCESS_DISPLAY_ROWS) else preview.lines
-    }
-    val omittedLineCount = (preview.lines.size - displayLines.size).coerceAtLeast(0)
-    val displayCleanText = remember(preview.cleanText, preview.lines, displayLines) {
-        if (omittedLineCount == 0) preview.cleanText else displayLines.joinToString("\n") { it.text }
-    }
-    val maxReadDigits = remember(displayLines) {
-        displayLines.maxOfOrNull { it.lineNumber.toString().length }?.coerceAtLeast(2) ?: 2
-    }
-    val readGutterWidth = when {
-        maxReadDigits <= 3 -> 42.dp
-        maxReadDigits == 4 -> 50.dp
-        else -> 58.dp
-    }
-    val termFont = terminalFont()
-    val codeStyle = MaterialTheme.typography.bodySmall.copy(
-        fontFamily = termFont,
-        fontFeatureSettings = com.termux.view.BundledTerminalFonts.FEATURE_SETTINGS,
-        letterSpacing = 0.sp,
-        lineHeight = 19.sp,
-        platformStyle = PlatformTextStyle(includeFontPadding = false),
-        lineHeightStyle = LineHeightStyle(
-            alignment = LineHeightStyle.Alignment.Center,
-            trim = LineHeightStyle.Trim.None,
-        ),
-    )
-    val gutterTextStyle = codeStyle.copy(color = colors.onSurfaceVariant.copy(alpha = 0.55f))
-    val density = LocalDensity.current
-    val fallbackViewportPx = with(density) { 236.dp.toPx() }
-    var viewportHeightPx by remember { mutableFloatStateOf(0f) }
+    val canOpenInViewer = fullFilePath != null && item.outcome != "running"
 
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(max = 236.dp)
-            .onSizeChanged { viewportHeightPx = it.height.toFloat() }
-            .clipToBounds()
-            .codeBlockScrollBoundary(vScroll, hScroll)
-            .verticalScroll(vScroll),
-    ) {
+    @Composable
+    fun OpenReadFileFooter() {
+        val targetPath = fullFilePath ?: return
+        if (!canOpenInViewer) return
+        val range = preview.rangeLabel.ifBlank { formatProcessLineRangeLabel(preview.startLine, preview.endLine) }
+        val label = if (range.isNotEmpty()) {
+            tr("打开 ${preview.fileName} ($range)", "Open ${preview.fileName} ($range)")
+        } else {
+            tr("打开 ${preview.fileName}", "Open ${preview.fileName}")
+        }
+        ProcessCardFooterButton(
+            label = label,
+            tint = cardColors.linkText,
+            dividerColor = cardColors.divider,
+            background = cardColors.footerSurface,
+            icon = mediaFileSymbol(targetPath, preview.fileName),
+            trailingChevron = true,
+            modifier = Modifier.testTag("process-read-open-file"),
+            onClick = {
+                viewerActions?.previewFile(
+                    path = targetPath,
+                    focusLine = preview.startLine,
+                    focusEndLine = preview.endLine,
+                )
+            },
+        )
+    }
+
+    if (preview.cleanText.isBlank()) {
         Column(Modifier.fillMaxWidth()) {
-            ViewportNoWrapCodeBlock(
-                code = displayCleanText,
-                language = preview.language,
-                colors = colors,
-                style = codeStyle,
-                streamingHint = false,
-                hScroll = hScroll,
-                viewportTopPx = { vScroll.value.toFloat() },
-                viewportHeightPx = { if (viewportHeightPx > 1f) viewportHeightPx else fallbackViewportPx },
-                gutterWidth = if (preview.sourceLinesKnown) readGutterWidth else 0.dp,
-                gutterBg = gutterBg,
-                gutterDividerColor = borderColor,
-                gutterTextStyle = gutterTextStyle,
-                gutterPadEnd = 6.dp,
-                lineNumberAt = if (preview.sourceLinesKnown) {
-                    { idx -> displayLines.getOrNull(idx)?.lineNumber?.toString() ?: "" }
-                } else {
-                    null
-                },
-                contentPaddingHorizontal = 12.dp,
-                contentPaddingVertical = 8.dp,
+            Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    when {
+                        item.outcome == "running" || resolving -> tr("正在读取文件…", "Reading file…")
+                        !preview.resolveFromFile -> tr("未返回文件内容。", "No file content returned.")
+                        else -> tr("文件为空。", "File is empty.")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cardColors.secondaryText,
+                )
+            }
+            OpenReadFileFooter()
+        }
+        return
+    }
+
+    val totalLines = preview.lines.size
+    val isFoldable = totalLines > PROCESS_FOLD_DEFAULT_LINES
+    val canExpandInline = totalLines <= PROCESS_INLINE_EXPAND_MAX_LINES && preview.cleanText.length <= PROCESS_INLINE_CODE_EXPAND_MAX_CHARS
+    var expandedAll by rememberSaveable(item.id, preview.filePath) { mutableStateOf(false) }
+    val latestInlineExpanded by rememberUpdatedState(isFoldable && canExpandInline && expandedAll)
+    if (inlineFolds != null) {
+        DisposableEffect(inlineFolds, item.id, preview.filePath) {
+            val entry = ProcessInlineFoldEntry(
+                isExpanded = { latestInlineExpanded },
+                collapse = { expandedAll = false },
             )
-            if (omittedLineCount > 0) {
-                HorizontalDivider(thickness = 1.dp, color = borderColor.copy(alpha = 0.28f))
+            inlineFolds.add(entry)
+            onDispose { inlineFolds.remove(entry) }
+        }
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        ProcessFoldHeightContainer(expanded = isFoldable && canExpandInline && expandedAll) { showFullContent ->
+            val visibleLines = remember(preview.lines, showFullContent, isFoldable) {
+                if (!isFoldable || showFullContent) {
+                    preview.lines
+                } else {
+                    preview.lines.take(PROCESS_FOLD_DEFAULT_LINES)
+                }
+            }
+            val visibleCleanText = remember(preview.cleanText, preview.lines, visibleLines) {
+                if (visibleLines.size == preview.lines.size) preview.cleanText else visibleLines.joinToString("\n") { it.text }
+            }
+            if (preview.language in setOf("md", "markdown") && preview.lines.size <= 160) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .background(gutterBg)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        tr("… 已省略剩余 $omittedLineCount 行", "… $omittedLineCount more lines omitted"),
-                        fontFamily = termFont,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                    NativeMarkdown(visibleCleanText)
+                }
+            } else {
+                val hScroll = rememberScrollState()
+                val maxReadLine = remember(visibleLines) {
+                    visibleLines.maxOfOrNull { it.lineNumber } ?: 1
+                }
+                val termFont = terminalFont()
+                val codeStyle = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = termFont,
+                    fontFeatureSettings = com.termux.view.BundledTerminalFonts.FEATURE_SETTINGS,
+                    letterSpacing = 0.sp,
+                    lineHeight = 19.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    lineHeightStyle = LineHeightStyle(
+                        alignment = LineHeightStyle.Alignment.Center,
+                        trim = LineHeightStyle.Trim.None,
+                    ),
+                )
+                val codeFontSizeSp = codeStyle.fontSize.value.takeIf { it > 0f }?.roundToInt() ?: 12
+                val readGutterWidth = codeGutterWidthDp(maxReadLine, fontSizeSp = codeFontSizeSp)
+                val gutterTextStyle = codeStyle.copy(
+                    fontSize = (codeFontSizeSp * 0.84f).coerceAtLeast(8f).sp,
+                    color = cardColors.mutedText,
+                    fontFeatureSettings = "tnum",
+                )
+                val viewportTracker = rememberWindowViewportTracker()
+                val viewportFrozen = LocalCodeViewportFrozen.current
+                SideEffect {
+                    if (!viewportFrozen) viewportTracker.refreshIfAttached()
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            viewportTracker.update(coords, frozen = viewportFrozen)
+                        }
+                        .horizontalScrollBoundary(hScroll),
+                ) {
+                    ViewportNoWrapCodeBlock(
+                        code = visibleCleanText,
+                        language = preview.language,
+                        colors = colors,
+                        style = codeStyle,
+                        streamingHint = false,
+                        hScroll = hScroll,
+                        viewportTopPx = viewportTracker::viewportTopPx,
+                        viewportHeightPx = viewportTracker::viewportHeightPx,
+                        gutterWidth = if (preview.sourceLinesKnown) readGutterWidth else 0.dp,
+                        gutterBg = cardColors.gutterSurface,
+                        gutterDividerColor = cardColors.divider,
+                        gutterTextStyle = gutterTextStyle,
+                        gutterPadEnd = 5.dp,
+                        lineNumberAt = if (preview.sourceLinesKnown) {
+                            { idx -> visibleLines.getOrNull(idx)?.lineNumber?.toString() ?: "" }
+                        } else {
+                            null
+                        },
+                        contentPaddingHorizontal = if (preview.sourceLinesKnown) 8.dp else 10.dp,
+                        contentPaddingVertical = 8.dp,
                     )
                 }
             }
         }
+        if (isFoldable) {
+            if (canExpandInline) {
+                ProcessCardFooterButton(
+                    label = if (expandedAll) {
+                        tr("收起", "Collapse")
+                    } else {
+                        tr("显示全部 $totalLines 行", "Show all $totalLines lines")
+                    },
+                    tint = cardColors.secondaryText,
+                    dividerColor = cardColors.divider,
+                    background = cardColors.codeSurface,
+                    modifier = Modifier.testTag("process-read-fold-toggle"),
+                    onClick = {
+                        onManualLayoutToggle?.invoke()
+                        expandedAll = !expandedAll
+                    },
+                )
+            } else if (fullFilePath == null) {
+                ProcessCardFooterButton(
+                    label = tr("在查看器中查看全部 $totalLines 行", "View all $totalLines lines in viewer"),
+                    tint = cardColors.linkText,
+                    dividerColor = cardColors.divider,
+                    background = cardColors.footerSurface,
+                    icon = mediaFileSymbol(preview.filePath, preview.fileName),
+                    trailingChevron = true,
+                    modifier = Modifier.testTag("process-read-open-text-viewer"),
+                    onClick = {
+                        viewerActions?.previewTextContent(
+                            title = preview.fileName,
+                            subtitle = preview.parentDir,
+                            text = preview.cleanText,
+                            languageHint = preview.language,
+                        )
+                    },
+                )
+            }
+        }
+        OpenReadFileFooter()
     }
-}
-
-private fun editSmoothStep(edge0: Float, edge1: Float, x: Float): Float {
-    val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
-    return t * t * (3f - 2f * t)
 }
 
 @Composable
@@ -1673,107 +2920,49 @@ internal fun ProcessEditCardGroup(
     val mergedRenderKeys = remember(mergedEdits) { uniqueProcessRenderKeys(mergedEdits.map { it.id }, prefix = "edit") }
     val colors = MaterialTheme.colorScheme
     val dark = codePaletteDark(colors)
-    val headerBg = contentBlockColors(colors).header
-    val bodyBg = contentBlockColors(colors).surface
+    val cardColors = remember(colors) { processCardColors(colors) }
     val editPalette = codePalette(dark)
     val addTextColor = editPalette.added
     val delTextColor = editPalette.removed
     val onManualLayoutToggle = LocalManualLayoutToggle.current
-
-    val expandedFlags = BooleanArray(mergedEdits.size)
-    val matchingPreviews = arrayOfNulls<Float>(mergedEdits.size)
-    val openFractions = ArrayList<() -> Float>(mergedEdits.size)
-    val toggleHandlers = ArrayList<() -> Unit>(mergedEdits.size)
-
-    mergedEdits.forEachIndexed { index, merged ->
-        val renderKey = mergedRenderKeys[index]
-        key(renderKey) {
-            val mergedEntryIds = merged.entries.map { it.id }
-            val isInitiallyOpen = initiallyOpenItem != null && merged.entries.any { it.id == initiallyOpenItem }
-            val expanded = activeExpansion.isAnyExpanded(mergedEntryIds)
-            val previewFrac = previewDetailFraction.takeIf { isInitiallyOpen }
-            val animState = animateFloatAsState(
-                targetValue = if (expanded) 1f else 0f,
-                animationSpec = revealSpring(),
-                label = "process-edit-open",
-            )
-            expandedFlags[index] = expanded
-            matchingPreviews[index] = previewFrac
-            openFractions += { (previewFrac ?: revealFraction(animState.value)).coerceIn(0f, 1f) }
-            toggleHandlers += {
-                onManualLayoutToggle?.invoke()
-                activeExpansion.toggleItems(mergedEntryIds)
-            }
-        }
-    }
-
-    val rowVerticalPad = if (mergedEdits.size > 1) 6.dp else 5.dp
+    val anchorHost = LocalConversationViewportAnchor.current
     val palette = remember(colors) { processRowPalette(colors) }
+
     Column(Modifier.fillMaxWidth()) {
         mergedEdits.forEachIndexed { index, merged ->
             val renderKey = mergedRenderKeys[index]
             key(renderKey) {
                 entryState.SaveableStateProvider(renderKey) {
+                    val mergedEntryIds = merged.entries.map { it.id }
+                    val isInitiallyOpen = initiallyOpenItem != null && merged.entries.any { it.id == initiallyOpenItem }
+                    val expanded = activeExpansion.isAnyExpanded(mergedEntryIds)
+                    val previewFrac = previewDetailFraction.takeIf { isInitiallyOpen }
                     val running = merged.outcome == "running"
-                    val labelColor = palette.emphasis
-                    val contextColor = palette.text
-                    val sepColor = palette.separator
-                    var headerHeightPx by remember { mutableIntStateOf(0) }
-                    val clipBuffer = remember { Path() }
-                    val expanded = expandedFlags[index]
-                    val previewFrac = matchingPreviews[index]
-                    val fractionProvider = openFractions[index]
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .drawWithContent {
-                                val f = fractionProvider()
-                                if (f <= 0.001f || size.width <= 1f || size.height <= 1f) {
-                                    drawContent()
-                                    return@drawWithContent
-                                }
-                                val fPrev = if (index > 0) openFractions[index - 1]() else 0f
-                                val fNext = if (index < mergedEdits.lastIndex) openFractions[index + 1]() else 0f
-                                val frameAlpha = editSmoothStep(0.04f, 0.48f, f)
-                                val topJoin = editSmoothStep(0.04f, 0.72f, minOf(fPrev, f))
-                                val bottomJoin = editSmoothStep(0.04f, 0.72f, minOf(f, fNext))
-                                val maxR = 12.dp.toPx()
-                                val topR = maxR * (1f - topJoin)
-                                val bottomR = maxR * (1f - bottomJoin)
-
-                                clipBuffer.reset()
-                                clipBuffer.addRoundRect(
-                                    RoundRect(
-                                        left = 0f,
-                                        top = 0f,
-                                        right = size.width,
-                                        bottom = size.height,
-                                        topLeftCornerRadius = CornerRadius(topR),
-                                        topRightCornerRadius = CornerRadius(topR),
-                                        bottomLeftCornerRadius = CornerRadius(bottomR),
-                                        bottomRightCornerRadius = CornerRadius(bottomR),
-                                    ),
-                                )
-                                clipPath(clipBuffer) {
-                                    val headerH = headerHeightPx.toFloat().coerceIn(0f, size.height)
-                                    drawRect(bodyBg.copy(alpha = bodyBg.alpha * frameAlpha),
-                                        topLeft = Offset(0f, headerH), size = Size(size.width, size.height - headerH))
-                                    drawRect(headerBg.copy(alpha = headerBg.alpha * frameAlpha), size = Size(size.width, headerH))
-                                    this@drawWithContent.drawContent()
-                                }
-                            },
-                    ) {
+                    val failed = merged.outcome == "failed"
+                    val labelColor = if (failed) palette.error else palette.emphasis
+                    val contextColor = if (failed) palette.error.copy(alpha = 0.82f) else palette.text
+                    val headerCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+                    val inlineFolds = remember(merged.id) { ArrayList<ProcessInlineFoldEntry>() }
+                    DisposableEffect(Unit) {
+                        onDispose { headerCoords[0] = null }
+                    }
+                    Column(Modifier.fillMaxWidth()) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .onSizeChanged { headerHeightPx = it.height }
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { toggleHandlers[index]() }
+                                .onGloballyPositioned { headerCoords[0] = it }
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onManualLayoutToggle?.invoke()
+                                    activeExpansion.toggleItems(mergedEntryIds)
+                                }
                                 .semantics {
+                                    this[ProcessRowIconKey] = MenuSymbol.EDIT_DOCUMENT
+                                    this[ProcessRowTintKey] = labelColor
                                     stateDescription = (if (running) tr("进行中 · ", "Running · ") else "") + if (expanded) tr("收起${merged.toolLabel}", "Collapse ${merged.toolLabel}") else tr("展开${merged.toolLabel}", "Expand ${merged.toolLabel}")
                                 }
                                 .processRowShimmer(active = running, shimmerPeak = palette.shimmerPeak)
-                                .padding(horizontal = 6.dp, vertical = rowVerticalPad),
+                                .padding(horizontal = 4.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -1783,22 +2972,26 @@ internal fun ProcessEditCardGroup(
                             EditHeaderTitleLayout(
                                 modifier = Modifier.weight(1f),
                                 title = {
-                                    Text(
-                                        buildAnnotatedString {
-                                            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = labelColor)) {
-                                                append(merged.toolLabel)
-                                            }
-                                            if (merged.fileName.isNotBlank() && merged.fileName != merged.toolLabel) {
-                                                withStyle(SpanStyle(color = sepColor)) { append(" · ") }
-                                                withStyle(SpanStyle(color = contextColor)) {
-                                                    append(merged.fileName)
-                                                }
-                                            }
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            merged.toolLabel,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = labelColor,
+                                            maxLines = 1,
+                                        )
+                                        if (merged.fileName.isNotBlank() && merged.fileName != merged.toolLabel) {
+                                            Text(
+                                                merged.fileName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = contextColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                 },
                                 countBadge = if (merged.editCount > 1) {
                                     {
@@ -1826,8 +3019,7 @@ internal fun ProcessEditCardGroup(
                                         Text(
                                             merged.parentDir.trimEnd('/'),
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = terminalFont(),
-                                            color = colors.onSurfaceVariant.copy(alpha = 0.56f),
+                                            color = cardColors.mutedText,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -1858,17 +3050,50 @@ internal fun ProcessEditCardGroup(
                                 }
                             }
                         }
-                        TopReveal(
+                        ProcessDetailReveal(
                             expanded = expanded,
                             previewFraction = previewFrac,
-                            fractionProvider = if (previewFrac == null) fractionProvider else null,
                         ) {
-                            StreamingDiffViewer(
-                                hunks = merged.hunks,
-                                language = merged.language,
-                                running = running,
-                                colors = colors,
-                            )
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp, bottom = 8.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = cardColors.codeSurface,
+                                    border = BorderStroke(0.5.dp, cardColors.border),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .tapToCollapseToolBody(enabled = expanded) {
+                                            collapseProcessBody(anchorHost, onManualLayoutToggle, headerCoords, inlineFolds) {
+                                                activeExpansion.toggleItems(mergedEntryIds)
+                                            }
+                                        }
+                                        .testTag("process-edit-detail-card"),
+                                ) {
+                                    if (merged.files.isEmpty()) {
+                                        StreamingDiffViewer(merged, running, colors, inlineFolds)
+                                    } else {
+                                        Column(Modifier.fillMaxWidth()) {
+                                            merged.files.forEachIndexed { index, file ->
+                                                key(file.preview.filePath, index) {
+                                                    if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = cardColors.divider)
+                                                    Text(
+                                                        file.preview.parentDir + file.preview.fileName,
+                                                        modifier = Modifier.fillMaxWidth()
+                                                            .background(cardColors.tabBarSurface)
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = cardColors.secondaryText,
+                                                    )
+                                                    StreamingDiffViewer(merged, running, colors, inlineFolds, file)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1896,27 +3121,92 @@ internal fun uniqueProcessRenderKeys(ids: List<String>, prefix: String = "entry"
 
 @Composable
 private fun StreamingDiffViewer(
-    hunks: List<ProcessEditHunk>,
-    language: String,
+    merged: MergedProcessEdit,
     running: Boolean,
     colors: ColorScheme,
+    inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
+    file: ProcessEditFile? = null,
 ) {
+    val hunks = file?.hunks ?: merged.hunks
+    val language = file?.preview?.language ?: merged.language
+    val cardColors = remember(colors) { processCardColors(colors) }
+    val haptic = LocalHapticFeedback.current
+    val onManualLayoutToggle = LocalManualLayoutToggle.current
+    val viewerActions = LocalProcessViewerActions.current
+    val editFilePath = (file?.preview?.filePath ?: merged.filePath).takeIf {
+        it.isNotBlank() &&
+            isAllowedReadPreviewSource(it) &&
+            !it.endsWith("/") &&
+            !it.endsWith("\\")
+    }
+    val editFocusRange = remember(hunks) {
+        val changedHunk = hunks.firstOrNull { hunk ->
+            hunk.diffLines.any { it.kind != DiffLineKind.CONTEXT }
+        } ?: hunks.firstOrNull()
+        val firstChanged = changedHunk?.diffLines
+            ?.filter { it.kind != DiffLineKind.CONTEXT }
+            ?.mapNotNull { it.newLine ?: it.oldLine }
+            .orEmpty()
+        if (firstChanged.isEmpty()) {
+            val firstLine = changedHunk?.diffLines?.firstNotNullOfOrNull { it.newLine ?: it.oldLine }
+            firstLine to null
+        } else {
+            val start = firstChanged.minOrNull()
+            val end = firstChanged.maxOrNull()?.takeIf { start == null || it >= start }
+            start to end
+        }
+    }
+
+    @Composable
+    fun OpenEditFileFooter() {
+        val targetPath = editFilePath ?: return
+        if (running) return
+        val displayName = (file?.preview?.fileName ?: merged.fileName).ifBlank {
+            targetPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { targetPath }
+        }
+        ProcessCardFooterButton(
+            label = tr("打开 $displayName", "Open $displayName"),
+            tint = cardColors.linkText,
+            dividerColor = cardColors.divider,
+            background = cardColors.footerSurface,
+            icon = mediaFileSymbol(targetPath, displayName),
+            trailingChevron = true,
+            modifier = Modifier.testTag("process-edit-open-file"),
+            onClick = {
+                haptic.tick()
+                val mergedDiff = if (file != null) {
+                    file.preview.sourceDiff
+                } else if (hunks.isNotEmpty()) {
+                    buildMergedUnifiedDiff(merged).takeIf { it.isNotBlank() }
+                } else null
+                viewerActions?.previewFile(
+                    path = targetPath,
+                    focusLine = editFocusRange.first,
+                    focusEndLine = editFocusRange.second,
+                    diffOverlay = mergedDiff,
+                )
+            },
+        )
+    }
+
     if (hunks.isEmpty()) {
-        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text(
-                if (running) tr("正在写入变更…", "Writing changes…") else tr("未包含行级差异。", "No line-level diff included."),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
+        Column(Modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    if (running) tr("正在写入变更…", "Writing changes…") else tr("未包含行级差异。", "No line-level diff included."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cardColors.secondaryText,
+                )
+            }
+            OpenEditFileFooter()
         }
         return
     }
     val dark = codePaletteDark(colors)
-    val vScroll = rememberScrollState()
     val hScroll = rememberScrollState()
-    val borderColor = colors.outlineVariant.copy(alpha = 0.38f)
-    val hunkBandBg = contentBlockColors(colors).header
-    val gutterDefaultBg = contentBlockColors(colors).header
+    val borderColor = cardColors.divider
+    val hunkBandBg = cardColors.gutterSurface
+    val gutterDefaultBg = cardColors.gutterSurface
     val diffPalette = codePalette(dark)
     val addBarColor = diffPalette.added
     val delBarColor = diffPalette.removed
@@ -1936,122 +3226,136 @@ private fun StreamingDiffViewer(
             trim = LineHeightStyle.Trim.None,
         ),
     )
-    val gutterNumStyle = codeStyle.copy(color = colors.onSurfaceVariant.copy(alpha = 0.58f))
+    val codeFontSizeSp = codeStyle.fontSize.value.takeIf { it > 0f }?.roundToInt() ?: 12
+    val gutterNumStyle = codeStyle.copy(
+        fontSize = (codeFontSizeSp * 0.84f).coerceAtLeast(8f).sp,
+        color = cardColors.mutedText,
+        fontFeatureSettings = "tnum",
+    )
     val textMeasurer = rememberTextMeasurer(cacheSize = 512)
-    val (displayHunks, omittedDiffRows) = remember(hunks) {
-        val totalRows = hunks.sumOf { it.diffLines.size }
-        if (totalRows <= MAX_PROCESS_DISPLAY_ROWS) {
-            hunks to 0
-        } else {
-            var remaining = MAX_PROCESS_DISPLAY_ROWS
-            val capped = ArrayList<ProcessEditHunk>(hunks.size)
-            for (hunk in hunks) {
-                if (remaining <= 0) break
-                if (hunk.diffLines.size <= remaining) {
-                    capped += hunk
-                    remaining -= hunk.diffLines.size
-                } else {
-                    capped += hunk.copy(diffLines = hunk.diffLines.subList(0, remaining))
-                    remaining = 0
-                }
-            }
-            capped to (totalRows - MAX_PROCESS_DISPLAY_ROWS).coerceAtLeast(0)
+    val totalRows = remember(hunks) { hunks.sumOf { it.diffLines.size } }
+    val isFoldable = totalRows > PROCESS_FOLD_DEFAULT_LINES
+    var expandedAll by rememberSaveable(merged.id) { mutableStateOf(false) }
+    val latestInlineExpanded by rememberUpdatedState(isFoldable && expandedAll)
+    if (inlineFolds != null) {
+        DisposableEffect(inlineFolds, merged.id) {
+            val entry = ProcessInlineFoldEntry(
+                isExpanded = { latestInlineExpanded },
+                collapse = { expandedAll = false },
+            )
+            inlineFolds.add(entry)
+            onDispose { inlineFolds.remove(entry) }
         }
     }
-    val maxDigits = remember(displayHunks) {
-        displayHunks.maxOfOrNull { h ->
-            h.diffLines.maxOfOrNull { l ->
-                maxOf(l.oldLine?.toString()?.length ?: 0, l.newLine?.toString()?.length ?: 0)
-            } ?: 2
-        }?.coerceAtLeast(2) ?: 2
-    }
-    val gutterWidthDp = when {
-        maxDigits <= 2 -> 48.dp
-        maxDigits == 3 -> 56.dp
-        maxDigits == 4 -> 68.dp
-        else -> 80.dp
+    val viewportTracker = rememberWindowViewportTracker()
+    val viewportFrozen = LocalCodeViewportFrozen.current
+    SideEffect {
+        if (!viewportFrozen) viewportTracker.refreshIfAttached()
     }
 
-    val density = LocalDensity.current
-    val fallbackViewportPx = with(density) { 260.dp.toPx() }
-    val globalWidestLineWidthPx = rememberDiffWidestLineWidthPx(displayHunks, codeStyle)
-    var viewportHeightPx by remember { mutableFloatStateOf(0f) }
-
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(max = 260.dp)
-            .onSizeChanged { viewportHeightPx = it.height.toFloat() }
-            .clipToBounds()
-            .codeBlockScrollBoundary(vScroll, hScroll)
-            .verticalScroll(vScroll),
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            displayHunks.forEachIndexed { hunkIdx, hunk ->
-                if (hunkIdx > 0) {
-                    HorizontalDivider(thickness = 1.dp, color = borderColor.copy(alpha = 0.28f))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(hunkBandBg)
-                            .padding(horizontal = 10.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "⋯  " + hunk.headerLabel,
-                            fontFamily = termFont,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.66f),
-                            maxLines = 1,
-                        )
+    Column(Modifier.fillMaxWidth()) {
+        ProcessFoldHeightContainer(expanded = isFoldable && expandedAll) { showFullContent ->
+            val rowCap = if (!isFoldable || showFullContent) totalRows else PROCESS_FOLD_DEFAULT_LINES
+            val displayHunks = remember(hunks, rowCap) {
+                if (totalRows <= rowCap) {
+                    hunks
+                } else {
+                    var remaining = rowCap
+                    val capped = ArrayList<ProcessEditHunk>(hunks.size)
+                    for (hunk in hunks) {
+                        if (remaining <= 0) break
+                        if (hunk.diffLines.size <= remaining) {
+                            capped += hunk
+                            remaining -= hunk.diffLines.size
+                        } else {
+                            capped += hunk.copy(diffLines = hunk.diffLines.subList(0, remaining))
+                            remaining = 0
+                        }
                     }
-                    HorizontalDivider(thickness = 1.dp, color = borderColor.copy(alpha = 0.28f))
+                    capped
                 }
-                val vPad = if (hunkIdx == 0 && displayHunks.size == 1 && omittedDiffRows == 0) 6.dp else 5.dp
-                var rowOffsetInColumn by remember(hunkIdx) { mutableFloatStateOf(0f) }
-                ViewportDiffHunkView(
-                    diffLines = hunk.diffLines,
-                    language = language,
-                    colors = colors,
-                    codeStyle = codeStyle,
-                    gutterNumStyle = gutterNumStyle,
-                    gutterWidthDp = gutterWidthDp,
-                    gutterDefaultBg = gutterDefaultBg,
-                    borderColor = borderColor,
-                    addGutterBg = addGutterBg,
-                    addRowBg = addRowBg,
-                    addBarColor = addBarColor,
-                    delGutterBg = delGutterBg,
-                    delRowBg = delRowBg,
-                    delBarColor = delBarColor,
-                    vPad = vPad,
-                    hScroll = hScroll,
-                    minCodeContentWidthPx = globalWidestLineWidthPx,
-                    viewportTopPx = { vScroll.value.toFloat() - rowOffsetInColumn },
-                    viewportHeightPx = { if (viewportHeightPx > 1f) viewportHeightPx else fallbackViewportPx },
-                    gutterMeasurer = textMeasurer,
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        rowOffsetInColumn = coords.positionInParent().y
-                    },
-                )
             }
-            if (omittedDiffRows > 0) {
-                HorizontalDivider(thickness = 1.dp, color = borderColor.copy(alpha = 0.28f))
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(hunkBandBg)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        tr("… 已省略剩余 $omittedDiffRows 行", "… $omittedDiffRows more diff lines omitted"),
-                        fontFamily = termFont,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+            val maxLineNumber = remember(displayHunks) {
+                displayHunks.maxOfOrNull { h ->
+                    h.diffLines.maxOfOrNull { l ->
+                        maxOf(l.oldLine ?: 0, l.newLine ?: 0)
+                    } ?: 1
+                } ?: 1
+            }
+            val gutterWidthDp = diffGutterWidthDp(maxLineNumber, fontSizeSp = codeFontSizeSp)
+            val globalWidestLineWidthPx = rememberDiffWidestLineWidthPx(displayHunks, codeStyle)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        viewportTracker.update(coords, frozen = viewportFrozen)
+                    }
+                    .horizontalScrollBoundary(hScroll),
+            ) {
+                displayHunks.forEachIndexed { hunkIdx, hunk ->
+                    if (hunkIdx > 0) {
+                        HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(hunkBandBg)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "⋯  " + hunk.headerLabel,
+                                fontFamily = termFont,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cardColors.mutedText,
+                                maxLines = 1,
+                            )
+                        }
+                        HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                    }
+                    val vPad = if (hunkIdx == 0 && displayHunks.size == 1) 6.dp else 5.dp
+                    ViewportDiffHunkView(
+                        diffLines = hunk.diffLines,
+                        language = language,
+                        colors = colors,
+                        codeStyle = codeStyle,
+                        gutterNumStyle = gutterNumStyle,
+                        gutterWidthDp = gutterWidthDp,
+                        gutterDefaultBg = gutterDefaultBg,
+                        borderColor = borderColor,
+                        addGutterBg = addGutterBg,
+                        addRowBg = addRowBg,
+                        addBarColor = addBarColor,
+                        delGutterBg = delGutterBg,
+                        delRowBg = delRowBg,
+                        delBarColor = delBarColor,
+                        vPad = vPad,
+                        hScroll = hScroll,
+                        minCodeContentWidthPx = globalWidestLineWidthPx,
+                        viewportTopPx = viewportTracker::viewportTopPx,
+                        viewportHeightPx = viewportTracker::viewportHeightPx,
+                        gutterMeasurer = textMeasurer,
                     )
                 }
             }
         }
+        if (isFoldable) {
+            ProcessCardFooterButton(
+                label = if (expandedAll) {
+                    tr("收起", "Collapse")
+                } else {
+                    tr("显示全部 $totalRows 行", "Show all $totalRows lines")
+                },
+                tint = cardColors.secondaryText,
+                dividerColor = cardColors.divider,
+                background = cardColors.codeSurface,
+                modifier = Modifier.testTag("process-edit-fold-toggle"),
+                onClick = {
+                    onManualLayoutToggle?.invoke()
+                    expandedAll = !expandedAll
+                },
+            )
+        }
+        OpenEditFileFooter()
     }
 }
 

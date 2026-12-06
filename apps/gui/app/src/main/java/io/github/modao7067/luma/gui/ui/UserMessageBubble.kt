@@ -3,16 +3,12 @@ package io.github.modao7067.luma.gui.ui
 import io.github.modao7067.luma.gui.i18n.tr
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -21,11 +17,7 @@ import io.github.modao7067.luma.gui.session.CockpitActions
 import io.github.modao7067.luma.gui.session.ConversationItem
 
 internal fun userBubbleColors(colors: ColorScheme): Pair<Color, Color> =
-    if (colors.surface.luminance() < 0.5f) {
-        Color(0xFF222220) to Color(0xFFF0EFEC)
-    } else {
-        Color(0xFFF0EFEC) to Color(0xFF141413)
-    }
+    colors.secondaryContainer to colors.onSecondaryContainer
 
 @Composable
 internal fun UserMessageBubble(item: ConversationItem, actions: CockpitActions) {

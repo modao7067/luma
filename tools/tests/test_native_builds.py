@@ -103,6 +103,73 @@ class NativeBuildTest(unittest.TestCase):
                     self.assertEqual(version + ' header', (prefix / 'include/sys/shm.h').read_text())
             self.assertEqual([b'first', b'second'], compiled)
 
+    def test_service_launch_script_enforces_aarch64_and_rejects_wrong_arch(self):
+        import struct
+
+        def make_elf(machine, align=0x4000, interp=False):
+            phnum = 2 if not interp else 3
+            ehdr = bytearray(64)
+            ehdr[0:4] = b'\x7fELF'
+            ehdr[4] = 2
+            ehdr[5] = 1
+            ehdr[6] = 1
+            struct.pack_into('<HHIQQQIHHHHHH', ehdr, 16, 3, machine, 1, 0, 64, 0, 0, 64, 56, phnum, 0, 0, 0)
+            phdrs = bytearray()
+            phdrs += struct.pack('<IIQQQQQQ', 1, 5, 0, 0, 0, 0x100, 0x100, align)
+            phdrs += struct.pack('<IIQQQQQQ', 0x6474E551, 6, 0, 0, 0, 0, 0, 16)
+            if interp:
+                phdrs += struct.pack('<IIQQQQQQ', 3, 4, 0, 0, 0, 16, 16, 1)
+            return bytes(ehdr + phdrs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / 'runtime/root/scripts/build-service-launch.sh'
+            script.parent.mkdir(parents=True)
+            shutil.copy2(REPO / 'runtime/root/scripts/build-service-launch.sh', script)
+            src = root / 'runtime/root/src/main/cpp/service-launch.c'
+            src.parent.mkdir(parents=True)
+            src.write_text('int main(void){return 0;}\n')
+            bin_dir = root / 'bin'
+            executable(bin_dir / 'uname', '#!/bin/sh\necho x86_64\n')
+            executable(bin_dir / 'musl-gcc', '#!/bin/sh\necho should-not-run >&2; exit 99\n')
+            for tool in ('bash', 'sh', 'python3', 'mkdir', 'chmod', 'mv', 'rm', 'dirname'):
+                found = shutil.which(tool)
+                if found:
+                    link = bin_dir / tool
+                    if not link.exists():
+                        link.symlink_to(found)
+            clean_env = {'PATH': str(bin_dir), 'HOME': tmp}
+            res_missing = subprocess.run(['bash', str(script)], env=clean_env, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn('AArch64 musl compiler not found', res_missing.stderr)
+
+            wrong_elf_hex = make_elf(62).hex()
+            good_elf_hex = make_elf(183).hex()
+            log_file = root / 'zig.log'
+            fake_zig = bin_dir / 'fake-zig'
+            executable(
+                fake_zig,
+                f'#!{sys.executable}\n'
+                'import json, os, pathlib, sys\n'
+                'with open(os.environ["ZIG_LOG"], "a") as fh: fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                'out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])\n'
+                'out.write_bytes(bytes.fromhex(os.environ["ELF_HEX"]))\n',
+            )
+            env_bad = dict(clean_env, LUMA_ZIG=str(fake_zig), ZIG_LOG=str(log_file), ELF_HEX=wrong_elf_hex)
+            res_bad = subprocess.run(['bash', str(script)], env=env_bad, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn('wrong ELF machine 62', res_bad.stderr)
+            out_so = root / 'runtime/root/src/main/jniLibs/arm64-v8a/libluma_service_launch.so'
+            self.assertFalse(out_so.exists())
+
+            log_file.unlink(missing_ok=True)
+            env_good = dict(clean_env, LUMA_ZIG=str(fake_zig), ZIG_LOG=str(log_file), ELF_HEX=good_elf_hex)
+            res_good = subprocess.run(['bash', str(script)], env=env_good, text=True, capture_output=True, timeout=15)
+            self.assertEqual(res_good.returncode, 0, res_good.stderr)
+            self.assertTrue(out_so.is_file())
+            calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+            self.assertEqual(calls[0][:3], ['cc', '-target', 'aarch64-linux-musl'])
+
 
 if __name__ == '__main__':
     unittest.main()

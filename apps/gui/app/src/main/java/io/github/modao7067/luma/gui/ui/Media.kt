@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -81,15 +82,24 @@ internal fun MediaViewerHost(
     content: @Composable () -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
+    val currentContext by rememberUpdatedState(context)
+    val currentKeyboard by rememberUpdatedState(keyboard)
     var route by remember(ownerKey) { mutableStateOf(previewResource?.let { MediaRoute(it.inContext(context), Offset(280f, 320f)) }) }
     var retained by remember(ownerKey) { mutableStateOf<MediaRoute?>(null) }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var backProgress by remember(ownerKey) { mutableFloatStateOf(0f) }
-    val animatedFraction by animateFloatAsState(if (route != null) 1f else 0f, spatialSpring(), label = "media-detail-motion")
-    val fraction = ((previewFraction ?: animatedFraction) * (1f - backProgress * 0.35f)).coerceIn(0f, 1f)
-    val open: (MediaResource, Offset?) -> Unit = { resource, origin ->
-        keyboard?.hide()
-        MediaRoute(resource.inContext(context), origin).let { route = it; retained = it }
+    val animatedFractionState = animateFloatAsState(if (route != null) 1f else 0f, spatialSpring(), label = "media-detail-motion")
+    val contentBlocked by remember(ownerKey, previewFraction) {
+        derivedStateOf { route != null || (previewFraction ?: animatedFractionState.value) != 0f }
+    }
+    val overlayVisible by remember(ownerKey, previewFraction) {
+        derivedStateOf { spatialContentVisible(route != null, previewFraction ?: animatedFractionState.value) }
+    }
+    val open: (MediaResource, Offset?) -> Unit = remember(ownerKey) {
+        { resource, origin ->
+            currentKeyboard?.hide()
+            MediaRoute(resource.inContext(currentContext), origin).let { route = it; retained = it }
+        }
     }
     CompositionLocalProvider(
         LocalMediaActions provides actions,
@@ -99,7 +109,7 @@ internal fun MediaViewerHost(
     ) {
         Box(Modifier.fillMaxSize().onSizeChanged { rootSize = it }.testTag("media-host:$ownerKey").semantics { stateDescription = if (route != null) tr("正在查看媒体", "Viewing media") else tr("来源页面", "Source page") }) {
             val contentInteractive = LocalSessionInteractive.current && route == null
-            Box(Modifier.fillMaxSize().then(if (route == null && (previewFraction ?: animatedFraction) == 0f) Modifier else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
+            Box(Modifier.fillMaxSize().then(if (!contentBlocked) Modifier else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
                 awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
             })) {
                 CompositionLocalProvider(LocalSessionInteractive provides contentInteractive) {
@@ -107,18 +117,23 @@ internal fun MediaViewerHost(
                 }
             }
             val displayed = route ?: retained
-            if (spatialContentVisible(route != null, previewFraction ?: animatedFraction) && displayed != null) {
+            if (overlayVisible && displayed != null) {
                 val interactive = route != null
                 val origin = displayed.origin?.let {
                     TransformOrigin((it.x / max(1, rootSize.width)).coerceIn(0f, 1f), (it.y / max(1, rootSize.height)).coerceIn(0f, 1f))
                 } ?: TransformOrigin.Center
                 Box(Modifier.fillMaxSize().testTag("media-overlay").graphicsLayer {
-                    val f = fraction.coerceIn(0f, 1f)
-                    scaleX = .86f + .14f * f; scaleY = scaleX; alpha = f; transformOrigin = origin
-                }.clip(LumaCardShape(((1f - fraction.coerceIn(0f, 1f)) * 28f).dp))
-                    .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
-                        awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
-                    })) {
+                    val f = ((previewFraction ?: animatedFractionState.value) * (1f - backProgress * 0.35f)).coerceIn(0f, 1f)
+                    scaleX = .86f + .14f * f
+                    scaleY = scaleX
+                    alpha = f
+                    transformOrigin = origin
+                    val corner = (1f - f) * 28f
+                    clip = corner > 0.01f
+                    shape = if (corner > 0.01f) LumaCardShape(corner.dp) else RectangleShape
+                }.then(if (interactive) Modifier else Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
+                    awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
+                })) {
                     key(displayed.resource) { MediaViewerScreen(displayed.resource, onBack = { route = null }) }
                 }
             }
@@ -691,6 +706,9 @@ internal fun mediaFileSymbol(resource: MediaResource): MenuSymbol = when {
         else if (io.github.modao7067.luma.gui.runtime.MediaSourcePolicy.isText(resource.mimeType)) MenuSymbol.TEXT
         else MenuSymbol.FILE
 }
+
+internal fun mediaFileSymbol(path: String, fileName: String = ""): MenuSymbol =
+    mediaFileSymbol(MediaResource(source = path, name = fileName))
 
 private val codeExtensions = setOf(
     "kt", "kts", "java", "groovy", "gradle", "scala", "sc", "clj", "cljs", "py", "pyi", "pyw", "rb", "pl", "pm", "php", "lua", "r", "jl",

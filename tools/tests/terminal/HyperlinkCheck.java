@@ -56,6 +56,7 @@ public final class HyperlinkCheck {
             check(TerminalLinks.at(e.getScreen(),0,0)==null,"bitmap cell is not a hidden text link");
             check(!TerminalLinks.isOpenable("javascript:fake.py")&&!TerminalLinks.isOpenable("data:text/example.md"),"unsafe URI is not reinterpreted as a filename");
             check(!TerminalLinks.isOpenable("javascript:alert(1)")&&!TerminalLinks.isOpenable("data:text/html,x"),"executable/data link schemes rejected");
+            check(!TerminalLinks.isOpenable("content://com.example/a.png")&&!TerminalLinks.isOpenable("android-app://com.example/x")&&!TerminalLinks.isOpenable("package:com.example")&&!TerminalLinks.isOpenable("blob:https://example.test/1")&&!TerminalLinks.isOpenable("vbscript:msgbox(1)"),"dangerous URI schemes rejected");
             feed(e,"\033cX");check(e.getScreen().getHyperlinkAt(0,0)==null,"terminal reset clears active target");
             e=fresh(40);feed(e,"ordinary ASCII output");TerminalRow row=e.getScreen().allocateFullLineIfNecessary(e.getScreen().externalToInternalRow(0));Field links=TerminalRow.class.getDeclaredField("mHyperlinks");links.setAccessible(true);check(links.get(row)==null,"ordinary rows allocate no hyperlink array");
             check(TerminalLinks.at(e.getScreen(),-1,0)==null&&TerminalLinks.at(e.getScreen(),0,-10000)==null,"invalid taps are inert");

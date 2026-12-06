@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -35,6 +36,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -55,6 +57,20 @@ import kotlinx.coroutines.launch
 import io.github.modao7067.luma.gui.session.*
 import io.github.modao7067.luma.gui.ui.thirdparty.miuix.LocalOverScrollState
 import io.github.modao7067.luma.gui.ui.thirdparty.miuix.overScrollVertical
+
+@Composable
+internal fun rememberProcessViewerActions(actions: CockpitActions): ProcessViewerActions = remember(actions) {
+    object : ProcessViewerActions {
+        override fun previewFile(path: String, focusLine: Int?, focusEndLine: Int?, diffOverlay: String?) =
+            actions.previewFile(path, focusLine, focusEndLine, diffOverlay)
+
+        override fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource?) =
+            actions.previewDiffContent(title, displayPath, rawDiff, sourceResource)
+
+        override fun previewTextContent(title: String, subtitle: String, text: String, languageHint: String) =
+            actions.previewTextContent(title, subtitle, text, languageHint)
+    }
+}
 
 @Composable
 internal fun SessionDetail(
@@ -81,8 +97,12 @@ internal fun SessionDetail(
     val guardedActions = remember(sessionId, actions) {
         CurrentSessionActions(actions) { ownsSession() }
     }
-    CompositionLocalProvider(LocalSessionInteractive provides interactive,
-        LocalMediaContext provides MediaContext(view.summary.id, view.summary.cwd)) {
+    val processViewerActions = rememberProcessViewerActions(guardedActions)
+    CompositionLocalProvider(
+        LocalSessionInteractive provides interactive,
+        LocalMediaContext provides MediaContext(view.summary.id, view.summary.cwd),
+        LocalProcessViewerActions provides processViewerActions,
+    ) {
         Box(Modifier.fillMaxSize().then(if (ownsCurrentSession) Modifier else Modifier
             .clearAndSetSemantics {}
             .pointerInput(Unit) {
@@ -162,13 +182,14 @@ private fun SessionDetailContent(
     var capsuleOrigin by remember(view.summary.id) { mutableStateOf(TransformOrigin(0.10f, 0.88f)) }
     var detailBackProgress by remember(view.summary.id) { mutableFloatStateOf(0f) }
     val detailOpen = currentSubAgentDetail != null
-    val rawDetailFraction by animateFloatAsState(
+    val rawDetailFractionState = animateFloatAsState(
         targetValue = if (detailOpen) 1f else 0f,
         animationSpec = spatialSpring(),
         label = "subagent-detail-motion",
     )
-    val detailFraction = (rawDetailFraction * (1f - detailBackProgress * 0.35f)).coerceIn(0f, 1f)
-    val detailVisible = spatialContentVisible(detailOpen, rawDetailFraction)
+    val detailVisible by remember(view.summary.id, detailOpen) {
+        derivedStateOf { spatialContentVisible(detailOpen, rawDetailFractionState.value) }
+    }
     fun openSubAgentDetail(agentId: String) {
         val key = subAgentIdentityKey(view.summary.id, agentId)
         openedAgentKey = key
@@ -237,8 +258,8 @@ private fun SessionDetailContent(
     val effectiveQueueCollapsing = queueCollapsing || queueCollapseStarting
     val activeWide = imeVisible || view.draft.isNotEmpty() || view.attachments.isNotEmpty() || view.skills.isNotEmpty() || gatedQueueView.queue.isNotEmpty()
     val composerWidthState = animateFloatAsState(if (activeWide) 1f else 0.88f, spatialSpring(), label = "composer-width")
-    val (allRows, openProcessRowId) = remember(view.messages, view.subAgents, view.activeTurnId, view.loading) {
-        sessionConversationRows(view.messages, view.subAgents, view.loading, view.activeTurnId)
+    val (allRows, openProcessRowId) = remember(view.messages, view.subAgents, view.activeTurnId, view.loading, view.taskPlan) {
+        sessionConversationRows(view.messages, view.subAgents, view.loading, view.activeTurnId, view.taskPlan)
     }
     val processSlotKeys = remember(allRows) { processGroupSlotKeys(allRows) }
     val nativeProcessDurations = remember(allRows, openProcessRowId) {
@@ -558,10 +579,33 @@ private fun SessionDetailContent(
                 ) { padding ->
                     val isListScrolling = list.isScrollInProgress
                     var lazyViewportHeightPx by rememberSaveable(view.summary.id) { mutableIntStateOf(0) }
-                    val turnLayoutReaders = remember(view.summary.id) { LinkedHashSet<() -> Any?>() }
-                    val turnAnimatingReaders = remember(view.summary.id) { LinkedHashSet<() -> Boolean>() }
+                    val turnLayoutReaders = remember(view.summary.id) { ObservableReaderSet<() -> Any?>() }
+                    val turnAnimatingReaders = remember(view.summary.id) { ObservableReaderSet<() -> Boolean>() }
+                    val listWindowBoundsY = remember(view.summary.id) { FloatArray(2) }
                     val topPadPx = with(density) { padding.calculateTopPadding().roundToPx() }
                     val baseBottomPadPx = with(density) { padding.calculateBottomPadding().roundToPx() }
+                    val latestTopPadPx by rememberUpdatedState(topPadPx)
+                    val latestBottomPadPx by rememberUpdatedState(baseBottomPadPx)
+                    val viewportAnchorHost = remember(list, tailFollow, scope, view.summary.id, density) {
+                        ConversationViewportAnchorHost(
+                            list = list,
+                            tailFollow = tailFollow,
+                            scope = scope,
+                            viewportTopWindowY = { listWindowBoundsY[0] + latestTopPadPx },
+                            viewportBottomWindowY = { listWindowBoundsY[1] - latestBottomPadPx },
+                            topChromeGapPx = with(density) { FloatingChromeTopContentGap.roundToPx() },
+                        )
+                    }
+                    LaunchedEffect(tailFollow, turnAnimatingReaders) {
+                        snapshotFlow {
+                            turnAnimatingReaders.revision
+                            turnAnimatingReaders.any { it.invoke() }
+                        }.collect { animating ->
+                            if (tailFollow.anyRevealAnimating != animating) {
+                                tailFollow.anyRevealAnimating = animating
+                            }
+                        }
+                    }
                     val safeBottomDp = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
                     val steadyBottomPadPx = with(density) {
                         steadyConversationBottomPaddingDp(floatingConversationClearance(hasSubAgentCapsule), safeBottomDp).roundToPx()
@@ -603,10 +647,18 @@ private fun SessionDetailContent(
                         LocalManualLayoutToggle provides tailFollow::notifyManualLayoutToggle,
                         LocalTurnLayoutReaders provides turnLayoutReaders,
                         LocalTurnAnimatingReaders provides turnAnimatingReaders,
+                        LocalConversationViewportAnchor provides viewportAnchorHost,
                     ) {
                         Box(
                             Modifier
                                 .fillMaxSize()
+                                .onGloballyPositioned { coords ->
+                                    if (coords.isAttached) {
+                                        val topY = coords.positionInWindow().y
+                                        listWindowBoundsY[0] = topY
+                                        listWindowBoundsY[1] = topY + coords.size.height
+                                    }
+                                }
                                 .onSizeChanged { lazyViewportHeightPx = it.height },
                         ) {
                             LazyColumn(
@@ -638,8 +690,10 @@ private fun SessionDetailContent(
                                             if (prevMeasured == null && (tailFollow.anyRevealAnimating || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
                                                 tailFollow.heldTotalPx += placeable.height
                                             }
-                                            val extraBottomPx = if (isTrailingStaticRow && lastUserRowIndex in 0 until rows.size && usableViewportPx > 0) {
+                                            val extraBottomPx = if (isTrailingStaticRow && usableViewportPx > 0) {
                                                 tailFollow.manualLayoutPulse.intValue
+                                                turnLayoutReaders.revision
+                                                turnAnimatingReaders.revision
                                                 turnLayoutReaders.forEach { it.invoke() }
                                                 val currentlyAnimating = turnAnimatingReaders.any { it.invoke() }
                                                 val wasAnimating = tailFollow.anyRevealAnimating
@@ -686,6 +740,9 @@ private fun SessionDetailContent(
                                                 tailFollow.readingSpaceActive = false
                                                 sendCollapsePadDropPx
                                             } else {
+                                                if (activeTurnSplitIndex < 0 && !tailFollow.anyRevealAnimating && !tailFollow.collapseSettling && tailFollow.collapseHoldPx == 0) {
+                                                    tailFollow.heldTotalPx = measuredRowHeights.values.sum()
+                                                }
                                                 0
                                             }
                                             if (isTrailingStaticRow) {
@@ -710,6 +767,8 @@ private fun SessionDetailContent(
                                                 fallbackDurationMs = nativeProcessDurations[row.id],
                                                 turnOpen = row.id == openProcessRowId,
                                                 expansionState = anchoring.processExpansionState(rowKey),
+                                                taskPlan = row.taskPlan,
+                                                taskPlanExpandedByDefault = row.taskPlanExpandedByDefault,
                                             )
                                         } else {
                                             val entry = row.entries.first()
@@ -749,6 +808,8 @@ private fun SessionDetailContent(
                                                 }
                                                 val extraBottomPx = if (usableViewportPx > 0) {
                                                     tailFollow.manualLayoutPulse.intValue
+                                                    turnLayoutReaders.revision
+                                                    turnAnimatingReaders.revision
                                                     turnLayoutReaders.forEach { it.invoke() }
                                                     val currentlyAnimating = turnAnimatingReaders.any { it.invoke() }
                                                     val wasAnimating = tailFollow.anyRevealAnimating
@@ -833,6 +894,8 @@ private fun SessionDetailContent(
                                                                 fallbackDurationMs = nativeProcessDurations[row.id],
                                                                 turnOpen = row.id == openProcessRowId,
                                                                 expansionState = anchoring.processExpansionState(rowKey),
+                                                                taskPlan = row.taskPlan,
+                                                                taskPlanExpandedByDefault = row.taskPlanExpandedByDefault,
                                                             )
                                                         } else {
                                                             val entry = row.entries.first()
@@ -868,21 +931,27 @@ private fun SessionDetailContent(
         }
         val displayedDetail = currentSubAgentDetail ?: retainedSubAgentDetail
         if (detailVisible && displayedDetail != null) {
-            val detailInteractive = isCurrentSession && detailOpen && detailFraction >= 0.5f
+            val detailInteractive by remember(view.summary.id, isCurrentSession, detailOpen) {
+                derivedStateOf {
+                    isCurrentSession && detailOpen &&
+                        (rawDetailFractionState.value * (1f - detailBackProgress * 0.35f)).coerceIn(0f, 1f) >= 0.5f
+                }
+            }
             CompositionLocalProvider(LocalSessionInteractive provides detailInteractive) {
-                val corner = ((1f - detailFraction.coerceIn(0f, 1f)) * 28f).dp
                 Box(
                     Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            val f = detailFraction.coerceIn(0f, 1f)
+                            val f = (rawDetailFractionState.value * (1f - detailBackProgress * 0.35f)).coerceIn(0f, 1f)
                             val scale = 0.86f + 0.14f * f
                             scaleX = scale
                             scaleY = scale
                             alpha = f
                             transformOrigin = capsuleOrigin
+                            val corner = (1f - f) * 28f
+                            clip = corner > 0.01f
+                            shape = if (corner > 0.01f) LumaCardShape(corner.dp) else RectangleShape
                         }
-                        .clip(LumaCardShape(corner))
                         .then(
                             if (detailInteractive) Modifier
                             else Modifier

@@ -126,6 +126,132 @@ class AntigravityCreationIntegrationTest {
         assertEquals("antigravity-acp", create("explicit", "antigravity-acp").nativeProtocol)
         assertNull(f.controller.state.value.selected)
     }
+    @Test fun rememberedAntigravityPermissionPersistsAcrossSessionsRestartsAndStandbyPrewarm() = Fixture().use { f ->
+        f.app.getSharedPreferences("cockpit-navigation", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+        val remembered = CopyOnWriteArrayList<String>()
+        val first = f.gui()
+        assertEquals("", first.initialPermission)
+
+        val health = JSONObject("""{"protocol":1,"nativeProtocols":{"Antigravity":["antigravity-agy-acp","antigravity-cli-stream-json","antigravity-acp"]}}""")
+        val connectSnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-1","revision":1,"connected":true,"permission":"default","permissions":[{"id":"default","label":"Default","configId":"mode"},{"id":"accept-edits","label":"Accept edits","configId":"mode"},{"id":"always-proceed","label":"Always proceed","configId":"mode"},{"id":"off","label":"Review off","configId":"review","selected":true},{"id":"on","label":"Review on","configId":"review","selected":false}],"planModeSupported":true,"planMode":false}""")
+        val yoloSnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-1","revision":2,"connected":true,"permission":"always-proceed","skipPermissionsActive":true,"permissions":[{"id":"default","label":"Default","configId":"mode"},{"id":"accept-edits","label":"Accept edits","configId":"mode"},{"id":"always-proceed","label":"Always proceed","configId":"mode","selected":true},{"id":"off","label":"Review off","configId":"review","selected":true},{"id":"on","label":"Review on","configId":"review","selected":false}],"planModeSupported":true,"planMode":false}""")
+        val planSnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-1","revision":3,"connected":true,"permission":"always-proceed","skipPermissionsActive":true,"permissions":[{"id":"default","label":"Default","configId":"mode"},{"id":"accept-edits","label":"Accept edits","configId":"mode"},{"id":"always-proceed","label":"Always proceed","configId":"mode","selected":true},{"id":"off","label":"Review off","configId":"review","selected":true},{"id":"on","label":"Review on","configId":"review","selected":false}],"planModeSupported":true,"planMode":true}""")
+        val secondarySnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-1","revision":4,"connected":true,"permission":"always-proceed","skipPermissionsActive":true,"permissions":[{"id":"default","label":"Default","configId":"mode"},{"id":"accept-edits","label":"Accept edits","configId":"mode"},{"id":"always-proceed","label":"Always proceed","configId":"mode","selected":true},{"id":"off","label":"Review off","configId":"review","selected":false},{"id":"on","label":"Review on","configId":"review","selected":true}],"planModeSupported":true,"planMode":true}""")
+        val editSnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-1","revision":5,"connected":true,"permission":"accept-edits","skipPermissionsActive":false,"permissions":[{"id":"default","label":"Default","configId":"mode"},{"id":"accept-edits","label":"Accept edits","configId":"mode","selected":true},{"id":"always-proceed","label":"Always proceed","configId":"mode"},{"id":"off","label":"Review off","configId":"review","selected":false},{"id":"on","label":"Review on","configId":"review","selected":true}],"planModeSupported":true,"planMode":true}""")
+
+        val session = NativeCliSession(
+            first,
+            AgentRuntime(f.app),
+            {},
+            { "/owned/browser" },
+            { _, _ -> },
+            onPermissionConfigured = { perm ->
+                remembered += perm
+                f.controller.javaClass.getDeclaredMethod("rememberNativePermission", SessionRecord::class.java, String::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(f.controller, first, perm)
+            },
+        )
+        val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        (field(session, "scope") as CoroutineScope).cancel()
+        set(session, "scope", sessionScope)
+        fun waitConfigure(expectedRevision: Long) {
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < deadline) {
+                val curView = field(session, "view") as SessionView
+                val curRev = field(session, "revision") as Long
+                if (!curView.configuring && curRev >= expectedRevision) return
+                Thread.sleep(5)
+            }
+            fail("Timed out waiting for configure revision $expectedRevision")
+        }
+        val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
+        val responses = listOf(health, connectSnap, yoloSnap, planSnap, secondarySnap, editSnap)
+        val server = Thread {
+            for (resp in responses) {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 5000
+                    val input = socket.getInputStream().bufferedReader()
+                    input.readLine()
+                    var length = 0
+                    while (true) {
+                        val line = input.readLine()
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", true)) length = line.substringAfter(':').trim().toInt()
+                    }
+                    val chars = CharArray(length); var n = 0; while (n < length) n += input.read(chars, n, length - n)
+                    val bytes = resp.toString().toByteArray()
+                    socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                    socket.getOutputStream().write(bytes)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val client = NativeCliClient("http://127.0.0.1:${listener.localPort}", "fixture-token")
+        try {
+            set(session, "api", client)
+            runBlocking { session.connectClient(client) }
+            session.configure(JSONObject().put("permission", "always-proceed"))
+            waitConfigure(2)
+            session.configure(JSONObject().put("planMode", true))
+            waitConfigure(3)
+            session.configure(JSONObject().put("permission", "on").put("permissionConfigId", "review"))
+            waitConfigure(4)
+            assertEquals(listOf("always-proceed"), remembered.toList())
+
+            val second = f.gui()
+            assertEquals("always-proceed", second.initialPermission)
+            val secondSession = NativeCliSession(second, AgentRuntime(f.app), {}, { "/owned/browser" }, { _, _ -> })
+            val secondConnectSnap = JSONObject("""{"nativeProtocol":"antigravity-agy-acp","nativeId":"native-2","revision":1,"connected":true,"permission":"always-proceed","skipPermissionsActive":true}""")
+            Carrier(health, secondConnectSnap).use { carrier ->
+                runBlocking { secondSession.connectClient(carrier.client) }; carrier.finish()
+                val posted = carrier.calls.last().second!!
+                assertEquals("always-proceed", posted.getString("permission"))
+                assertEquals("native-2", second.threadId)
+            }
+            Carrier(health, secondConnectSnap).use { carrier ->
+                runBlocking { secondSession.connectClient(carrier.client) }; carrier.finish()
+                val reposted = carrier.calls.last().second!!
+                assertFalse(reposted.has("permission"))
+            }
+            secondSession.close()
+
+            val prewarmSkipArgs = CopyOnWriteArrayList<Boolean?>()
+            val restarted = SessionController(f.app)
+            val immediateScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            (field(restarted, "scope") as CoroutineScope).cancel()
+            set(restarted, "scope", immediateScope)
+            restarted.ioDispatcher = Dispatchers.Unconfined
+            restarted.prewarmEnabled = true
+            restarted.prewarmAntigravityAction = { _, _, skip, _ -> prewarmSkipArgs += skip }
+            set(restarted, "foreground", true)
+            restarted.createCliSession("Antigravity", "", restarted.environment, "/workspace", "")
+            val afterRestartId = restarted.state.value.selected!!.summary.id
+            val afterRestartRecord = field((field(restarted, "sessions") as Map<*, *>)[afterRestartId]!!, "record") as SessionRecord
+            assertEquals("always-proceed", afterRestartRecord.initialPermission)
+
+            restarted.archiveSession(afterRestartId)
+            assertEquals(listOf<Boolean?>(true), prewarmSkipArgs.toList())
+
+            (field(restarted, "store") as SessionStore).navigation.blank.cli = "Antigravity"
+            restarted.draft("from blank in yolo"); restarted.send()
+            val blankId = restarted.state.value.selected!!.summary.id
+            val blankRecord = field((field(restarted, "sessions") as Map<*, *>)[blankId]!!, "record") as SessionRecord
+            assertEquals("always-proceed", blankRecord.initialPermission)
+
+            session.configure(JSONObject().put("permission", "accept-edits").put("permissionConfigId", "mode"))
+            waitConfigure(5)
+            assertEquals(listOf("always-proceed", "accept-edits"), remembered.toList())
+            restarted.archiveSession(blankId)
+            assertEquals(listOf<Boolean?>(true, false), prewarmSkipArgs.toList())
+            immediateScope.cancel()
+        } finally {
+            sessionScope.cancel()
+            client.close()
+            listener.close()
+            server.join(2000)
+            session.close()
+        }
+    }
     companion object {
         private fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
         private fun set(owner: Any, name: String, value: Any) { owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(owner, value) }

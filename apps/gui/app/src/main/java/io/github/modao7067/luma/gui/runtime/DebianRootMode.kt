@@ -229,8 +229,9 @@ internal object DebianRootMode {
         onProgress(tr("正在调整文件权限，可能要一两分钟…", "Updating file ownership (may take 1–2 minutes)…"))
         val owned = runSu(buildOwnershipScript(layout), OWNERSHIP_TIMEOUT_MS)
         if (owned.missingBinary || owned.timedOut || owned.exitCode != 0) {
-            rollback(layout)
-            throw IOException(if (owned.timedOut) tr("调整文件权限超时了", "Timed out updating file ownership") else lastLine(owned) ?: tr("调整文件权限失败", "Failed to update file ownership"))
+            val rollbackWarning = rollback(app, layout)
+            val baseMessage = if (owned.timedOut) tr("调整文件权限超时了", "Timed out updating file ownership") else lastLine(owned) ?: tr("调整文件权限失败", "Failed to update file ownership")
+            throw IOException(if (rollbackWarning != null) baseMessage + rollbackWarning else baseMessage)
         }
 
         onProgress(tr("正在准备环境文件…", "Preparing environment files…"))
@@ -242,8 +243,9 @@ internal object DebianRootMode {
             " /usr/bin/python3 -I -c 'import os; print(os.getuid())'"
         val verify = runSu(preflight, 60_000L)
         if (!verify.isRootUid) {
-            rollback(layout)
-            throw IOException(lastLine(verify) ?: tr("环境检查没通过", "Environment verification failed"))
+            val rollbackWarning = rollback(app, layout)
+            val baseMessage = lastLine(verify) ?: tr("环境检查没通过", "Environment verification failed")
+            throw IOException(if (rollbackWarning != null) baseMessage + rollbackWarning else baseMessage)
         }
 
         writeAtomic(File(layout.runtime, ".root-mode"), "chroot\n", 0x1A4)
@@ -252,11 +254,21 @@ internal object DebianRootMode {
         notifyChanged()
     }
 
-    private fun rollback(layout: Layout) {
-        runSu(buildRollbackScript(layout.files, layout.cache, layout.rootfs, layout.state, layout.uid), OWNERSHIP_TIMEOUT_MS)
+    private fun rollback(app: Context, layout: Layout): String? {
+        val reverted = runSu(buildRollbackScript(layout.files, layout.cache, layout.rootfs, layout.state, layout.uid), OWNERSHIP_TIMEOUT_MS)
         File(layout.runtime, ".root-mode").delete()
         File(layout.runtime, "guest").deleteRecursively()
         File(layout.state, "ns.pid").delete()
+        runCatching {
+            val skill = app.assets.open("runtime/SKILL.md").use { String(it.readBytes(), StandardCharsets.UTF_8) }
+            writeAtomic(File(layout.runtime, "SKILL.md"), skill, 0x1A4)
+        }
+        if (reverted.missingBinary || reverted.timedOut || reverted.exitCode != 0) {
+            val detail = if (reverted.timedOut) tr("回滚超时", "rollback timed out")
+            else lastLine(reverted) ?: tr("回滚退出码 ${reverted.exitCode}", "rollback exit code ${reverted.exitCode}")
+            return tr("（回滚未完成：$detail）", " (rollback incomplete: $detail)")
+        }
+        return null
     }
 
     private fun lastLine(result: SuResult): String? =
@@ -663,7 +675,7 @@ os.execvpe(argv[0], argv, env)
 """.trimIndent() + "\n"
 
     private val namespaceHolderPython = """
-import os, signal, sys
+import os, secrets, signal, sys
 
 pid_file = sys.argv[1]
 app_uid = int(sys.argv[2])
@@ -689,15 +701,30 @@ os.closerange(3, 4096)
 with open('/proc/self/stat', 'r', encoding='utf-8') as sf:
     stat_text = sf.read()
 stamp = stat_text[stat_text.rfind(')') + 2:].split()[19]
-tmp_pid = pid_file + '.tmp'
-with open(tmp_pid, 'w', encoding='utf-8') as pf:
-    pf.write(f'{os.getpid()} {stamp}\n')
-os.chmod(tmp_pid, 0o600)
+tmp_pid = f'{pid_file}.{os.getpid()}.{secrets.token_hex(6)}.tmp'
+fd = os.open(tmp_pid, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 try:
-    os.chown(tmp_pid, app_uid, app_uid)
-except OSError:
-    pass
-os.replace(tmp_pid, pid_file)
+    os.fchmod(fd, 0o600)
+    try:
+        os.fchown(fd, app_uid, app_uid)
+    except OSError:
+        pass
+    with os.fdopen(fd, 'w', encoding='utf-8') as pf:
+        fd = -1
+        pf.write(f'{os.getpid()} {stamp}\n')
+        pf.flush()
+    os.replace(tmp_pid, pid_file)
+except BaseException:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp_pid)
+    except OSError:
+        pass
+    raise
 
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 signal.signal(signal.SIGINT, lambda *_: os._exit(0))

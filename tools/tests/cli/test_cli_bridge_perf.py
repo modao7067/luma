@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.dont_write_bytecode = True
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+BRIDGE = ROOT / "apps/gui/app/src/main/assets/cli_bridge"
+sys.path.insert(0, str(BRIDGE))
+
+from luma_cli.acp import AcpSession
+from luma_cli.base import Session
+from luma_cli.claude import ClaudeSession, claude_help_output
+from luma_cli.claude_pty import ClaudePtySession, probe_claude_pty
+from luma_cli.dsh import DshSession
+from luma_cli.native_owner import NativeOwner, stop_recorded_owner
+from luma_cli.pi import PiSession
+from luma_cli.pi_native import PiNativeSession, REQUIRED_SDK_EXPORTS, probe_pi_native
+from luma_cli.transport import Peer
+
+FULL_CLAUDE_HELP = """Options:
+  --settings <file>
+  --session-id <uuid>
+  --resume [value]
+  --allow-dangerously-skip-permissions
+  --permission-mode <mode> (choices: "default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions")
+"""
+
+LEGACY_CLAUDE_HELP = """Options:
+  --permission-mode <mode> (choices: "default", "acceptEdits", "plan")
+"""
+
+
+class CliBridgePerfTests(unittest.TestCase):
+    def test_server_lazy_adapters_and_zero_adapter_import_on_health(self):
+        script = (
+            "import json, sys, tempfile\n"
+            "from unittest.mock import patch\n"
+            f"sys.path.insert(0, {str(BRIDGE)!r})\n"
+            "import luma_cli.server as srv\n"
+            "clis = list(srv.ADAPTERS)\n"
+            "has_pi = 'pi' in srv.ADAPTERS\n"
+            "protos = dict(srv.NATIVE_PROTOCOLS)\n"
+            "with tempfile.TemporaryDirectory() as d, patch('os.geteuid', return_value=1000):\n"
+            "    with srv.Manager(d) as m:\n"
+            "        m.reap_detached_owners(300)\n"
+            "        live = m.has_live_detached_owners()\n"
+            "before_lookup = sorted(k for k in sys.modules if k.startswith('luma_cli'))\n"
+            "pi_cls = srv.ADAPTERS['pi']\n"
+            "dsh_cls = srv.ADAPTERS.get('DeepSeek Harness')\n"
+            "miss = srv.ADAPTERS.get('unknown-cli', 'fallback')\n"
+            "print(json.dumps({'clis': clis, 'has_pi': has_pi, 'protos': protos, 'live': live,\n"
+            "                  'before': before_lookup, 'pi': pi_cls.__name__, 'dsh': dsh_cls.__name__, 'miss': miss}))\n"
+        )
+        out = subprocess.check_output([sys.executable, "-I", "-B", "-c", script], text=True)
+        data = json.loads(out)
+        self.assertTrue(data["has_pi"])
+        self.assertFalse(data["live"])
+        self.assertEqual(data["pi"], "PiSession")
+        self.assertEqual(data["dsh"], "DshSession")
+        self.assertEqual(data["miss"], "fallback")
+        self.assertEqual(
+            set(data["clis"]),
+            {"pi", "DeepSeek Harness", "Kimi Code", "Claude Code", "Antigravity", "Qoder CLI", "Grok Build", "CodeBuddy Code"},
+        )
+        for forbidden in (
+            "luma_cli.pi",
+            "luma_cli.pi_native",
+            "luma_cli.dsh",
+            "luma_cli.kimi",
+            "luma_cli.kimi_web",
+            "luma_cli.kimi_web_transport",
+            "luma_cli.claude",
+            "luma_cli.claude_pty",
+            "luma_cli.antigravity",
+            "luma_cli.antigravity_agy_acp",
+            "luma_cli.antigravity_cli",
+            "luma_cli.qoder",
+            "luma_cli.codebuddy",
+            "luma_cli.grok",
+            "luma_cli.metrics",
+            "luma_cli.global_usage",
+            "luma_cli.native_owner",
+            "luma_cli.base",
+        ):
+            self.assertNotIn(forbidden, data["before"])
+
+    def test_claude_help_dedup_cache_and_mock_bypass(self):
+        with tempfile.TemporaryDirectory(prefix="luma-claude-help-cache-") as tmp:
+            base = pathlib.Path(tmp)
+            counter = base / "count.log"
+            good = base / "claude-good"
+            good.write_text(
+                "#!" + sys.executable + "\n"
+                + f"open({str(counter)!r}, 'a').write('x\\n')\n"
+                + f"print({FULL_CLAUDE_HELP!r})\n",
+                encoding="utf-8",
+            )
+            good.chmod(0o700)
+            bad = base / "claude-bad"
+            bad.write_text(
+                "#!" + sys.executable + "\n"
+                + f"print({LEGACY_CLAUDE_HELP!r})\n",
+                encoding="utf-8",
+            )
+            bad.chmod(0o700)
+
+            self.assertEqual(probe_claude_pty(str(good))[:2], (True, True))
+            s = ClaudePtySession({"id": "c1", "cli": "Claude Code", "cwd": tmp}, lambda: None)
+            s._binary = str(good)
+            with patch("luma_cli.claude.os.geteuid", return_value=1000):
+                s.detect_permissions()
+            self.assertIn("auto", [m["id"] for m in s.permission_modes])
+            self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 1)
+
+            self.assertIn("--settings", claude_help_output(str(good)))
+            self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 1)
+
+            self.assertEqual(probe_claude_pty(str(bad))[:2], (True, False))
+
+            mocked = subprocess.CompletedProcess([str(good), "--help"], 0, LEGACY_CLAUDE_HELP, "")
+            with patch("luma_cli.claude.subprocess.run", return_value=mocked) as mock_run:
+                self.assertEqual(claude_help_output(str(good)), LEGACY_CLAUDE_HELP)
+                mock_run.assert_called_once()
+            self.assertIn("--settings", claude_help_output(str(good)))
+            self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_dsh_connect_refreshes_balances_async_and_skips_when_closed(self):
+        gate = threading.Event()
+        called = threading.Event()
+
+        s = DshSession({"cli": "DeepSeek Harness", "cwd": "/tmp"}, lambda: None)
+        s.permission_unavailable = "absent"
+
+        def fake_acp_connect(sess):
+            sess.initialize_info = {}
+            sess.update(nativeId="dsh-async-1")
+
+        def fake_call(method, params=None, **kwargs):
+            if method == "luma/balance/read":
+                called.set()
+                gate.wait(3.0)
+                return {"status": "ready", "wallets": [{"currency": "CNY", "total": "12.5"}]}
+            return {}
+
+        s.call = fake_call
+        t0 = time.monotonic()
+        with patch.object(AcpSession, "connect", fake_acp_connect):
+            s.connect()
+        elapsed = time.monotonic() - t0
+        self.assertTrue(s.data["connected"])
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(called.wait(2.0))
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not s.balance_rows:
+            time.sleep(0.01)
+        self.assertTrue(any("12.50" in r["value"] for r in s.snapshot()["metrics"]))
+
+        gate2 = threading.Event()
+        called2 = threading.Event()
+        s2 = DshSession({"cli": "DeepSeek Harness", "cwd": "/tmp"}, lambda: None)
+        s2.permission_unavailable = "absent"
+
+        def fake_call2(method, params=None, **kwargs):
+            if method == "luma/balance/read":
+                called2.set()
+                gate2.wait(3.0)
+                return {"status": "ready", "wallets": [{"currency": "CNY", "total": "99.0"}]}
+            return {}
+
+        s2.call = fake_call2
+        with patch.object(AcpSession, "connect", fake_acp_connect):
+            s2.connect()
+        self.assertTrue(called2.wait(2.0))
+        s2.close_pending = True
+        gate2.set()
+        time.sleep(0.08)
+        self.assertEqual(list(s2.balance_rows), [])
+
+    def test_pi_native_refresh_single_get_state_and_parallel_rpc_handshake(self):
+        native_calls = []
+        pn = PiNativeSession({"cli": "pi", "cwd": "/tmp", "nativeId": "pi-1", "receipts": {"r1": "unknown"}}, lambda: None)
+
+        def stub_call(method, params=None, **kwargs):
+            native_calls.append(method)
+            if method == "get_state":
+                return {
+                    "sessionId": "pi-1",
+                    "isSettled": True,
+                    "model": {"provider": "p", "id": "m", "input": ["text"]},
+                    "receipts": {"r1": {"sessionId": "pi-1", "state": "accepted", "consumed": True}},
+                    "requests": [{"id": "req-1", "method": "confirm", "title": "Proceed", "message": "ok"}],
+                }
+            if method == "get_available_thinking_levels":
+                return {"levels": ["low", "high"]}
+            if method == "get_available_models":
+                return {"models": [{"provider": "p", "id": "m", "name": "M", "input": ["text"]}]}
+            if method == "get_messages":
+                return {"messages": []}
+            if method == "get_session_stats":
+                return {}
+            return {}
+
+        pn.call = stub_call
+        pn.refresh()
+        self.assertEqual(native_calls.count("get_state"), 1)
+        self.assertEqual(pn.config["receipts"]["r1"], "accepted")
+        self.assertTrue(pn.config["consumedSubmissions"]["r1"])
+        self.assertEqual(len(pn.data["requests"]), 1)
+
+        barrier_script = """import json, sys
+first = json.loads(sys.stdin.readline())
+assert first["type"] == "get_state"
+print(json.dumps({"id": first["id"], "type": "response", "success": True, "data": {
+    "sessionId": "pi-par",
+    "sessionName": "Parallel",
+    "isSettled": True,
+    "thinkingLevel": "high",
+    "model": {"provider": "acme", "id": "fast", "input": ["text", "image"]},
+    "queuedMessages": {"steering": [], "followUp": []},
+}}), flush=True)
+batch = [json.loads(sys.stdin.readline()) for _ in range(5)]
+types = {f["type"] for f in batch}
+assert types == {"get_available_thinking_levels", "get_available_models", "get_messages", "get_session_stats", "get_commands"}, types
+replies = {
+    "get_available_thinking_levels": {"levels": ["low", "high"]},
+    "get_available_models": {"models": [{"provider": "acme", "id": "fast", "name": "Fast", "input": ["text", "image"]}]},
+    "get_messages": {"messages": [{"id": "m1", "role": "user", "content": "hi"}]},
+    "get_session_stats": {"tokens": {"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 5}, "contextUsage": {"tokens": 10, "contextWindow": 1000, "percent": 1}},
+    "get_commands": {"commands": [{"name": "skill:demo", "source": "skill", "sourceInfo": {"path": "/tmp/demo"}}]},
+}
+for f in reversed(batch):
+    print(json.dumps({"id": f["id"], "type": "response", "success": True, "data": replies[f["type"]]}), flush=True)
+sys.stdin.readline()
+"""
+        sess = PiSession({"cli": "pi", "cwd": "/tmp", "nativeId": "pi-par"}, lambda: None)
+
+        def start_peer(argv):
+            sess.peer = Peer([sys.executable, "-c", barrier_script], "/tmp", sess.event, sess.exited)
+            sess.peer.start_read()
+
+        sess.start = start_peer
+        try:
+            sess.connect()
+            self.assertTrue(sess.data["connected"])
+            self.assertEqual(sess.data["model"], "acme/fast")
+            self.assertEqual(sess.data["effort"], "high")
+            self.assertEqual(sess.data["skills"][0]["id"], "skill:demo")
+            self.assertIn("m1", sess.rows)
+        finally:
+            if sess.peer:
+                sess.peer.close()
+
+    def test_probe_pi_native_cache_hits_aged_files_and_invalidates_on_change(self):
+        with tempfile.TemporaryDirectory(prefix="luma-pi-probe-cache-") as tmp:
+            pkg = pathlib.Path(tmp) / "pi-pkg"
+            dist = pkg / "dist"
+            (dist / "core").mkdir(parents=True)
+            (dist / "cli").mkdir(parents=True)
+            (dist / "bundle").mkdir(parents=True)
+            cli_bin = dist / "bundle/cli.js"
+            cli_bin.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            cli_bin.chmod(0o755)
+            files = [
+                (pkg / "package.json", json.dumps({"version": "1.6.1"})),
+                (dist / "index.js", "\n".join(f"export function {s}(){{}}" for s in REQUIRED_SDK_EXPORTS)),
+                (dist / "core/project-trust.js", "export function resolveProjectTrusted(){}"),
+                (dist / "cli/project-trust.js", "export function createProjectTrustContext(){}"),
+                (dist / "core/http-dispatcher.js", "export function applyHttpProxySettings(){}\nexport function configureHttpDispatcher(){}"),
+                (dist / "core/agent-session.js", "const preflightResult = options?.preflightResult;"),
+            ]
+            old_ts = time.time() - 10
+            for path, content in files:
+                path.write_text(content, encoding="utf-8")
+                os.utime(path, (old_ts, old_ts))
+
+            first = probe_pi_native(str(cli_bin))
+            self.assertEqual(first[:2], (True, True))
+            with patch.object(pathlib.Path, "read_text", side_effect=AssertionError("expected cache hit")):
+                second = probe_pi_native(str(cli_bin))
+            self.assertEqual(second, first)
+
+            (dist / "core/http-dispatcher.js").write_text("export function applyHttpProxySettings(){}", encoding="utf-8")
+            os.utime(dist / "core/http-dispatcher.js", (old_ts + 1, old_ts + 1))
+            third = probe_pi_native(str(cli_bin))
+            self.assertEqual(third[:2], (True, False))
+
+    def test_native_owner_single_tmux_launch_and_ramped_connect_backoff(self):
+        with tempfile.TemporaryDirectory(prefix="luma-tmux-single-") as tmp:
+            cfg = {"id": "t1", "cli": "Claude Code", "cwd": tmp, "ownerDirectory": tmp + "/owner"}
+            s = Session(cfg, lambda: None)
+            owner = NativeOwner(s)
+            orig_tmux = owner.tmux
+            tmux_calls = []
+
+            def spy_tmux(*args, **kwargs):
+                tmux_calls.append(args)
+                return orig_tmux(*args, **kwargs)
+
+            owner.tmux = spy_tmux
+            try:
+                with patch("luma_cli.native_owner._query_tmux_pane_pid", side_effect=AssertionError("must parse pane_pid from launch output")):
+                    launched = owner.launch_tui(["/bin/sh", "-c", "sleep 15"], host_kind="pty-tui", binary_name="sh")
+                self.assertTrue(launched)
+                self.assertEqual(len(tmux_calls), 1)
+                self.assertIn("display-message", tmux_calls[0])
+                self.assertGreater(owner.handle.get("pid", 0), 0)
+                self.assertTrue(owner.handle.get("processStart"))
+                self.assertTrue(owner.alive())
+            finally:
+                stop_recorded_owner(cfg)
+
+            cfg2 = {"id": "t2", "cli": "Claude Code", "cwd": tmp, "ownerDirectory": tmp + "/owner2"}
+            s2 = Session(cfg2, lambda: None)
+            owner2 = NativeOwner(s2)
+            owner2.tmux = lambda *a, **kw: Mock(returncode=0, stdout=b"")
+            owner2.tmux_command = lambda: ["/usr/bin/tmux"]
+            with patch("luma_cli.native_owner._query_tmux_pane_pid", return_value=(4321, "st-4321")) as fb:
+                owner2.launch_tui(["/bin/true"], host_kind="pty-tui", binary_name="true")
+            fb.assert_called_once()
+            self.assertEqual(owner2.handle["pid"], 4321)
+            self.assertEqual(owner2.handle["processStart"], "st-4321")
+
+            owner3 = NativeOwner(Session({"id": "t3", "cli": "pi", "cwd": tmp, "ownerDirectory": tmp + "/owner3"}, lambda: None))
+            owner3.alive = lambda: True
+            sleeps = []
+            sentinel = object()
+            attempts = {"n": 0}
+
+            def fake_socket_peer(*args):
+                attempts["n"] += 1
+                if attempts["n"] <= 5:
+                    raise FileNotFoundError("not ready")
+                return sentinel
+
+            with patch("luma_cli.native_owner.SocketPeer", side_effect=fake_socket_peer), \
+                 patch("luma_cli.native_owner.time.sleep", side_effect=sleeps.append):
+                peer = owner3.connect(lambda e: None, lambda e: None)
+            self.assertIs(peer, sentinel)
+            self.assertEqual(sleeps, [0.015, 0.03, 0.06, 0.1, 0.1])
+
+    def test_agy_standby_prewarm_claim_refill_and_ttl_reap(self):
+        from luma_cli.antigravity_agy_acp import close_agy_standby, has_live_agy_standby
+        from luma_cli.server import Manager
+
+        fixture_agy = """#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.20")
+    sys.exit(0)
+store = pathlib.Path(os.environ["LUMA_TEST_AGY_STORE"])
+store.mkdir(parents=True, exist_ok=True)
+pid_log = store / "spawns.jsonl"
+with pid_log.open("a", encoding="utf-8") as f:
+    f.write(json.dumps({
+        "pid": os.getpid(),
+        "args": args,
+        "gogc": os.environ.get("GOGC"),
+        "browser": os.environ.get("LUMA_BROWSER_CONFIG", ""),
+    }) + "\\n")
+opts = [
+    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-carbon",
+     "options": [{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}]},
+    {"id": "thought_level", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "high",
+     "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+     "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}]},
+]
+seq = 0
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    m = frame.get("method")
+    ident = frame.get("id")
+    params = frame.get("params", {})
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}, "promptCapabilities": {"image": True}},
+            "authMethods": [{"id": "oauth-personal", "name": "Google"}],
+        }}) + "\\n")
+        sys.stdout.flush()
+    elif m == "authenticate":
+        if os.environ.get("LUMA_TEST_AGY_NEED_LOGIN") == "1":
+            subprocess.run(["xdg-open", "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2F&state=t"], check=False)
+            time.sleep(2.0)
+            continue
+        time.sleep(float(os.environ.get("LUMA_TEST_AGY_AUTH_DELAY", "0.28")))
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": {}}) + "\\n")
+        sys.stdout.flush()
+    elif m in ("session/new", "session/resume", "session/load"):
+        seq += 1
+        sid = params.get("sessionId") or f"agy-warm-{os.getpid()}-{seq}"
+        bcfg = os.environ.get("LUMA_BROWSER_CONFIG", "")
+        redirect_target = ""
+        if bcfg and os.path.isfile(bcfg):
+            redirect_target = json.loads(pathlib.Path(bcfg).read_text()).get("redirect", "")
+        with (store / "sessions.jsonl").open("a", encoding="utf-8") as sf:
+            sf.write(json.dumps({"pid": os.getpid(), "sid": sid, "cwd": params.get("cwd"), "redirect": redirect_target}) + "\\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": {"sessionId": sid, "configOptions": opts}}) + "\\n")
+        sys.stdout.flush()
+    elif m == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        for o in opts:
+            if o["id"] == cid:
+                o["currentValue"] = val
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": {"configOptions": opts}}) + "\\n")
+        sys.stdout.flush()
+"""
+        def add_dir_of(spawn):
+            args = spawn["args"]
+            return args[args.index("--add-dir") + 1]
+
+        with tempfile.TemporaryDirectory(prefix="luma-agy-standby-") as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            agy_bin = bin_dir / "agy"
+            agy_bin.write_text(fixture_agy, encoding="utf-8")
+            agy_bin.chmod(0o755)
+            ws = root / "workspace"
+            sub_ws = ws / "luma"
+            sub_ws.mkdir(parents=True)
+            ws_space = root / "workspace "
+            ws_space.mkdir(parents=True)
+            ws_link = root / "workspace-link"
+            ws_link.symlink_to(ws)
+            store = root / "store"
+            records = root / "records"
+            records2 = root / "records-unauth"
+            records3 = root / "records-existing-no-standby"
+            records4 = root / "records-child-boundary"
+            records5 = root / "records-symlink-same-cwd"
+            records6 = root / "records-trailing-space-boundary"
+            records7 = root / "records-trailing-space-prewarm"
+            records8 = root / "records-trailing-space-same-cwd"
+
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "LUMA_TEST_AGY_STORE": str(store),
+                "LUMA_TEST_AGY_AUTH_DELAY": "0.50",
+                "LUMA_AGY_STANDBY_TTL_SEC": "60",
+            }
+            try:
+                with patch.dict(os.environ, env_patch, clear=False):
+                    with Manager(records) as manager:
+                        res = manager.prewarm({"cli": "Antigravity", "cwd": f"{ws}/", "skipPermissions": False, "replace": True})
+                        self.assertTrue(res["prewarmed"])
+                        self.assertTrue(manager.has_live_detached_owners())
+
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            pool_ready = False
+                            from luma_cli.antigravity_agy_acp import _standby_pool_for
+                            p = _standby_pool_for(records, create=False)
+                            if p and p.entry and p.entry.ready:
+                                pool_ready = True
+                                break
+                            time.sleep(0.01)
+                        self.assertTrue(pool_ready)
+
+                        t0 = time.monotonic()
+                        sess = manager.connect({
+                            "id": "s-warm-1",
+                            "cli": "Antigravity",
+                            "nativeProtocol": "antigravity-agy-acp",
+                            "cwd": str(ws),
+                            "browserConfig": str(root / "real-browser.json"),
+                            "standby": True,
+                        }, background=False)
+                        connect_ms = (time.monotonic() - t0) * 1000.0
+                        self.assertTrue(sess.data["connected"])
+                        self.assertLess(connect_ms, 400.0)
+                        self.assertFalse(has_live_agy_standby(records))
+
+                        spawns = [json.loads(l) for l in (store / "spawns.jsonl").read_text().splitlines()]
+                        self.assertEqual(len(spawns), 1)
+                        self.assertEqual(spawns[0]["gogc"], "40")
+                        self.assertEqual(add_dir_of(spawns[0]), os.path.realpath(str(ws)))
+                        sess_logs = [json.loads(l) for l in (store / "sessions.jsonl").read_text().splitlines()]
+                        self.assertEqual(sess_logs[0]["pid"], spawns[0]["pid"])
+                        self.assertEqual(sess_logs[0]["cwd"], str(ws))
+                        self.assertEqual(sess_logs[0]["redirect"], str(root / "real-browser.json"))
+                        redirect_path = pathlib.Path(spawns[0]["browser"])
+                        self.assertTrue(redirect_path.is_file())
+
+                        sess.config["skipPermissions"] = True
+                        sess.save()
+                        used_proc = sess.peer.proc
+                        rel = manager.release("s-warm-1", {"nativeId": sess.data["nativeId"], "nativeProtocol": "antigravity-agy-acp"})
+                        self.assertTrue(rel["released"])
+                        self.assertIsNotNone(used_proc.poll())
+                        self.assertFalse(redirect_path.exists())
+
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            p = _standby_pool_for(records, create=False)
+                            if p and p.entry and p.entry.ready:
+                                break
+                            time.sleep(0.01)
+                        self.assertTrue(has_live_agy_standby(records))
+                        spawns2 = [json.loads(l) for l in (store / "spawns.jsonl").read_text().splitlines()]
+                        self.assertEqual(len(spawns2), 2)
+                        self.assertIn("--dangerously-skip-permissions", spawns2[1]["args"])
+                        self.assertEqual(add_dir_of(spawns2[1]), os.path.realpath(str(ws)))
+
+                        with patch.dict(os.environ, {"LUMA_AGY_STANDBY_TTL_SEC": "1"}, clear=False):
+                            manager._agy_standby_last_client_ts = time.monotonic() - 5.0
+                            p = _standby_pool_for(records, create=False)
+                            p.last_client_ts = time.monotonic() - 5.0
+                            manager.reap_detached_owners(1)
+                            self.assertFalse(manager.has_live_detached_owners())
+                            self.assertFalse(has_live_agy_standby(records))
+
+                    store5 = root / "store-symlink-same-cwd"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store5)}, clear=False):
+                        with Manager(records5) as m5:
+                            res5 = m5.prewarm({"cli": "Antigravity", "cwd": str(ws_link), "skipPermissions": False, "replace": True})
+                            self.assertTrue(res5["prewarmed"])
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                p5 = _standby_pool_for(records5, create=False)
+                                if p5 and p5.entry and p5.entry.ready:
+                                    break
+                                time.sleep(0.01)
+                            self.assertTrue(has_live_agy_standby(records5))
+
+                            t_same = time.monotonic()
+                            sess5 = m5.connect({
+                                "id": "s-warm-symlink",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "cwd": f"{ws}/.",
+                                "standby": True,
+                            }, background=False)
+                            same_ms = (time.monotonic() - t_same) * 1000.0
+                            self.assertTrue(sess5.data["connected"])
+                            self.assertLess(same_ms, 400.0)
+                            self.assertFalse(has_live_agy_standby(records5))
+                            spawns5 = [json.loads(l) for l in (store5 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns5), 1)
+                            self.assertEqual(add_dir_of(spawns5[0]), os.path.realpath(str(ws)))
+                            sess_logs5 = [json.loads(l) for l in (store5 / "sessions.jsonl").read_text().splitlines()]
+                            self.assertEqual(sess_logs5[0]["pid"], spawns5[0]["pid"])
+                            self.assertEqual(os.path.realpath(sess_logs5[0]["cwd"]), os.path.realpath(str(ws)))
+
+                    store4 = root / "store-child-boundary"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store4), "LUMA_TEST_AGY_AUTH_DELAY": "0.05"}, clear=False):
+                        with Manager(records4) as m4:
+                            res4 = m4.prewarm({"cli": "Antigravity", "cwd": str(ws), "skipPermissions": False, "replace": True})
+                            self.assertTrue(res4["prewarmed"])
+                            standby_proc = None
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                p4 = _standby_pool_for(records4, create=False)
+                                if p4 and p4.entry and p4.entry.ready and p4.entry.peer is not None:
+                                    standby_proc = p4.entry.peer.proc
+                                    break
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc)
+
+                            child_sess = m4.connect({
+                                "id": "s-child-cold",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "cwd": str(sub_ws),
+                                "browserConfig": str(root / "child-browser.json"),
+                                "standby": True,
+                            }, background=False)
+                            self.assertTrue(child_sess.data["connected"])
+                            self.assertFalse(has_live_agy_standby(records4))
+
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and standby_proc.poll() is None:
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc.poll())
+
+                            spawns4 = [json.loads(l) for l in (store4 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns4), 2)
+                            self.assertNotEqual(spawns4[1]["pid"], spawns4[0]["pid"])
+                            self.assertEqual(add_dir_of(spawns4[0]), os.path.realpath(str(ws)))
+                            self.assertEqual(add_dir_of(spawns4[1]), str(sub_ws))
+                            self.assertEqual(os.path.realpath(add_dir_of(spawns4[1])), os.path.realpath(str(sub_ws)))
+                            sess_logs4 = [json.loads(l) for l in (store4 / "sessions.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(sess_logs4), 1)
+                            self.assertEqual(sess_logs4[0]["pid"], spawns4[1]["pid"])
+                            self.assertEqual(sess_logs4[0]["cwd"], str(sub_ws))
+
+                    store6 = root / "store-trailing-space-boundary"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store6), "LUMA_TEST_AGY_AUTH_DELAY": "0.05"}, clear=False):
+                        with Manager(records6) as m6:
+                            res6 = m6.prewarm({"cli": "Antigravity", "cwd": str(ws), "skipPermissions": False, "replace": True})
+                            self.assertTrue(res6["prewarmed"])
+                            standby_proc6 = None
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                p6 = _standby_pool_for(records6, create=False)
+                                if p6 and p6.entry and p6.entry.ready and p6.entry.peer is not None:
+                                    standby_proc6 = p6.entry.peer.proc
+                                    break
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc6)
+
+                            space_sess = m6.connect({
+                                "id": "s-space-cold",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "cwd": str(ws_space),
+                                "browserConfig": str(root / "space-browser.json"),
+                                "standby": True,
+                            }, background=False)
+                            self.assertTrue(space_sess.data["connected"])
+                            self.assertFalse(has_live_agy_standby(records6))
+
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and standby_proc6.poll() is None:
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc6.poll())
+
+                            spawns6 = [json.loads(l) for l in (store6 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns6), 2)
+                            self.assertNotEqual(spawns6[1]["pid"], spawns6[0]["pid"])
+                            self.assertEqual(add_dir_of(spawns6[0]), os.path.realpath(str(ws)))
+                            self.assertEqual(add_dir_of(spawns6[1]), str(ws_space))
+                            self.assertEqual(os.path.realpath(add_dir_of(spawns6[1])), os.path.realpath(str(ws_space)))
+                            sess_logs6 = [json.loads(l) for l in (store6 / "sessions.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(sess_logs6), 1)
+                            self.assertEqual(sess_logs6[0]["pid"], spawns6[1]["pid"])
+                            self.assertEqual(sess_logs6[0]["cwd"], str(ws_space))
+
+                    store7 = root / "store-trailing-space-prewarm"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store7), "LUMA_TEST_AGY_AUTH_DELAY": "0.05"}, clear=False):
+                        with Manager(records7) as m7:
+                            res7 = m7.prewarm({"cli": "Antigravity", "cwd": str(ws_space), "skipPermissions": False, "replace": True})
+                            self.assertTrue(res7["prewarmed"])
+                            self.assertEqual(res7["cwd"], str(ws_space))
+                            standby_proc7 = None
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                p7 = _standby_pool_for(records7, create=False)
+                                if p7 and p7.entry and p7.entry.ready and p7.entry.peer is not None:
+                                    standby_proc7 = p7.entry.peer.proc
+                                    break
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc7)
+
+                            plain_sess = m7.connect({
+                                "id": "s-plain-cold",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "cwd": str(ws),
+                                "standby": True,
+                            }, background=False)
+                            self.assertTrue(plain_sess.data["connected"])
+                            self.assertFalse(has_live_agy_standby(records7))
+
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline and standby_proc7.poll() is None:
+                                time.sleep(0.01)
+                            self.assertIsNotNone(standby_proc7.poll())
+
+                            spawns7 = [json.loads(l) for l in (store7 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns7), 2)
+                            self.assertNotEqual(spawns7[1]["pid"], spawns7[0]["pid"])
+                            self.assertEqual(add_dir_of(spawns7[0]), os.path.realpath(str(ws_space)))
+                            self.assertEqual(add_dir_of(spawns7[1]), str(ws))
+                            sess_logs7 = [json.loads(l) for l in (store7 / "sessions.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(sess_logs7), 1)
+                            self.assertEqual(sess_logs7[0]["pid"], spawns7[1]["pid"])
+                            self.assertEqual(sess_logs7[0]["cwd"], str(ws))
+
+                    store8 = root / "store-trailing-space-same-cwd"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store8), "LUMA_TEST_AGY_AUTH_DELAY": "0.50"}, clear=False):
+                        with Manager(records8) as m8:
+                            res8 = m8.prewarm({"cli": "Antigravity", "cwd": str(ws_space), "skipPermissions": False, "replace": True})
+                            self.assertTrue(res8["prewarmed"])
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                p8 = _standby_pool_for(records8, create=False)
+                                if p8 and p8.entry and p8.entry.ready:
+                                    break
+                                time.sleep(0.01)
+                            self.assertTrue(has_live_agy_standby(records8))
+
+                            t_space = time.monotonic()
+                            sess8 = m8.connect({
+                                "id": "s-warm-space",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "cwd": str(ws_space),
+                                "standby": True,
+                            }, background=False)
+                            space_ms = (time.monotonic() - t_space) * 1000.0
+                            self.assertTrue(sess8.data["connected"])
+                            self.assertLess(space_ms, 400.0)
+                            self.assertFalse(has_live_agy_standby(records8))
+                            spawns8 = [json.loads(l) for l in (store8 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns8), 1)
+                            self.assertEqual(add_dir_of(spawns8[0]), os.path.realpath(str(ws_space)))
+                            sess_logs8 = [json.loads(l) for l in (store8 / "sessions.jsonl").read_text().splitlines()]
+                            self.assertEqual(sess_logs8[0]["pid"], spawns8[0]["pid"])
+                            self.assertEqual(sess_logs8[0]["cwd"], str(ws_space))
+
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_NEED_LOGIN": "1"}, clear=False):
+                        with Manager(records2) as m2:
+                            t_unauth = time.monotonic()
+                            m2.prewarm({"cli": "Antigravity", "cwd": str(ws), "skipPermissions": False, "replace": True})
+                            deadline = time.monotonic() + 2.0
+                            while time.monotonic() < deadline and has_live_agy_standby(records2):
+                                time.sleep(0.01)
+                            self.assertFalse(has_live_agy_standby(records2))
+                            self.assertLess(time.monotonic() - t_unauth, 1.5)
+
+                    store3 = root / "store-existing"
+                    with patch.dict(os.environ, {"LUMA_TEST_AGY_STORE": str(store3), "LUMA_TEST_AGY_AUTH_DELAY": "0.02"}, clear=False):
+                        with Manager(records3) as m3:
+                            existing_sess = m3.connect({
+                                "id": "s-existing-1",
+                                "cli": "Antigravity",
+                                "nativeProtocol": "antigravity-agy-acp",
+                                "nativeId": "agy-existing-native-1",
+                                "cwd": str(ws),
+                            }, background=False)
+                            self.assertTrue(existing_sess.data["connected"])
+                            self.assertFalse(m3._agy_standby_enabled)
+                            m3.release("s-existing-1", {"nativeId": "agy-existing-native-1", "nativeProtocol": "antigravity-agy-acp"})
+                            time.sleep(0.05)
+                            self.assertFalse(has_live_agy_standby(records3))
+                            spawns3 = [json.loads(l) for l in (store3 / "spawns.jsonl").read_text().splitlines()]
+                            self.assertEqual(len(spawns3), 1)
+            finally:
+                close_agy_standby(records)
+                close_agy_standby(records2)
+                close_agy_standby(records3)
+                close_agy_standby(records4)
+                close_agy_standby(records5)
+                close_agy_standby(records6)
+                close_agy_standby(records7)
+                close_agy_standby(records8)
+
+    def test_agy_standby_cancel_between_spawn_and_handoff_closes_peer(self):
+        from luma_cli.antigravity_agy_acp import _AgyStandbyPool
+
+        with tempfile.TemporaryDirectory(prefix="luma-agy-cancel-race-") as tmp:
+            root = pathlib.Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            pool = _AgyStandbyPool(root / "records")
+            spawned = threading.Event()
+            release = threading.Event()
+            created = []
+
+            def fake_peer_ctor(*_args, **_kwargs):
+                fp = Mock()
+                fp.closed = False
+                fp.proc = Mock(poll=Mock(return_value=None))
+                created.append(fp)
+                spawned.set()
+                release.wait(timeout=3.0)
+                return fp
+
+            with patch("luma_cli.antigravity_agy_acp._probe_agy_binary", return_value=None), \
+                 patch("luma_cli.antigravity_agy_acp.Peer", side_effect=fake_peer_ctor), \
+                 patch.dict(os.environ, {"LUMA_AGY_STANDBY_TTL_SEC": "60"}, clear=False):
+                self.assertTrue(pool.prewarm(cwd=str(ws), skip_permissions=False, replace=True))
+                entry = pool.entry
+                self.assertTrue(spawned.wait(timeout=3.0))
+                entry.close()
+                release.set()
+                entry.worker_thread.join(timeout=3.0)
+                self.assertFalse(entry.worker_thread.is_alive())
+                self.assertEqual(len(created), 1)
+                self.assertEqual(created[0].close.call_count, 1)
+                self.assertFalse(pathlib.Path(entry.browser_file).exists())
+                self.assertIsNone(pool.entry)
+
+                spawned.clear()
+                release.clear()
+                self.assertTrue(pool.prewarm(cwd=str(ws), skip_permissions=False, replace=True))
+                entry2 = pool.entry
+                self.assertTrue(spawned.wait(timeout=3.0))
+
+                def release_soon():
+                    time.sleep(0.05)
+                    release.set()
+
+                threading.Thread(target=release_soon, daemon=True).start()
+                pool.close_all()
+                self.assertEqual(len(created), 2)
+                self.assertEqual(created[1].close.call_count, 1)
+                self.assertFalse(pathlib.Path(entry2.browser_file).exists())
+                self.assertIsNone(pool.entry)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

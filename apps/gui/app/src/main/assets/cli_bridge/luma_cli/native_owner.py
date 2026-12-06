@@ -2,7 +2,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import shlex
 import shutil
@@ -12,7 +11,6 @@ import subprocess
 import threading
 import time
 import uuid
-import zipfile
 from .i18n import lang_code, tr
 from .transport import Peer, Rejected
 
@@ -903,6 +901,7 @@ class NativeOwner:
                     stage = base.parent / f".tmux-debian-3.5a.{uuid.uuid4().hex}.tmp"
                     stage.mkdir(mode=0o700, parents=True, exist_ok=True)
                     try:
+                        import zipfile
                         with zipfile.ZipFile(archive) as z:
                             z.extractall(stage)
                         os.chmod(stage / "tmux", 0o700)
@@ -926,7 +925,12 @@ class NativeOwner:
             pid, start = self.handle.get("pid"), self.handle.get("processStart")
             if pid and start and process_start(pid) == start and os.path.exists(self.tmux_socket):
                 return True
-            state = self.tmux("display-message", "-p", "-t", "owner", "#{pane_dead}", check=False)
+            try:
+                state = self.tmux("display-message", "-p", "-t", "owner", "#{pane_dead}", check=False)
+            except subprocess.TimeoutExpired:
+                return os.path.exists(self.tmux_socket)
+            except (OSError, Rejected):
+                return False
             alive = state.returncode == 0 and state.stdout.strip() == b"0"
             if alive and not (pid and start):
                 try:
@@ -963,27 +967,40 @@ class NativeOwner:
             lines.append(f"export {k}={shlex.quote(str(v))}")
         lines.append("exec " + shlex.join([str(a) for a in argv]))
         launcher = self.write_private_file("launch-tui.sh", "\n".join(lines) + "\n", mode=0o700)
-        self.tmux("new-session", "-d", "-s", "owner", "-x", "110", "-y", "40", "-c", self.session.config["cwd"], "exec " + shlex.quote(str(launcher)),
-                  ";", "set-option", "-t", "owner", "remain-on-exit", "failed")
+        result = self.tmux(
+            "new-session", "-d", "-s", "owner", "-x", "110", "-y", "40", "-c", self.session.config["cwd"], "exec " + shlex.quote(str(launcher)),
+            ";", "set-option", "-t", "owner", "remain-on-exit", "failed",
+            ";", "set-option", "-g", "status", "off",
+            ";", "set-option", "-g", "prefix", "None",
+            ";", "unbind-key", "-a",
+            ";", "set-option", "-g", "history-limit", "2000",
+            ";", "display-message", "-p", "-t", "owner:0.0", "#{pane_pid}",
+        )
         tmux_cmd = self.tmux_command()
         handle_data = {"kind": "tmux", "hostKind": host_kind, "terminalSocket": self.tmux_socket, "tmuxCommand": tmux_cmd}
         if host_kind == "pi-sdk":
             handle_data["socket"] = self.socket
         if binary_name:
             handle_data["binaryName"] = binary_name
-        try:
-            pane_pid, pane_start = _query_tmux_pane_pid(tmux_cmd, self.tmux_socket)
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            pane_pid, pane_start = None, None
+        pane_pid, pane_start = None, None
+        raw_out = getattr(result, "stdout", b"")
+        pid_text = raw_out.decode("utf-8", "ignore").strip() if isinstance(raw_out, (bytes, bytearray)) else str(raw_out or "").strip()
+        if pid_text.isdigit():
+            cand_pid = int(pid_text)
+            if cand_pid > 0:
+                cand_start = process_start(cand_pid)
+                if cand_start:
+                    pane_pid, pane_start = cand_pid, cand_start
+        if not (pane_pid and pane_start):
+            try:
+                pane_pid, pane_start = _query_tmux_pane_pid(tmux_cmd, self.tmux_socket)
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pane_pid, pane_start = None, None
         if pane_pid and pane_start:
             handle_data["pid"] = pane_pid
             handle_data["processStart"] = pane_start
         self.handle.update(handle_data)
         self.session.save()
-        self.tmux("set-option", "-g", "status", "off")
-        self.tmux("set-option", "-g", "prefix", "None")
-        self.tmux("unbind-key", "-a")
-        self.tmux("set-option", "-g", "history-limit", "2000")
         return True
 
     def write_private_file(self, name, content, mode=0o600):
@@ -1071,7 +1088,12 @@ class NativeOwner:
         kind = self.handle.get("kind")
         if kind == "tmux":
             if not self.handle.get("tmuxCommand") or not self.handle.get("terminalSocket"): return False
-            state = self.tmux("display-message", "-p", "-t", "owner", "#{session_attached}", check=False)
+            try:
+                state = self.tmux("display-message", "-p", "-t", "owner", "#{session_attached}", check=False)
+            except subprocess.TimeoutExpired:
+                return True
+            except (OSError, Rejected):
+                return False
             return state.returncode == 0 and state.stdout.strip() not in (b"", b"0")
         if kind == "grok-leader":
             return grok_socket_has_client(self.socket, self.handle.get("pid"))
@@ -1120,6 +1142,8 @@ class NativeOwner:
     def connect(self, event, exited):
         error_file = Path(self.socket + ".error")
         end = time.monotonic() + 35
+        delays = (0.015, 0.03, 0.06, 0.1)
+        attempt = 0
         while time.monotonic() < end:
             if error_file.is_file():
                 try: detail = error_file.read_text(encoding="utf-8", errors="replace").strip()[:240]
@@ -1128,7 +1152,9 @@ class NativeOwner:
                 raise Rejected(detail or tr("原生双端宿主契约校验失败", "Native host contract validation failed"))
             if not self.alive(): raise Rejected(tr("原生 TUI 启动失败或已退出", "Native TUI failed to start or has exited"))
             try: return SocketPeer(self.socket, self, event, exited)
-            except (FileNotFoundError, ConnectionRefusedError): time.sleep(.1)
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(delays[attempt] if attempt < len(delays) else 0.1)
+                attempt += 1
         raise Rejected(tr("原生 TUI 尚未开放控制通道；请打开会话终端处理原生启动确认", "Native TUI control channel is not open yet; open session terminal to complete startup confirmation"))
 
 class OwnerProcess:

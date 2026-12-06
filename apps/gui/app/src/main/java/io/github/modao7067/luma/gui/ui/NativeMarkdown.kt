@@ -16,6 +16,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -85,7 +88,7 @@ import ru.noties.jlatexmath.JLatexMathDrawable
 
 internal val LocalMarkdownNestingDepth = compositionLocalOf { 0 }
 internal val LocalMarkdownCardInitiallyExpanded = compositionLocalOf { false }
-private val LocalMarkdownPluginAuthUrl = compositionLocalOf<String?> { null }
+private val LocalMarkdownPluginLinks = compositionLocalOf<List<String>> { emptyList() }
 private val LocalEditorialMarkdown = compositionLocalOf { true }
 private val LocalMarkdownTextColor = compositionLocalOf { Color.Unspecified }
 private val LocalListNestingDepth = compositionLocalOf { 0 }
@@ -139,6 +142,10 @@ internal fun formulaBitmapSizeBytes(widthPx: Int, heightPx: Int): Int =
 private val formulaBitmapCache = object : LruCache<FormulaCacheKey, RenderedFormula>(FORMULA_CACHE_MAX_BYTES) {
     override fun sizeOf(key: FormulaCacheKey, value: RenderedFormula): Int =
         formulaBitmapSizeBytes(value.widthPx, value.heightPx)
+}
+
+internal fun clearFormulaBitmapCache() {
+    synchronized(formulaBitmapCache) { formulaBitmapCache.evictAll() }
 }
 
 private fun getCachedFormula(expression: String, sizePx: Float, argbColor: Int, padding: Int): RenderedFormula? {
@@ -228,26 +235,52 @@ private fun extractInlinePluginCatalogIds(node: MarkdownAst): List<String> = bui
     node.children.forEach(::walk)
 }
 
-private fun findPluginAuthUrl(nodes: List<MarkdownAst>): String? {
+private val pluginCatalogAllowedHosts = mapOf(
+    "gdrive" to setOf("accounts.google.com", "auth.openai.com", "chatgpt.com"),
+    "google-drive" to setOf("accounts.google.com", "auth.openai.com", "chatgpt.com"),
+    "github" to setOf("github.com", "auth.openai.com", "chatgpt.com"),
+    "slack" to setOf("slack.com", "auth.openai.com", "chatgpt.com"),
+)
+
+private fun collectMarkdownPluginLinks(nodes: List<MarkdownAst>): List<String> {
     val links = mutableListOf<String>()
     fun walk(n: MarkdownAst) {
-        if (n.kind == MarkdownKind.LINK && (n.destination.startsWith("https://") || n.destination.startsWith("http://"))) {
+        if (n.kind == MarkdownKind.LINK && n.destination.startsWith("https://", ignoreCase = true)) {
             links.add(n.destination)
         }
         n.children.forEach(::walk)
     }
     nodes.forEach(::walk)
-    return links.firstOrNull { url ->
-        val lower = url.lowercase()
+    return links
+}
+
+internal fun resolvePluginAuthUrl(links: List<String>, catalogId: String): Pair<String, String>? {
+    val idLower = catalogId.trim().lowercase(java.util.Locale.ROOT)
+    val allowedHosts = pluginCatalogAllowedHosts[idLower] ?: return null
+    val verified = links.mapNotNull { raw ->
+        val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return@mapNotNull null
+        if (!uri.scheme.equals("https", ignoreCase = true)) return@mapNotNull null
+        if (uri.rawUserInfo != null || uri.userInfo != null) return@mapNotNull null
+        if (uri.port != -1) return@mapNotNull null
+        val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return@mapNotNull null
+        if (host !in allowedHosts) return@mapNotNull null
+        if (host == "accounts.google.com" && !uri.rawPath.orEmpty().startsWith("/o/oauth2/")) return@mapNotNull null
+        raw to host
+    }
+    return verified.firstOrNull { (url, _) ->
+        val lower = url.lowercase(java.util.Locale.ROOT)
         "oauth" in lower || "accounts.google" in lower || "authorize" in lower || "login" in lower || "signin" in lower || "auth" in lower
-    } ?: links.firstOrNull()
+    } ?: verified.firstOrNull()
 }
 
 @Composable
-private fun MarkdownPluginCard(catalogId: String, authUrl: String?) {
+private fun MarkdownPluginCard(catalogId: String, links: List<String>) {
     val colors = MaterialTheme.colorScheme
     val uriHandler = LocalUriHandler.current
-    val idLower = catalogId.trim().lowercase()
+    val idLower = catalogId.trim().lowercase(java.util.Locale.ROOT)
+    val verifiedAuth = remember(links, catalogId) { resolvePluginAuthUrl(links, catalogId) }
+    val authUrl = verifiedAuth?.first
+    val authHost = verifiedAuth?.second
     val title = when (idLower) {
         "gdrive", "google-drive" -> "Google Drive"
         "github" -> "GitHub"
@@ -255,8 +288,8 @@ private fun MarkdownPluginCard(catalogId: String, authUrl: String?) {
         else -> catalogId.trim().replace('-', ' ').replaceFirstChar { it.uppercase() }
     }
     val subtitle = when {
-        authUrl != null && idLower in setOf("gdrive", "google-drive") -> tr("云盘插件授权 · $catalogId", "Cloud Drive auth · $catalogId")
-        authUrl != null -> tr("插件账号授权 · $catalogId", "Plugin account auth · $catalogId")
+        authHost != null && idLower in setOf("gdrive", "google-drive") -> tr("云盘插件授权 · $authHost", "Cloud Drive auth · $authHost")
+        authHost != null -> tr("插件账号授权 · $authHost", "Plugin account auth · $authHost")
         else -> tr("插件连接 · 请点击下方授权链接登录", "Plugin connection · Tap the link below to sign in")
     }
     DisableSelection {
@@ -354,13 +387,12 @@ internal fun NativeMarkdown(
             else latestOnFileLink?.invoke(destination)
         }
     }
-    remember(context) { ensureLatexInitialized(context); true }
     val shown = presentation ?: rememberMarkdownPresentation(remember { Any() }, source)
     val nodes = remember(shown.document) { shown.document.blocks.map { it.node } }
     val offsets = remember(shown.document) { shown.document.blocks.map { it.offset } }
-    val pluginAuthUrl = remember(nodes) { findPluginAuthUrl(nodes) }
+    val pluginLinks = remember(nodes) { collectMarkdownPluginLinks(nodes) }
     CompositionLocalProvider(
-        LocalMarkdownPluginAuthUrl provides pluginAuthUrl,
+        LocalMarkdownPluginLinks provides pluginLinks,
         LocalEditorialMarkdown provides editorial,
         LocalListNestingDepth provides 0,
         LocalQuoteNestingDepth provides 0,
@@ -376,6 +408,126 @@ internal fun NativeMarkdown(
                     onFileLink = fileLink,
                     keys = offsets,
                 )
+            }
+        }
+    }
+}
+
+private data class LazyMarkdownBlockItem(
+    val key: String,
+    val node: MarkdownAst,
+    val budget: Int,
+    val isFirstBlock: Boolean,
+    val streamingTail: Boolean,
+)
+
+@Composable
+internal fun LazyNativeMarkdown(
+    source: String,
+    onFileLink: ((String) -> Unit)? = null,
+    presentation: MarkdownPresentation? = null,
+    editorial: Boolean = true,
+    modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    identity: Any? = null,
+    header: (@Composable () -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
+) {
+    val mediaContext = LocalMediaContext.current
+    val mediaActions = LocalMediaActions.current
+    val openMedia = LocalOpenMedia.current
+    val latestOnFileLink by rememberUpdatedState(onFileLink)
+    val hasFileLink = onFileLink != null
+    val fileLink: ((String) -> Unit)? = remember(mediaContext, mediaActions, openMedia, hasFileLink) {
+        if (!hasFileLink && mediaActions == null) null else { destination: String ->
+            val resource = MediaResource(markdownDestination(destination)).inContext(mediaContext)
+            if ((mediaIsImage(resource) || mediaIsPdf(resource)) && openMedia != null) openMedia(resource, null)
+            else if (mediaActions != null) mediaActions.previewResource(resource)
+            else latestOnFileLink?.invoke(destination)
+        }
+    }
+    val fallbackIdentity = remember { Any() }
+    val presentationKey = identity ?: fallbackIdentity
+    val shown = presentation ?: rememberMarkdownPresentation(presentationKey, source)
+    val nodes = remember(shown.document) { shown.document.blocks.map { it.node } }
+    val pluginLinks = remember(nodes) { collectMarkdownPluginLinks(nodes) }
+    val visibleBlocks = remember(shown.document, shown.visibleUnits) {
+        val blocks = shown.document.blocks
+        val parentStreamingTail = !shown.document.complete
+        var remaining = shown.visibleUnits
+        buildList(blocks.size) {
+            blocks.forEachIndexed { index, block ->
+                if (remaining > 0) {
+                    val node = block.node
+                    val full = remaining >= node.revealUnits
+                    add(
+                        LazyMarkdownBlockItem(
+                            key = "md-block-$index-${block.offset}",
+                            node = node,
+                            budget = if (full) Int.MAX_VALUE else remaining,
+                            isFirstBlock = index == 0,
+                            streamingTail = parentStreamingTail && index == blocks.lastIndex,
+                        ),
+                    )
+                    remaining = if (remaining == Int.MAX_VALUE) {
+                        Int.MAX_VALUE
+                    } else {
+                        (remaining - node.revealUnits).coerceAtLeast(0)
+                    }
+                }
+            }
+        }
+    }
+    val isScrolling by remember(listState) {
+        derivedStateOf { listState.isScrollInProgress }
+    }
+    CompositionLocalProvider(
+        LocalMarkdownPluginLinks provides pluginLinks,
+        LocalEditorialMarkdown provides editorial,
+        LocalListNestingDepth provides 0,
+        LocalQuoteNestingDepth provides 0,
+        LocalMarkdownIndentDp provides 0.dp,
+        LocalMarkdownStreamingTail provides !shown.document.complete,
+        LocalMarkdownFootnote provides false,
+        LocalConversationScrolling provides isScrolling,
+    ) {
+        LumaSelectionContainer(Modifier.fillMaxSize(), allowSelectAll = false) {
+            LazyColumn(
+                state = listState,
+                contentPadding = contentPadding,
+                verticalArrangement = Arrangement.spacedBy(11.dp),
+                modifier = modifier.fillMaxSize(),
+            ) {
+                if (header != null) {
+                    item(key = "md-header", contentType = "header") {
+                        DisableSelection {
+                            header()
+                        }
+                    }
+                }
+                items(
+                    count = visibleBlocks.size,
+                    key = { idx -> visibleBlocks[idx].key },
+                    contentType = { idx -> visibleBlocks[idx].node.kind },
+                ) { idx ->
+                    val block = visibleBlocks[idx]
+                    CompositionLocalProvider(LocalMarkdownStreamingTail provides block.streamingTail) {
+                        MarkdownBlock(
+                            node = block.node,
+                            onFileLink = fileLink,
+                            budget = block.budget,
+                            isFirstBlock = block.isFirstBlock,
+                        )
+                    }
+                }
+                if (footer != null) {
+                    item(key = "md-footer", contentType = "footer") {
+                        DisableSelection {
+                            footer()
+                        }
+                    }
+                }
             }
         }
     }
@@ -470,7 +622,7 @@ private fun MarkdownBlock(
     val colors = MaterialTheme.colorScheme
     val standaloneCatalogId = remember(node) { extractStandalonePluginCatalogId(node) }
     if (standaloneCatalogId != null) {
-        MarkdownPluginCard(standaloneCatalogId, LocalMarkdownPluginAuthUrl.current)
+        MarkdownPluginCard(standaloneCatalogId, LocalMarkdownPluginLinks.current)
         return
     }
     val indent = LocalMarkdownIndentDp.current
@@ -498,7 +650,7 @@ private fun MarkdownBlock(
                         DisableSelection { MessageMedia(media.take(mediaBudget)) }
                     }
                     inlineCatalogIds.forEach { id ->
-                        MarkdownPluginCard(id, LocalMarkdownPluginAuthUrl.current)
+                        MarkdownPluginCard(id, LocalMarkdownPluginLinks.current)
                     }
                 }
             } else if (inlineCatalogIds.isEmpty()) {
@@ -511,7 +663,7 @@ private fun MarkdownBlock(
                         RichText(node, bodyStyle, onFileLink, budget)
                     }
                     inlineCatalogIds.forEach { id ->
-                        MarkdownPluginCard(id, LocalMarkdownPluginAuthUrl.current)
+                        MarkdownPluginCard(id, LocalMarkdownPluginLinks.current)
                     }
                 }
             }
@@ -797,7 +949,7 @@ private fun MarkdownListItem(
                 DisableSelection { MessageMedia(media.take(mediaBudget)) }
             }
             inlineCatalogIds.forEach { id ->
-                MarkdownPluginCard(id, LocalMarkdownPluginAuthUrl.current)
+                MarkdownPluginCard(id, LocalMarkdownPluginLinks.current)
             }
         } else {
             Row(Modifier.fillMaxWidth().padding(start = indentSpec.markerStart)) {
@@ -1542,9 +1694,10 @@ internal fun MarkdownDocumentCard(
                                     },
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                LumaSelectionContainer {
+                                val lineTable = remember(truncatedSource) { buildCodeLineTable(truncatedSource) }
+                                LumaSelectionContainer(allowSelectAll = lineTable.isShort) {
                                     ViewportWrappedCode(
-                                        code = truncatedSource,
+                                        lineTable = lineTable,
                                         visibleEnd = truncatedSource.length,
                                         language = language,
                                         colors = colors,
@@ -1668,11 +1821,13 @@ internal fun CodeBlock(
 ) {
     val visibleEnd = markdownVisibleEnd(code, visibleCharacters)
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     val colors = MaterialTheme.colorScheme
     val dark = codePaletteDark(colors)
     val density = LocalDensity.current
     val fallbackViewportPx = with(density) { 242.dp.toPx() }
     var viewportHeightPx by remember { mutableFloatStateOf(0f) }
+    var wrapped by remember(softWrap) { mutableStateOf(softWrap) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -1712,7 +1867,7 @@ internal fun CodeBlock(
                     .fillMaxWidth()
                     .height(32.dp)
                     .padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1720,21 +1875,46 @@ internal fun CodeBlock(
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                     color = colors.onSurfaceVariant,
                     fontFamily = termFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Box(
-                    Modifier
-                        .size(28.dp)
-                        .clip(LumaCardShape(8.dp))
-                        .clickable {
-                            runCatching { clipboard.setText(AnnotatedString(safeUtf16Prefix(code, minOf(visibleEnd, 262_144)))) }.onSuccess {
-                                copied = true
-                            }
-                        }
-                        .semantics { contentDescription = tr("复制", "Copy") },
-                    contentAlignment = Alignment.Center,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CompositionLocalProvider(LocalContentColor provides if (copied) copiedTint else colors.onSurfaceVariant) {
-                        ComposerGlyph(if (copied) "check" else "copy")
+                    Box(
+                        Modifier
+                            .size(28.dp)
+                            .clip(LumaCardShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                haptic.tick()
+                                wrapped = !wrapped
+                            }
+                            .semantics {
+                                contentDescription = if (wrapped) tr("不换行", "No wrap") else tr("自动换行", "Wrap lines")
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
+                            MenuIcon(if (wrapped) MenuSymbol.NO_WRAP else MenuSymbol.WRAP_TEXT, size = 16.dp)
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .size(28.dp)
+                            .clip(LumaCardShape(8.dp))
+                            .clickable {
+                                runCatching { clipboard.setText(AnnotatedString(safeUtf16Prefix(code, minOf(visibleEnd, 262_144)))) }.onSuccess {
+                                    copied = true
+                                }
+                            }
+                            .semantics { contentDescription = tr("复制", "Copy") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CompositionLocalProvider(LocalContentColor provides if (copied) copiedTint else colors.onSurfaceVariant) {
+                            ComposerGlyph(if (copied) "check" else "copy")
+                        }
                     }
                 }
             }
@@ -1745,17 +1925,18 @@ internal fun CodeBlock(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .then(if (softWrap) Modifier.padding(vertical = 9.dp) else Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
+                    .then(if (wrapped) Modifier.padding(vertical = 9.dp) else Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
                     .heightIn(max = 242.dp)
                     .onSizeChanged { viewportHeightPx = it.height.toFloat() }
                     .clipToBounds()
-                    .codeBlockScrollBoundary(bodyVerticalScrollState, if (softWrap) null else bodyHorizontalScrollState)
+                    .codeBlockScrollBoundary(bodyVerticalScrollState, if (wrapped) null else bodyHorizontalScrollState)
                     .verticalScroll(bodyVerticalScrollState),
             ) {
-                if (softWrap) {
-                    LumaSelectionContainer {
+                if (wrapped) {
+                    val lineTable = remember(code) { buildCodeLineTable(code) }
+                    LumaSelectionContainer(allowSelectAll = lineTable.isShort) {
                         ViewportWrappedCode(
-                            code = code,
+                            lineTable = lineTable,
                             visibleEnd = visibleEnd,
                             language = language,
                             colors = colors,

@@ -82,6 +82,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
     }
 
     public int feed(byte[] data, int offset, int length) {
+        if (handle == 0) return -1;
         int rc = GhosttyNative.feed(handle, data, offset, length); jniCalls++;
         if (rc < 0) return rc;
         lastFeedStatus = rc;
@@ -92,6 +93,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
     }
 
     public int resize(int cols, int rows, int cellWidth, int cellHeight) {
+        if (handle == 0) return -1;
         int rc = GhosttyNative.resize(handle, cols, rows, cellWidth, cellHeight);
         jniCalls++;
         if (rc == 0) { this.cols = cols; this.rows = rows; this.buffer = null; cells = new int[0]; clusters = new int[0]; }
@@ -99,6 +101,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
     }
 
     public int paste(byte[] text, boolean allowUnsafe) {
+        if (handle == 0) return -1;
         jniCalls++;
         return GhosttyNative.paste(handle, text, allowUnsafe);
     }
@@ -212,16 +215,17 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return TextStyle.encodeFrameStyle(fore, back, effect);
     }
 
-    public long[] scrollbar() { jniCalls++; return GhosttyNative.scrollbar(handle); }
+    public long[] scrollbar() { if (handle == 0) return null; jniCalls++; return GhosttyNative.scrollbar(handle); }
     public long totalRows() { long[] b = scrollbar(); return b == null ? rows : b[0]; }
     public long historyRows() { long[] b = scrollbar(); return b == null ? 0 : b[3]; }
     public long viewportTop() { long[] b = scrollbar(); return b == null ? 0 : b[1]; }
     public int origin() { long[] b = scrollbar(); if (b == null) return 0; return (int)(b[1] - b[3]); }
-    public void scrollTop() { atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_TOP, 0); notifyActivity(); }
-    public void scrollBottom() { atBottom = true; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_BOTTOM, 0); notifyActivity(); }
-    public void scrollDelta(int delta) { atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_DELTA, delta); notifyActivity(); }
-    public void scrollToRow(long offset) { atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_ROW, offset); notifyActivity(); }
+    public void scrollTop() { if (handle == 0) return; atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_TOP, 0); notifyActivity(); }
+    public void scrollBottom() { if (handle == 0) return; atBottom = true; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_BOTTOM, 0); notifyActivity(); }
+    public void scrollDelta(int delta) { if (handle == 0) return; atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_DELTA, delta); notifyActivity(); }
+    public void scrollToRow(long offset) { if (handle == 0) return; atBottom = false; jniCalls++; GhosttyNative.scrollViewport(handle, SCROLL_ROW, offset); notifyActivity(); }
     public String copyText(int startRow, int startCol, int endRow, int endCol, boolean trim, boolean unwrap) {
+        if (handle == 0) return null;
         long[] bar = scrollbar();
         if (bar == null) return null;
         long history = bar[3];
@@ -231,12 +235,14 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
     public String hyperlinkAt(int screenRow, int column) {
+        if (handle == 0) return null;
         jniCalls++;
         byte[] uri = GhosttyNative.hyperlinkAt(handle, screenRow, column);
         notifyActivity();
         return uri == null ? null : new String(uri, StandardCharsets.UTF_8);
     }
     public String hyperlinkAtActive(int activeRow, int column) {
+        if (handle == 0) return null;
         long[] bar = scrollbar();
         if (bar == null) return null;
         long history = bar[3];
@@ -248,6 +254,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return uri == null ? null : new String(uri, StandardCharsets.UTF_8);
     }
     public int[] wordBounds(int activeRow, int column) {
+        if (handle == 0) return null;
         long[] bar = scrollbar();
         if (bar == null) return null;
         long history = bar[3];
@@ -261,6 +268,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return b;
     }
     public int[] blankRowFlags(int startRow, int endRow) {
+        if (handle == 0) return null;
         long[] bar = scrollbar();
         if (bar == null) return null;
         long history = bar[3];
@@ -271,6 +279,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return flags;
     }
     public int cellWide(int activeRow, int column) {
+        if (handle == 0) return -1;
         long[] bar = scrollbar();
         if (bar == null) return -1;
         long history = bar[3];
@@ -281,10 +290,11 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         notifyActivity();
         return wide;
     }
-    public void resetTerminal() { atBottom = true; lastFlags = 0; paletteValid = false; jniCalls++; GhosttyNative.reset(handle); notifyActivity(); }
-    public void cancelHold() { jniCalls++; GhosttyNative.cancelHold(handle); }
+    public void resetTerminal() { if (handle == 0) return; atBottom = true; lastFlags = 0; paletteValid = false; jniCalls++; GhosttyNative.reset(handle); notifyActivity(); }
+    public void cancelHold() { if (handle == 0) return; jniCalls++; GhosttyNative.cancelHold(handle); }
 
     public int[] pollPalette() {
+        if (handle == 0) return null;
         int[] out = new int[259];
         jniCalls++;
         if (GhosttyNative.palette(handle, out) != 259) return null;
@@ -292,9 +302,9 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return out;
     }
 
-    public int queryMode(int mode) { jniCalls++; return GhosttyNative.queryMode(handle, mode); }
-    public byte[] takeReplies() { jniCalls++; return GhosttyNative.takeReplies(handle); }
-    public boolean replyOverflow() { return GhosttyNative.replyOverflow(handle); }
+    public int queryMode(int mode) { if (handle == 0) return 0; jniCalls++; return GhosttyNative.queryMode(handle, mode); }
+    public byte[] takeReplies() { if (handle == 0) return null; jniCalls++; return GhosttyNative.takeReplies(handle); }
+    public boolean replyOverflow() { return handle != 0 && GhosttyNative.replyOverflow(handle); }
     public int lastFlags() { return lastFlags; }
     public int captureCalls() { return captureCalls; }
     public int jniCalls() { return jniCalls; }

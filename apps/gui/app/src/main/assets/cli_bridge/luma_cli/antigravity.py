@@ -39,6 +39,9 @@ class AntigravitySession(AcpSession):
             with self.lock:
                 self.authenticating = False
                 self.answered("antigravity-auth-browser")
+            browser = getattr(self, "auth_browser", None)
+            if browser:
+                browser.close()
         if self.auth_cancelled: raise Rejected(tr("已取消 Antigravity 登录", "Antigravity sign-in cancelled"))
         if self.auth_url_rejected: raise Rejected(tr("官方 ACP 请求了不受支持的授权网址，已拒绝打开；请在原生客户端核对。", "Official ACP requested an unsupported authorization URL and was blocked; verify in the native client."))
 
@@ -53,8 +56,10 @@ class AntigravitySession(AcpSession):
         with self.lock:
             if not self.authenticating: return
             self.auth_url_rejected = True
-        if self.peer.proc.poll() is None:
-            try: self.peer.proc.terminate()
+        peer = self.peer
+        proc = getattr(peer, "proc", None) if peer else None
+        if proc and proc.poll() is None:
+            try: proc.terminate()
             except ProcessLookupError: pass
 
     def answer(self, p):
@@ -65,7 +70,9 @@ class AntigravitySession(AcpSession):
                 raise Rejected(tr("登录请求不存在、已结束或动作无效", "Sign-in request does not exist, has ended, or action is invalid"))
             self.auth_cancelled = True
             self.answered(p["id"])
-        self.peer.close()
+        peer = self.peer
+        if peer:
+            peer.close()
         return {}
 
     def exited(self, error):

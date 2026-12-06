@@ -53,7 +53,35 @@ object BrowserPolicy {
     fun allowedUrl(url: String): Boolean = runCatching {
         val uri = URI(url)
         uri.userInfo == null && !uri.host.isNullOrBlank() && (uri.scheme.equals("https", true) ||
-            (uri.scheme.equals("http", true) && uri.host.lowercase() in setOf("localhost", "127.0.0.1", "[::1]", "::1")))
+            (uri.scheme.equals("http", true) && uri.host.lowercase(java.util.Locale.ROOT) in setOf("localhost", "127.0.0.1", "[::1]", "::1")))
+    }.getOrDefault(false)
+
+    fun isLoopbackUrl(url: String): Boolean = runCatching {
+        val uri = URI(url)
+        val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return@runCatching false
+        uri.userInfo == null &&
+            (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) &&
+            host in setOf("localhost", "127.0.0.1", "[::1]", "::1")
+    }.getOrDefault(false)
+
+    fun isAllowedNavigation(targetUrl: String, mainFrameUrl: String?, isForMainFrame: Boolean): Boolean {
+        if (!allowedUrl(targetUrl)) return false
+        if (isForMainFrame) return true
+        val mainIsLoopback = !mainFrameUrl.isNullOrBlank() && isLoopbackUrl(mainFrameUrl)
+        if (isLoopbackUrl(targetUrl) && !mainIsLoopback) return false
+        val mainIsHttps = mainFrameUrl?.startsWith("https://", ignoreCase = true) == true
+        if (mainIsHttps && !targetUrl.startsWith("https://", ignoreCase = true)) return false
+        return true
+    }
+
+    fun isAllowedSubresourceRequest(targetUrl: String, mainFrameUrl: String?, isForMainFrame: Boolean): Boolean = runCatching {
+        val uri = URI(targetUrl)
+        val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT) ?: return@runCatching false
+        when (scheme) {
+            "data", "blob", "about" -> !isForMainFrame || targetUrl.equals("about:blank", ignoreCase = true)
+            "http", "https" -> isAllowedNavigation(targetUrl, mainFrameUrl, isForMainFrame)
+            else -> false
+        }
     }.getOrDefault(false)
     fun requireOwner(owner: String, session: String) { require(owner == session) { tr("标签页不属于当前会话", "Tab does not belong to current session") } }
 

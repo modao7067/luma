@@ -10,11 +10,13 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlparse
 import uuid
 from .base import item
 from .claude import (
     ClaudeProjectionMixin,
     canonical_permission,
+    claude_help_output,
     permission_options,
 )
 from .i18n import tr
@@ -46,7 +48,17 @@ if start_file:
         os.replace(tmp, start_file)
     except OSError:
         pass
-url = os.environ.get("LUMA_HOOK_URL", "")
+url = ""
+endpoint_file = os.environ.get("LUMA_HOOK_ENDPOINT_FILE", "")
+if endpoint_file:
+    try:
+        data = json.loads(open(endpoint_file, encoding="utf-8").read())
+        if isinstance(data, dict) and isinstance(data.get("url"), str):
+            url = data["url"]
+    except (OSError, ValueError):
+        pass
+if not url:
+    url = os.environ.get("LUMA_HOOK_URL", "")
 token = os.environ.get("LUMA_HOOK_TOKEN", "")
 if url and raw.strip():
     req = urllib.request.Request(
@@ -56,7 +68,8 @@ if url and raw.strip():
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=3) as resp:
             resp.read()
     except Exception:
         pass
@@ -71,18 +84,7 @@ def probe_claude_pty(binary=None):
             "当前运行环境缺少 tmux；已自动使用 stream-json 协议。",
             "tmux is unavailable in the current environment; automatically using stream-json.",
         ), binary
-    try:
-        result = subprocess.run(
-            [binary, "--help"],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-        help_output = result.stdout if result.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        help_output = ""
+    help_output = claude_help_output(binary)
     if not all(flag in help_output for flag in ("--settings", "--session-id", "--resume")):
         return True, False, tr(
             "当前 Claude Code 版本缺少双端 TUI 所需参数；已自动使用 stream-json 协议。",
@@ -626,9 +628,14 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             updates["error"] = None
         self.update(**updates)
         self.settle_incomplete_rows(row_status)
-        for tool_key in self.background_tasks.values():
-            if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "cancelled"):
-                self.row({**self.rows[tool_key], "status": "running"})
+        with self.lock:
+            bg_rows = [
+                {**self.rows[tool_key], "status": "running"}
+                for tool_key in list(self.background_tasks.values())
+                if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "cancelled")
+            ]
+        for updated_row in bg_rows:
+            self.row(updated_row)
         self.sync_owner_runtime_state()
         self.wake_tailer(force=True)
 
@@ -826,6 +833,8 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
         owner = self.ensure_owner()
         hook_url, hook_token = self.setup_hook_endpoint()
         start_file = owner.directory / "session-start.json"
+        endpoint_file = owner.directory / "hook-endpoint.json"
+        hook_drift_notice = ""
         launched = False
         if not owner.handle.get("kind"):
             start_file.unlink(missing_ok=True)
@@ -851,12 +860,58 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             env = {
                 "TERM": "xterm-256color",
                 "LUMA_HOOK_URL": hook_url,
+                "LUMA_HOOK_ENDPOINT_FILE": str(endpoint_file),
                 "LUMA_HOOK_TOKEN": hook_token,
                 "LUMA_START_FILE": str(start_file),
             }
             if self.config.get("browserConfig"):
                 env["LUMA_BROWSER_CONFIG"] = self.config["browserConfig"]
+            if hook_url:
+                owner.handle["hookUrl"] = hook_url
+                parsed_port = urlparse(hook_url).port
+                if isinstance(parsed_port, int) and parsed_port > 0:
+                    owner.handle["hookPort"] = parsed_port
             launched = bool(owner.launch_tui(argv, env, host_kind="pty-tui", binary_name="claude"))
+        else:
+            prev_port = owner.handle.get("hookPort")
+            if not isinstance(prev_port, int) and isinstance(owner.handle.get("hookUrl"), str):
+                prev_port = urlparse(owner.handle["hookUrl"]).port
+            if not isinstance(prev_port, int):
+                settings_file = owner.directory / "claude-settings.json"
+                if settings_file.is_file():
+                    try:
+                        prev_settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                        stop_hooks = prev_settings.get("hooks", {}).get("Stop", [])
+                        if stop_hooks and isinstance(stop_hooks[0], dict):
+                            h_list = stop_hooks[0].get("hooks", [])
+                            if h_list and isinstance(h_list[0], dict) and isinstance(h_list[0].get("url"), str):
+                                prev_port = urlparse(h_list[0]["url"]).port
+                    except (OSError, ValueError):
+                        prev_port = None
+            try:
+                relay_path = owner.write_private_file("hook-relay.py", _HOOK_RELAY_SCRIPT, mode=0o700)
+                relay_cmd = shlex.join([sys.executable, "-I", str(relay_path)])
+                if hook_url:
+                    settings_payload = _build_claude_hooks_settings(hook_url, relay_cmd)
+                    owner.write_private_file(
+                        "claude-settings.json",
+                        json.dumps(settings_payload, ensure_ascii=False),
+                        mode=0o600,
+                    )
+            except OSError:
+                pass
+            cur_port = urlparse(hook_url).port if hook_url else None
+            if isinstance(prev_port, int) and prev_port > 0 and cur_port and prev_port != cur_port:
+                bound = (
+                    self.hook_manager.ensure_compat_hook_port(self.config["id"], prev_port)
+                    if self.hook_manager is not None and hasattr(self.hook_manager, "ensure_compat_hook_port")
+                    else False
+                )
+                if not bound:
+                    hook_drift_notice = tr(
+                        "CLI 桥服务已重启至新端口且原 Hook 端口被占用；实时审批与事件已回退到终端 TUI，如需恢复请重启会话。",
+                        "CLI bridge restarted on a new port and the previous hook port is busy; live approvals and events fell back to terminal TUI until the session is restarted.",
+                    )
 
         def cleanup_launched():
             if launched:
@@ -921,7 +976,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                     "Claude Code TUI has not finished starting yet; open Dashboard -> Terminal to inspect",
                 )
             )
-            self.update(connected=False, canOpenTui=True, error=msg)
+            self.update(connected=False, canOpenTui=True, error=msg, **({"permissionNotice": hook_drift_notice} if hook_drift_notice else {}))
             return
 
         if selected_permission and not self.data.get("permission"):
@@ -935,6 +990,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             nativeProtocol=CLAUDE_PTY_PROTOCOL,
             ownerInstanceId=owner.handle["instanceId"],
             error=None,
+            **({"permissionNotice": hook_drift_notice} if hook_drift_notice else {}),
         )
         self.sync_owner_runtime_state()
         self.load_history()
@@ -1118,11 +1174,12 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             elif tool_use_id:
                 key = "tool-" + tool_use_id
                 old = self.rows.get(key, {})
+                row_kind = "task_plan" if self._apply_claude_plan_tool(tool_name, tool_input, key, tool_use_id=tool_use_id) else "tool"
                 self.row(item(
                     key,
                     "tool",
                     tool_name or tr("工具", "Tool"),
-                    kind="tool",
+                    kind=row_kind,
                     toolName=tool_name,
                     input=json.dumps(tool_input, ensure_ascii=False),
                     status="running",
@@ -1220,7 +1277,17 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 old = self.rows.get(key)
                 if old:
                     next_status = "cancelled" if is_interrupt else ("failed" if event_name == "PostToolUseFailure" else "completed")
-                    self.row({**old, "status": next_status})
+                    updates = {"status": next_status}
+                    if next_status == "failed" and old.get("kind") == "task_plan":
+                        updates["kind"] = "tool"
+                    self.row({**old, **updates})
+                resp = payload.get("tool_response")
+                out_txt = ""
+                if isinstance(resp, dict):
+                    out_txt = resp.get("stdout") or resp.get("output") or resp.get("text") or ""
+                elif isinstance(resp, str):
+                    out_txt = resp
+                self._handle_claude_plan_result(key, tool_use_id, out_txt if isinstance(out_txt, str) else "", event_name == "PostToolUseFailure")
             if event_name == "PostToolUse" and tool_name in ("Agent", "Task") and tool_use_id:
                 resp = payload.get("tool_response")
                 linked_id = (resp.get("agentId") or resp.get("agent_id")) if isinstance(resp, dict) else None

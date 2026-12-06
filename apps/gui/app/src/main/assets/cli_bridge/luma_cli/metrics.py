@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -20,18 +21,42 @@ from .global_usage import (
 )
 from .i18n import tr
 
-_BG_PRICING_SYNCED = False
+_BG_PRICING_LOCK = threading.Lock()
+_BG_PRICING_IN_FLIGHT = False
+_BG_PRICING_NEXT_TRY_MONO = 0.0
+_BG_PRICING_RETRY_SECONDS = 300.0
+_BG_PRICING_SUCCESS_COOLDOWN_SECONDS = 3600.0
 
 def ensure_pricing_catalog_async():
-    global _BG_PRICING_SYNCED
-    if _BG_PRICING_SYNCED:
+    global _BG_PRICING_IN_FLIGHT, _BG_PRICING_NEXT_TRY_MONO
+    now = time.monotonic()
+    with _BG_PRICING_LOCK:
+        if _BG_PRICING_IN_FLIGHT or now < _BG_PRICING_NEXT_TRY_MONO:
+            return
+    if _get_pricing_catalog().get('mode') in ('cached', 'online'):
+        with _BG_PRICING_LOCK:
+            _BG_PRICING_NEXT_TRY_MONO = max(_BG_PRICING_NEXT_TRY_MONO, time.monotonic() + _BG_PRICING_SUCCESS_COOLDOWN_SECONDS)
         return
-    if _get_pricing_catalog().get('mode') == 'cached':
-        _BG_PRICING_SYNCED = True
-        return
-    _BG_PRICING_SYNCED = True
-    import threading
-    threading.Thread(target=_sync_pricing_catalog, daemon=True, name='LumaPricingSync').start()
+    with _BG_PRICING_LOCK:
+        if _BG_PRICING_IN_FLIGHT or time.monotonic() < _BG_PRICING_NEXT_TRY_MONO:
+            return
+        _BG_PRICING_IN_FLIGHT = True
+
+    def _run():
+        global _BG_PRICING_IN_FLIGHT, _BG_PRICING_NEXT_TRY_MONO
+        ok = False
+        try:
+            cat = _sync_pricing_catalog()
+            ok = isinstance(cat, dict) and cat.get('mode') in ('cached', 'online')
+        except Exception:
+            ok = False
+        finally:
+            cooldown = _BG_PRICING_SUCCESS_COOLDOWN_SECONDS if ok else _BG_PRICING_RETRY_SECONDS
+            with _BG_PRICING_LOCK:
+                _BG_PRICING_IN_FLIGHT = False
+                _BG_PRICING_NEXT_TRY_MONO = time.monotonic() + cooldown
+
+    threading.Thread(target=_run, daemon=True, name='LumaPricingSync').start()
 
 _SAFE_NATIVE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
 
@@ -109,6 +134,23 @@ def _clean_model_name(model: Any) -> str:
         m = m.split(':')[-1].strip()
     return m
 
+def _is_explicit_free_model(model: Any) -> bool:
+    if isinstance(model, (list, tuple)) and model:
+        model = model[-1]
+    if not isinstance(model, str):
+        return False
+    m = model.strip()
+    if m.startswith('[') and m.endswith(']'):
+        try:
+            import json as _json
+            parsed = _json.loads(m)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[-1], str):
+                m = parsed[-1].strip()
+        except Exception:
+            pass
+    low = m.lower()
+    return low.endswith(':free') or low.endswith('-free')
+
 def model_context_window(model: Any) -> int | None:
     m = _clean_model_name(model).lower()
     if not m or m in ('unknown', '<synthetic>', 'synthetic'):
@@ -159,7 +201,10 @@ def estimate_cost(
     reasoning: int | float = 0,
     speed: str | None = None,
     cache_write_1h: int | float = 0,
+    event_count: int | None = 1,
 ) -> list[dict[str, str]]:
+    if _is_explicit_free_model(model):
+        return []
     clean_model = _clean_model_name(model)
     if not clean_model:
         return []
@@ -172,16 +217,24 @@ def estimate_cost(
     reason = int(number(reasoning) or 0)
     if u_in + c_read + c_write + out + reason <= 0:
         return []
-    priced = _price_record({
-        'model': clean_model,
-        'uncachedInputTokens': u_in,
-        'cachedInputTokens': c_read,
-        'cacheCreationTokens': c_write,
-        'cacheWrite1hTokens': int(number(cache_write_1h) or 0),
-        'outputTokens': out,
-        'reasoningTokens': reason,
-        'speed': speed,
-    })
+    if event_count is None:
+        ev_count: int | None = None
+    else:
+        ev_num = number(event_count)
+        ev_count = max(1, int(ev_num)) if ev_num is not None and ev_num >= 1 else 1
+    priced = _price_record(
+        {
+            'model': clean_model,
+            'uncachedInputTokens': u_in,
+            'cachedInputTokens': c_read,
+            'cacheCreationTokens': c_write,
+            'cacheWrite1hTokens': int(number(cache_write_1h) or 0),
+            'outputTokens': out,
+            'reasoningTokens': reason,
+            'speed': speed,
+        },
+        event_count=ev_count,
+    )
     cost_usd = number(priced.get('costUsd'))
     if cost_usd is None:
         return []
@@ -251,6 +304,7 @@ def pi_usage(stats, state):
             cache_write=number(usage.get('cacheWrite')) or 0,
             output=max(0, out_tok - reason_tok),
             reasoning=reason_tok,
+            event_count=None,
         )
     return rows + cost_rows
 
@@ -275,7 +329,58 @@ def claude_result(result, model=None):
             tr('本回合输入缓存命中', 'Turn input cache hit'),
         )
     cost_rows = cost(result.get('total_cost_usd'), 'USD', estimated=True)
-    if not cost_rows:
+    saw_mu_usage = False
+    if not cost_rows and isinstance(model_usage, dict) and model_usage:
+        total_mu_cost = 0.0
+        has_mu_cost = False
+        turns = number(result.get('num_turns'))
+        mu_event_count = int(turns) if (len(model_usage) == 1 and turns is not None and turns >= 1) else None
+        for mu_model, mu_entry in model_usage.items():
+            if not isinstance(mu_entry, dict):
+                continue
+            entry_cost = number(
+                mu_entry.get('costUSD')
+                if 'costUSD' in mu_entry
+                else (mu_entry.get('costUsd') if 'costUsd' in mu_entry else mu_entry.get('cost_usd'))
+            )
+            if entry_cost is not None and entry_cost > 0:
+                saw_mu_usage = True
+                total_mu_cost += float(entry_cost)
+                has_mu_cost = True
+                continue
+            m_in = number(mu_entry.get('inputTokens')) or 0
+            m_read = number(mu_entry.get('cacheReadInputTokens')) or 0
+            m_cc = mu_entry.get('cacheCreation') if isinstance(mu_entry.get('cacheCreation'), dict) else {}
+            m_w1h = number(m_cc.get('ephemeral_1h_input_tokens')) or number(mu_entry.get('ephemeral_1h_input_tokens')) or 0
+            m_w5m = number(m_cc.get('ephemeral_5m_input_tokens')) or 0
+            m_write = max(number(mu_entry.get('cacheCreationInputTokens')) or 0, m_w1h + m_w5m)
+            m_out = number(mu_entry.get('outputTokens')) or 0
+            if m_in + m_read + m_write + m_out <= 0:
+                continue
+            saw_mu_usage = True
+            if _is_explicit_free_model(mu_model):
+                continue
+            clean_m = _clean_model_name(mu_model)
+            if clean_m and _lookup_model_rate(clean_m) is not None:
+                priced = _price_record(
+                    {
+                        'model': clean_m,
+                        'uncachedInputTokens': int(m_in),
+                        'cachedInputTokens': int(m_read),
+                        'cacheCreationTokens': int(m_write),
+                        'cacheWrite1hTokens': int(m_w1h),
+                        'outputTokens': int(m_out),
+                        'reasoningTokens': 0,
+                    },
+                    event_count=mu_event_count,
+                )
+                c_val = number(priced.get('costUsd'))
+                if c_val is not None and c_val > 0:
+                    total_mu_cost += float(c_val)
+                    has_mu_cost = True
+        if has_mu_cost and total_mu_cost > 0:
+            cost_rows = _estimated_cost_rows(total_mu_cost)
+    if not cost_rows and not saw_mu_usage:
         usage = result.get('usage') or {}
         resolved_model = model or result.get('model')
         if not resolved_model and isinstance(model_usage, dict) and model_usage:
@@ -312,7 +417,7 @@ def claude_context(message, model_usage=None, fallback_model=None):
         return []
     return context(sum(parts), window)
 
-def agy_usage(usage, scope=None, model=None, context_used=None, context_window=None):
+def agy_usage(usage, scope=None, model=None, context_used=None, context_window=None, event_count=None):
     scope = scope or tr('CLI 累计', 'CLI total')
     if not isinstance(usage, dict):
         return []
@@ -335,6 +440,7 @@ def agy_usage(usage, scope=None, model=None, context_used=None, context_window=N
         cache_write=c_write,
         output=out,
         reasoning=think,
+        event_count=event_count,
     )
     return rows
 
@@ -489,6 +595,7 @@ def agy_session_metrics(
             model=eff_model,
             context_used=prompt_in if prompt_in > 0 else None,
             context_window=max_ctx if max_ctx > 0 else model_context_window(eff_model),
+            event_count=None,
         )
     if step_usages:
         last_step = step_usages[-1]
@@ -501,6 +608,7 @@ def agy_session_metrics(
             model=eff_model,
             context_used=last_in if last_in > 0 else None,
             context_window=max_ctx if max_ctx > 0 else model_context_window(eff_model),
+            event_count=len(step_usages),
         )
     if isinstance(acp_usage_dict, dict) and acp_usage_dict:
         eff_model = latest_model or model or acp_usage_dict.get('model')
@@ -534,6 +642,8 @@ def grok_usage(usage, scope=None, model=None):
         uncached = max(0, total_in - c_read - c_write)
         out_tok = number(usage.get('outputTokens')) or 0
         reason = number(usage.get('reasoningTokens')) or 0
+        model_calls = number(usage.get('modelCalls'))
+        ev_count = int(model_calls) if model_calls is not None and model_calls >= 1 else None
         cost_rows = estimate_cost(
             resolved_model,
             uncached_input=uncached,
@@ -541,6 +651,7 @@ def grok_usage(usage, scope=None, model=None):
             cache_write=c_write,
             output=max(0, out_tok - reason),
             reasoning=reason,
+            event_count=ev_count,
         )
     return rows + cost_rows
 
@@ -792,6 +903,7 @@ def kimi_web_metrics(record, main_snapshot, child_snapshots=None, models=None, w
             cache_read=tot_read,
             cache_write=tot_write,
             output=tot_out,
+            event_count=None,
         )
         if not cost_rows:
             reported = rec_cost if (rec_cost and rec_cost > 0) else (turn_cost if turn_cost > 0 else None)

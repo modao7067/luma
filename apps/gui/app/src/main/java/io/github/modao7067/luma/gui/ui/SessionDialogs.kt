@@ -1,56 +1,64 @@
 package io.github.modao7067.luma.gui.ui
 
-import io.github.modao7067.luma.gui.i18n.tr
-
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.findRootCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.PlatformTextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.LineHeightStyle
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import io.github.modao7067.luma.gui.session.*
-import kotlinx.coroutines.launch
+import io.github.modao7067.luma.gui.i18n.tr
+import io.github.modao7067.luma.gui.session.CliCatalog
+import io.github.modao7067.luma.gui.session.CockpitActions
+import io.github.modao7067.luma.gui.session.SessionView
+import io.github.modao7067.luma.gui.session.UserRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun LiquidModalDialog(
@@ -183,174 +191,6 @@ internal fun RequestDialog(
 }
 
 @Composable
-internal fun FilePreviewDialog(preview: FilePreview, actions: CockpitActions) {
-    GuiPageDialog(onDismissRequest = actions::closePreview) { FilePreviewScreen(preview, actions) }
-}
-
-@Composable
-internal fun FilePreviewScreen(preview: FilePreview, actions: CockpitActions, previewScrollOffset: Int = 0) {
-    val inherited = LocalMediaContext.current
-    val parentContext = MediaContext(preview.sessionId ?: inherited.sessionId, preview.cwd ?: inherited.cwd)
-    val scope = rememberCoroutineScope()
-    val saveFeedback = remember { SnackbarHostState() }
-    var opening by remember(preview.sourceResource ?: preview.path) { mutableStateOf(false) }
-    var openError by remember(preview.sourceResource ?: preview.path) { mutableStateOf<String?>(null) }
-    MediaViewerHost("file:${preview.sessionId}:${preview.sourceResource?.source ?: preview.path}:${preview.cwd}", actions, parentContext) {
-        val media = preview.media
-        if (media != null) {
-            MediaViewerScreen(media.inContext(parentContext), onBack = actions::closePreview)
-        } else Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            LiquidScaffold(wrapTop = false, wrapBottom = false, edgeToEdgeContent = true,
-                topBar = {
-                    DetailPageHeader(preview.path.substringAfterLast('/'), actions::closePreview, backLabel = tr("返回来源", "Back")) {
-                        MediaSaveButton(preview.sourceResource?.inContext(parentContext), actions) { message ->
-                            scope.launch { saveFeedback.showSnackbar(message) }
-                        }
-                    }
-                },
-                bottomBar = {},
-            ) { padding ->
-                val previewIdentity = (preview.sourceResource?.source ?: preview.path) to preview.cwd
-                val topScrollInsetPx = with(LocalDensity.current) { padding.calculateTopPadding().toPx() }
-                key(previewIdentity) {
-                    val previewScrollState = rememberScrollState(previewScrollOffset)
-                    var previewViewportHeightPx by remember { mutableFloatStateOf(0f) }
-                    Box(Modifier.fillMaxSize().onSizeChanged { previewViewportHeightPx = it.height.toFloat() }) {
-                        Column(Modifier.fillMaxSize().verticalScroll(previewScrollState).testTag("file-preview-scroll").padding(padding).padding(horizontal = 16.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                val source = preview.sourceResource
-                                if (source != null) {
-                                    TextButton(enabled = !opening, onClick = {
-                                        opening = true; openError = null
-                                        scope.launch {
-                                            try { actions.openMediaExternally(source.inContext(parentContext)) }
-                                            catch (cancelled: CancellationException) { throw cancelled }
-                                            catch (failure: Exception) { openError = failure.message ?: tr("无法打开", "Unable to open") }
-                                            finally { opening = false }
-                                        }
-                                    }) { MenuIcon(MenuSymbol.OPEN_EXTERNAL, size = 18.dp); Spacer(Modifier.width(8.dp)); Text(tr("用其他应用打开", "Open in another app")) }
-                                } else {
-                                    Spacer(Modifier.width(1.dp))
-                                }
-                                if (preview.text.isNotBlank() && !filePreviewIsMarkdown(preview)) {
-                                    val clipboard = LocalClipboardManager.current
-                                    TextButton(onClick = {
-                                        val limit = 262_144
-                                        val truncated = preview.text.length > limit
-                                        val copyEnd = markdownVisibleEnd(preview.text, limit)
-                                        val payload = if (copyEnd == preview.text.length) preview.text else preview.text.substring(0, copyEnd)
-                                        val copied = runCatching { clipboard.setText(AnnotatedString(payload)) }.isSuccess
-                                        val feedback = when {
-                                            !copied -> tr("复制失败", "Copy failed")
-                                            truncated -> tr("内容过长，已复制前 256 KB", "Content truncated; copied first 256 KB")
-                                            else -> tr("已复制全文", "Copied full text")
-                                        }
-                                        scope.launch { saveFeedback.showSnackbar(feedback) }
-                                    }) { ComposerGlyph("copy"); Spacer(Modifier.width(6.dp)); Text(tr("复制全文", "Copy all")) }
-                                }
-                            }
-                            openError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
-                            when {
-                                preview.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                                preview.text.isEmpty() -> Text(if (preview.path.contains("diff", true)) tr("没有可显示的差异。", "No diff to display.") else tr("文件为空。", "File is empty."), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                filePreviewIsMarkdown(preview) -> ConversationTypography { NativeMarkdown(preview.text, actions::previewFile) }
-                                else -> CodeFileViewer(
-                                    code = preview.text,
-                                    language = if (preview.path.contains("diff", true)) "diff" else resolveFileCodeLanguage(preview.path, preview.text),
-                                    verticalScrollState = previewScrollState,
-                                    viewportHeightPx = previewViewportHeightPx,
-                                    topScrollInsetPx = topScrollInsetPx,
-                                    scrollKey = previewIdentity,
-                                )
-                            }
-                        }
-                        SnackbarHost(saveFeedback, Modifier.align(Alignment.BottomCenter).padding(padding).padding(16.dp))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun CodeFileViewer(
-    code: String,
-    language: String = "",
-    modifier: Modifier = Modifier,
-    verticalScrollState: ScrollState? = null,
-    viewportHeightPx: Float = 0f,
-    topScrollInsetPx: Float = 0f,
-    scrollKey: Any = Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val density = LocalDensity.current
-    val fallbackViewportPx = with(density) { 640.dp.toPx() }
-    val lineCount = remember(code) { if (code.isEmpty()) 1 else code.count { it == '\n' } + 1 }
-    val digits = remember(lineCount) { lineCount.toString().length.coerceAtLeast(2) }
-    val gutterWidth = when {
-        digits <= 2 -> 36.dp
-        digits == 3 -> 46.dp
-        digits == 4 -> 56.dp
-        else -> 66.dp
-    }
-    val hScroll = key(scrollKey) { rememberScrollState() }
-    var blockOffsetInParentPx by remember(scrollKey) { mutableFloatStateOf(0f) }
-    var windowTopPx by remember(scrollKey) { mutableFloatStateOf(0f) }
-    var windowHeightPx by remember { mutableFloatStateOf(0f) }
-    val codeStyle = MaterialTheme.typography.bodyMedium.copy(
-        color = colors.onSurface,
-        fontFamily = terminalFont(),
-        fontFeatureSettings = com.termux.view.BundledTerminalFonts.FEATURE_SETTINGS,
-        lineHeight = 22.sp,
-        letterSpacing = 0.sp,
-        platformStyle = PlatformTextStyle(includeFontPadding = false),
-        lineHeightStyle = LineHeightStyle(
-            alignment = LineHeightStyle.Alignment.Center,
-            trim = LineHeightStyle.Trim.None,
-        ),
-    )
-    val gutterTextStyle = codeStyle.copy(color = colors.onSurfaceVariant.copy(alpha = 0.55f))
-
-    ViewportNoWrapCodeBlock(
-        code = code,
-        language = language,
-        colors = colors,
-        style = codeStyle,
-        streamingHint = false,
-        hScroll = hScroll,
-        viewportTopPx = {
-            if (verticalScrollState != null) {
-                (verticalScrollState.value.toFloat() - blockOffsetInParentPx - topScrollInsetPx).coerceAtLeast(0f)
-            } else {
-                (-windowTopPx).coerceAtLeast(0f)
-            }
-        },
-        viewportHeightPx = {
-            when {
-                viewportHeightPx > 1f -> viewportHeightPx
-                windowHeightPx > 1f -> windowHeightPx
-                else -> fallbackViewportPx
-            }
-        },
-        gutterWidth = gutterWidth,
-        gutterBg = Color.Transparent,
-        gutterDividerColor = Color.Transparent,
-        gutterTextStyle = gutterTextStyle,
-        gutterPadEnd = 16.dp,
-        lineNumberAt = { idx -> (idx + 1).toString() },
-        contentPaddingHorizontal = 0.dp,
-        contentPaddingVertical = 8.dp,
-        modifier = modifier.onGloballyPositioned { coords ->
-            if (coords.isAttached) {
-                blockOffsetInParentPx = coords.positionInParent().y
-                windowTopPx = coords.positionInWindow().y
-                windowHeightPx = coords.findRootCoordinates().size.height.toFloat()
-            }
-        },
-    )
-}
-
-@Composable
 internal fun SettingsDialog(
     enabledClis: Set<String>,
     onToggleCli: (String, Boolean) -> Unit,
@@ -399,16 +239,34 @@ internal fun SettingsScreen(
 
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
-    val subPageBackProgress = remember { Animatable(0f) }
-    androidx.activity.compose.PredictiveBackHandler(enabled = subPage != "main") { progress ->
+    val transitionState = remember { SeekableTransitionState(subPage) }
+    val transition = rememberTransition(transitionState, label = "settings-page-transition")
+    val latestSubPage by rememberUpdatedState(subPage)
+    val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    LaunchedEffect(subPage) {
+        if (transitionState.currentState != subPage || transitionState.targetState != subPage) {
+            val resumingSeek = transitionState.targetState == subPage && transitionState.fraction > 0f
+            transitionState.animateTo(
+                targetState = subPage,
+                animationSpec = if (resumingSeek) PrismSprings.pagePush() else null,
+            )
+        }
+    }
+    PredictiveBackHandler(enabled = subPage != "main") { progress ->
+        val originPage = subPage
+        var sawProgress = false
         try {
             progress.collect { event ->
-                subPageBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
+                sawProgress = true
+                transitionState.seekTo(event.progress.coerceIn(0f, 0.99f), "main")
             }
             go("main")
-            subPageBackProgress.snapTo(0f)
         } catch (cancelled: CancellationException) {
-            scope.launch { subPageBackProgress.animateTo(0f, PrismSprings.dragBackRelease()) }
+            if (sawProgress && latestSubPage == originPage) {
+                scope.launch {
+                    transitionState.animateTo(originPage, PrismSprings.dragBackRelease())
+                }
+            }
             throw cancelled
         }
     }
@@ -416,57 +274,22 @@ internal fun SettingsScreen(
         modifier = Modifier.fillMaxSize(),
         color = colors.background,
     ) {
-        LiquidScaffold(
-            wrapTop = false,
-            wrapBottom = false,
-            topBar = {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val backElastic = rememberElasticPress()
-                    LiquidGlass(
-                        Modifier
-                            .size(44.dp)
-                            .testTag("settings-back")
-                            .semantics { contentDescription = if (subPage == "main") tr("关闭设置", "Close settings") else tr("返回设置", "Back to settings") }
-                            .liquidClickable(press = backElastic) {
-                                if (subPage != "main") go("main") else onDismiss()
-                            },
-                        cornerRadius = 22.dp,
-                        press = backElastic,
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Box(Modifier.glyphPulse(subPage)) {
-                                ComposerGlyph("back")
-                            }
-                        }
-                    }
-                    LiquidGlass(
-                        Modifier
-                            .weight(1f)
-                            .height(44.dp),
-                        cornerRadius = 22.dp,
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 18.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                when (subPage) { "profile" -> tr("CLI 工具", "CLI tools"); "environment" -> tr("环境设置", "Environment"); else -> tr("设置", "Settings") },
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            )
-                        }
-                    }
-                }
-            },
-            bottomBar = {},
-        ) { padding ->
-            androidx.compose.animation.AnimatedContent(
-                targetState = subPage,
+        Column(Modifier.fillMaxSize()) {
+            NativeDetailTopBar(
+                onBack = { if (subPage != "main") go("main") else onDismiss() },
+                title = when (subPage) {
+                    "profile" -> tr("CLI 工具", "CLI tools")
+                    "environment" -> tr("环境设置", "Environment")
+                    else -> tr("设置", "Settings")
+                },
+                backContentDescription = if (subPage == "main") tr("关闭设置", "Close settings") else tr("返回设置", "Back to settings"),
+                backTestTag = "settings-back",
+                showDivider = true,
+            )
+            transition.AnimatedContent(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
                 transitionSpec = {
                     val pushing = initialState == "main" && targetState != "main"
                     if (pushing) {
@@ -477,43 +300,57 @@ internal fun SettingsScreen(
                             (slideOutHorizontally(PrismSprings.pagePushOffset()) { it / 4 } + fadeOut(tween(180, easing = PrismCurves.EaseInCubic)))
                     }
                 },
-                label = "settings-page-transition",
             ) { page ->
-                val backShift = if (page != "main") subPageBackProgress.value else 0f
                 Column(
                     Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            if (backShift > 0f) {
-                                translationX = backShift * 42.dp.toPx()
-                                alpha = (1f - backShift.coerceAtLeast(0f) * 0.28f).coerceIn(0f, 1f)
-                            }
-                        }
                         .verticalScroll(rememberScrollState())
                         .padding(
                             start = 16.dp,
                             end = 16.dp,
-                            top = padding.calculateTopPadding() + 6.dp,
-                            bottom = padding.calculateBottomPadding() + 24.dp,
+                            top = 12.dp,
+                            bottom = bottomInset + 24.dp,
                         ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (page == "main") {
                         val context = LocalContext.current
+                        val realHaptic = LocalHapticFeedback.current
+                        val silentHaptic = remember {
+                            object : HapticFeedback {
+                                override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) = Unit
+                            }
+                        }
                         var cursorTrailEnabled by remember(context) {
                             mutableStateOf(com.termux.view.TerminalCursorTrailPrefs.isEnabled(context))
+                        }
+                        var hapticsEnabled by remember(context) {
+                            mutableStateOf(isLumaHapticsEnabled(context))
                         }
                         SettingsNavigationRow(tr("CLI 工具", "CLI tools"), MenuSymbol.TERMINAL) { go("profile") }
                         if (hasEnvironmentSettings) SettingsNavigationRow(tr("环境设置", "Environment"), MenuSymbol.SETTINGS) { go("environment") }
                         SettingsToggleRow(
                             title = tr("终端光标拖尾", "Terminal cursor trail"),
-                            symbol = MenuSymbol.SPEED,
+                            symbol = MenuSymbol.CURSOR_TRAIL,
                             detail = "",
                             checked = cursorTrailEnabled,
                         ) {
                             val next = !cursorTrailEnabled
                             com.termux.view.TerminalCursorTrailPrefs.setEnabled(context, next)
                             cursorTrailEnabled = next
+                        }
+                        CompositionLocalProvider(LocalHapticFeedback provides silentHaptic) {
+                            SettingsToggleRow(
+                                title = tr("震动反馈", "Haptic feedback"),
+                                symbol = MenuSymbol.VIBRATE,
+                                detail = "",
+                                checked = hapticsEnabled,
+                            ) {
+                                val next = !hapticsEnabled
+                                setLumaHapticsEnabled(context, next)
+                                hapticsEnabled = next
+                                if (next) realHaptic.tick()
+                            }
                         }
                     } else if (page == "environment" && hasEnvironmentSettings) {
                         EnvironmentSettingsContent(environmentAccess)
@@ -527,12 +364,6 @@ internal fun SettingsScreen(
         }
     }
 }
-
-internal fun filePreviewIsMarkdown(preview: FilePreview): Boolean =
-    preview.sourceResource?.mimeType in setOf("text/markdown", "text/x-markdown") ||
-        listOfNotNull(preview.sourceResource?.source, preview.path).any {
-            it.substringBefore('?').substringBefore('#').substringAfterLast('.').lowercase() in setOf("md", "markdown")
-        }
 
 internal fun requestQuestionCaption(header: String, prompt: String): Pair<String, String> {
     fun normalize(value: String) = value.trim().replace(Regex("^\\d+\\s*[.、:：)）]\\s*"), "").replace(Regex("\\s+"), " ").trim()

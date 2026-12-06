@@ -167,71 +167,89 @@ private fun widenMarkdownFenceLine(line: String, fence: MarkdownFenceLine, targe
     }
 }
 
+private val carouselSlideCommentRegex = Regex("<!--\\s*slide\\s*-->")
+
 private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
     val n = lines.size
     if (n < 2) return lines
     val parsed = arrayOfNulls<MarkdownFenceLine>(n)
+    val fenceIndices = IntArray(n)
+    var fenceCount = 0
     for (idx in 0 until n) {
-        parsed[idx] = parseMarkdownFence(lines[idx])
+        val f = parseMarkdownFence(lines[idx])
+        if (f != null) {
+            parsed[idx] = f
+            fenceIndices[fenceCount++] = idx
+        }
     }
+    if (fenceCount < 2) return lines
     val maxBareBacktickAfter = IntArray(n)
     val maxBareTildeAfter = IntArray(n)
     var maxBacktick = 0
     var maxTilde = 0
-    for (idx in n - 1 downTo 0) {
+    for (fk in fenceCount - 1 downTo 0) {
+        val idx = fenceIndices[fk]
         maxBareBacktickAfter[idx] = maxBacktick
         maxBareTildeAfter[idx] = maxTilde
-        val f = parsed[idx]
-        if (f != null && f.info.isEmpty()) {
+        val f = parsed[idx]!!
+        if (f.info.isEmpty()) {
             if (f.char == '`') maxBacktick = maxOf(maxBacktick, f.length)
             else if (f.char == '~') maxTilde = maxOf(maxTilde, f.length)
         }
     }
     var result: MutableList<String>? = null
-    var i = 0
-    while (i < n) {
-        val outer = parsed[i]
-        if (outer == null) {
-            i++
-            continue
-        }
+    val innerStepBudget = maxOf(n * 4, 4096)
+    var totalInnerSteps = 0
+    var fencePos = 0
+    while (fencePos < fenceCount) {
+        val i = fenceIndices[fencePos]
+        val outer = parsed[i]!!
         val infoTag = outer.info.substringBefore(' ').lowercase()
         val isCarousel = infoTag == "carousel"
         val isMarkdownContainer = isCarousel || infoTag in markdownContainerLanguages
         val innerStack = mutableListOf<MarkdownFenceLine>()
         var maxInnerSameChar = 0
         var closeIndex = -1
+        var closeFencePos = -1
         var firstBareCloseIndex = -1
-        var j = i + 1
-        while (j < n) {
-            val fence = parsed[j]
-            if (fence != null) {
-                if (firstBareCloseIndex == -1 && fence.info.isEmpty() && fence.char == outer.char && fence.length >= outer.length) {
-                    firstBareCloseIndex = j
-                }
-                if (fence.info.isNotEmpty()) {
-                    innerStack.add(fence)
-                    if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
-                } else if (innerStack.isNotEmpty()) {
-                    val top = innerStack.last()
-                    if (fence.char == top.char && fence.length >= top.length) {
-                        innerStack.removeAt(innerStack.lastIndex)
-                    }
-                    if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
-                } else if (
-                    isMarkdownContainer &&
-                    fence.indent > outer.indent &&
-                    (if (fence.char == '`') maxBareBacktickAfter[j] else maxBareTildeAfter[j]) >= fence.length
-                ) {
-                    innerStack.add(fence)
-                    if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
-                } else if (fence.char == outer.char && fence.length >= outer.length) {
-                    closeIndex = j
-                    break
-                }
+        var firstBareClosePos = -1
+        var budgetExceeded = false
+        var fk = fencePos + 1
+        while (fk < fenceCount) {
+            if (++totalInnerSteps > innerStepBudget) {
+                budgetExceeded = true
+                break
             }
-            j++
+            val j = fenceIndices[fk]
+            val fence = parsed[j]!!
+            if (firstBareCloseIndex == -1 && fence.info.isEmpty() && fence.char == outer.char && fence.length >= outer.length) {
+                firstBareCloseIndex = j
+                firstBareClosePos = fk
+            }
+            if (fence.info.isNotEmpty()) {
+                innerStack.add(fence)
+                if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
+            } else if (innerStack.isNotEmpty()) {
+                val top = innerStack.last()
+                if (fence.char == top.char && fence.length >= top.length) {
+                    innerStack.removeAt(innerStack.lastIndex)
+                }
+                if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
+            } else if (
+                isMarkdownContainer &&
+                fence.indent > outer.indent &&
+                (if (fence.char == '`') maxBareBacktickAfter[j] else maxBareTildeAfter[j]) >= fence.length
+            ) {
+                innerStack.add(fence)
+                if (fence.char == outer.char) maxInnerSameChar = maxOf(maxInnerSameChar, fence.length)
+            } else if (fence.char == outer.char && fence.length >= outer.length) {
+                closeIndex = j
+                closeFencePos = fk
+                break
+            }
+            fk++
         }
+        if (budgetExceeded) break
         if (isCarousel) {
             val mutable = result ?: lines.toMutableList().also { result = it }
             mutable[i] = ""
@@ -247,11 +265,11 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
                         nestedFence = null
                     }
                 } else if (nestedFence == null && mutable[k].contains("<!--")) {
-                    val cleaned = mutable[k].replace(Regex("<!--\\s*slide\\s*-->"), "\n\n")
+                    val cleaned = mutable[k].replace(carouselSlideCommentRegex, "\n\n")
                     mutable[k] = if (cleaned.isBlank()) "" else cleaned
                 }
             }
-            i = if (closeIndex != -1) closeIndex + 1 else n
+            fencePos = if (closeFencePos != -1) closeFencePos + 1 else fenceCount
         } else if (closeIndex != -1 || isMarkdownContainer) {
             if (maxInnerSameChar >= outer.length) {
                 val targetLength = maxInnerSameChar + 1
@@ -262,9 +280,9 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
                     mutable[closeIndex] = widenMarkdownFenceLine(mutable[closeIndex], closeFence, targetLength)
                 }
             }
-            i = if (closeIndex != -1) closeIndex + 1 else n
+            fencePos = if (closeFencePos != -1) closeFencePos + 1 else fenceCount
         } else {
-            i = if (firstBareCloseIndex != -1) firstBareCloseIndex + 1 else n
+            fencePos = if (firstBareClosePos != -1) firstBareClosePos + 1 else fenceCount
         }
     }
     return result ?: lines

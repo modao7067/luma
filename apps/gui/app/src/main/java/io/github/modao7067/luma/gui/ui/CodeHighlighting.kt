@@ -171,6 +171,12 @@ private class CharBudgetLruCache<K, V>(
             it.remove()
         }
     }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        totalChars = 0
+    }
 }
 
 private data class HighlightKey(val code: String, val language: String, val dark: Boolean)
@@ -194,6 +200,13 @@ private val diffTokenIndexCache = CharBudgetLruCache<DiffTokenIndexKey, DiffToke
     maxEntries = MAX_DIFF_TOKEN_INDEX_CACHE_ENTRIES,
     maxChars = MAX_DIFF_TOKEN_INDEX_CACHE_CHARS,
 )
+
+internal fun clearCodeHighlightCaches() {
+    highlightCache.clear()
+    diffHighlightCache.clear()
+    tokenIndexCache.clear()
+    diffTokenIndexCache.clear()
+}
 
 internal fun normalizeCodeLanguage(language: String): String =
     language.trim().substringBefore(' ').lowercase()

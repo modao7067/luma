@@ -5,10 +5,10 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.DownloadManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.MutableContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -17,12 +17,13 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.system.Os
+import android.view.ContextThemeWrapper
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -37,20 +38,32 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import io.github.modao7067.luma.gui.agent.obj
 import io.github.modao7067.luma.gui.agent.objects
+import io.github.modao7067.luma.gui.runtime.MediaDownloads
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URI
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-class AgentBrowser(private val context: Context) {
+class AgentBrowser internal constructor(
+    private val context: Context,
+    private val webViewFactory: (Context) -> WebView,
+) {
+    constructor(context: Context) : this(context, ::WebView)
     enum class JsDialogKind { ALERT, CONFIRM, PROMPT }
 
     class JsDialogState(
@@ -78,6 +91,7 @@ class AgentBrowser(private val context: Context) {
         val acceptTypes: List<String>,
         val multiple: Boolean,
         private val callback: ValueCallback<Array<Uri>>,
+        val id: String = UUID.randomUUID().toString(),
     ) {
         private var settled = false
         fun complete(uris: Array<Uri>?) {
@@ -111,10 +125,12 @@ class AgentBrowser(private val context: Context) {
         initialTitle: String = tr("新标签页", "New tab"),
     ) {
         internal var webView: WebView? = null
+        internal var savedWebState: Bundle? = null
         internal var mobileUserAgent: String = ""
         val hasWebView = mutableStateOf(false)
         val title = mutableStateOf(initialTitle)
         val url = mutableStateOf(initialUrl)
+        @Volatile internal var currentMainFrameUrl: String = initialUrl
         val loading = mutableStateOf(false)
         val progress = mutableIntStateOf(0)
         val canGoBack = mutableStateOf(false)
@@ -145,6 +161,7 @@ class AgentBrowser(private val context: Context) {
 
     val tabs = mutableStateListOf<Tab>()
     val foregroundSession = mutableStateOf<String?>(null)
+    val activeChatSession = mutableStateOf<String?>(null)
     val allowLiveAgent = mutableStateOf(false)
     val agentOperatingSessions = mutableStateMapOf<String, Boolean>()
     val agentOperationSeq = mutableStateMapOf<String, Int>()
@@ -153,6 +170,78 @@ class AgentBrowser(private val context: Context) {
     val appForeground: Boolean get() = startedActivities.isNotEmpty()
     internal var timersPaused = false
         private set
+    private var themeConfiguration: Configuration = Configuration(context.resources.configuration)
+    internal var lastDarkTheme: Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        private set
+    internal var lastSurfaceArgb: Int = if (lastDarkTheme) 0xFF0B0B0B.toInt() else 0xFFF9F9F7.toInt()
+        private set
+    private var configuredBaseContext: Context = runCatching {
+        context.applicationContext.createConfigurationContext(Configuration(themeConfiguration))
+    }.getOrElse { context.applicationContext }
+
+    private fun themeBaseContextFor(activityContext: Context): Context {
+        val currentNight = activityContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val targetNight = themeConfiguration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (currentNight == targetNight) return activityContext
+        return runCatching {
+            ContextThemeWrapper(activityContext, 0).apply {
+                applyOverrideConfiguration(Configuration(themeConfiguration))
+            }
+        }.getOrElse { activityContext }
+    }
+
+    private fun applyTheme(web: WebView, attachedContext: Context? = null) {
+        val cfg = Configuration(themeConfiguration)
+        val wrapper = web.context as? MutableContextWrapper
+        if (wrapper != null) {
+            wrapper.baseContext = if (web.parent != null && attachedContext != null) {
+                themeBaseContextFor(attachedContext)
+            } else {
+                configuredBaseContext
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { web.settings.isAlgorithmicDarkeningAllowed = lastDarkTheme }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            runCatching {
+                web.settings.forceDark = if (lastDarkTheme) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+            }
+        }
+        runCatching { web.setBackgroundColor(lastSurfaceArgb) }
+        runCatching { web.dispatchConfigurationChanged(cfg) }
+    }
+
+    fun syncTheme(
+        activityContext: Context,
+        configuration: Configuration,
+        darkTheme: Boolean,
+        surfaceArgb: Int,
+    ) {
+        val normalized = Configuration(configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                if (darkTheme) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+        }
+        themeConfiguration = normalized
+        lastDarkTheme = darkTheme
+        lastSurfaceArgb = surfaceArgb
+        configuredBaseContext = runCatching {
+            context.applicationContext.createConfigurationContext(Configuration(normalized))
+        }.getOrElse { context.applicationContext }
+        tabs.forEach { tab ->
+            val web = tab.webView
+            if (!tab.closed && !tab.crashed.value && web != null) {
+                applyTheme(web, if (web.parent != null) activityContext else null)
+            }
+        }
+    }
+
+    fun setActiveChatSession(owner: String?) {
+        activeChatSession.value = owner
+        evictInactiveWebViewsIfNeeded()
+        syncTabLifecycle()
+    }
 
     fun onActivityStarted(token: Any) {
         startedActivities[token] = Unit
@@ -174,19 +263,75 @@ class AgentBrowser(private val context: Context) {
         syncTabLifecycle()
     }
 
+    private data class InFlightFileChooser(val tabId: String, val request: FileChooserRequest)
+    private val inFlightFileChoosers = ConcurrentHashMap<String, InFlightFileChooser>()
+
+    internal fun beginInFlightFileChooser(owner: String, tabId: String, request: FileChooserRequest): Boolean {
+        val owningTab = tabs.firstOrNull { it.owner == owner && it.id == tabId }
+        if (owningTab == null || owningTab.closed || owningTab.crashed.value) {
+            request.complete(null)
+            return false
+        }
+        inFlightFileChoosers.put(owner, InFlightFileChooser(tabId, request))?.let { previous ->
+            if (previous.request.id != request.id) previous.request.complete(null)
+        }
+        return true
+    }
+
+    internal fun completeInFlightFileChooser(owner: String, expectedRequestId: String?, uris: Array<Uri>?): Boolean {
+        if (expectedRequestId == null) return false
+        val current = inFlightFileChoosers[owner] ?: return false
+        if (current.request.id != expectedRequestId) return false
+        if (!inFlightFileChoosers.remove(owner, current)) return false
+        val owningTab = tabs.firstOrNull { it.owner == owner && it.id == current.tabId }
+        val delivered = owningTab != null && !owningTab.closed && !owningTab.crashed.value
+        current.request.complete(if (delivered) uris else null)
+        evictInactiveWebViewsIfNeeded()
+        syncTabLifecycle()
+        return delivered
+    }
+
+    internal fun clearInFlightFileChooser(owner: String, expectedRequestId: String? = null) {
+        val current = inFlightFileChoosers[owner] ?: return
+        if (expectedRequestId != null && current.request.id != expectedRequestId) return
+        if (inFlightFileChoosers.remove(owner, current)) {
+            current.request.complete(null)
+            evictInactiveWebViewsIfNeeded()
+            syncTabLifecycle()
+        }
+    }
+
+    internal fun clearInFlightFileChooserForTab(owner: String, tabId: String) {
+        val current = inFlightFileChoosers[owner] ?: return
+        if (current.tabId == tabId && inFlightFileChoosers.remove(owner, current)) {
+            current.request.complete(null)
+            evictInactiveWebViewsIfNeeded()
+            syncTabLifecycle()
+        }
+    }
+
+    private fun isForegroundSessionOwner(owner: String): Boolean =
+        owner == activeChatSession.value || owner == foregroundSession.value
+
     private fun isTabProtected(tab: Tab, keepTab: Tab? = null): Boolean {
         if (tab === keepTab) return true
+        if (isForegroundSessionOwner(tab.owner)) return true
         val web = tab.webView
         if (web != null && web.parent != null) return true
-        val fgOwner = if (appForeground) foregroundSession.value else null
-        if (fgOwner != null && tab.owner == fgOwner) return true
         if (isAgentOperating(tab.owner) || isAgentCommandInFlight(tab.owner) || tab.inFlightCount > 0) return true
-        if (tab.jsDialog.value != null || tab.fileChooser.value != null) return true
+        if (tab.jsDialog.value != null || tab.fileChooser.value != null || inFlightFileChoosers[tab.owner]?.tabId == tab.id) return true
         return false
     }
 
     private fun discardWebView(tab: Tab) {
         val web = tab.webView ?: return
+        if (!tab.closed && !tab.crashed.value && tab.url.value.isNotBlank()) {
+            val state = Bundle()
+            val saved = runCatching { web.saveState(state) }.getOrNull()
+            tab.savedWebState = if (saved != null) state else null
+        } else {
+            tab.savedWebState = null
+        }
         tab.webView = null
         tab.hasWebView.value = false
         tab.resumed = false
@@ -200,13 +345,10 @@ class AgentBrowser(private val context: Context) {
     }
 
     private fun evictInactiveWebViewsIfNeeded(keepTab: Tab? = null) {
-        while (true) {
-            val live = tabs.filter { !it.closed && it.webView != null }
-            if (live.size <= MAX_LIVE_WEBVIEWS) return
-            val victim = live.filterNot { isTabProtected(it, keepTab) }
-                .minByOrNull { it.lastAccessedAtMs } ?: return
-            discardWebView(victim)
+        val victims = tabs.filter { tab ->
+            !tab.closed && !tab.crashed.value && tab.webView != null && !isTabProtected(tab, keepTab)
         }
+        victims.forEach(::discardWebView)
     }
 
     private fun syncTabLifecycle() {
@@ -606,10 +748,11 @@ class AgentBrowser(private val context: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     internal fun ensureWebView(tab: Tab, loadSavedUrl: Boolean = true): WebView {
+        check(!tab.closed && !tab.crashed.value) { tr("标签页已关闭或网页进程已退出", "Tab is closed or renderer exited") }
         tab.lastAccessedAtMs = SystemClock.elapsedRealtime()
         tab.webView?.let { return it }
         val owner = tab.owner
-        val web = WebView(MutableContextWrapper(context.applicationContext))
+        val web = webViewFactory(MutableContextWrapper(configuredBaseContext))
         web.setLayerType(View.LAYER_TYPE_NONE, null)
         val defaultUa = web.settings.userAgentString.orEmpty()
         tab.mobileUserAgent = defaultUa
@@ -631,13 +774,34 @@ class AgentBrowser(private val context: Context) {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        applyTheme(web)
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val targetUrl = request.url.toString()
-                val blocked = !BrowserPolicy.allowedUrl(targetUrl)
-                if (blocked) tab.error.value = tr("已阻止非 HTTPS／本机 HTTP 导航", "Blocked non-HTTPS / non-localhost navigation")
+                val blocked = !BrowserPolicy.isAllowedNavigation(targetUrl, tab.currentMainFrameUrl, request.isForMainFrame)
+                if (blocked) {
+                    val msg = tr("已阻止非 HTTPS／本机 HTTP 导航", "Blocked non-HTTPS / non-localhost navigation")
+                    tab.notice.value = msg
+                    recordError(
+                        tab,
+                        ErrorEntry(
+                            kind = "blocked_navigation",
+                            message = msg,
+                            url = BrowserPolicy.sanitizeTelemetryUrl(targetUrl),
+                            mainFrame = request.isForMainFrame,
+                            navSeq = tab.navSeq,
+                        ),
+                    )
+                }
                 return blocked
+            }
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val targetUrl = request.url.toString()
+                if (!BrowserPolicy.isAllowedSubresourceRequest(targetUrl, tab.currentMainFrameUrl, request.isForMainFrame)) {
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                }
+                return null
             }
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 tab.generation++
@@ -645,6 +809,7 @@ class AgentBrowser(private val context: Context) {
                 tab.loading.value = true
                 tab.progress.intValue = 10
                 tab.error.value = null
+                tab.currentMainFrameUrl = url
                 tab.url.value = url
                 syncNavigationFlags(tab)
             }
@@ -656,6 +821,7 @@ class AgentBrowser(private val context: Context) {
                 if (tab.closed || url != view.url) return
                 tab.loading.value = false
                 tab.progress.intValue = 100
+                tab.currentMainFrameUrl = url
                 tab.url.value = url
                 syncNavigationFlags(tab)
                 CookieManager.getInstance().flush()
@@ -666,6 +832,7 @@ class AgentBrowser(private val context: Context) {
             }
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 if (tab.closed) return
+                tab.currentMainFrameUrl = url
                 tab.url.value = url
                 syncNavigationFlags(tab)
             }
@@ -726,9 +893,13 @@ class AgentBrowser(private val context: Context) {
                 tab.crashed.value = true
                 tab.error.value = tr("网页进程已退出，请关闭并重新打开标签页", "WebView renderer exited; close and reopen the tab")
                 tab.loading.value = false
+                tab.savedWebState = null
+                tab.fileChooser.value?.complete(null)
+                tab.fileChooser.value = null
                 tab.webView = null
                 tab.hasWebView.value = false
                 tab.resumed = false
+                clearInFlightFileChooserForTab(tab.owner, tab.id)
                 (view.parent as? android.view.ViewGroup)?.removeView(view)
                 view.destroy()
                 (view.context as MutableContextWrapper).baseContext = context.applicationContext
@@ -843,27 +1014,51 @@ class AgentBrowser(private val context: Context) {
             }
             val fileName = URLUtil.guessFileName(downloadUrl, contentDisposition, mimeType)
             val agentDriven = tab.inFlightCount > 0 || isAgentCommandInFlight(tab.owner) || foregroundSession.value != tab.owner
-            if (agentDriven && BrowserPolicy.isBlockedAgentDownload(fileName, mimeType)) {
-                val msg = tr("已拦截高危类型文件下载：$fileName", "Blocked high-risk file download: $fileName")
-                tab.error.value = msg
+            if (agentDriven) {
+                val blockedRisk = BrowserPolicy.isBlockedAgentDownload(fileName, mimeType)
+                val msg = if (blockedRisk) {
+                    tr("已拦截高危类型文件下载：$fileName", "Blocked high-risk file download: $fileName")
+                } else {
+                    tr("已阻止自动下载，请在前台手动触发：$fileName", "Blocked automatic download; trigger manually in foreground: $fileName")
+                }
+                if (blockedRisk) tab.error.value = msg else tab.notice.value = msg
                 recordError(tab, ErrorEntry("blocked_download", msg, BrowserPolicy.sanitizeTelemetryUrl(downloadUrl), 0, true, tab.navSeq))
                 return@setDownloadListener
             }
-            runCatching {
-                val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                val req = DownloadManager.Request(Uri.parse(downloadUrl))
-                    .setTitle(fileName)
-                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                if (!mimeType.isNullOrBlank()) req.setMimeType(mimeType)
-                if (!userAgent.isNullOrBlank()) req.addRequestHeader("User-Agent", userAgent)
-                CookieManager.getInstance().getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let { cookie ->
-                    req.addRequestHeader("Cookie", cookie)
+            tab.notice.value = tr("已开始下载：$fileName", "Download started: $fileName")
+            scope.launch {
+                try {
+                    val savedName = withContext(Dispatchers.IO) {
+                        val temp = File.createTempFile("luma-dl-", ".tmp", context.cacheDir)
+                        try {
+                            val downloaded = downloadWithValidatedRedirects(
+                                client = downloadClient,
+                                initialUrl = downloadUrl,
+                                userAgent = userAgent,
+                                fallbackFileName = fileName,
+                                fallbackMimeType = mimeType,
+                                cookieForUrl = { url -> CookieManager.getInstance().getCookie(url) },
+                                outputFile = temp,
+                                guessFileName = { url, disposition, resolvedMime ->
+                                    URLUtil.guessFileName(url, disposition ?: contentDisposition, resolvedMime)
+                                },
+                            )
+                            MediaDownloads.save(context.contentResolver, temp, downloaded.fileName, downloaded.mimeType)
+                            downloaded.fileName
+                        } finally {
+                            temp.delete()
+                        }
+                    }
+                    if (!tab.closed) {
+                        tab.notice.value = tr("已保存下载：$savedName", "Saved download: $savedName")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (err: Exception) {
+                    if (!tab.closed) {
+                        tab.error.value = tr("下载失败：${err.message ?: "网络或存储不可用"}", "Download failed: ${err.message ?: "Network or storage unavailable"}")
+                    }
                 }
-                dm.enqueue(req)
-                tab.notice.value = tr("已开始下载：$fileName", "Download started: $fileName")
-            }.onFailure { err ->
-                tab.error.value = tr("启动下载失败：${err.message ?: "系统下载服务不可用"}", "Failed to start download: ${err.message ?: "System download manager unavailable"}")
             }
         }
 
@@ -871,10 +1066,37 @@ class AgentBrowser(private val context: Context) {
         evictInactiveWebViewsIfNeeded(keepTab = tab)
         syncTabLifecycle()
         val initialUrl = tab.url.value
-        if (loadSavedUrl && initialUrl.isNotEmpty()) {
-            tab.loading.value = true
-            tab.previewRevision.intValue++
-            web.loadUrl(initialUrl)
+        val savedState = tab.savedWebState
+        tab.savedWebState = null
+        if (loadSavedUrl) {
+            val restored = if (savedState != null) {
+                runCatching { web.restoreState(savedState) }.getOrNull()
+            } else {
+                null
+            }
+            val candidateUrl = if (restored != null) {
+                web.url?.takeIf { it.isNotBlank() }
+                    ?: restored.currentItem?.url?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            val restoredUrl = candidateUrl?.takeIf { BrowserPolicy.allowedUrl(it) }
+            if (restored != null && restoredUrl != null) {
+                tab.currentMainFrameUrl = restoredUrl
+                tab.url.value = restoredUrl
+                val restoredTitle = web.title?.takeIf { it.isNotBlank() }
+                    ?: restored.currentItem?.title?.takeIf { it.isNotBlank() }
+                if (restoredTitle != null) {
+                    tab.title.value = restoredTitle
+                }
+                syncNavigationFlags(tab)
+                tab.canGoBack.value = tab.canGoBack.value || restored.currentIndex > 0
+                tab.canGoForward.value = tab.canGoForward.value || restored.currentIndex in 0 until restored.size - 1
+            } else if (initialUrl.isNotEmpty()) {
+                tab.loading.value = true
+                tab.previewRevision.intValue++
+                web.loadUrl(initialUrl)
+            }
         }
         return web
     }
@@ -884,20 +1106,23 @@ class AgentBrowser(private val context: Context) {
         val web = ensureWebView(tab, loadSavedUrl = true)
         web.setLayerType(View.LAYER_TYPE_NONE, null)
         if (web.parent === host) {
-            (web.context as MutableContextWrapper).baseContext = host.context
+            applyTheme(web, host.context)
             return
         }
         (web.parent as? android.view.ViewGroup)?.removeView(web)
-        (web.context as MutableContextWrapper).baseContext = host.context
+        (web.context as MutableContextWrapper).baseContext = themeBaseContextFor(host.context)
         host.addView(web, android.widget.FrameLayout.LayoutParams(-1, -1))
+        applyTheme(web, host.context)
     }
 
     fun detach(tab: Tab, host: android.widget.FrameLayout) {
         val web = tab.webView ?: return
         if (web.parent === host) {
             host.removeView(web)
-            (web.context as MutableContextWrapper).baseContext = context.applicationContext
-            if (!tab.closed && !tab.crashed.value) {
+            (web.context as MutableContextWrapper).baseContext = configuredBaseContext
+            evictInactiveWebViewsIfNeeded()
+            syncTabLifecycle()
+            if (!tab.closed && !tab.crashed.value && tab.webView === web) {
                 layoutOffscreen(web)
             }
         }
@@ -913,6 +1138,8 @@ class AgentBrowser(private val context: Context) {
         tab.jsDialog.value = null
         tab.fileChooser.value?.complete(null)
         tab.fileChooser.value = null
+        clearInFlightFileChooserForTab(tab.owner, tab.id)
+        tab.savedWebState = null
         tab.previewBitmap.value = null
         tabs.remove(tab)
         if (activeTabByOwner[tab.owner] == tab.id) {
@@ -942,6 +1169,7 @@ class AgentBrowser(private val context: Context) {
     fun closeOwned(owner: String, threadId: String? = null) {
         cancelAgentJobs(owner, CancellationException(tr("会话已归档", "Session archived")))
         tabs.filter { it.owner == owner }.toList().forEach(::close)
+        clearInFlightFileChooser(owner)
         activeTabByOwner.remove(owner)
         foregroundTabByOwner.remove(owner)
         agentOperatingSessions.remove(owner)
@@ -949,6 +1177,7 @@ class AgentBrowser(private val context: Context) {
         agentInFlightCount.remove(owner)
         tokens.entries.filter { it.value == owner }.forEach { tokens.remove(it.key, owner) }
         if (foregroundSession.value == owner) foregroundSession.value = null
+        if (activeChatSession.value == owner) activeChatSession.value = null
         runCatching {
             if (owner.matches(SESSION_ID_PATTERN)) File(dir, "$owner.json").delete()
             if (threadId != null && threadId.matches(THREAD_ID_PATTERN)) File(dir, "threads/$threadId.json").delete()
@@ -967,6 +1196,7 @@ class AgentBrowser(private val context: Context) {
         if (selectActive) {
             activeTabByOwner[tab.owner] = tab.id
         }
+        tab.currentMainFrameUrl = url
         tab.url.value = url
         val web = ensureWebView(tab, loadSavedUrl = false)
         tab.generation++
@@ -1092,6 +1322,13 @@ class AgentBrowser(private val context: Context) {
         }
     }
 
+    private fun tabUnavailableResult(dispatched: Boolean = false): JSONObject = obj(
+        "ok" to false,
+        "code" to "TAB_UNAVAILABLE",
+        "error" to tr("标签页已关闭或网页进程已退出", "Tab is closed or renderer exited"),
+        "dispatched" to dispatched,
+    )
+
     private suspend fun dispatchSwipeGesture(
         tab: Tab,
         fromX: Float,
@@ -1099,7 +1336,8 @@ class AgentBrowser(private val context: Context) {
         toX: Float,
         toY: Float,
         durationMs: Long,
-    ) {
+    ): Boolean {
+        if (tab.closed || tab.crashed.value) return false
         val web = ensureWebView(tab)
         if (!web.isAttachedToWindow && web.parent == null) layoutOffscreen(web)
         val steps = (durationMs / 18L).toInt().coerceIn(6, 40)
@@ -1115,6 +1353,7 @@ class AgentBrowser(private val context: Context) {
         }
         for (i in 1..steps) {
             delay(stepDelay)
+            if (tab.closed || tab.crashed.value || tab.webView !== web) return false
             val f = i.toFloat() / steps.toFloat()
             val cx = fromX + (toX - fromX) * f
             val cy = fromY + (toY - fromY) * f
@@ -1123,13 +1362,16 @@ class AgentBrowser(private val context: Context) {
                 ev.recycle()
             }
         }
+        if (tab.closed || tab.crashed.value || tab.webView !== web) return false
         obtain(MotionEvent.ACTION_UP, SystemClock.uptimeMillis(), toX, toY).let { ev ->
             web.dispatchTouchEvent(ev)
             ev.recycle()
         }
+        return !tab.closed && !tab.crashed.value
     }
 
-    private suspend fun dispatchCoordinateTap(tab: Tab, normX: Float, normY: Float) {
+    private suspend fun dispatchCoordinateTap(tab: Tab, normX: Float, normY: Float): Boolean {
+        if (tab.closed || tab.crashed.value) return false
         val web = ensureWebView(tab)
         if (!web.isAttachedToWindow && web.parent == null) layoutOffscreen(web)
         val viewW = (web.width.takeIf { it > 0 } ?: contentViewportWidthPx).toFloat()
@@ -1158,10 +1400,12 @@ class AgentBrowser(private val context: Context) {
             ev.recycle()
         }
         delay(32)
+        if (tab.closed || tab.crashed.value || tab.webView !== web) return false
         obtainTouch(MotionEvent.ACTION_UP, SystemClock.uptimeMillis(), 0f).let { ev ->
             web.dispatchTouchEvent(ev)
             ev.recycle()
         }
+        return !tab.closed && !tab.crashed.value
     }
 
     private suspend fun finalizeTapInPage(tab: Tab, token: String, fallback: Boolean): JSONObject? {
@@ -1201,7 +1445,9 @@ class AgentBrowser(private val context: Context) {
         if (token.isEmpty() || normX !in 0f..1f || normY !in 0f..1f) return pageRes
 
         val genBefore = tab.generation
-        dispatchCoordinateTap(tab, normX, normY)
+        if (!dispatchCoordinateTap(tab, normX, normY)) {
+            return tabUnavailableResult(dispatched = true)
+        }
 
         val tag = pageRes.optString("tag")
         if (tag == "iframe" || tag == "frame") {
@@ -1416,17 +1662,26 @@ class AgentBrowser(private val context: Context) {
                     if (request.optBoolean("waitAfter", false)) {
                         awaitPageSettled(tab, request.optLong("settleMs", 5000L).coerceIn(0L, 10_000L))
                     }
+                    if (tab.closed || tab.crashed.value) {
+                        return tabUnavailableResult(dispatched = true)
+                    }
                     if (!bgOpen) {
                         scope.launch { refreshPreview(tab, force = true, bumpRevision = true) }
                     }
                     val out = obj("ok" to true, "tab" to info(tab), "background" to bgOpen)
-                    if (request.optBoolean("returnRead", false) && !tab.loading.value && tab.error.value == null) {
-                        val readReq = obj(
-                            "action" to "read",
-                            "interactiveOnly" to request.optBoolean("interactiveOnly", false),
-                            "includeUrls" to request.optBoolean("includeUrls", false),
-                        )
-                        out.put("page", enrichReadPayload(tab, evaluatePage(tab, readReq)))
+                    if (request.optBoolean("returnRead", false)) {
+                        tab.lock.withLock {
+                            if (!tab.closed && !tab.crashed.value && !tab.loading.value && tab.error.value == null && tab.jsDialog.value == null) {
+                                val readReq = obj(
+                                    "action" to "read",
+                                    "interactiveOnly" to request.optBoolean("interactiveOnly", false),
+                                    "includeUrls" to request.optBoolean("includeUrls", false),
+                                )
+                                out.put("page", enrichReadPayload(tab, evaluatePage(tab, readReq)))
+                            } else {
+                                tab.jsDialog.value?.let { out.put("pendingDialog", dialogJson(it)) }
+                            }
+                        }
                     } else {
                         tab.jsDialog.value?.let { out.put("pendingDialog", dialogJson(it)) }
                     }
@@ -1461,14 +1716,22 @@ class AgentBrowser(private val context: Context) {
                         awaitPageSettled(tab, request.optLong("settleMs", 4200L).coerceIn(0L, 10_000L))
                         result.put("tab", info(tab))
                     }
-                    if (request.optBoolean("returnRead", false) && result.optBoolean("ok") && !tab.loading.value && tab.error.value == null && tab.jsDialog.value == null) {
-                        result.put("page", enrichReadPayload(tab, evaluatePage(tab, obj("action" to "read"))))
-                    } else {
-                        tab.jsDialog.value?.let { result.put("pendingDialog", dialogJson(it)) }
-                    }
-                    if (action != "screenshot" && !isBgTab) {
-                        val bump = action in BrowserProtocol.mutatingActions
-                        scope.launch { refreshPreview(tab, force = true, bumpRevision = bump) }
+                    if (!tab.closed && !tab.crashed.value) {
+                        if (request.optBoolean("returnRead", false) && result.optBoolean("ok")) {
+                            tab.lock.withLock {
+                                if (!tab.closed && !tab.crashed.value && !tab.loading.value && tab.error.value == null && tab.jsDialog.value == null) {
+                                    result.put("page", enrichReadPayload(tab, evaluatePage(tab, obj("action" to "read"))))
+                                } else {
+                                    tab.jsDialog.value?.let { result.put("pendingDialog", dialogJson(it)) }
+                                }
+                            }
+                        } else {
+                            tab.jsDialog.value?.let { result.put("pendingDialog", dialogJson(it)) }
+                        }
+                        if (action != "screenshot" && !isBgTab && !tab.closed && !tab.crashed.value) {
+                            val bump = action in BrowserProtocol.mutatingActions
+                            scope.launch { refreshPreview(tab, force = true, bumpRevision = bump) }
+                        }
                     }
                 }
                 return result
@@ -1479,6 +1742,8 @@ class AgentBrowser(private val context: Context) {
         } finally {
             val next = ((agentInFlightCount[owner] ?: 1) - 1).coerceAtLeast(0)
             agentInFlightCount[owner] = next
+            evictInactiveWebViewsIfNeeded()
+            syncTabLifecycle()
         }
     }
 
@@ -1533,7 +1798,7 @@ class AgentBrowser(private val context: Context) {
                 if (tab.loading.value || tab.error.value != null) {
                     obj("ok" to false, "code" to "PAGE_NOT_READY", "error" to tr("页面尚未就绪；先 wait 或检查 tabs", "Page is not ready yet; wait or check tabs"), "dispatched" to false)
                 } else {
-                    dispatchSwipeGesture(
+                    val swiped = dispatchSwipeGesture(
                         tab = tab,
                         fromX = request.getDouble("fromX").toFloat(),
                         fromY = request.getDouble("fromY").toFloat(),
@@ -1541,14 +1806,18 @@ class AgentBrowser(private val context: Context) {
                         toY = request.getDouble("toY").toFloat(),
                         durationMs = request.optLong("durationMs", 280L).coerceIn(50L, 3000L),
                     )
-                    val web = ensureWebView(tab)
-                    obj(
-                        "ok" to true,
-                        "dispatched" to true,
-                        "scrollX" to web.scrollX,
-                        "scrollY" to web.scrollY,
-                        "tab" to info(tab),
-                    )
+                    if (!swiped || tab.closed || tab.crashed.value) {
+                        tabUnavailableResult(dispatched = true)
+                    } else {
+                        val web = ensureWebView(tab)
+                        obj(
+                            "ok" to true,
+                            "dispatched" to true,
+                            "scrollX" to web.scrollX,
+                            "scrollY" to web.scrollY,
+                            "tab" to info(tab),
+                        )
+                    }
                 }
             }
             "console" -> {
@@ -1662,6 +1931,7 @@ class AgentBrowser(private val context: Context) {
                 val annotate = request.optBoolean("annotate", false)
                 val meta = if (annotate) evaluatePage(tab, obj("action" to "read", "interactiveOnly" to true)) else null
                 if (meta != null && !meta.optBoolean("ok")) return meta
+                if (tab.closed || tab.crashed.value) return tabUnavailableResult(dispatched = false)
                 val fullW = ensureWebView(tab).width.takeIf { it > 0 } ?: contentViewportWidthPx
                 val rawBitmap = captureViewportBitmap(tab, targetWidthPx = fullW.coerceIn(360, 720))
                     ?: error(tr("页面尚未完成绘制", "Page has not finished rendering yet"))
@@ -1728,6 +1998,9 @@ class AgentBrowser(private val context: Context) {
     }
 
     private suspend fun evaluatePage(tab: Tab, request: JSONObject, nativeTap: Boolean = false): JSONObject {
+        if (tab.closed || tab.crashed.value) {
+            return tabUnavailableResult(dispatched = false)
+        }
         tab.jsDialog.value?.let { pending ->
             return obj(
                 "ok" to false,
@@ -1788,8 +2061,8 @@ class AgentBrowser(private val context: Context) {
             "error" to tr("网页回调超时；操作可能已执行，请查看页面，勿自动重试", "Page callback timed out; action may have executed, inspect page instead of retrying"),
             "dispatched" to mutating,
         )
-        if (tab.closed || generation != tab.generation) {
-            if (mutating && request.optBoolean("reuseSnapshot", false) && !tab.closed) {
+        if (tab.closed || tab.crashed.value || generation != tab.generation) {
+            if (mutating && request.optBoolean("reuseSnapshot", false) && !tab.closed && !tab.crashed.value) {
                 return obj("ok" to true, "dispatched" to true, "navigated" to true)
             }
             return obj(
@@ -1809,7 +2082,97 @@ class AgentBrowser(private val context: Context) {
         private val THREAD_ID_PATTERN = Regex("[a-zA-Z0-9_-]{1,131}")
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        private val downloadClient: OkHttpClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
     }
+}
+
+internal data class DownloadedBrowserFile(
+    val fileName: String,
+    val mimeType: String,
+    val finalUrl: String,
+)
+
+internal fun downloadWithValidatedRedirects(
+    client: OkHttpClient,
+    initialUrl: String,
+    userAgent: String?,
+    fallbackFileName: String,
+    fallbackMimeType: String?,
+    cookieForUrl: (String) -> String?,
+    outputFile: File,
+    maxBytes: Long = MediaDownloads.MAX_BYTES,
+    maxRedirects: Int = 5,
+    guessFileName: (url: String, contentDisposition: String?, mimeType: String?) -> String = { _, _, _ -> fallbackFileName },
+): DownloadedBrowserFile {
+    var currentUrl = initialUrl
+    val initialIsLoopback = BrowserPolicy.isLoopbackUrl(initialUrl)
+    var previousScheme = runCatching { URI(initialUrl).scheme?.lowercase(Locale.ROOT) }.getOrNull()
+    for (hop in 0..maxRedirects) {
+        if (!BrowserPolicy.allowedUrl(currentUrl)) {
+            throw IOException(tr("已阻止非安全协议文件下载", "Blocked download over insecure protocol"))
+        }
+        val hopIsLoopback = BrowserPolicy.isLoopbackUrl(currentUrl)
+        if (!initialIsLoopback && hopIsLoopback) {
+            throw IOException(tr("已阻止跨源重定向到本机地址", "Blocked cross-origin redirect to localhost"))
+        }
+        val hopScheme = runCatching { URI(currentUrl).scheme?.lowercase(Locale.ROOT) }.getOrNull()
+        if (previousScheme == "https" && hopScheme != "https") {
+            throw IOException(tr("已阻止从 HTTPS 降级重定向下载", "Blocked insecure downgrade redirect during download"))
+        }
+        previousScheme = hopScheme
+        val reqBuilder = Request.Builder().url(currentUrl)
+        if (!userAgent.isNullOrBlank()) reqBuilder.header("User-Agent", userAgent)
+        cookieForUrl(currentUrl)?.takeIf { it.isNotBlank() }?.let { cookie ->
+            reqBuilder.header("Cookie", cookie)
+        }
+        client.newCall(reqBuilder.build()).execute().use { response ->
+            if (response.code in setOf(301, 302, 303, 307, 308)) {
+                if (hop == maxRedirects) {
+                    throw IOException(tr("下载重定向次数过多", "Too many download redirects"))
+                }
+                val location = response.header("Location")?.trim().orEmpty()
+                val resolved = if (location.isNotEmpty()) response.request.url.resolve(location) else null
+                currentUrl = resolved?.toString()
+                    ?: throw IOException(tr("下载重定向目标无效", "Invalid download redirect target"))
+                return@use
+            }
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code}")
+            }
+            val responseMime = response.header("Content-Type")?.substringBefore(';')?.trim()
+                ?.takeIf { it.isNotBlank() } ?: fallbackMimeType ?: "application/octet-stream"
+            val resolvedName = guessFileName(currentUrl, response.header("Content-Disposition"), responseMime)
+                .ifBlank { fallbackFileName }
+            val body = response.body
+            val contentLength = body.contentLength()
+            if (contentLength > maxBytes) {
+                throw IOException(tr("下载文件超过大小限制", "Download exceeds maximum allowed size"))
+            }
+            outputFile.outputStream().use { out ->
+                body.byteStream().use { input ->
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted) throw IOException(tr("下载已取消", "Download cancelled"))
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IOException(tr("下载文件超过大小限制", "Download exceeds maximum allowed size"))
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            return DownloadedBrowserFile(resolvedName, responseMime, currentUrl)
+        }
+    }
+    throw IOException(tr("下载重定向次数过多", "Too many download redirects"))
 }
 
 internal suspend fun serveBrowserSocket(

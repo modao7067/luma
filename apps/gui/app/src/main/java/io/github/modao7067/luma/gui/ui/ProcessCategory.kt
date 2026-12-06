@@ -2,7 +2,10 @@ package io.github.modao7067.luma.gui.ui
 
 import io.github.modao7067.luma.gui.i18n.tr
 
+import io.github.modao7067.luma.gui.session.ConversationFileEdit
 import io.github.modao7067.luma.gui.session.ConversationItem
+import java.io.File
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -444,106 +447,159 @@ private fun terminalJsonInput(input: String): TerminalJsonInput? {
     return TerminalJsonInput(command)
 }
 
-private fun jsonValueHasMultilineString(value: Any?): Boolean = when (value) {
-    is String -> '\n' in value || '\r' in value
-    is JSONObject -> {
-        var found = false
-        val keys = value.keys()
-        while (keys.hasNext() && !found) {
-            found = jsonValueHasMultilineString(value.opt(keys.next()))
+private const val MAX_JSON_FORMAT_DEPTH = 32
+private const val MAX_DIFF_PREVIEW_LINES = 2000
+
+private fun scanMultilineJsonContainers(
+    value: Any?,
+    depth: Int,
+    multilineContainers: java.util.IdentityHashMap<Any, Boolean>,
+): Int {
+    if (depth > MAX_JSON_FORMAT_DEPTH) return -1
+    return when (value) {
+        is String -> if ('\n' in value || '\r' in value) 1 else 0
+        is JSONObject -> {
+            var has = false
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val res = scanMultilineJsonContainers(value.opt(keys.next()), depth + 1, multilineContainers)
+                if (res < 0) return -1
+                if (res > 0) has = true
+            }
+            if (has) multilineContainers[value] = true
+            if (has) 1 else 0
         }
-        found
+        is JSONArray -> {
+            var has = false
+            for (i in 0 until value.length()) {
+                val res = scanMultilineJsonContainers(value.opt(i), depth + 1, multilineContainers)
+                if (res < 0) return -1
+                if (res > 0) has = true
+            }
+            if (has) multilineContainers[value] = true
+            if (has) 1 else 0
+        }
+        else -> 0
     }
-    is JSONArray -> (0 until value.length()).any { jsonValueHasMultilineString(value.opt(it)) }
-    else -> false
 }
 
-private fun appendFormattedJsonValue(out: StringBuilder, value: Any?, indent: String) {
+private fun appendFormattedJsonValue(
+    out: StringBuilder,
+    value: Any?,
+    indent: String,
+    depth: Int,
+    maxOutputChars: Int,
+    multilineContainers: java.util.IdentityHashMap<Any, Boolean>,
+): Boolean {
+    if (depth > MAX_JSON_FORMAT_DEPTH || out.length > maxOutputChars) return false
     when (value) {
-        null, JSONObject.NULL -> out.append("null")
+        null, JSONObject.NULL -> {
+            if (out.length + 4 > maxOutputChars) return false
+            out.append("null")
+        }
         is String -> {
             val normalized = value.replace("\r\n", "\n").replace("\r", "\n")
             if ('\n' in normalized) {
                 val childIndent = "$indent  "
-                normalized.split('\n').forEach { line ->
+                val lines = normalized.split('\n')
+                for (line in lines) {
+                    if (out.length + 1 + childIndent.length + line.length > maxOutputChars) return false
                     out.append('\n').append(childIndent).append(line)
                 }
             } else {
+                if (out.length + normalized.length > maxOutputChars) return false
                 out.append(normalized)
             }
         }
         is JSONObject -> {
             if (value.length() == 0) {
+                if (out.length + 2 > maxOutputChars) return false
                 out.append("{}")
-            } else if (!jsonValueHasMultilineString(value)) {
-                out.append(value.toString())
+            } else if (!multilineContainers.containsKey(value)) {
+                val rendered = value.toString()
+                if (out.length + rendered.length > maxOutputChars) return false
+                out.append(rendered)
             } else {
                 val childIndent = "$indent  "
                 val keys = value.keys()
                 while (keys.hasNext()) {
                     val key = keys.next()
                     val child = value.opt(key)
+                    if (out.length + 2 + childIndent.length + key.length > maxOutputChars) return false
                     out.append('\n').append(childIndent).append(key).append(':')
-                    if (child is String && ('\n' in child || '\r' in child)) {
-                        appendFormattedJsonValue(out, child, childIndent)
-                    } else if ((child is JSONObject || child is JSONArray) && jsonValueHasMultilineString(child)) {
-                        appendFormattedJsonValue(out, child, childIndent)
-                    } else {
+                    val isMultilineChild = (child is String && ('\n' in child || '\r' in child)) ||
+                        ((child is JSONObject || child is JSONArray) && multilineContainers.containsKey(child))
+                    if (!isMultilineChild) {
+                        if (out.length + 1 > maxOutputChars) return false
                         out.append(' ')
-                        appendFormattedJsonValue(out, child, childIndent)
                     }
+                    if (!appendFormattedJsonValue(out, child, childIndent, depth + 1, maxOutputChars, multilineContainers)) return false
                 }
             }
         }
         is JSONArray -> {
             if (value.length() == 0) {
+                if (out.length + 2 > maxOutputChars) return false
                 out.append("[]")
-            } else if (!jsonValueHasMultilineString(value)) {
-                out.append(value.toString())
+            } else if (!multilineContainers.containsKey(value)) {
+                val rendered = value.toString()
+                if (out.length + rendered.length > maxOutputChars) return false
+                out.append(rendered)
             } else {
                 val childIndent = "$indent  "
                 for (i in 0 until value.length()) {
                     val elem = value.opt(i)
+                    if (out.length + 2 + childIndent.length > maxOutputChars) return false
                     out.append('\n').append(childIndent).append('-')
-                    if (elem is String && ('\n' in elem || '\r' in elem)) {
-                        appendFormattedJsonValue(out, elem, childIndent)
-                    } else if ((elem is JSONObject || elem is JSONArray) && jsonValueHasMultilineString(elem)) {
-                        appendFormattedJsonValue(out, elem, childIndent)
-                    } else {
+                    val isMultilineElem = (elem is String && ('\n' in elem || '\r' in elem)) ||
+                        ((elem is JSONObject || elem is JSONArray) && multilineContainers.containsKey(elem))
+                    if (!isMultilineElem) {
+                        if (out.length + 1 > maxOutputChars) return false
                         out.append(' ')
-                        appendFormattedJsonValue(out, elem, childIndent)
                     }
+                    if (!appendFormattedJsonValue(out, elem, childIndent, depth + 1, maxOutputChars, multilineContainers)) return false
                 }
             }
         }
-        else -> out.append(value.toString())
+        else -> {
+            val rendered = value.toString()
+            if (out.length + rendered.length > maxOutputChars) return false
+            out.append(rendered)
+        }
     }
+    return true
 }
 
-internal fun formatMultilineJsonObject(obj: JSONObject, maxChars: Int = LIBRARY_HIGHLIGHT_LIMIT): String? {
-    if (obj.length() == 0 || !jsonValueHasMultilineString(obj)) return null
+internal fun formatMultilineJsonObject(obj: JSONObject, maxChars: Int = LIBRARY_HIGHLIGHT_LIMIT): String? = runCatching {
+    if (obj.length() == 0) return@runCatching null
+    val multilineContainers = java.util.IdentityHashMap<Any, Boolean>()
+    if (scanMultilineJsonContainers(obj, 0, multilineContainers) <= 0) return@runCatching null
     val rawCheck = obj.toString()
-    if (rawCheck.length > maxChars) return null
+    if (rawCheck.length > maxChars) return@runCatching null
+    val maxOutputChars = (maxChars.toLong() * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     val out = StringBuilder(rawCheck.length)
     val keys = obj.keys()
     var first = true
     while (keys.hasNext()) {
         val key = keys.next()
         val value = obj.opt(key)
-        if (!first) out.append('\n')
-        first = false
-        out.append(key).append(':')
-        if (value is String && ('\n' in value || '\r' in value)) {
-            appendFormattedJsonValue(out, value, "")
-        } else if ((value is JSONObject || value is JSONArray) && jsonValueHasMultilineString(value)) {
-            appendFormattedJsonValue(out, value, "")
-        } else {
-            out.append(' ')
-            appendFormattedJsonValue(out, value, "")
+        if (!first) {
+            if (out.length + 1 > maxOutputChars) return@runCatching null
+            out.append('\n')
         }
+        first = false
+        if (out.length + key.length + 1 > maxOutputChars) return@runCatching null
+        out.append(key).append(':')
+        val isMultilineValue = (value is String && ('\n' in value || '\r' in value)) ||
+            ((value is JSONObject || value is JSONArray) && multilineContainers.containsKey(value))
+        if (!isMultilineValue) {
+            if (out.length + 1 > maxOutputChars) return@runCatching null
+            out.append(' ')
+        }
+        if (!appendFormattedJsonValue(out, value, "", 1, maxOutputChars, multilineContainers)) return@runCatching null
     }
-    return out.toString()
-}
+    out.toString()
+}.getOrNull()
 
 internal fun formatMultilineJsonParameters(input: String): String? {
     if (input.length > LIBRARY_HIGHLIGHT_LIMIT) return null
@@ -696,12 +752,15 @@ internal data class ProcessEditPreview(
     val diffLines: List<DiffLine>,
     val hunks: List<List<DiffLine>> = if (diffLines.isEmpty()) emptyList() else listOf(diffLines),
     val hasRealLineNumbers: Boolean = false,
+    val sourceDiff: String? = null,
 )
 
 internal data class ProcessEditHunk(
     val headerLabel: String,
     val diffLines: List<DiffLine>,
 )
+
+internal data class ProcessEditFile(val preview: ProcessEditPreview, val hunks: List<ProcessEditHunk>)
 
 internal data class MergedProcessEdit(
     val id: String,
@@ -716,6 +775,8 @@ internal data class MergedProcessEdit(
     val hunks: List<ProcessEditHunk>,
     val editCount: Int,
     val outcome: String,
+    val files: List<ProcessEditFile> = emptyList(),
+    val sourceDiffs: List<String> = emptyList(),
 )
 
 internal const val MAX_PROCESS_PREVIEW_CHARS = 512 * 1024
@@ -751,7 +812,7 @@ private fun isReadWrapperFooterLine(trimmed: String): Boolean =
         trimmed == "</entries>"
 
 private fun splitFileDisplay(rawPath: String, fallback: String): Triple<String, String, String> {
-    val clean = rawPath.trim().removePrefix("file://").trimEnd('/')
+    val clean = rawPath.trim().removePrefix("file://").removePrefix("sandbox://").trimEnd('/')
     if (clean.isBlank()) return Triple("", fallback, "")
     val name = clean.substringAfterLast('/').ifBlank { clean }
     val parentRaw = clean.substringBeforeLast('/', "")
@@ -771,13 +832,14 @@ private fun extractPathFromItem(item: ConversationItem): String {
     if (item.input.isNotBlank()) {
         runCatching {
             val json = JSONObject(item.input)
-            for (key in listOf("Path", "path", "file_path", "filePath", "target_file", "file")) {
+            for (key in listOf("Path", "path", "file_path", "filePath", "TargetFile", "target_file", "AbsolutePath", "file")) {
                 val v = json.optString(key, "").trim()
                 if (v.isNotBlank()) return v
             }
         }
     }
     val text = item.text.trim()
+    if (item.kind == "fileChange" && text in setOf("文件变更", "File changes")) return ""
     for (prefix in listOf("File ", "Read ", "Edit ", "Write ", "读取 ", "编辑 ")) {
         if (text.startsWith(prefix)) {
             val candidate = text.removePrefix(prefix).trim()
@@ -1307,19 +1369,26 @@ private fun computeLineDiffHunks(
             }
             return if (head.isEmpty()) emptyList() else listOf(head)
         }
-        val fallback = ArrayList<DiffLine>((oe - os) + (ne - ns) + 6)
+        val fallback = ArrayList<DiffLine>(minOf((oe - os) + (ne - ns) + 6, MAX_DIFF_PREVIEW_LINES))
         val ctxBefore = (os - contextRadius).coerceAtLeast(0)
         for (k in ctxBefore until os) {
+            if (fallback.size >= MAX_DIFF_PREVIEW_LINES) break
             fallback += DiffLine(DiffLineKind.CONTEXT, baseLineOffset + k + 1, baseLineOffset + k + 1, oldLines[k])
         }
-        for (i in os until oe) {
+        val delBudget = (MAX_DIFF_PREVIEW_LINES - fallback.size).coerceAtLeast(0)
+        val halfBudget = (delBudget / 2).coerceAtLeast(1)
+        val delEnd = minOf(oe, os + if (ne - ns > halfBudget) halfBudget else delBudget)
+        for (i in os until delEnd) {
+            if (fallback.size >= MAX_DIFF_PREVIEW_LINES) break
             fallback += DiffLine(DiffLineKind.DELETION, baseLineOffset + i + 1, null, oldLines[i])
         }
         for (j in ns until ne) {
+            if (fallback.size >= MAX_DIFF_PREVIEW_LINES) break
             fallback += DiffLine(DiffLineKind.ADDITION, null, baseLineOffset + j + 1, newLines[j])
         }
         val ctxAfterEnd = (oe + contextRadius).coerceAtMost(oldLines.size)
         for (k in oe until ctxAfterEnd) {
+            if (fallback.size >= MAX_DIFF_PREVIEW_LINES) break
             val nIdx = ne + (k - oe)
             fallback += DiffLine(DiffLineKind.CONTEXT, baseLineOffset + k + 1, baseLineOffset + nIdx + 1, oldLines[k])
         }
@@ -1347,7 +1416,19 @@ private fun computeLineDiffHunks(
         }
     }
     ranges += (curStart..curEnd)
-    return ranges.map { r -> full.subList(r.first, r.last + 1) }
+    val bounded = ArrayList<List<DiffLine>>(ranges.size)
+    var totalLines = 0
+    for (r in ranges) {
+        val remaining = MAX_DIFF_PREVIEW_LINES - totalLines
+        if (remaining <= 0) break
+        val endExclusive = minOf(r.last + 1, r.first + remaining)
+        if (endExclusive > r.first) {
+            val slice = full.subList(r.first, endExclusive)
+            bounded += slice
+            totalLines += slice.size
+        }
+    }
+    return bounded
 }
 
 private data class ParsedUnifiedDiff(
@@ -1423,6 +1504,7 @@ private fun parseUnifiedDiff(raw: String): ParsedUnifiedDiff {
 
 internal fun hasProcessEditPreview(item: ConversationItem): Boolean {
     if (item.kind == "commandExecution") return false
+    if (item.fileEdits.isNotEmpty()) return true
     val input = item.input
     if (input.contains("\"Target\"") || input.contains("\"Replacement\"") ||
         input.contains("\"old_string\"") || input.contains("\"new_string\"") ||
@@ -1452,38 +1534,127 @@ internal fun hasProcessEditPreview(item: ConversationItem): Boolean {
     return false
 }
 
+private data class ContentFingerprint(
+    val length: Int,
+    val h0: Long,
+    val h1: Long,
+    val h2: Long,
+    val h3: Long,
+)
+
+private fun fingerprintOf(value: String): ContentFingerprint {
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    fun longAt(offset: Int): Long =
+        ((digest[offset].toLong() and 0xFFL) shl 56) or
+            ((digest[offset + 1].toLong() and 0xFFL) shl 48) or
+            ((digest[offset + 2].toLong() and 0xFFL) shl 40) or
+            ((digest[offset + 3].toLong() and 0xFFL) shl 32) or
+            ((digest[offset + 4].toLong() and 0xFFL) shl 24) or
+            ((digest[offset + 5].toLong() and 0xFFL) shl 16) or
+            ((digest[offset + 6].toLong() and 0xFFL) shl 8) or
+            (digest[offset + 7].toLong() and 0xFFL)
+    return ContentFingerprint(value.length, longAt(0), longAt(8), longAt(16), longAt(24))
+}
+
 private data class EditPreviewCacheKey(
     val id: String,
     val outcome: String,
     val kind: String,
     val toolName: String,
-    val text: String,
-    val input: String,
-    val detail: String,
+    val textFp: ContentFingerprint,
+    val inputFp: ContentFingerprint,
+    val detailFp: ContentFingerprint,
     val cli: String,
     val langCode: String,
 )
 
-private val editPreviewCache = object : LinkedHashMap<EditPreviewCacheKey, ProcessEditPreview>(32, 0.75f, true) {
-    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<EditPreviewCacheKey, ProcessEditPreview>?) = size > 64
+private const val MAX_EDIT_PREVIEW_CACHE_ENTRIES = 64
+private const val MAX_EDIT_PREVIEW_CACHE_CHARS = 512 * 1024
+
+private class EditPreviewCacheEntry(val preview: ProcessEditPreview, val chars: Int)
+
+private val editPreviewCacheLock = Any()
+private val editPreviewCache = LinkedHashMap<EditPreviewCacheKey, EditPreviewCacheEntry>(32, 0.75f, true)
+private var editPreviewCacheTotalChars = 0
+
+internal fun clearEditPreviewCache() {
+    synchronized(editPreviewCacheLock) {
+        editPreviewCache.clear()
+        editPreviewCacheTotalChars = 0
+    }
 }
 
+private fun editPreviewWeightChars(preview: ProcessEditPreview): Int =
+    preview.diffLines.sumOf { it.text.length + 16 } + preview.filePath.length + 64
+
 internal fun parseProcessEditPreview(item: ConversationItem, cli: String): ProcessEditPreview {
+    codexFileEdits(item).singleOrNull()?.let { return parseFileEdit(it, processEntryLabel(item, cli)) }
     val cacheKey = EditPreviewCacheKey(
         id = item.id,
         outcome = item.outcome,
         kind = item.kind,
         toolName = item.toolName,
-        text = item.text,
-        input = item.input,
-        detail = item.detail,
+        textFp = fingerprintOf(item.text),
+        inputFp = fingerprintOf(item.input),
+        detailFp = fingerprintOf(item.detail),
         cli = cli,
         langCode = io.github.modao7067.luma.gui.i18n.LumaI18n.langCode(),
     )
-    synchronized(editPreviewCache) { editPreviewCache[cacheKey] }?.let { return it }
+    synchronized(editPreviewCacheLock) { editPreviewCache[cacheKey]?.preview }?.let { return it }
     val computed = computeProcessEditPreview(item, cli)
-    synchronized(editPreviewCache) { editPreviewCache[cacheKey] = computed }
+    val weight = editPreviewWeightChars(computed)
+    if (weight <= MAX_EDIT_PREVIEW_CACHE_CHARS) {
+        synchronized(editPreviewCacheLock) {
+            editPreviewCache.remove(cacheKey)?.let { editPreviewCacheTotalChars -= it.chars }
+            editPreviewCache[cacheKey] = EditPreviewCacheEntry(computed, weight)
+            editPreviewCacheTotalChars += weight
+            val it = editPreviewCache.entries.iterator()
+            while ((editPreviewCache.size > MAX_EDIT_PREVIEW_CACHE_ENTRIES || editPreviewCacheTotalChars > MAX_EDIT_PREVIEW_CACHE_CHARS) && it.hasNext()) {
+                val eldest = it.next()
+                editPreviewCacheTotalChars -= eldest.value.chars
+                it.remove()
+            }
+        }
+    }
     return computed
+}
+
+private fun codexFileEdits(item: ConversationItem): List<ConversationFileEdit> {
+    if (item.fileEdits.isNotEmpty()) return item.fileEdits
+    if (item.kind != "fileChange" || item.input.startsWith('{')) return emptyList()
+    val paths = item.input.split('\n')
+    if (paths.any { it.isBlank() || it.any(Char::isISOControl) }) return emptyList()
+    if (!item.detail.startsWith(paths.first() + "\n")) return emptyList()
+    var bodyStart = paths.first().length + 1
+    return buildList {
+        paths.forEachIndexed { index, path ->
+            val nextHeader = paths.getOrNull(index + 1)?.let { "\n\n$it\n" }
+            val end = if (nextHeader == null) item.detail.length else item.detail.indexOf(nextHeader, bodyStart)
+            if (end < bodyStart) return emptyList()
+            add(ConversationFileEdit(path, item.detail.substring(bodyStart, end)))
+            bodyStart = end + (nextHeader?.length ?: 0)
+        }
+    }
+}
+
+private fun parseFileEdit(edit: ConversationFileEdit, fallback: String): ProcessEditPreview {
+    val path = edit.path.takeIf {
+        isAllowedReadPreviewSource(it) && it.none(Char::isISOControl) && !it.endsWith('/') && !it.endsWith('\\')
+    }.orEmpty()
+    val parsed = parseUnifiedDiff(edit.diff)
+    val (cleanPath, name, parent) = splitFileDisplay(path, fallback)
+    return ProcessEditPreview(
+        filePath = cleanPath,
+        fileName = name,
+        parentDir = parent,
+        language = resolveFileCodeLanguage(cleanPath),
+        addedCount = parsed.addedCount,
+        removedCount = parsed.removedCount,
+        diffLines = parsed.flatLines,
+        hunks = parsed.hunks,
+        hasRealLineNumbers = parsed.hasHunkHeaders,
+        sourceDiff = edit.diff.takeIf { parsed.hasHunkHeaders },
+    )
 }
 
 private fun computeProcessEditPreview(item: ConversationItem, cli: String): ProcessEditPreview {
@@ -1525,7 +1696,9 @@ private fun computeProcessEditPreview(item: ConversationItem, cli: String): Proc
             val baseOffset = (startLineFromDetail ?: 1) - 1
             if (editsArray != null && editsArray.length() > 0) {
                 val builtHunks = mutableListOf<List<DiffLine>>()
+                var totalLines = 0
                 for (idx in 0 until editsArray.length()) {
+                    if (totalLines >= MAX_DIFF_PREVIEW_LINES) break
                     val entry = editsArray.optJSONObject(idx) ?: continue
                     val entryOld = when {
                         entry.has("oldText") -> entry.optString("oldText", "")
@@ -1544,7 +1717,15 @@ private fun computeProcessEditPreview(item: ConversationItem, cli: String): Proc
                         else -> null
                     }
                     if (entryOld != null || entryNew != null) {
-                        builtHunks += computeLineDiffHunks(entryOld.orEmpty(), entryNew.orEmpty())
+                        for (hunk in computeLineDiffHunks(entryOld.orEmpty(), entryNew.orEmpty())) {
+                            val remaining = MAX_DIFF_PREVIEW_LINES - totalLines
+                            if (remaining <= 0) break
+                            val bounded = if (hunk.size > remaining) hunk.subList(0, remaining) else hunk
+                            if (bounded.isNotEmpty()) {
+                                builtHunks += bounded
+                                totalLines += bounded.size
+                            }
+                        }
                     }
                 }
                 hunks = builtHunks
@@ -1607,13 +1788,14 @@ internal fun formatProcessReadBatchSummary(entries: List<ConversationItem>, cli:
 }
 
 internal fun mergeConsecutiveProcessEdits(entries: List<ConversationItem>, cli: String): List<MergedProcessEdit> {
-    if (entries.isEmpty()) return emptyList()
-    val parsed = entries.map { it to parseProcessEditPreview(it, cli) }
-    val groups = mutableListOf<MutableList<Pair<ConversationItem, ProcessEditPreview>>>()
-    for (pair in parsed) {
+    val groups = mutableListOf<MutableList<Pair<ConversationItem, List<ProcessEditPreview>>>>()
+    for (item in entries) {
+        val previews = codexFileEdits(item).map { parseFileEdit(it, processEntryLabel(item, cli)) }
+            .ifEmpty { listOf(parseProcessEditPreview(item, cli)) }
+        val pair = item to previews
         val last = groups.lastOrNull()
-        val prevPath = last?.first()?.second?.filePath.orEmpty()
-        val currPath = pair.second.filePath
+        val prevPath = last?.lastOrNull()?.second?.singleOrNull()?.filePath.orEmpty()
+        val currPath = previews.singleOrNull()?.filePath.orEmpty()
         if (last != null && prevPath.isNotBlank() && prevPath == currPath) {
             last += pair
         } else {
@@ -1622,25 +1804,14 @@ internal fun mergeConsecutiveProcessEdits(entries: List<ConversationItem>, cli: 
     }
     return groups.map { group ->
         val items = group.map { it.first }
-        val firstPreview = group.first().second
+        val previews = group.flatMap { it.second }
+        val multiFile = (group.singleOrNull()?.second?.size ?: 0) > 1
+        val firstPreview = previews.first()
         val labels = items.map { processEntryLabel(it, cli) }.distinct()
         val toolLabel = if (labels.size == 1) labels.single() else "edit"
-        val rawHunks = mutableListOf<Pair<Boolean, List<DiffLine>>>()
-        for ((_, preview) in group) {
-            for (hunk in preview.hunks) {
-                if (hunk.isNotEmpty()) rawHunks += (preview.hasRealLineNumbers to hunk)
-            }
-        }
-        val total = rawHunks.size
-        val hunks = rawHunks.mapIndexed { idx, (realLines, lines) ->
-            val firstLine = lines.firstNotNullOfOrNull { it.newLine } ?: lines.firstNotNullOfOrNull { it.oldLine }
-            val lastLine = lines.asReversed().firstNotNullOfOrNull { it.newLine } ?: lines.asReversed().firstNotNullOfOrNull { it.oldLine }
-            val rangePrefix = if (realLines && firstLine != null) {
-                if (lastLine != null && lastLine > firstLine) "L$firstLine–$lastLine · " else "L$firstLine · "
-            } else ""
-            val label = if (total > 1) tr("${rangePrefix}第 ${idx + 1}/$total 处", "${rangePrefix}Edit ${idx + 1}/$total") else rangePrefix.removeSuffix(" · ")
-            ProcessEditHunk(label, lines)
-        }
+        val files = if (multiFile) previews.map { ProcessEditFile(it, labeledEditHunks(listOf(it))) } else emptyList()
+        val hunks = if (multiFile) emptyList() else labeledEditHunks(previews)
+        val total = if (multiFile) files.sumOf { maxOf(1, it.hunks.size) } else hunks.size
         val outcome = when {
             items.any { it.outcome == "running" } -> "running"
             items.any { it.outcome == "failed" } -> "failed"
@@ -1651,15 +1822,549 @@ internal fun mergeConsecutiveProcessEdits(entries: List<ConversationItem>, cli: 
             id = items.first().id,
             entries = items,
             toolLabel = toolLabel,
-            filePath = firstPreview.filePath,
-            fileName = firstPreview.fileName,
-            parentDir = firstPreview.parentDir,
-            language = firstPreview.language,
-            addedCount = group.sumOf { it.second.addedCount },
-            removedCount = group.sumOf { it.second.removedCount },
+            filePath = if (multiFile) "" else firstPreview.filePath,
+            fileName = if (multiFile) "" else firstPreview.fileName,
+            parentDir = if (multiFile) "" else firstPreview.parentDir,
+            language = if (multiFile) "" else firstPreview.language,
+            addedCount = previews.sumOf { it.addedCount },
+            removedCount = previews.sumOf { it.removedCount },
             hunks = hunks,
             editCount = maxOf(items.size, total),
             outcome = outcome,
+            files = files,
+            sourceDiffs = if (!multiFile && previews.all { it.sourceDiff != null }) {
+                previews.mapNotNull { it.sourceDiff }
+            } else emptyList(),
         )
     }
+}
+
+private fun labeledEditHunks(previews: List<ProcessEditPreview>): List<ProcessEditHunk> {
+    val rawHunks = previews.flatMap { preview ->
+        preview.hunks.filter { it.isNotEmpty() }.map { preview.hasRealLineNumbers to it }
+    }
+    val total = rawHunks.size
+    return rawHunks.mapIndexed { idx, (realLines, lines) ->
+        val firstLine = lines.firstNotNullOfOrNull { it.newLine } ?: lines.firstNotNullOfOrNull { it.oldLine }
+        val lastLine = lines.asReversed().firstNotNullOfOrNull { it.newLine } ?: lines.asReversed().firstNotNullOfOrNull { it.oldLine }
+        val rangePrefix = if (realLines && firstLine != null) {
+            if (lastLine != null && lastLine > firstLine) "L$firstLine–$lastLine · " else "L$firstLine · "
+        } else ""
+        val label = if (total > 1) tr("${rangePrefix}第 ${idx + 1}/$total 处", "${rangePrefix}Edit ${idx + 1}/$total") else rangePrefix.removeSuffix(" · ")
+        ProcessEditHunk(label, lines)
+    }
+}
+
+internal const val PROCESS_FOLD_DEFAULT_LINES = 16
+internal const val PROCESS_INLINE_EXPAND_MAX_LINES = 200
+internal const val PROCESS_INLINE_EXPAND_MAX_CHARS = 24_000
+internal const val PROCESS_INLINE_CODE_EXPAND_MAX_CHARS = 128_000
+internal const val PROCESS_FOLD_ESTIMATED_CHARS_PER_LINE = 64
+internal const val PROCESS_TOOL_ARG_MULTILINE_CHARS = 400
+
+internal data class ProcessToolArgument(
+    val key: String,
+    val value: String,
+    val multiline: Boolean = false,
+)
+
+internal sealed interface ProcessToolInputBlock {
+    data class ShellCommand(
+        val command: String,
+        val extraArgs: List<ProcessToolArgument> = emptyList(),
+    ) : ProcessToolInputBlock
+
+    data class Arguments(
+        val entries: List<ProcessToolArgument>,
+    ) : ProcessToolInputBlock
+
+    data class RawText(
+        val text: String,
+    ) : ProcessToolInputBlock
+}
+
+internal data class ProcessFileTarget(
+    val path: String,
+    val fileName: String,
+    val startLine: Int? = null,
+    val endLine: Int? = null,
+)
+
+internal data class ProcessTextFold(
+    val foldedText: String,
+    val totalLines: Int,
+    val truncated: Boolean,
+    val exceedsInlineLimit: Boolean,
+)
+
+private val rejectedReadPreviewSchemes = setOf("content:", "android.resource:", "http:", "https:", "data:")
+
+internal fun isAllowedReadPreviewSource(rawPath: String): Boolean {
+    val trimmed = rawPath.trim()
+    if (trimmed.isEmpty() || '\u0000' in trimmed) return false
+    val lower = trimmed.lowercase(Locale.ROOT)
+    if (rejectedReadPreviewSchemes.any { lower.startsWith(it) }) return false
+    val schemeMatch = Regex("^[A-Za-z][A-Za-z0-9+.-]*:").find(lower)
+    if (schemeMatch != null && schemeMatch.value !in setOf("file:", "sandbox:")) return false
+    return true
+}
+
+private val internalSchedulerMetaKeys = setOf(
+    "toolSummary",
+    "displaySummary",
+    "WaitMsBeforeAsync",
+    "IsDaemon",
+)
+
+private val backgroundFalseMetaKeys = setOf(
+    "run_in_background",
+    "background",
+    "is_background",
+)
+
+private fun jsonValueHasNewline(value: Any?, depth: Int = 0): Boolean {
+    if (depth > MAX_JSON_FORMAT_DEPTH) return false
+    return when (value) {
+        is String -> '\n' in value || '\r' in value
+        is JSONObject -> {
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                if (jsonValueHasNewline(value.opt(keys.next()), depth + 1)) return true
+            }
+            false
+        }
+        is JSONArray -> {
+            for (i in 0 until value.length()) {
+                if (jsonValueHasNewline(value.opt(i), depth + 1)) return true
+            }
+            false
+        }
+        else -> false
+    }
+}
+
+private fun appendEscapedJsonString(out: StringBuilder, text: String) {
+    out.append('"')
+    for (i in text.indices) {
+        when (val ch = text[i]) {
+            '"' -> out.append("\\\"")
+            '\\' -> out.append("\\\\")
+            '\b' -> out.append("\\b")
+            '\u000C' -> out.append("\\f")
+            '\n' -> out.append("\\n")
+            '\r' -> out.append("\\r")
+            '\t' -> out.append("\\t")
+            else -> if (ch.code < 0x20) {
+                out.append(String.format(Locale.ROOT, "\\u%04x", ch.code))
+            } else {
+                out.append(ch)
+            }
+        }
+    }
+    out.append('"')
+}
+
+private fun appendDeterministicJson(
+    out: StringBuilder,
+    value: Any?,
+    pretty: Boolean,
+    indent: Int,
+    depth: Int,
+    maxChars: Int,
+) {
+    if (out.length >= maxChars) return
+    if (depth > MAX_JSON_FORMAT_DEPTH) {
+        out.append("…")
+        return
+    }
+    when (value) {
+        null, JSONObject.NULL -> out.append("null")
+        is String -> appendEscapedJsonString(out, value)
+        is Boolean, is Number -> out.append(value.toString())
+        is JSONObject -> {
+            val sortedKeys = value.keys().asSequence().toList().sorted()
+            if (sortedKeys.isEmpty()) {
+                out.append("{}")
+                return
+            }
+            out.append('{')
+            val childIndent = indent + 2
+            sortedKeys.forEachIndexed { idx, key ->
+                if (out.length >= maxChars) return
+                if (idx > 0) out.append(',')
+                if (pretty) {
+                    out.append('\n')
+                    repeat(childIndent) { out.append(' ') }
+                }
+                appendEscapedJsonString(out, key)
+                out.append(if (pretty) ": " else ":")
+                appendDeterministicJson(out, value.opt(key), pretty, childIndent, depth + 1, maxChars)
+            }
+            if (pretty) {
+                out.append('\n')
+                repeat(indent) { out.append(' ') }
+            }
+            out.append('}')
+        }
+        is JSONArray -> {
+            val len = value.length()
+            if (len == 0) {
+                out.append("[]")
+                return
+            }
+            out.append('[')
+            val childIndent = indent + 2
+            for (i in 0 until len) {
+                if (out.length >= maxChars) return
+                if (i > 0) out.append(',')
+                if (pretty) {
+                    out.append('\n')
+                    repeat(childIndent) { out.append(' ') }
+                }
+                appendDeterministicJson(out, value.opt(i), pretty, childIndent, depth + 1, maxChars)
+            }
+            if (pretty) {
+                out.append('\n')
+                repeat(indent) { out.append(' ') }
+            }
+            out.append(']')
+        }
+        else -> appendEscapedJsonString(out, value.toString())
+    }
+}
+
+internal fun parseProcessToolArguments(
+    input: String,
+    headerDetail: String? = null,
+    skipKeys: Set<String> = emptySet(),
+): List<ProcessToolArgument>? {
+    if (input.length > MAX_PROCESS_PREVIEW_CHARS) return null
+    val trimmed = input.trim()
+    if (trimmed.length < 2 || trimmed.first() != '{' || trimmed.last() != '}') return null
+    val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+    val normalizedHeader = headerDetail?.replace("\r\n", "\n")?.replace("\r", "\n")?.trim()?.takeIf { it.isNotEmpty() }
+    val sortedKeys = obj.keys().asSequence().toList().sorted()
+    val result = ArrayList<ProcessToolArgument>(sortedKeys.size)
+    for (key in sortedKeys) {
+        if (key in skipKeys || key in internalSchedulerMetaKeys) continue
+        val value = obj.opt(key)
+        if (value == null || value == JSONObject.NULL) continue
+        if (key in backgroundFalseMetaKeys && value == false) continue
+        when (value) {
+            is String -> {
+                val normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+                if (normalized.isBlank()) continue
+                if (normalizedHeader != null && normalized.trim() == normalizedHeader) continue
+                val multiline = '\n' in normalized || normalized.length > PROCESS_TOOL_ARG_MULTILINE_CHARS
+                result += ProcessToolArgument(key = key, value = normalized, multiline = multiline)
+            }
+            is JSONObject, is JSONArray -> {
+                val compactBuilder = StringBuilder()
+                appendDeterministicJson(
+                    out = compactBuilder,
+                    value = value,
+                    pretty = false,
+                    indent = 0,
+                    depth = 0,
+                    maxChars = MAX_PROCESS_PREVIEW_CHARS,
+                )
+                val compact = compactBuilder.toString()
+                if (normalizedHeader != null && compact == normalizedHeader) continue
+                val needsMultiline = compact.length > PROCESS_TOOL_ARG_MULTILINE_CHARS || jsonValueHasNewline(value)
+                val rendered = if (needsMultiline) {
+                    val prettyBuilder = StringBuilder(compact.length + 64)
+                    appendDeterministicJson(
+                        out = prettyBuilder,
+                        value = value,
+                        pretty = true,
+                        indent = 0,
+                        depth = 0,
+                        maxChars = MAX_PROCESS_PREVIEW_CHARS,
+                    )
+                    prettyBuilder.toString()
+                } else {
+                    compact
+                }
+                result += ProcessToolArgument(key = key, value = rendered, multiline = needsMultiline)
+            }
+            else -> {
+                val rendered = value.toString().trim()
+                if (rendered.isEmpty()) continue
+                if (normalizedHeader != null && rendered == normalizedHeader) continue
+                result += ProcessToolArgument(key = key, value = rendered, multiline = false)
+            }
+        }
+    }
+    return result
+}
+
+internal fun parseProcessToolInput(
+    item: ConversationItem,
+    cli: String,
+    headerDetail: String? = null,
+): ProcessToolInputBlock? {
+    if (item.input.isBlank()) return null
+    val category = processCategory(item, cli)
+    val isTerminal = category == ProcessCategory.Terminal || (item.kind == "commandExecution" && category != ProcessCategory.Read)
+    val trimmed = item.input.trim()
+    val looksLikeJsonObject = trimmed.length >= 2 && trimmed.first() == '{' && trimmed.last() == '}'
+    if (isTerminal) {
+        if (looksLikeJsonObject && trimmed.length <= MAX_PROCESS_PREVIEW_CHARS) {
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (obj != null) {
+                var commandKey: String? = null
+                var commandValue: String? = null
+                for (key in terminalCommandKeys) {
+                    val candidate = obj.opt(key)
+                    if (candidate is String && candidate.isNotBlank()) {
+                        commandKey = key
+                        commandValue = candidate
+                        break
+                    }
+                }
+                if (commandKey != null && commandValue != null) {
+                    val unwrapped = unwrapShellCommand(commandValue.trim())?.script ?: commandValue
+                    val normalizedCmd = unwrapped.replace("\r\n", "\n").replace("\r", "\n")
+                    val extraArgs = parseProcessToolArguments(
+                        input = trimmed,
+                        headerDetail = headerDetail,
+                        skipKeys = setOf(commandKey),
+                    ).orEmpty()
+                    return ProcessToolInputBlock.ShellCommand(command = normalizedCmd, extraArgs = extraArgs)
+                }
+                val args = parseProcessToolArguments(trimmed, headerDetail = headerDetail)
+                if (args != null) return ProcessToolInputBlock.Arguments(args)
+            }
+        } else if (!looksLikeJsonObject) {
+            val unwrapped = unwrapShellCommand(trimmed)?.script ?: item.input
+            val normalizedCmd = unwrapped.replace("\r\n", "\n").replace("\r", "\n")
+            return ProcessToolInputBlock.ShellCommand(command = normalizedCmd)
+        }
+    }
+    if (looksLikeJsonObject) {
+        parseProcessToolArguments(trimmed, headerDetail = headerDetail)?.let { args ->
+            return ProcessToolInputBlock.Arguments(args)
+        }
+    }
+    return ProcessToolInputBlock.RawText(item.input.replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+private val nonViewableFileToolNames = setOf(
+    "list_dir",
+    "ListDir",
+    "ls",
+    "glob",
+    "Glob",
+    "find_by_name",
+    "find",
+)
+
+private val singleFileTargetKeys = listOf(
+    "file_path",
+    "filePath",
+    "Path",
+    "path",
+    "TargetFile",
+    "target_file",
+    "AbsolutePath",
+    "file",
+)
+
+private val knownExtensionlessFileNames = setOf(
+    "makefile",
+    "gnumakefile",
+    "dockerfile",
+    "gradlew",
+    "cmakelists.txt",
+    "readme",
+    "license",
+    "changelog",
+    "notice",
+    "procfile",
+    "gemfile",
+    "rakefile",
+    "podfile",
+    "vagrantfile",
+)
+
+private fun looksLikeFileName(name: String): Boolean {
+    if (name.isBlank() || name == "." || name == "..") return false
+    val dotIdx = name.lastIndexOf('.')
+    if (dotIdx in 1 until name.lastIndex) return true
+    if (name.startsWith('.') && name.length > 1) return true
+    return name.lowercase(Locale.ROOT) in knownExtensionlessFileNames
+}
+
+internal fun processItemViewableFile(item: ConversationItem, cli: String): ProcessFileTarget? {
+    if (item.kind in setOf("reasoning", "subAgent", "subAgentActivity", "compaction", "webSearch", "imageView", "imageGeneration")) {
+        return null
+    }
+    if (item.toolName in nonViewableFileToolNames) return null
+    val trimmedDetail = item.detail.trimStart()
+    if (trimmedDetail.startsWith("Read directory ") || trimmedDetail.contains("<type>directory</type>")) {
+        return null
+    }
+    val category = processCategory(item, cli)
+    var rawPath = ""
+    var startLine: Int? = null
+    var endLine: Int? = null
+    if (item.kind == "commandExecution") {
+        val source = commandReadSource(item) ?: return null
+        rawPath = source.path
+        startLine = source.startLine
+        val endIdx = minOf(item.detail.length, MAX_PROCESS_PREVIEW_CHARS).let { len ->
+            if (len > 0 && item.detail[len - 1] == '\n') len - 1 else len
+        }
+        if (endIdx > 0) {
+            val lineCount = countLinesInRange(item.detail, 0, endIdx, MAX_PROCESS_DIFF_LINES)
+            if (lineCount > 0) endLine = source.startLine + lineCount - 1
+        }
+    } else {
+        if (item.input.isNotBlank() && item.input.length <= MAX_PROCESS_PREVIEW_CHARS) {
+            val trimmedInput = item.input.trim()
+            if (trimmedInput.length >= 2 && trimmedInput.first() == '{' && trimmedInput.last() == '}') {
+                runCatching { JSONObject(trimmedInput) }.getOrNull()?.let { json ->
+                    for (key in singleFileTargetKeys) {
+                        val candidate = (json.opt(key) as? String)?.trim().orEmpty()
+                        if (candidate.isNotEmpty()) {
+                            rawPath = candidate
+                            break
+                        }
+                    }
+                    val s = json.optInt("StartLine", json.optInt("start_line", json.optInt("offset", json.optInt("line", -1))))
+                    val e = json.optInt("EndLine", json.optInt("end_line", -1))
+                    val limit = json.optInt("limit", -1)
+                    if (s > 0) startLine = s
+                    if (e > 0) {
+                        endLine = e
+                    } else if (s > 0 && limit > 0) {
+                        endLine = (s.toLong() + limit.toLong() - 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    }
+                }
+            }
+        }
+        if (rawPath.isBlank() && (item.kind == "fileChange" || category == ProcessCategory.Read || category == ProcessCategory.Edit)) {
+            val diffPath = if (item.detail.contains("+++ ")) parseUnifiedDiff(item.detail).path else ""
+            rawPath = diffPath.ifBlank { extractPathFromItem(item) }
+        }
+    }
+    val trimmedPath = rawPath.trim()
+    if (trimmedPath.isEmpty()) return null
+    if (!isAllowedReadPreviewSource(trimmedPath)) return null
+    if ('\n' in trimmedPath || '\r' in trimmedPath || '*' in trimmedPath || '?' in trimmedPath || '[' in trimmedPath || ']' in trimmedPath) {
+        return null
+    }
+    if (trimmedPath.endsWith("/") || trimmedPath.endsWith("\\")) return null
+    val cleanPath = trimmedPath.removePrefix("file://").removePrefix("sandbox://")
+    if (cleanPath.isBlank() || cleanPath == "." || cleanPath == ".." || cleanPath == "/") return null
+    val normalizedSlashes = cleanPath.replace('\\', '/')
+    if (normalizedSlashes.endsWith("/")) return null
+    val fileName = normalizedSlashes.substringAfterLast('/')
+    if (fileName.isBlank() || fileName == "." || fileName == "..") return null
+    if (category == ProcessCategory.Search && !looksLikeFileName(fileName)) return null
+    val existingFile = runCatching { File(cleanPath) }.getOrNull()
+    if (existingFile != null && existingFile.isDirectory) return null
+    val normalizedEnd = endLine?.takeIf { startLine == null || it >= startLine }
+    return ProcessFileTarget(
+        path = cleanPath,
+        fileName = fileName,
+        startLine = startLine,
+        endLine = normalizedEnd,
+    )
+}
+
+internal fun formatProcessLineRangeLabel(startLine: Int?, endLine: Int?): String = when {
+    startLine != null && endLine != null && endLine > startLine -> "L$startLine-$endLine"
+    startLine != null -> "L$startLine"
+    else -> ""
+}
+
+internal fun computeProcessTextFold(
+    text: String,
+    maxVisualLines: Int = PROCESS_FOLD_DEFAULT_LINES,
+    estimatedCharsPerLine: Int = PROCESS_FOLD_ESTIMATED_CHARS_PER_LINE,
+): ProcessTextFold {
+    if (text.isEmpty()) {
+        return ProcessTextFold("", 0, truncated = false, exceedsInlineLimit = false)
+    }
+    val safePerLine = estimatedCharsPerLine.coerceAtLeast(16)
+    val safeMaxLines = maxVisualLines.coerceAtLeast(1)
+    var totalLines = 1
+    for (i in text.indices) {
+        if (text[i] == '\n') totalLines++
+    }
+    val exceedsInlineLimit = totalLines > PROCESS_INLINE_EXPAND_MAX_LINES || text.length > PROCESS_INLINE_EXPAND_MAX_CHARS
+    var usedVisualLines = 0
+    var pos = 0
+    val len = text.length
+    var truncated = false
+    val folded = StringBuilder(minOf(len, safeMaxLines * safePerLine + 16))
+    while (pos <= len) {
+        val nextNl = text.indexOf('\n', pos)
+        val lineEnd = if (nextNl >= 0) nextNl else len
+        val lineLen = lineEnd - pos
+        val lineVisualWeight = ((lineLen.coerceAtLeast(1) + safePerLine - 1) / safePerLine).coerceAtLeast(1)
+        if (usedVisualLines + lineVisualWeight <= safeMaxLines) {
+            if (pos > 0) folded.append('\n')
+            folded.append(text, pos, lineEnd)
+            usedVisualLines += lineVisualWeight
+            if (nextNl < 0) break
+            pos = nextNl + 1
+        } else {
+            val remainingLines = safeMaxLines - usedVisualLines
+            if (remainingLines > 0 && lineLen > 0) {
+                val budgetChars = remainingLines * safePerLine
+                var cutEnd = pos + minOf(lineLen, budgetChars)
+                if (cutEnd in (pos + 1) until lineEnd &&
+                    Character.isHighSurrogate(text[cutEnd - 1]) &&
+                    Character.isLowSurrogate(text[cutEnd])
+                ) {
+                    cutEnd--
+                }
+                if (pos > 0) folded.append('\n')
+                folded.append(text, pos, cutEnd).append('…')
+            }
+            truncated = true
+            break
+        }
+    }
+    return ProcessTextFold(
+        foldedText = if (truncated) folded.toString() else text,
+        totalLines = totalLines,
+        truncated = truncated,
+        exceedsInlineLimit = exceedsInlineLimit,
+    )
+}
+
+internal fun buildMergedUnifiedDiff(merged: MergedProcessEdit): String {
+    merged.sourceDiffs.singleOrNull()?.let { return it }
+    if (merged.sourceDiffs.isNotEmpty()) {
+        return merged.sourceDiffs.joinToString("\n") { it.trimEnd('\n') }
+    }
+    if (merged.hunks.isEmpty()) {
+        return merged.entries.joinToString("\n") { it.detail }.trim()
+    }
+    val target = merged.filePath.ifBlank { merged.fileName }.ifBlank { "file" }
+    return buildString {
+        append("--- a/").append(target).append('\n')
+        append("+++ b/").append(target).append('\n')
+        merged.hunks.forEach { hunk ->
+            val lines = hunk.diffLines
+            if (lines.isEmpty()) return@forEach
+            val oldStart = lines.firstNotNullOfOrNull { it.oldLine } ?: 1
+            val newStart = lines.firstNotNullOfOrNull { it.newLine } ?: 1
+            val oldCount = lines.count { it.kind != DiffLineKind.ADDITION }
+            val newCount = lines.count { it.kind != DiffLineKind.DELETION }
+            append("@@ -").append(oldStart).append(',').append(oldCount)
+                .append(" +").append(newStart).append(',').append(newCount).append(" @@\n")
+            lines.forEach { line ->
+                val prefix = when (line.kind) {
+                    DiffLineKind.ADDITION -> '+'
+                    DiffLineKind.DELETION -> '-'
+                    DiffLineKind.CONTEXT -> ' '
+                }
+                append(prefix).append(line.text).append('\n')
+            }
+        }
+    }.trimEnd('\n')
 }

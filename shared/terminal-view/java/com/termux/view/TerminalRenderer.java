@@ -9,7 +9,6 @@ import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.Typeface;
-import android.util.LongSparseArray;
 import android.util.SparseArray;
 import android.util.LruCache;
 import android.graphics.text.PositionedGlyphs;
@@ -35,9 +34,10 @@ public final class TerminalRenderer {
     final Typeface mTypeface;
     private final Paint mTextPaint = new Paint();
     private final Paint mMeasurePaint = new Paint();
+    private static final int MAX_GLYPH_WIDTH_ENTRIES = 4096;
+    private static final int MAX_CLUSTER_WIDTH_ENTRIES = 2048;
     private final SparseArray<Float> mGlyphWidths = new SparseArray<>();
-    /** Advance cache keyed by cluster length + content + base codepoint (native geometry). */
-    private final LongSparseArray<Float> mClusterWidths = new LongSparseArray<>();
+    private final LruCache<String, Float> mClusterWidths = new LruCache<>(MAX_CLUSTER_WIDTH_ENTRIES);
     private static final int MULTI_RUN_CACHE_BUDGET = 256 * 1024;
     private static final int SINGLE_CP_CACHE_BUDGET = 256 * 1024;
     private final LruCache<String,BundledTerminalFonts.PreparedGlyphs> mShapedRuns =
@@ -414,12 +414,7 @@ public final class TerminalRenderer {
                     if (charsForCodePoint == 1 && codePoint < asciiMeasures.length) {
                         measuredCodePointWidth = asciiMeasures[codePoint];
                     } else if (charsForCodePoint != baseCharCount) {
-                        // A complete cluster: distinct VS/ZWJ/spacing-mark sequences with the same base
-                        // codepoint must not share one advance. The key includes the full UTF-16 span.
-                        int clusterHash = 1;
-                        for (int ci = currentCharIndex; ci < currentCharIndex + charsForCodePoint; ci++)
-                            clusterHash = 31 * clusterHash + line[ci];
-                        long clusterKey = ((long) charsForCodePoint << 32) | (clusterHash & 0xffffffffL);
+                        String clusterKey = new String(line, currentCharIndex, charsForCodePoint);
                         Float cached = mClusterWidths.get(clusterKey);
                         if (cached == null) {
                             cached = BundledTerminalFonts.shape(line, currentCharIndex, charsForCodePoint, mMeasurePaint).getAdvance();
@@ -430,6 +425,7 @@ public final class TerminalRenderer {
                         Float cached=mGlyphWidths.get(codePoint);
                         if(cached==null){
                             cached=BundledTerminalFonts.shape(line,currentCharIndex,charsForCodePoint,mMeasurePaint).getAdvance();
+                            if(mGlyphWidths.size()>=MAX_GLYPH_WIDTH_ENTRIES)mGlyphWidths.clear();
                             mGlyphWidths.put(codePoint,cached);
                         }
                         measuredCodePointWidth=cached;
@@ -579,7 +575,7 @@ public final class TerminalRenderer {
         }
 
         float left = startColumn * mFontWidth;
-        float right = left + runWidthColumns * mFontWidth;
+        float right = (startColumn + runWidthColumns) * mFontWidth;
         final float cellRight = right;
 
         // Standard cell background bounds (same as upstream Termux).
@@ -706,6 +702,8 @@ public final class TerminalRenderer {
 
     private static boolean isCellGraphic(int codePoint) {
         return (codePoint >= 0x2580 && codePoint <= 0x259f)
+            || (codePoint >= 0x2800 && codePoint <= 0x28ff)
+            || codePoint == 0x25a0
             || codePoint == 0x25cf || codePoint == 0x25cb || codePoint == 0x2022;
     }
 
@@ -725,31 +723,53 @@ public final class TerminalRenderer {
         paint.setStyle(Paint.Style.FILL);
         paint.setAntiAlias(false);
         float width = right - left, height = bottom - top;
-        if (codePoint == 0x2580) {
-            canvas.drawRect(left, top, right, top + height / 2.f, paint);
+        float snappedLeft = Math.round(left);
+        float snappedRight = Math.round(right);
+        float snappedWidth = Math.max(1.f, snappedRight - snappedLeft);
+        if (codePoint >= 0x2800 && codePoint <= 0x28ff) {
+            int mask = codePoint - 0x2800;
+            if (mask == 0) return;
+            paint.setAntiAlias(true);
+            float stepX = width / 2.f;
+            float stepY = height / 4.f;
+            float radius = Math.max(0.8f, Math.min(stepX, stepY) * 0.27f);
+            for (int bit = 0; bit < 8; bit++) {
+                if ((mask & (1 << bit)) == 0) continue;
+                int col = (bit == 3 || bit == 4 || bit == 5 || bit == 7) ? 1 : 0;
+                int row = (bit == 6 || bit == 7) ? 3 : (bit % 3);
+                float cx = left + (col + 0.5f) * stepX;
+                float cy = top + (row + 0.5f) * stepY;
+                canvas.drawCircle(cx, cy, radius, paint);
+            }
+            return;
+        }
+        if (codePoint == 0x25a0) {
+            float squareH = Math.max(1.f, Math.min(mFontWidth, height * 0.55f));
+            float barTop = Math.round((top + bottom - squareH) / 2.f);
+            float barBottom = barTop + Math.max(1.f, Math.round(squareH));
+            canvas.drawRect(snappedLeft, barTop, snappedRight, barBottom, paint);
+        } else if (codePoint == 0x2580) {
+            canvas.drawRect(snappedLeft, top, snappedRight, top + height / 2.f, paint);
         } else if (codePoint >= 0x2581 && codePoint <= 0x2588) {
-            canvas.drawRect(left, bottom - height * (codePoint - 0x2580) / 8.f, right, bottom, paint);
+            canvas.drawRect(snappedLeft, bottom - height * (codePoint - 0x2580) / 8.f, snappedRight, bottom, paint);
         } else if (codePoint >= 0x2589 && codePoint <= 0x258f) {
-            canvas.drawRect(left, top, left + width * (0x2590 - codePoint) / 8.f, bottom, paint);
+            canvas.drawRect(snappedLeft, top, snappedLeft + snappedWidth * (0x2590 - codePoint) / 8.f, bottom, paint);
         } else if (codePoint == 0x2590) {
-            canvas.drawRect(left + width / 2.f, top, right, bottom, paint);
+            canvas.drawRect(snappedLeft + snappedWidth / 2.f, top, snappedRight, bottom, paint);
         } else if (codePoint >= 0x2591 && codePoint <= 0x2593) {
-            // Shade elements retain foreground/background blending, including a
-            // transparent default background, rather than painting an opaque box.
             paint.setAlpha(Math.round(android.graphics.Color.alpha(color) * (codePoint - 0x2590) / 4.f));
-            canvas.drawRect(left, top, right, bottom, paint);
+            canvas.drawRect(snappedLeft, top, snappedRight, bottom, paint);
         } else if (codePoint == 0x2594) {
-            canvas.drawRect(left, top, right, top + height / 8.f, paint);
+            canvas.drawRect(snappedLeft, top, snappedRight, top + height / 8.f, paint);
         } else if (codePoint == 0x2595) {
-            canvas.drawRect(right - width / 8.f, top, right, bottom, paint);
+            canvas.drawRect(snappedRight - snappedWidth / 8.f, top, snappedRight, bottom, paint);
         } else if (codePoint >= 0x2596 && codePoint <= 0x259f) {
-            // Quadrant bit order: upper left, upper right, lower left, lower right.
             int mask = QUADRANT_MASKS[codePoint - 0x2596];
-            float midX = left + width / 2.f, midY = top + height / 2.f;
-            if ((mask & 1) != 0) canvas.drawRect(left, top, midX, midY, paint);
-            if ((mask & 2) != 0) canvas.drawRect(midX, top, right, midY, paint);
-            if ((mask & 4) != 0) canvas.drawRect(left, midY, midX, bottom, paint);
-            if ((mask & 8) != 0) canvas.drawRect(midX, midY, right, bottom, paint);
+            float midX = Math.round((snappedLeft + snappedRight) / 2.f), midY = top + height / 2.f;
+            if ((mask & 1) != 0) canvas.drawRect(snappedLeft, top, midX, midY, paint);
+            if ((mask & 2) != 0) canvas.drawRect(midX, top, snappedRight, midY, paint);
+            if ((mask & 4) != 0) canvas.drawRect(snappedLeft, midY, midX, bottom, paint);
+            if ((mask & 8) != 0) canvas.drawRect(midX, midY, snappedRight, bottom, paint);
         } else {
             float diameter = Math.min(width * (codePoint == 0x2022 ? 0.4f : 0.72f), mTextSize * 0.6f);
             paint.setAntiAlias(true);

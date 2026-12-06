@@ -49,6 +49,7 @@ internal data class ProcessRowPalette(
     val activeDot: Color,
     val completedDot: Color,
     val shimmerPeak: Color,
+    val error: Color = if (dark) Color(0xFFF26D6D) else Color(0xFFCF3A3A),
 )
 
 internal fun processRowPalette(colors: ColorScheme): ProcessRowPalette {
@@ -64,6 +65,7 @@ internal fun processRowPalette(colors: ColorScheme): ProcessRowPalette {
         activeDot = if (dark) Color(0xFFD97757) else Color(0xFFC6613F),
         completedDot = if (dark) Color(0xFF5E5D58) else Color(0xFFB4B2AB),
         shimmerPeak = if (dark) Color(0xE6FFFFFF) else Color(0x80FFFFFF),
+        error = if (dark) Color(0xFFF26D6D) else Color(0xFFCF3A3A),
     )
 }
 

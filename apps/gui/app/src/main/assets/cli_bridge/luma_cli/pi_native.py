@@ -3,8 +3,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
+import time
 import uuid
-from .i18n import tr
+from .i18n import lang_code, tr
 from .pi import PiSession, strip_pi_image_hints
 from .metrics import pi_usage
 from .native_owner import NativeOwner
@@ -22,6 +24,16 @@ REQUIRED_SDK_EXPORTS = (
     "hasTrustRequiringProjectResources",
 )
 
+_PI_PROBE_LOCK = threading.Lock()
+_PI_PROBE_CACHE = {}
+
+def _stat_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
 def probe_pi_native(binary=None):
     binary = binary or shutil.which("pi")
     if not binary:
@@ -33,20 +45,34 @@ def probe_pi_native(binary=None):
     package = next((p for p in resolved.parents if (p / "package.json").is_file()), None)
     if package is None:
         return True, False, tr("无法定位已安装 Pi SDK", "Unable to locate installed Pi SDK"), None
-    try:
-        version = str(json.loads((package / "package.json").read_text(encoding="utf-8"))["version"])
-    except (OSError, KeyError, ValueError):
-        return True, False, tr("无法核对 Pi SDK 版本", "Unable to verify Pi SDK version"), package
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
-    if not match or tuple(map(int, match.groups())) < (1, 5, 0):
-        return True, False, tr("原生双端 Pi 需要 1.5.0 或更新的 SDK；原有 RPC 会话入口保持可用", "Dual-ended native Pi requires SDK 1.5.0 or newer; legacy RPC entry remains available"), package
+    pkg_json = package / "package.json"
     index_js = package / "dist/index.js"
     core_trust = package / "dist/core/project-trust.js"
     cli_trust = package / "dist/cli/project-trust.js"
     http_dispatcher = package / "dist/core/http-dispatcher.js"
     agent_session = package / "dist/core/agent-session.js"
+    sigs = tuple(_stat_sig(p) for p in (pkg_json, index_js, core_trust, cli_trust, http_dispatcher, agent_session))
+    now_ns = time.time_ns()
+    cache_key = (str(resolved), lang_code(), sigs) if all(s is None or now_ns - s[0] >= 1_000_000_000 for s in sigs) else None
+    if cache_key is not None:
+        with _PI_PROBE_LOCK:
+            cached = _PI_PROBE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+    def remember(value):
+        if cache_key is not None:
+            with _PI_PROBE_LOCK:
+                _PI_PROBE_CACHE[cache_key] = value
+        return value
+    try:
+        version = str(json.loads(pkg_json.read_text(encoding="utf-8"))["version"])
+    except (OSError, KeyError, ValueError):
+        return remember((True, False, tr("无法核对 Pi SDK 版本", "Unable to verify Pi SDK version"), package))
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match or tuple(map(int, match.groups())) < (1, 5, 0):
+        return remember((True, False, tr("原生双端 Pi 需要 1.5.0 或更新的 SDK；原有 RPC 会话入口保持可用", "Dual-ended native Pi requires SDK 1.5.0 or newer; legacy RPC entry remains available"), package))
     if not (index_js.is_file() and core_trust.is_file() and cli_trust.is_file() and http_dispatcher.is_file()):
-        return True, False, tr("当前 Pi SDK 目录缺少原生双端所需模块；原有 RPC 会话入口保持可用", "Current Pi SDK directory is missing modules required for native dual-ended mode; legacy RPC entry remains available"), package
+        return remember((True, False, tr("当前 Pi SDK 目录缺少原生双端所需模块；原有 RPC 会话入口保持可用", "Current Pi SDK directory is missing modules required for native dual-ended mode; legacy RPC entry remains available"), package))
     try:
         index_src = index_js.read_text(encoding="utf-8", errors="ignore")
         core_trust_src = core_trust.read_text(encoding="utf-8", errors="ignore")
@@ -54,15 +80,15 @@ def probe_pi_native(binary=None):
         http_dispatcher_src = http_dispatcher.read_text(encoding="utf-8", errors="ignore")
         session_src = agent_session.read_text(encoding="utf-8", errors="ignore") if agent_session.is_file() else index_src
     except OSError:
-        return True, False, tr("无法读取已安装 Pi SDK 模块", "Unable to read installed Pi SDK modules"), package
+        return remember((True, False, tr("无法读取已安装 Pi SDK 模块", "Unable to read installed Pi SDK modules"), package))
     if (not all(sym in index_src for sym in REQUIRED_SDK_EXPORTS)
             or "resolveProjectTrusted" not in core_trust_src
             or "createProjectTrustContext" not in cli_trust_src
             or "applyHttpProxySettings" not in http_dispatcher_src
             or "configureHttpDispatcher" not in http_dispatcher_src
             or ("preflightResult" not in session_src and "preflightResult" not in index_src)):
-        return True, False, tr("当前 Pi SDK 内部契约已变更（缺少双端同步或预检回执接口）；原有 RPC 会话入口保持可用", "Current Pi SDK internal contract changed (missing sync or preflight receipt hooks); legacy RPC entry remains available"), package
-    return True, True, "", package
+        return remember((True, False, tr("当前 Pi SDK 内部契约已变更（缺少双端同步或预检回执接口）；原有 RPC 会话入口保持可用", "Current Pi SDK internal contract changed (missing sync or preflight receipt hooks); legacy RPC entry remains available"), package))
+    return remember((True, True, "", package))
 
 class PiNativeSession(PiSession):
     input_evidence_protocol = 1
@@ -129,8 +155,9 @@ class PiNativeSession(PiSession):
         self.update(canOpenTui=True, ownerInstanceId=self.owner.handle["instanceId"])
 
     def refresh(self):
+        self._last_refresh_state = None
         result = super().refresh()
-        state = self.call("get_state")
+        state = self._last_refresh_state if isinstance(self._last_refresh_state, dict) else self.call("get_state")
         for ident, receipt in state.get("receipts", {}).items():
             if ident in self.config.get("receipts", {}) and receipt.get("sessionId") == self.config["nativeId"]:
                 self.receipt(ident, receipt["state"])
@@ -157,8 +184,9 @@ class PiNativeSession(PiSession):
                     fields["capabilities"] = {**self.data["capabilities"], "images": self.supports_images}
             self.update(**fields)
         elif event.get("type") == "luma_stats":
-            self._record_session_file(event.get("sessionFile"))
-            self.update(metrics=pi_usage(event.get("stats") or {}, {"contextUsage": event.get("contextUsage"), "model": event.get("model")}))
+            with self.lock:
+                self._record_session_file(event.get("sessionFile"))
+                self.update(metrics=pi_usage(event.get("stats") or {}, {"contextUsage": event.get("contextUsage"), "model": event.get("model")}))
         elif event.get("type") == "luma_queue": self.project_queue(event.get("queue", {}))
         elif event.get("type") == "queue_update": return
         elif event.get("type") == "luma_receipt":
@@ -188,7 +216,7 @@ class PiNativeSession(PiSession):
         message = p["text"]
         if p.get("skills"): message = "/" + p["skills"][0] + " " + message
         result = self.call("prompt", {"submissionId": p["submissionId"], "message": message,
-            "images": image_blocks(p.get("images", [])), "streamingBehavior": "steer" if p.get("steer") else "followUp"})
+            "images": image_blocks(p.get("images") or []), "streamingBehavior": "steer" if p.get("steer") else "followUp"})
         if result.get("state") == "rejected": raise Rejected(result.get("error", tr("Pi 拒绝输入", "Pi rejected input")))
         revision = self.run_revision
         try:

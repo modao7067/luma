@@ -354,6 +354,7 @@
       "assets/root-keeper/mode_state.py": "backend/root/mode_state.py"
     },
     "requiredResourceFiles": [
+      "apps/gui/app/src/main/res/raw/lucide_icons_license.txt",
       "apps/gui/app/src/main/res/raw/provider_codebuddy_license.txt"
     ]
   }

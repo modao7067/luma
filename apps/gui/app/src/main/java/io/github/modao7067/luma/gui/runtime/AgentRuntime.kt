@@ -8,23 +8,41 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
 import android.system.Os
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import io.github.modao7067.luma.gui.i18n.LumaI18n
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.net.Proxy
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
-data class RuntimeEndpoint(val url: String, val authToken: String?, val environment: String, val externalSocket: String? = null) {
+data class RuntimeEndpoint(
+    val url: String,
+    val authToken: String?,
+    val environment: String,
+    val externalSocket: String? = null,
+    val initialHealth: JSONObject? = null,
+) {
     override fun toString() = "RuntimeEndpoint(environment=$environment, url=$url)"
 }
 data class RuntimeFile(val name: String, val path: String, val directory: Boolean, val size: Long? = null, val modified: Long? = null)
@@ -34,11 +52,34 @@ class AgentRuntime(context: Context) {
     private val safeNativeId = Regex("[A-Za-z0-9_-]{1,128}")
     suspend fun connect(environment: String): RuntimeEndpoint = withContext(Dispatchers.IO) {
         validateEnvironment(environment)
-        locks.getValue(environment).withLock {
+        serviceLockFor(environment, "codex").withLock {
             val directory = privateDirectory(environment)
             val tokenFile = File(directory, "capability-token")
             if (!tokenFile.exists()) writePrivate(tokenFile, randomToken())
             val token = tokenFile.readText().trim()
+            if (usesRootExecution(environment) && token.isNotEmpty()) {
+                val candidates = if (environment == "root" && !io.github.modao7067.luma.gui.GuiProduct.isRoot) {
+                    listOf("server.json")
+                } else {
+                    listOf("codex.json", "server.json")
+                }
+                for (stateName in candidates) {
+                    val cachedUrl = readSavedLoopbackUrl(File(directory, stateName), "ws://127.0.0.1:") ?: continue
+                    val warmOk = try {
+                        currentCoroutineContext().ensureActive()
+                        verifyAuthenticatedUpgrade(cachedUrl, token, 1_500)
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (warmOk) {
+                        writeEndpointIfChanged(File(directory, "endpoint.json"), cachedUrl)
+                        return@withLock RuntimeEndpoint(cachedUrl, token, environment)
+                    }
+                }
+            }
             val url = if (environment == "root" && io.github.modao7067.luma.gui.GuiProduct.isRoot) {
                 rootService(environment, "codex", listOf("codex", "app-server", "--listen", "{url}", "--ws-auth", "capability-token", "--ws-token-file", hostPath(tokenFile)), "/readyz")
             } else if (environment == "root") {
@@ -55,7 +96,7 @@ class AgentRuntime(context: Context) {
                 NoRootRuntime.connect(app, guestPath(environment, "capability-token"))
             }
             verifyAuthenticatedUpgrade(url, token)
-            writePrivate(File(directory, "endpoint.json"), JSONObject().put("url", url).toString())
+            writeEndpointIfChanged(File(directory, "endpoint.json"), url)
             RuntimeEndpoint(url, token, environment)
         }
     }
@@ -68,7 +109,7 @@ class AgentRuntime(context: Context) {
 
     suspend fun recoverExternalCodex(environment: String, socket: String) = withContext(Dispatchers.IO) {
         externalCodex(environment, socket)
-        locks.getValue(environment).withLock {
+        serviceLockFor(environment, "codex").withLock {
             rootExecute(listOf("/usr/bin/python3", "-I", "-c", RuntimeScripts.externalCodexRecovery, socket))
         }
     }
@@ -93,13 +134,36 @@ class AgentRuntime(context: Context) {
     }
 
     suspend fun connectOpenCode(environment: String = io.github.modao7067.luma.gui.GuiProduct.environment): RuntimeEndpoint = withContext(Dispatchers.IO) {
-        locks.getValue(environment).withLock {
-            val password = File(privateDirectory(environment), "opencode-password")
-            if (!password.exists()) writePrivate(password, randomToken())
-            writePrivate(File(privateDirectory(environment), "opencode-launch.py"), RuntimeScripts.openCodeServer.replace("/opt/luma/agent/skills", skillsPath(environment)))
+        validateEnvironment(environment)
+        serviceLockFor(environment, "opencode").withLock {
+            val directory = privateDirectory(environment)
+            val passwordFile = File(directory, "opencode-password")
+            if (!passwordFile.exists()) writePrivate(passwordFile, randomToken())
+            val password = passwordFile.readText().trim()
+            if (usesRootExecution(environment) && password.isNotEmpty()) {
+                val cachedUrl = readSavedLoopbackUrl(File(directory, "opencode.json"), "http://127.0.0.1:")
+                if (cachedUrl != null) {
+                    val info = try {
+                        val client = io.github.modao7067.luma.gui.agent.OpenCodeClient(cachedUrl, password)
+                        try { client.probe("/api/info", 1_500L) } finally { client.close() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (info != null && info.optString("version").removePrefix("v").startsWith("2.")) {
+                        return@withLock RuntimeEndpoint(cachedUrl, password, environment)
+                    }
+                }
+            }
+            val launcherFile = File(directory, "opencode-launch.py")
+            val launcherContent = RuntimeScripts.openCodeServer.replace("/opt/luma/agent/skills", skillsPath(environment))
+            if (!launcherFile.isFile || runCatching { launcherFile.readText() }.getOrNull() != launcherContent) {
+                writePrivate(launcherFile, launcherContent)
+            }
             val url = if (usesRootExecution(environment)) rootService(environment, "opencode", listOf("/usr/bin/python3", runtimePath(environment, "opencode-launch.py"), "{port}", runtimePath(environment, "opencode-password")), "/api/info")
                 else NoRootRuntime.connectOpenCode(app, runtimePath(environment, "opencode-password"), runtimePath(environment, "opencode-launch.py"))
-            val endpoint = RuntimeEndpoint(url, password.readText().trim(), environment)
+            val endpoint = RuntimeEndpoint(url, password, environment)
             val client = io.github.modao7067.luma.gui.agent.OpenCodeClient(endpoint.url, endpoint.authToken!!)
             val info = try { client.probe("/api/info", 5_000L) } finally { client.close() }
             check(info.getString("version").removePrefix("v").startsWith("2.")) { tr("当前适配需要 OpenCode 2.x 原生 API", "OpenCode 2.x native API is required") }
@@ -109,13 +173,18 @@ class AgentRuntime(context: Context) {
 
     suspend fun stopIdleOpenCode(environment: String = io.github.modao7067.luma.gui.GuiProduct.environment, lastEndpoint: RuntimeEndpoint? = null) = withContext(Dispatchers.IO) {
         validateEnvironment(environment)
-        locks.getValue(environment).withLock {
+        serviceLockFor(environment, "opencode").withLock {
             if (usesRootExecution(environment)) {
                 val directory = privateDirectory(environment)
                 if (!File(directory, "opencode.json").isFile) return@withLock
                 val script = File(directory, "opencode-idle-stop.py")
                 writePrivate(script, RuntimeScripts.openCodeIdleStop)
-                runCatching { rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "opencode-idle-stop.py"), runtimeBasePath(environment))) }
+                try {
+                    rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "opencode-idle-stop.py"), runtimeBasePath(environment)))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
             } else {
                 val passwordFile = File(privateDirectory(environment), "opencode-password")
                 val token = lastEndpoint?.authToken ?: runCatching { passwordFile.readText().trim() }.getOrNull()
@@ -124,7 +193,7 @@ class AgentRuntime(context: Context) {
                         val client = io.github.modao7067.luma.gui.agent.OpenCodeClient(lastEndpoint.url, token)
                         try { client.probe("/api/session/active", 2_500L).optJSONObject("data")?.length() ?: -1 }
                         finally { client.close() }
-                    }.getOrDefault(-1)
+                    }.onFailure { if (it is CancellationException) throw it }.getOrDefault(-1)
                     if (active != 0) return@withLock
                 }
                 runCatching { NoRootRuntime.stopOpenCodeIfIdle(app) }
@@ -134,13 +203,18 @@ class AgentRuntime(context: Context) {
 
     suspend fun stopIdleCodex(environment: String = io.github.modao7067.luma.gui.GuiProduct.environment) = withContext(Dispatchers.IO) {
         validateEnvironment(environment)
-        locks.getValue(environment).withLock {
+        serviceLockFor(environment, "codex").withLock {
             if (usesRootExecution(environment)) {
                 val directory = privateDirectory(environment)
                 if (!File(directory, "codex.json").isFile && !File(directory, "server.json").isFile) return@withLock
                 val script = File(directory, "codex-idle-stop.py")
                 writePrivate(script, RuntimeScripts.codexIdleStop)
-                runCatching { rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "codex-idle-stop.py"), runtimeBasePath(environment))) }
+                try {
+                    rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "codex-idle-stop.py"), runtimeBasePath(environment)))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
             } else {
                 runCatching { NoRootRuntime.stopCodexIfIdle(app) }
             }
@@ -194,72 +268,100 @@ class AgentRuntime(context: Context) {
     }
 
     suspend fun connectNativeCli(cli: String = "pi", environment: String = io.github.modao7067.luma.gui.GuiProduct.environment): RuntimeEndpoint = withContext(Dispatchers.IO) {
-        locks.getValue(environment).withLock { connectNativeCliLocked(cli, environment) }
+        validateEnvironment(environment)
+        serviceLockFor(environment, NativeCliRuntimePolicy.task(cli)).withLock { connectNativeCliLocked(cli, environment) }
+    }
+
+    suspend fun prewarmAntigravity(environment: String, cwd: String, skipPermissions: Boolean?, replace: Boolean) = withContext(Dispatchers.IO) {
+        validateEnvironment(environment)
+        if (!usesRootExecution(environment) && !NoRootRuntime.isReady(app)) return@withContext
+        val endpoint = connectNativeCli("Antigravity", environment)
+        val client = io.github.modao7067.luma.gui.agent.NativeCliClient(endpoint.url, checkNotNull(endpoint.authToken))
+        try {
+            val payload = JSONObject().put("cli", "Antigravity").put("cwd", cwd).put("replace", replace)
+            if (skipPermissions != null) payload.put("skipPermissions", skipPermissions)
+            client.call("/prewarm", payload)
+        } finally {
+            client.close()
+        }
     }
 
     suspend fun restartNativeCliBridge(cli: String, environment: String, confirmed: Boolean): RuntimeEndpoint {
         NativeCliRuntimePolicy.requireRestartConsent(cli, confirmed)
         validateEnvironment(environment)
+        val task = NativeCliRuntimePolicy.task(cli)
         return withContext(Dispatchers.IO) {
-            locks.getValue(environment).withLock {
+            serviceLockFor(environment, task).withLock {
                 prepareNativeCliAssets(environment)
-                val task = NativeCliRuntimePolicy.task(cli)
+                val directory = privateDirectory(environment)
                 if (usesRootExecution(environment)) {
-                    val directory = privateDirectory(environment)
                     val script = File(directory, "cli-bridge-stop.py")
                     writePrivate(script, RuntimeScripts.cliBridgeStop)
                     rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "cli-bridge-stop.py"), runtimeBasePath(environment), task, "confirmed"))
                 } else NoRootRuntime.stopNativeCli(app, task)
-                connectNativeCliLocked(cli, environment)
+                prunedRevisions.remove("${directory.absolutePath}:${NativeCliRuntimePolicy.revision}")
+                connectNativeCliLocked(cli, environment, allowFastPath = false)
             }
         }
     }
 
     private fun prepareNativeCliAssets(environment: String) {
-        val directory = privateDirectory(environment)
-        val token = File(directory, "cli-bridge-token")
-        if (!token.exists()) writePrivate(token, randomToken())
-        val revision = NativeCliRuntimePolicy.revision
-        val code = File(directory, revision)
-        if (!code.isDirectory) {
-            val staging = File(directory, "$revision-${UUID.randomUUID()}").apply { mkdirs(); Os.chmod(absolutePath, 0x1C0) }
-            fun copyAssets(asset: String, target: File) {
-                val children = app.assets.list(asset).orEmpty()
-                if (children.isEmpty()) {
-                    app.assets.open(asset).use { input -> target.outputStream().use { output -> input.copyTo(output) } }
-                    Os.chmod(target.absolutePath, 0x180)
-                } else {
-                    target.mkdirs(); Os.chmod(target.absolutePath, 0x1C0)
-                    children.filterNot { it == "__pycache__" }.forEach { copyAssets("$asset/$it", File(target, it)) }
+        synchronized(nativeAssetsLock) {
+            val directory = privateDirectory(environment)
+            val token = File(directory, "cli-bridge-token")
+            if (!token.exists()) writePrivate(token, randomToken())
+            val revision = NativeCliRuntimePolicy.revision
+            val code = File(directory, revision)
+            if (!code.isDirectory) {
+                val staging = File(directory, "$revision-${UUID.randomUUID()}").apply { mkdirs(); Os.chmod(absolutePath, 0x1C0) }
+                fun copyAssets(asset: String, target: File) {
+                    val children = app.assets.list(asset).orEmpty()
+                    if (children.isEmpty()) {
+                        app.assets.open(asset).use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                        Os.chmod(target.absolutePath, 0x180)
+                    } else {
+                        target.mkdirs(); Os.chmod(target.absolutePath, 0x1C0)
+                        children.filterNot { it == "__pycache__" }.forEach { copyAssets("$asset/$it", File(target, it)) }
+                    }
                 }
+                copyAssets("cli_bridge", staging)
+                check(staging.renameTo(code)) { tr("无法发布 CLI 运行文件", "Failed to publish CLI runtime files") }
             }
-            copyAssets("cli_bridge", staging)
-            check(staging.renameTo(code)) { tr("无法发布 CLI 运行文件", "Failed to publish CLI runtime files") }
+            if (prunedRevisions.add("${directory.absolutePath}:$revision")) {
+                pruneOldBridgeRevisions(directory, revision)
+            }
         }
-        pruneOldBridgeRevisions(directory, revision)
     }
 
     internal fun pruneOldBridgeRevisions(directory: File, currentRevision: String) {
         pruneOldBridgeRevisions(directory, app.cacheDir, currentRevision)
     }
 
-    private suspend fun connectNativeCliLocked(cli: String, environment: String): RuntimeEndpoint {
+    private suspend fun connectNativeCliLocked(cli: String, environment: String, allowFastPath: Boolean = true): RuntimeEndpoint {
         prepareNativeCliAssets(environment)
         val directory = privateDirectory(environment)
-        val token = File(directory, "cli-bridge-token")
-        val revision = NativeCliRuntimePolicy.revision
+        val token = File(directory, "cli-bridge-token").readText().trim()
         val task = NativeCliRuntimePolicy.task(cli)
+        if (allowFastPath && usesRootExecution(environment) && token.isNotEmpty()) {
+            val cachedUrl = readSavedLoopbackUrl(File(directory, "$task.json"), "http://127.0.0.1:")
+            if (cachedUrl != null) {
+                val health = probeNativeCliHealthFast(cachedUrl, token)
+                if (health != null && runCatching { NativeCliRuntimePolicy.acceptHealth(cli, health) }.isSuccess) {
+                    return RuntimeEndpoint(cachedUrl, token, environment, initialHealth = health)
+                }
+            }
+        }
+        val revision = NativeCliRuntimePolicy.revision
         val launcher = runtimePath(environment, "$revision/main.py")
         val secret = runtimePath(environment, "cli-bridge-token")
         val sessions = runtimePath(environment, "cli-sessions")
         val url = if (usesRootExecution(environment)) rootService(environment, task, listOf("/usr/bin/python3", "-I", "-B", launcher, "{port}", secret, sessions), "/health")
             else NoRootRuntime.connectNativeCli(app, launcher, secret, sessions, task)
-        val endpoint = RuntimeEndpoint(url, token.readText().trim(), environment)
-        val client = io.github.modao7067.luma.gui.agent.NativeCliClient(endpoint.url, endpoint.authToken!!)
-        try {
-            NativeCliRuntimePolicy.acceptHealth(cli, client.call("/health"))
+        val client = io.github.modao7067.luma.gui.agent.NativeCliClient(url, token)
+        val health = try {
+            client.call("/health").also { NativeCliRuntimePolicy.acceptHealth(cli, it) }
         } finally { client.close() }
-        return endpoint
+        return RuntimeEndpoint(url, token, environment, initialHealth = health)
     }
 
     suspend fun importImage(environment: String, source: Uri): String = withContext(Dispatchers.IO) {
@@ -325,6 +427,9 @@ class AgentRuntime(context: Context) {
         return canonicalTarget to logicalPath
     }
 
+    internal fun managedRootProtectedTarget(environment: String, source: String): ManagedProtectedTarget? =
+        resolveManagedRootProtectedTarget(app.filesDir, environment, source, usesRootExecution(environment))
+
     internal fun managedRootProtectedPath(environment: String, source: String): String? =
         resolveManagedRootProtectedPath(app.filesDir, environment, source, usesRootExecution(environment))
 
@@ -383,6 +488,41 @@ class AgentRuntime(context: Context) {
     }
     private val mediaResolver by lazy { SessionMediaResolver(app, this) }
     suspend fun resolveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, forceRefresh: Boolean = false) = mediaResolver.resolve(environment, resource, forceRefresh)
+    internal suspend fun readBoundedTextPreview(
+        environment: String,
+        resource: io.github.modao7067.luma.gui.session.MediaResource,
+        maxBytes: Int = io.github.modao7067.luma.gui.session.MAX_FILE_PREVIEW_BYTES,
+        focusLine: Int? = null,
+        focusEndLine: Int? = null,
+    ): io.github.modao7067.luma.gui.session.BoundedTextPreview =
+        mediaResolver.readBoundedTextPreview(environment, resource, maxBytes, focusLine, focusEndLine)
+    internal suspend fun readGuestBoundedTextPreview(
+        environment: String,
+        path: String,
+        allowedPrefix: String?,
+        fallbackName: String,
+        fallbackMime: String,
+        maxBytes: Int,
+        focusLine: Int?,
+        focusEndLine: Int?,
+    ): io.github.modao7067.luma.gui.session.BoundedTextPreview = withContext(Dispatchers.IO) {
+        validateEnvironment(environment)
+        validatePath(path)
+        val safeMaxBytes = maxBytes.coerceIn(1, MAX_GUEST_TEXT_PREVIEW_BYTES)
+        val command = buildList {
+            add("/usr/bin/python3")
+            add("-I")
+            add("-c")
+            add(boundedTextPreviewScript)
+            add(path)
+            add(safeMaxBytes.toString())
+            add((focusLine ?: 0).coerceAtLeast(0).toString())
+            add((focusEndLine ?: 0).coerceAtLeast(0).toString())
+            allowedPrefix?.let(::add)
+        }
+        val payload = JSONObject(execute(environment, command))
+        parseGuestBoundedTextPreview(payload, fallbackName, fallbackMime)
+    }
     suspend fun openMediaExternally(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, chooseApp: Boolean = false) = mediaResolver.open(environment, resource, chooseApp)
     suspend fun saveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource): String = mediaResolver.save(environment, resource)
     fun onAppForegrounded() {
@@ -474,7 +614,7 @@ class AgentRuntime(context: Context) {
         runCatching {
             val raw = execute(environment, listOf("/usr/bin/python3", "-I", "-c", RuntimeScripts.codexRolloutTokenUsage, path)).trim()
             if (raw.isEmpty()) null else JSONObject(raw).takeIf { it.length() > 0 }
-        }.getOrNull()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 
     suspend fun readCodexSessionPricing(environment: String, rolloutPath: String? = null): JSONObject? = withContext(Dispatchers.IO) {
@@ -492,7 +632,7 @@ class AgentRuntime(context: Context) {
             }
             val raw = execute(environment, cmd).trim()
             if (raw.isEmpty()) null else JSONObject(raw).takeIf { it.length() > 0 }
-        }.getOrNull()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 
     suspend fun readAntigravitySessionMetrics(
@@ -503,7 +643,7 @@ class AgentRuntime(context: Context) {
         validateEnvironment(environment)
         if (!safeNativeId.matches(nativeId)) return@withContext emptyList()
         runCatching {
-            locks.getValue(environment).withLock { prepareNativeCliAssets(environment) }
+            prepareNativeCliAssets(environment)
             val bridgeDir = runtimePath(environment, NativeCliRuntimePolicy.revision)
             val raw = execute(
                 environment,
@@ -514,7 +654,7 @@ class AgentRuntime(context: Context) {
                 val obj = arr.getJSONObject(index)
                 io.github.modao7067.luma.gui.session.Metric(obj.getString("label"), obj.getString("value"))
             }
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
     }
 
     private fun stageGlobalUsageAsset(dir: File, assetPath: String, fileName: String) {
@@ -644,28 +784,49 @@ class AgentRuntime(context: Context) {
     private fun runtimePath(environment: String, name: String) =
         if (environment == "root") hostPath(File(privateDirectory(environment), name)) else guestPath(environment, name)
 
-    private fun rootService(environment: String, name: String, command: List<String>, probe: String): String {
+    private fun stageServiceLaunchBinary(directory: File, source: File, environment: String): String {
+        val target = File(directory, "luma-service-launch")
+        synchronized(serviceLaunchStageLock) {
+            stageNativeBinaryIfNeeded(source, target) { file -> Os.chmod(file.absolutePath, 0x1C0) }
+        }
+        return runtimePath(environment, "luma-service-launch")
+    }
+
+    private suspend fun rootService(environment: String, name: String, command: List<String>, probe: String): String {
         val directory = privateDirectory(environment)
-        val script = File(directory, "service-launch.py")
-        writePrivate(script, RuntimeScripts.rootService)
         for (suffix in listOf("lock", "json", "log")) {
             val file = File(directory, "$name.$suffix")
             if (!file.exists()) writePrivate(file, "")
         }
-        return JSONObject(rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "service-launch.py"), runtimeBasePath(environment), name, probe,
-            JSONArray(command).toString()))).getString("url")
+        val nativeBin = app.applicationInfo?.nativeLibraryDir
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it, "libluma_service_launch.so") }
+            ?.takeIf { it.isFile && it.canRead() && it.canExecute() }
+        val invocation = nativeBin?.let { binary ->
+            runCatching { stageServiceLaunchBinary(directory, binary, environment) }.getOrNull()?.takeIf { '=' !in it }
+                ?.let { executable -> listOf(executable, runtimeBasePath(environment), name, probe, JSONArray(command).toString()) }
+        } ?: run {
+            val script = File(directory, "service-launch.py")
+            if (!script.isFile || runCatching { script.readText() }.getOrNull() != RuntimeScripts.rootService) {
+                writePrivate(script, RuntimeScripts.rootService)
+            }
+            listOf("/usr/bin/python3", "-I", runtimePath(environment, "service-launch.py"), runtimeBasePath(environment), name, probe, JSONArray(command).toString())
+        }
+        return JSONObject(rootExecute(invocation)).getString("url")
     }
 
     private fun withLumaLang(command: List<String>): List<String> =
         if (command.firstOrNull() == "/usr/bin/env" && command.any { it.startsWith("LUMA_LANG=") }) command
         else listOf("/usr/bin/env", "LUMA_LANG=${LumaI18n.langCode()}") + command
 
-    private fun execute(environment: String, command: List<String>): String {
+    private suspend fun execute(environment: String, command: List<String>): String {
         validateEnvironment(environment)
         val envCmd = withLumaLang(command)
         return if (usesRootExecution(environment)) rootExecute(envCmd) else NoRootRuntime.execute(app, envCmd)
     }
-    private fun rootExecute(command: List<String>): String {
+
+    private suspend fun rootExecute(command: List<String>): String {
+        currentCoroutineContext().ensureActive()
         val builtinChroot = DebianRootMode.isEnabled(app)
         if (builtinChroot) runCatching { NoRootRuntime.syncGuestDns(app) }
         val launcher = DebianRootMode.rootLauncher(app)
@@ -699,13 +860,9 @@ class AgentRuntime(context: Context) {
             isDaemon = true
             start()
         }
-        if (!process.waitFor(35, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            runCatching { reader.join(300) }
+        val text = awaitProcessOutput(process, reader, output, 35_000L) {
             throw IOException(if (builtinChroot) tr("Root 操作超时，请确认 Root 授权可用", "Root operation timed out; verify root access") else tr("Root 操作超时，请确认 Root 授权与 Ubuntu 入口可用", "Root operation timed out; verify root access and Ubuntu launcher"))
         }
-        reader.join(2000)
-        val text = output.toString("UTF-8")
         if (process.exitValue() != 0) {
             val fallback = if (builtinChroot) tr("Root 模式下执行失败。用临时 Root 的话，确认 Root 还在后再试", "Execution failed in Root mode. If using temporary root, make sure root is still active")
                 else tr("Root 操作失败，请确认授权和 Ubuntu 环境", "Root operation failed; check root grant and Ubuntu environment")
@@ -713,16 +870,17 @@ class AgentRuntime(context: Context) {
         }
         return text
     }
-    private fun verifyAuthenticatedUpgrade(url: String, token: String) {
-        val uri = Uri.parse(url)
-        Socket().use { socket ->
-            socket.connect(java.net.InetSocketAddress("127.0.0.1", uri.port), 3000); socket.soTimeout = 3000
-            val request = "GET / HTTP/1.1\r\nHost: 127.0.0.1:${uri.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer $token\r\n\r\n"
-            socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII)); socket.getOutputStream().flush()
-            val status = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
-            if (!status.contains(" 101 ")) throw IOException(tr("Codex 服务认证失败，请重连；不会重新发送上一条输入", "Codex service authentication failed; reconnect (last input will not be resent)"))
-        }
+
+    private fun verifyAuthenticatedUpgrade(url: String, token: String, timeoutMs: Int = 3_000) {
+        verifyAuthenticatedUpgradeDirect(url, token, timeoutMs)
     }
+
+    private fun writeEndpointIfChanged(file: File, url: String) {
+        val content = JSONObject().put("url", url).toString()
+        if (file.isFile && runCatching { file.readText() }.getOrNull() == content) return
+        writePrivate(file, content)
+    }
+
     private fun privateDirectory(environment: String): File = File(app.filesDir, io.github.modao7067.luma.gui.GuiProduct.agentRuntimePath(environment)).apply {
         if (!isDirectory && !mkdirs()) throw IOException(tr("无法创建会话运行目录", "Failed to create session runtime directory"))
         Os.chmod(absolutePath, 0x1C0)
@@ -732,8 +890,456 @@ class AgentRuntime(context: Context) {
     private fun validatePath(path: String) { require(path.startsWith("/") && path.none { it.isISOControl() }) { tr("请输入绝对路径", "Enter an absolute path") } }
     private fun validateEnvironment(environment: String) { require(environment == "root" || environment == "noroot") { tr("未知运行环境", "Unknown runtime environment") } }
     companion object {
-        private val locks = mapOf("root" to Mutex(), "noroot" to Mutex())
+        private const val MAX_GUEST_TEXT_PREVIEW_BYTES = 1024 * 1024
+        internal val boundedTextPreviewScript = """
+import base64,collections,json,mimetypes,os,stat,sys
+def _open_safe_target(raw,allowed_prefix=None):
+    en=os.environ.get('LUMA_LANG','zh').lower().startswith('en')
+    err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if en else '不允许访问系统伪文件系统路径')
+    err_loops=('Too many levels of symbolic links' if en else '符号链接层级过深')
+    err_reg=('Only regular files can be read' if en else '只能读取普通文件')
+    def forbidden(p):return p in ('/proc','/sys','/dev') or p.startswith(('/proc/','/sys/','/dev/'))
+    norm_raw=os.path.normpath(os.path.abspath(raw))
+    if allowed_prefix:
+        prefix=os.path.normpath(os.path.abspath(allowed_prefix)).rstrip('/')
+        if not prefix.startswith('/proc/1/root/') or len(prefix)<=len('/proc/1/root/') or os.path.islink(prefix):
+            raise ValueError(err_pseudo)
+        if norm_raw!=prefix and not norm_raw.startswith(prefix+'/'):
+            raise ValueError(err_pseudo)
+        rel=norm_raw[len(prefix):].lstrip('/')
+        base_path=prefix
+    else:
+        if forbidden(norm_raw):raise ValueError(err_pseudo)
+        rel=norm_raw.lstrip('/')
+        base_path='/'
+    o_dir=getattr(os,'O_DIRECTORY',0)
+    base_fd=os.open(base_path,os.O_RDONLY|o_dir|os.O_CLOEXEC)
+    cur_fd=-1;dir_stack=[];cur_parts=[]
+    try:
+        cur_fd=os.dup(base_fd)
+        stack=[s for s in rel.split('/') if s and s!='.']
+        hops=0
+        if not stack:
+            return ('dir',base_path,-1)
+        while stack:
+            seg=stack.pop(0)
+            if seg=='..':
+                if allowed_prefix and not dir_stack:raise ValueError(err_pseudo)
+                if dir_stack:
+                    os.close(cur_fd);cur_fd=dir_stack.pop();cur_parts.pop()
+                continue
+            cur_path=(base_path.rstrip('/')+'/'+'/'.join(cur_parts)) if cur_parts else base_path
+            nxt_path=(cur_path.rstrip('/')+'/'+seg) if cur_path!='/' else '/'+seg
+            if not allowed_prefix and forbidden(nxt_path):raise ValueError(err_pseudo)
+            st=os.lstat(seg,dir_fd=cur_fd)
+            if stat.S_ISLNK(st.st_mode):
+                hops+=1
+                if hops>40:raise ValueError(err_loops)
+                target=os.readlink(seg,dir_fd=cur_fd)
+                joined=target if os.path.isabs(target) else os.path.join(cur_path,target)
+                norm_t=os.path.normpath(joined)
+                if allowed_prefix:
+                    if norm_t!=base_path and not norm_t.startswith(base_path+'/'):raise ValueError(err_pseudo)
+                    rel_t=norm_t[len(base_path):].lstrip('/')
+                else:
+                    if forbidden(norm_t):raise ValueError(err_pseudo)
+                    rel_t=norm_t.lstrip('/')
+                os.close(cur_fd)
+                for dfd in dir_stack:os.close(dfd)
+                dir_stack.clear();cur_parts.clear()
+                cur_fd=os.dup(base_fd)
+                stack=[s for s in rel_t.split('/') if s and s!='.']+stack
+                if not stack:return ('dir',base_path,-1)
+            elif not stack:
+                if stat.S_ISDIR(st.st_mode):
+                    return ('dir',nxt_path,-1)
+                if not stat.S_ISREG(st.st_mode):raise ValueError(err_reg)
+                fd=os.open(seg,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                try:
+                    fst=os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):raise ValueError(err_reg)
+                except BaseException:
+                    os.close(fd);raise
+                return ('file',nxt_path,fd)
+            else:
+                nxt_fd=os.open(seg,os.O_RDONLY|o_dir|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+                dir_stack.append(cur_fd);cur_parts.append(seg);cur_fd=nxt_fd
+        return ('dir',base_path,-1)
+    finally:
+        if cur_fd>=0:
+            try:os.close(cur_fd)
+            except OSError:pass
+        for dfd in dir_stack:
+            try:os.close(dfd)
+            except OSError:pass
+        os.close(base_fd)
+def _trim_utf8(b,truncated):
+    n=len(b)
+    if not truncated or n<=0:return n
+    cont=0
+    while cont<3 and n-1-cont>=0 and (b[n-1-cont]&0xC0)==0x80:
+        cont+=1
+    lead_idx=n-1-cont
+    if lead_idx<0:return n
+    lead=b[lead_idx]
+    if (lead&0x80)==0:exp=1
+    elif 0xC2<=lead<=0xDF:exp=2
+    elif 0xE0<=lead<=0xEF:exp=3
+    elif 0xF0<=lead<=0xF4:exp=4
+    else:exp=0
+    return lead_idx if 2<=exp<=4 and cont+1<exp else n
+en=os.environ.get('LUMA_LANG','zh').lower().startswith('en')
+raw=sys.argv[1]
+max_bytes=max(1,int(sys.argv[2]))
+focus_line=max(0,int(sys.argv[3])) if len(sys.argv)>3 else 0
+focus_end_line=max(0,int(sys.argv[4])) if len(sys.argv)>4 else 0
+allowed=sys.argv[5] if len(sys.argv)>5 and sys.argv[5] else None
+fd=-1
+try:
+    kind,p,fd=_open_safe_target(raw,allowed)
+    if kind=='dir':
+        print(json.dumps({'kind':'dir'}))
+        sys.exit(0)
+    size=os.fstat(fd).st_size
+    mime=mimetypes.guess_type(p)[0] or ''
+    with os.fdopen(fd,'rb') as f:
+        fd=-1
+        prefix=bytearray()
+        remaining=max_bytes+1
+        has_nul=False
+        while remaining>0:
+            chunk=f.read(min(65536,remaining))
+            if not chunk:break
+            prefix.extend(chunk)
+            remaining-=len(chunk)
+            if not has_nul and b'\x00' in chunk:
+                has_nul=True
+            if has_nul and len(prefix)>=4096:break
+        header=bytes(prefix[:4096])
+        def emit_binary():
+            print(json.dumps({'kind':'binary','size':size,'mime':mime,'headerB64':base64.b64encode(header).decode('ascii')}))
+            sys.exit(0)
+        if has_nul:emit_binary()
+        if not prefix:
+            print(json.dumps({'kind':'text','size':0,'startLine':1,'truncated':False,'mime':mime,'headerB64':'','dataB64':''}))
+            sys.exit(0)
+        prefix_truncated=len(prefix)>max_bytes
+        raw_len=max_bytes if prefix_truncated else len(prefix)
+        valid_len=_trim_utf8(prefix[:raw_len],prefix_truncated)
+        prefix_slice=bytes(prefix[:valid_len])
+        try:prefix_slice.decode('utf-8')
+        except UnicodeDecodeError:emit_binary()
+        ctx_before=64
+        norm_focus=focus_line if focus_line>1 else 0
+        norm_end=focus_end_line if focus_end_line>=norm_focus and norm_focus>0 else norm_focus
+        if not prefix_truncated or norm_focus==0:
+            out_size=max(size,len(prefix)) if prefix_truncated else len(prefix)
+            print(json.dumps({'kind':'text','size':out_size,'startLine':1,'truncated':prefix_truncated,'mime':mime,'headerB64':base64.b64encode(header).decode('ascii'),'dataB64':base64.b64encode(prefix_slice).decode('ascii')}))
+            sys.exit(0)
+        complete_lines=prefix_slice.count(b'\n')
+        covered=norm_focus<=complete_lines and (norm_end<=complete_lines or norm_focus<=ctx_before+1)
+        if covered:
+            print(json.dumps({'kind':'text','size':max(size,len(prefix)),'startLine':1,'truncated':True,'mime':mime,'headerB64':base64.b64encode(header).decode('ascii'),'dataB64':base64.b64encode(prefix_slice).decode('ascii')}))
+            sys.exit(0)
+        context_start=max(1,norm_focus-ctx_before)
+        before_budget=max_bytes//4
+        before_lines=collections.deque()
+        before_bytes=0
+        pending=bytearray()
+        pending_too_large=False
+        window=bytearray()
+        window_start=norm_focus
+        in_window=False
+        reached_focus=False
+        hit_limit=False
+        cur_line=1
+        def process_chunk(chunk):
+            global before_bytes,pending_too_large,window_start,in_window,reached_focus,hit_limit,cur_line
+            pos=0
+            clen=len(chunk)
+            if in_window:
+                need=max_bytes-len(window)
+                if need<=0:
+                    hit_limit=True
+                    return
+                if clen>need:
+                    part=chunk[:need]
+                    if b'\x00' in part:emit_binary()
+                    window.extend(part)
+                    hit_limit=True
+                else:
+                    if b'\x00' in chunk:emit_binary()
+                    window.extend(chunk)
+                return
+            if cur_line<context_start:
+                nl_count=chunk.count(b'\n')
+                if cur_line+nl_count<context_start:
+                    if b'\x00' in chunk:emit_binary()
+                    cur_line+=nl_count
+                    return
+                while cur_line<context_start:
+                    idx=chunk.find(b'\n',pos)
+                    if idx<0:break
+                    if b'\x00' in chunk[pos:idx+1]:emit_binary()
+                    cur_line+=1
+                    pos=idx+1
+            while pos<clen:
+                if cur_line>=norm_focus:
+                    in_window=True
+                    reached_focus=True
+                    window_start=before_lines[0][0] if before_lines else norm_focus
+                    for _,lb in before_lines:window.extend(lb)
+                    before_lines.clear();before_bytes=0
+                    tail=chunk[pos:]
+                    need=max_bytes-len(window)
+                    if need<=0:
+                        hit_limit=True
+                        return
+                    if len(tail)>need:
+                        part=tail[:need]
+                        if b'\x00' in part:emit_binary()
+                        window.extend(part)
+                        hit_limit=True
+                    else:
+                        if b'\x00' in tail:emit_binary()
+                        window.extend(tail)
+                    return
+                idx=chunk.find(b'\n',pos)
+                seg=chunk[pos:idx+1] if idx>=0 else chunk[pos:]
+                if b'\x00' in seg:emit_binary()
+                if before_budget>0:
+                    if not pending_too_large:
+                        if len(pending)+len(seg)<=before_budget:
+                            pending.extend(seg)
+                        else:
+                            pending_too_large=True
+                            pending.clear()
+                            before_lines.clear()
+                            before_bytes=0
+                if idx>=0:
+                    if before_budget>0 and not pending_too_large:
+                        lb=bytes(pending)
+                        before_lines.append((cur_line,lb))
+                        before_bytes+=len(lb)
+                        while len(before_lines)>ctx_before or before_bytes>before_budget:
+                            _,rem=before_lines.popleft()
+                            before_bytes-=len(rem)
+                    pending.clear()
+                    pending_too_large=False
+                    cur_line+=1
+                    pos=idx+1
+                else:
+                    pos=clen
+        process_chunk(bytes(prefix))
+        while not hit_limit:
+            chunk=f.read(65536)
+            if not chunk:break
+            process_chunk(chunk)
+        if not reached_focus:
+            out_bytes=prefix_slice
+            out_start=1
+        else:
+            valid=_trim_utf8(window,hit_limit)
+            out_bytes=bytes(window[:valid])
+            try:out_bytes.decode('utf-8')
+            except UnicodeDecodeError:emit_binary()
+            out_start=window_start
+        print(json.dumps({'kind':'text','size':max(size,len(prefix)),'startLine':out_start,'truncated':True,'mime':mime,'headerB64':base64.b64encode(header).decode('ascii'),'dataB64':base64.b64encode(out_bytes).decode('ascii')}))
+except FileNotFoundError:raise SystemExit(('File not found: ' if en else '找不到文件：')+raw)
+except PermissionError:raise SystemExit(('Permission denied reading file: ' if en else '没有文件读取权限：')+raw)
+except (OSError,ValueError) as error:raise SystemExit(str(error))
+finally:
+    if fd>=0:
+        try:os.close(fd)
+        except OSError:pass
+""".trimIndent()
+        internal fun parseGuestBoundedTextPreview(
+            payload: JSONObject,
+            fallbackName: String,
+            fallbackMime: String,
+        ): io.github.modao7067.luma.gui.session.BoundedTextPreview {
+            return when (payload.optString("kind")) {
+                "dir" -> io.github.modao7067.luma.gui.session.BoundedTextPreview.Directory
+                "binary" -> {
+                    val totalBytes = if (payload.has("size") && !payload.isNull("size")) {
+                        payload.getLong("size").coerceAtLeast(0L)
+                    } else {
+                        null
+                    }
+                    val headerBytes = payload.optString("headerB64")
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { java.util.Base64.getDecoder().decode(it) }
+                        ?: ByteArray(0)
+                    val baseMime = fallbackMime
+                        .takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                        ?: payload.optString("mime").ifBlank { fallbackMime }
+                    val sniffedMime = MediaSourcePolicy.sniff(headerBytes, baseMime)
+                    io.github.modao7067.luma.gui.session.BoundedTextPreview.Loaded(
+                        name = fallbackName,
+                        mimeType = sniffedMime,
+                        result = io.github.modao7067.luma.gui.session.PreviewFileReadResult.Binary(totalBytes),
+                    )
+                }
+                "text" -> {
+                    val totalBytes = if (payload.has("size") && !payload.isNull("size")) {
+                        payload.getLong("size").coerceAtLeast(0L)
+                    } else {
+                        null
+                    }
+                    val startLine = payload.optInt("startLine", 1).coerceAtLeast(1)
+                    val truncated = payload.optBoolean("truncated", false)
+                    val headerBytes = payload.optString("headerB64")
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { java.util.Base64.getDecoder().decode(it) }
+                        ?: ByteArray(0)
+                    val dataBytes = payload.optString("dataB64")
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { java.util.Base64.getDecoder().decode(it) }
+                        ?: ByteArray(0)
+                    val baseMime = fallbackMime
+                        .takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                        ?: payload.optString("mime").ifBlank { fallbackMime }
+                    val sniffedMime = MediaSourcePolicy.sniff(headerBytes, baseMime)
+                    io.github.modao7067.luma.gui.session.BoundedTextPreview.Loaded(
+                        name = fallbackName,
+                        mimeType = sniffedMime,
+                        result = io.github.modao7067.luma.gui.session.PreviewFileReadResult.Text(
+                            text = String(dataBytes, Charsets.UTF_8),
+                            startLineNumber = startLine,
+                            truncated = truncated,
+                            totalBytes = totalBytes,
+                        ),
+                    )
+                }
+                else -> throw IOException(tr("无法解析文件预览结果", "Unable to parse file preview response"))
+            }
+        }
+        private val serviceLocks = ConcurrentHashMap<String, Mutex>()
+        private val nativeAssetsLock = Any()
+        private val serviceLaunchStageLock = Any()
+        private val prunedRevisions = ConcurrentHashMap.newKeySet<String>()
         private val globalUsageStageLock = Any()
+        private val fastProbeHttp by lazy {
+            OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .retryOnConnectionFailure(false)
+                .followRedirects(false)
+                .connectTimeout(1_500, TimeUnit.MILLISECONDS)
+                .readTimeout(1_500, TimeUnit.MILLISECONDS)
+                .callTimeout(1_500, TimeUnit.MILLISECONDS)
+                .build()
+        }
+        internal fun serviceLockFor(environment: String, service: String): Mutex =
+            serviceLocks.computeIfAbsent("$environment:$service") { Mutex() }
+        internal fun readSavedLoopbackUrl(stateFile: File, expectedPrefix: String): String? {
+            if (!stateFile.isFile) return null
+            val url = runCatching { JSONObject(stateFile.readText()).optString("url") }.getOrNull()
+                ?.takeIf { it.startsWith(expectedPrefix) } ?: return null
+            val uri = runCatching { URI(url) }.getOrNull() ?: return null
+            if (uri.host != "127.0.0.1" || uri.port !in 1..65535) return null
+            return url
+        }
+        internal fun stageNativeBinaryIfNeeded(source: File, target: File, applyMode: (File) -> Unit): Boolean {
+            val expectedLength = source.length()
+            val expectedMtimeSec = source.lastModified() / 1000L
+            if (target.isFile && target.canExecute() && target.length() == expectedLength && target.lastModified() / 1000L == expectedMtimeSec &&
+                runCatching { target.readBytes().contentEquals(source.readBytes()) }.getOrDefault(false)) {
+                return false
+            }
+            val tmp = File(target.parentFile, "${target.name}.${UUID.randomUUID()}.tmp")
+            try {
+                source.inputStream().use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
+                applyMode(tmp)
+                tmp.setLastModified(source.lastModified())
+                if (!tmp.renameTo(target)) {
+                    target.delete()
+                    check(tmp.renameTo(target)) { tr("无法部署原生服务启动器", "Failed to stage native service launcher") }
+                }
+                applyMode(target)
+                return true
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+        internal suspend fun probeNativeCliHealthFast(url: String, token: String, lang: String = LumaI18n.langCode()): JSONObject? = coroutineScope {
+            val request = Request.Builder().url("$url/health")
+                .header("Authorization", "Bearer $token")
+                .header("X-Luma-Lang", lang)
+                .build()
+            val call = fastProbeHttp.newCall(request)
+            val finished = AtomicBoolean(false)
+            val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { if (!finished.get()) call.cancel() }
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    currentCoroutineContext().ensureActive()
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) return@withContext null
+                        val source = response.body.source()
+                        if (source.request(1024L * 1024L + 1)) return@withContext null
+                        JSONObject(source.readUtf8())
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                null
+            } finally {
+                finished.set(true)
+                watcher.cancel()
+            }
+        }
+        internal fun verifyAuthenticatedUpgradeDirect(url: String, token: String, timeoutMs: Int = 3_000) {
+            val uri = URI(url)
+            if (uri.port !in 1..65535) throw IOException(tr("Codex 服务认证失败，请重连；不会重新发送上一条输入", "Codex service authentication failed; reconnect (last input will not be resent)"))
+            Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress("127.0.0.1", uri.port), timeoutMs)
+                socket.soTimeout = timeoutMs
+                val request = "GET / HTTP/1.1\r\nHost: 127.0.0.1:${uri.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer $token\r\n\r\n"
+                socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+                socket.getOutputStream().flush()
+                val status = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
+                if (!status.contains(" 101 ")) throw IOException(tr("Codex 服务认证失败，请重连；不会重新发送上一条输入", "Codex service authentication failed; reconnect (last input will not be resent)"))
+            }
+        }
+        internal suspend fun awaitProcessOutput(
+            process: java.lang.Process,
+            reader: Thread,
+            output: ByteArrayOutputStream,
+            timeoutMs: Long,
+            onTimeout: () -> Nothing,
+        ): String {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            try {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) {
+                        process.destroyForcibly()
+                        runCatching { reader.join(300) }
+                        onTimeout()
+                    }
+                    val stepMs = minOf(100L, maxOf(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs)))
+                    val finished = try {
+                        process.waitFor(stepMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        process.destroyForcibly()
+                        runCatching { reader.join(300) }
+                        Thread.currentThread().interrupt()
+                        throw CancellationException("Process interrupted")
+                    }
+                    if (finished) break
+                }
+            } catch (e: CancellationException) {
+                process.destroyForcibly()
+                runCatching { reader.join(300) }
+                throw e
+            }
+            runCatching { reader.join(2_000) }
+            return output.toString("UTF-8")
+        }
         internal data class ManagedProtectedTarget(val guestPath: String, val allowedPrefix: String?)
         private data class ManagedMediaDir(val subPath: String, val directChildOnly: Boolean, val forbidJson: Boolean)
         private val managedMediaDirs = listOf(

@@ -12,7 +12,11 @@ import androidx.compose.ui.unit.IntSize
 import com.caverock.androidsvg.SVG
 import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
 import io.github.modao7067.luma.gui.session.ResolvedMedia
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -144,6 +148,36 @@ internal object MediaFrameCache {
     fun clear() = delegate.clear()
 }
 
+internal const val MAX_SVG_BYTES = 4L * 1024 * 1024
+
+internal fun readBoundedSvgBytes(input: InputStream, maxBytes: Long = MAX_SVG_BYTES): ByteArray {
+    require(maxBytes > 0L)
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0L
+    var magic0 = -1
+    var magic1 = -1
+    while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        if (magic0 < 0) {
+            magic0 = buf[0].toInt() and 0xFF
+            if (n >= 2) magic1 = buf[1].toInt() and 0xFF
+        } else if (magic1 < 0) {
+            magic1 = buf[0].toInt() and 0xFF
+        }
+        if (magic0 == 0x1F && magic1 == 0x8B) {
+            throw IOException("Compressed SVGZ stream is not supported")
+        }
+        total += n
+        if (total > maxBytes) {
+            throw IOException("SVG exceeds size limit")
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
 internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimension: Int, page: Int): MediaFrame {
     val pin = SessionMediaResolver.pinUri(media.uri)
     try {
@@ -163,8 +197,15 @@ internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimensi
             } }
         }
         if (media.mimeType == "image/svg+xml") {
+            if (media.sizeBytes > MAX_SVG_BYTES) error(tr("SVG 文件过大", "SVG file is too large"))
+            val localFile = uri.path?.takeIf { uri.scheme == "file" }?.let(::File)
+            if (localFile != null && localFile.isFile && localFile.length() > MAX_SVG_BYTES) {
+                error(tr("SVG 文件过大", "SVG file is too large"))
+            }
             SVG.setInternalEntitiesEnabled(false)
-            val svg = context.contentResolver.openInputStream(uri)?.use { SVG.getFromInputStream(it) } ?: error(tr("无法读取 SVG", "Unable to read SVG"))
+            val svgBytes = context.contentResolver.openInputStream(uri)?.use { readBoundedSvgBytes(it) }
+                ?: error(tr("无法读取 SVG", "Unable to read SVG"))
+            val svg = SVG.getFromInputStream(ByteArrayInputStream(svgBytes))
             val box = svg.documentViewBox
             val width = svg.documentWidth.takeIf { it > 0f } ?: box?.width() ?: 512f
             val height = svg.documentHeight.takeIf { it > 0f } ?: box?.height() ?: 512f

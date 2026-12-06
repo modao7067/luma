@@ -47,6 +47,7 @@ ORIGIN_RULES = [
     ('*/libproot_loader.so', 'build:proot', 'tools/build-native-proot.py'),
     ('*/libluma_compute.so', 'build:compute', 'runtime/noroot/scripts/build-compute-check.sh'),
     ('*/libluma_exec.so', 'build:compute', 'runtime/noroot/scripts/build-compute-check.sh'),
+    ('*/libluma_service_launch.so', 'build:service-launch', 'runtime/root/scripts/build-service-launch.sh'),
     ('*/libtermux.so', 'build:termux', 'shared/terminal-emulator/build-native.sh'),
 ]
 
@@ -61,18 +62,36 @@ def sha256_file(path):
 
 def elf_digest(path):
     data = Path(path).read_bytes()
-    if len(data) < 0x40 or data[:4] != b'\x7fELF':
+    size = len(data)
+    if size < 0x40 or data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
         raise ValueError('Not an ELF64 file')
     shoff = struct.unpack_from('<Q', data, 0x28)[0]
     shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3A)
+    if shentsize < 64 or shnum == 0 or shstrndx >= shnum:
+        raise ValueError('Invalid ELF64 section table')
+    if shoff > size or shnum * shentsize > size - shoff:
+        raise ValueError('ELF64 section table out of bounds')
     headers = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize) for i in range(shnum)]
-    names_at = headers[shstrndx][4]
+    shstr = headers[shstrndx]
+    names_at, names_size = shstr[4], shstr[5]
+    if names_at > size or names_size > size - names_at:
+        raise ValueError('ELF64 section name table out of bounds')
+    names_end = names_at + names_size
     digest = hashlib.sha256()
     for header in headers:
-        name = data[names_at + header[0]:data.index(b'\0', names_at + header[0])].decode()
+        if header[0] >= names_size:
+            raise ValueError('ELF64 section name offset out of bounds')
+        name_start = names_at + header[0]
+        name_end = data.find(b'\0', name_start, names_end)
+        if name_end < 0:
+            raise ValueError('Unterminated ELF64 section name')
+        name = data[name_start:name_end].decode()
         if not name or name.startswith('.debug') or name in ('.symtab', '.strtab', '.shstrtab') or header[1] == 8:
             continue
-        digest.update(name.encode() + b'\0' + data[header[4]:header[4] + header[5]])
+        sec_off, sec_size = header[4], header[5]
+        if sec_off > size or sec_size > size - sec_off:
+            raise ValueError('ELF64 section payload out of bounds')
+        digest.update(name.encode() + b'\0' + data[sec_off:sec_off + sec_size])
     return digest.hexdigest()
 
 
@@ -162,8 +181,16 @@ def download(url, target, sha256):
     target.parent.mkdir(parents=True, exist_ok=True)
     if not (target.is_file() and sha256_file(target) == sha256):
         print('download', url)
-        with urllib.request.urlopen(url, timeout=300) as response, open(target, 'wb') as out:
-            shutil.copyfileobj(response, out)
+        tmp = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, open(tmp, 'wb') as out:
+                shutil.copyfileobj(response, out)
+            if sha256_file(tmp) != sha256:
+                raise SystemExit(f'sha256 mismatch for {url}')
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
     if sha256_file(target) != sha256:
         raise SystemExit(f'sha256 mismatch for {url}')
 
@@ -240,6 +267,17 @@ def cmd_fetch(args):
         ndk = resolve_ndk()
         env = dict(os.environ, ANDROID_NDK_HOME=str(ndk))
         rc = run_step(['bash', str(REPO / 'shared/terminal-emulator/build-native.sh')], env=env)
+        if rc:
+            return rc
+    if missing('build:service-launch') and not args.no_native:
+        env = dict(os.environ)
+        if not env.get('LUMA_MUSL_GCC') and not env.get('LUMA_ZIG') and not env.get('ZIG'):
+            has_musl = bool(shutil.which('aarch64-linux-musl-gcc')) or (
+                os.uname().machine == 'aarch64' and bool(shutil.which('musl-gcc'))
+            )
+            if not has_musl:
+                env['LUMA_ZIG'] = str(resolve_zig())
+        rc = run_step(['bash', str(REPO / 'runtime/root/scripts/build-service-launch.sh')], env=env)
         if rc:
             return rc
     if missing('build:ghostty') and not args.no_native:

@@ -211,4 +211,17 @@ class NativeCliProjectionTest {
         assertEquals(listOf("opt_0_0", "opt_0_1"), req.questions.single().optionValues)
     }
 
+    @Test fun mediaProjectionFiltersDisallowedAndroidUriSchemes() {
+        val snapshot = JSONObject(
+            """{"messages":[{"id":"m1","role":"assistant","text":"media","status":"completed","media":[""" +
+                """{"source":"content://com.android.providers/1","name":"bad1","mimeType":"image/png"},""" +
+                """{"source":"android.resource://pkg/1","name":"bad2","mimeType":"image/png"},""" +
+                """{"source":"   ","name":"empty","mimeType":"image/png"},""" +
+                """{"source":"https://example.com/a.png","name":"ok1","mimeType":"image/png"},""" +
+                """{"source":"/workspace/chart.png","name":"ok2","mimeType":"image/png"}]}]}""",
+        )
+        val media = NativeCliProjection.view(snapshot, initial).messages.single().media
+        assertEquals(listOf("https://example.com/a.png", "/workspace/chart.png"), media.map { it.source })
+    }
+
 }

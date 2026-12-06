@@ -65,7 +65,7 @@ try{
  if(requested==='~'||requested.startsWith('~/'))requested=path.join(os.homedir(),requested.slice(1));
  requested=path.resolve('/workspace',requested);
  const safeTarget=safeGuestPath(requested);
- fd=fs.openSync(safeTarget,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);
+ fd=fs.openSync(safeTarget,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
  const info=fs.fstatSync(fd);if(!info.isFile())throw new Error(tr('只能预览普通文件','Only regular files can be previewed'));
  if(mode==='ansi'){
   const data=Buffer.alloc(Math.min(TEXT,info.size));let n=0;

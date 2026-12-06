@@ -137,7 +137,7 @@ public final class GuiRuntimeBridge {
                     .put("backend","linux").put("cwd","/workspace")
                     .put("args",new JSONArray(Arrays.asList("/bin/bash","--login","-c",script)))
                     .put("listen",new JSONObject().put("host","127.0.0.1").put("port",0))
-                    .put("probe",new JSONObject().put("type","http").put("path","/api/info").put("okStatus","401"))
+                    .put("probe",new JSONObject().put("type","http").put("path","/api/info").put("okStatus","200,401"))
                     .put("restartPolicy","never");
                 status=tasks.startTask(request);
             }
@@ -165,34 +165,122 @@ public final class GuiRuntimeBridge {
         int port=listen!=null?listen.optInt("port",-1):-1;
         int pid=status.optInt("pid",-1);
         if(port<=0||port>65535||pid<2)return;
-        if(hasEstablishedClients(port)||hasNonMcpBackgroundChild(pid,new File("/proc")))return;
+        String envKey=checkOpenCodeActive?"OPENCODE_PASSWORD":"LUMA_CODEX_REMOTE_TOKEN";
+        File procDir=new File("/proc");
+        if(hasActiveClients(port,pid,new File("/proc/net/tcp"),new File("/proc/net/tcp6"),procDir,envKey)||hasNonMcpBackgroundChild(pid,procDir))return;
         if(checkOpenCodeActive&&!isOpenCodeSessionIdle(context,port))return;
-        if(hasEstablishedClients(port)||hasNonMcpBackgroundChild(pid,new File("/proc")))return;
+        if(hasActiveClients(port,pid,new File("/proc/net/tcp"),new File("/proc/net/tcp6"),procDir,envKey)||hasNonMcpBackgroundChild(pid,procDir))return;
         tasks.stopTask(id,1_500L,false);
     }
     static boolean hasEstablishedClients(int port){
         return hasEstablishedClients(port,new File("/proc/net/tcp"),new File("/proc/net/tcp6"));
     }
     static boolean hasEstablishedClients(int port,File tcp4,File tcp6){
+        Boolean tcp=checkEstablishedClients(port,tcp4,tcp6);
+        return tcp==null||tcp;
+    }
+    static boolean hasActiveClients(int port,int daemonPid,File tcp4,File tcp6,File procDir,String expectedEnvKey){
         if(port<=0||port>65535)return false;
+        Boolean tcp=checkEstablishedClients(port,tcp4,tcp6);
+        if(tcp!=null)return tcp;
+        return hasAttachedClientProcess(port,daemonPid,procDir,expectedEnvKey);
+    }
+    private static Boolean checkEstablishedClients(int port,File tcp4,File tcp6){
+        if(port<=0||port>65535)return Boolean.FALSE;
         String hexPort=String.format(Locale.ROOT,"%04X",port);
         Set<String> v4Targets=Collections.singleton("0100007F:"+hexPort);
         Set<String> v6Targets=new HashSet<>(Arrays.asList(
             "0000000000000000FFFF00000100007F:"+hexPort,
             "00000000000000000000000001000000:"+hexPort));
-        return hasEstablishedSocketInFile(tcp4,v4Targets)||hasEstablishedSocketInFile(tcp6,v6Targets);
+        Boolean r4=checkEstablishedSocketInFile(tcp4,v4Targets);
+        if(Boolean.TRUE.equals(r4))return Boolean.TRUE;
+        Boolean r6=checkEstablishedSocketInFile(tcp6,v6Targets);
+        if(Boolean.TRUE.equals(r6))return Boolean.TRUE;
+        if(r4==null&&r6==null)return null;
+        return Boolean.FALSE;
     }
-    private static boolean hasEstablishedSocketInFile(File procFile,Set<String> targets){
-        if(procFile==null||!procFile.isFile())return false;
+    private static Boolean checkEstablishedSocketInFile(File procFile,Set<String> targets){
+        if(procFile==null||!procFile.isFile())return null;
         try{
             List<String> lines=Files.readAllLines(procFile.toPath(),StandardCharsets.UTF_8);
             for(int i=1;i<lines.size();i++){
                 String[] parts=lines.get(i).trim().split("\\s+");
                 if(parts.length>=4&&"01".equals(parts[3])&&targets.contains(parts[1].toUpperCase(Locale.ROOT))){
-                    return true;
+                    return Boolean.TRUE;
                 }
             }
-        }catch(Exception ignored){}
+            return Boolean.FALSE;
+        }catch(Exception ignored){
+            return null;
+        }
+    }
+    static boolean hasAttachedClientProcess(int port,int daemonPid,File procDir,String expectedEnvKey){
+        if(procDir==null||!procDir.isDirectory())return true;
+        File[] entries=procDir.listFiles();
+        if(entries==null)return true;
+        Map<Integer,List<Integer>> byPpid=new HashMap<>();
+        List<Integer> alivePids=new ArrayList<>();
+        for(File entry:entries){
+            String name=entry.getName();
+            if(!isDigits(name))continue;
+            int candidatePid;
+            try{candidatePid=Integer.parseInt(name);}catch(NumberFormatException ignored){continue;}
+            Integer ppid=readAlivePpid(entry);
+            if(ppid==null)continue;
+            alivePids.add(candidatePid);
+            byPpid.computeIfAbsent(ppid,k->new ArrayList<>()).add(candidatePid);
+        }
+        Set<Integer> excluded=new HashSet<>();
+        excluded.add(android.os.Process.myPid());
+        if(daemonPid>0){
+            ArrayDeque<Integer> queue=new ArrayDeque<>();
+            if(excluded.add(daemonPid))queue.add(daemonPid);
+            while(!queue.isEmpty()){
+                int cur=queue.poll();
+                List<Integer> kids=byPpid.get(cur);
+                if(kids==null)continue;
+                for(int kid:kids){
+                    if(excluded.add(kid))queue.add(kid);
+                }
+            }
+        }
+        String envPrefix=(expectedEnvKey==null||expectedEnvKey.isEmpty())?null:(expectedEnvKey+"=");
+        for(int otherPid:alivePids){
+            if(excluded.contains(otherPid))continue;
+            File entry=new File(procDir,String.valueOf(otherPid));
+            if(containsPortEndpoint(readCmdline(entry),port))return true;
+            byte[] envBytes=readFileBytes(new File(entry,"environ"),65_536);
+            if(envBytes.length>0&&hasMatchingEnvOrPort(envBytes,port,envPrefix))return true;
+        }
+        return false;
+    }
+    private static boolean hasMatchingEnvOrPort(byte[] envBytes,int port,String envPrefix){
+        int start=0;
+        for(int i=0;i<=envBytes.length;i++){
+            if(i<envBytes.length&&envBytes[i]!=0)continue;
+            if(i>start){
+                String item=new String(envBytes,start,i-start,StandardCharsets.UTF_8);
+                if(envPrefix!=null&&item.startsWith(envPrefix)&&item.length()>envPrefix.length())return true;
+                if(containsPortEndpoint(item.toLowerCase(Locale.ROOT),port))return true;
+            }
+            start=i+1;
+        }
+        return false;
+    }
+    private static boolean containsPortEndpoint(String text,int port){
+        if(text==null||text.isEmpty())return false;
+        String suffix=":"+port;
+        for(String host:new String[]{"127.0.0.1","localhost","[::1]"}){
+            String needle=host+suffix;
+            int from=0;
+            while(true){
+                int at=text.indexOf(needle,from);
+                if(at<0)break;
+                int after=at+needle.length();
+                if(after>=text.length()||text.charAt(after)<'0'||text.charAt(after)>'9')return true;
+                from=at+1;
+            }
+        }
         return false;
     }
     static boolean hasNonMcpBackgroundChild(int pid,File procDir){
@@ -389,7 +477,7 @@ public final class GuiRuntimeBridge {
                     .put("backend","linux").put("cwd","/workspace")
                     .put("args",new JSONArray(Arrays.asList("/bin/bash","--login","-c",script)))
                     .put("listen",new JSONObject().put("host","127.0.0.1").put("port",0))
-                    .put("probe",new JSONObject().put("type","http").put("path","/health").put("okStatus","401"))
+                    .put("probe",new JSONObject().put("type","http").put("path","/health").put("okStatus","200,401"))
                     .put("restartPolicy","never");
                 status=tasks.startTask(request);
             }

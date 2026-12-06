@@ -202,7 +202,11 @@ public final class CursorTrailView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         mAppliedFrameRate = -1f;
-        applyRequestedFrameRate(mState.isAnimating());
+        boolean animating = mState.isAnimating();
+        applyRequestedFrameRate(animating);
+        if (animating) {
+            scheduleNextFrame();
+        }
     }
 
     @Override

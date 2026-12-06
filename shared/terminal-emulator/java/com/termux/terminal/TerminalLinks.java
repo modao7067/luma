@@ -12,13 +12,13 @@ public final class TerminalLinks {
     public static boolean isSystemUri(String value){
         if(value==null)return false;Matcher m=SCHEME.matcher(value);if(!m.find())return false;
         String scheme=m.group(1).toLowerCase(Locale.ROOT);
-        if(Arrays.asList("file","javascript","data","intent","about").contains(scheme))return false;
+        if(Arrays.asList("file","javascript","data","intent","about","content","android-app","package","blob","vbscript").contains(scheme))return false;
         return value.substring(m.end()).startsWith("//")||Arrays.asList("mailto","tel","sms","smsto","geo","market").contains(scheme);
     }
     /** Validate a supplied OSC 8 destination; never search terminal text for one. */
     public static boolean isOpenable(String value){
         if(value==null||value.isEmpty())return false;
-        if(value.matches("(?is)^(?:javascript|data|intent|about):.*"))return false;
+        if(value.matches("(?is)^(?:javascript|data|intent|about|content|android-app|package|blob|vbscript):.*"))return false;
         if(COMPLETE_FILE.matcher(value).matches())return true;
         Matcher scheme=SCHEME.matcher(value);
         if(scheme.find())return scheme.group(1).equalsIgnoreCase("file")||isSystemUri(value);

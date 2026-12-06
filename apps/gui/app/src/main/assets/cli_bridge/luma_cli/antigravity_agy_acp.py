@@ -8,17 +8,22 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import urllib.parse
+import uuid
 from .acp import AcpSession
 from .antigravity import AntigravitySession
 from .antigravity_cli import (
+    _PARENT_TOOL_TEXT_LIMIT,
     _SWARM_BOARD_PING_RE,
+    _line_unique_step_index,
     _matching_bg_task_ids,
     _settle_terminal_child_messages,
     AgyChildTailMixin,
     agy_timer_condition,
     child_log_path,
     clean_agy_tool_output,
+    compact_tool_input,
     extract_agy_bg_log_path,
     extract_agy_bg_task_id,
     extract_agy_task_result,
@@ -30,15 +35,411 @@ from .antigravity_cli import (
     read_full_step,
     read_transcript,
     transcript_args,
+    truncate_tool_text,
 )
 from .base import display_content, image_blocks, item, parse_ts_ms, text
 from .external_browser import BrowserRelay
 from .i18n import lang_code, tr
-from .metrics import agy_acp_usage, agy_session_metrics
-from .transport import Rejected
+from .task_plan import build_task_plan, parse_agy_steps
+from .transport import Peer, Rejected
 
 AGY_ACP_PROTOCOL = "antigravity-agy-acp"
 FULL_ACCESS = "always-proceed"
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SHUTIL_WHICH = shutil.which
+_AGY_ACP_VERSION_CACHE_LOCK = threading.Lock()
+_AGY_ACP_VERSION_CACHE = {}
+_AGY_STANDBY_POOLS_LOCK = threading.Lock()
+_AGY_STANDBY_POOLS = {}
+
+def agy_standby_ttl_sec():
+    raw = os.environ.get("LUMA_AGY_STANDBY_TTL_SEC")
+    if raw is not None:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    bridge_raw = os.environ.get("LUMA_BRIDGE_IDLE_EXIT_SEC")
+    if bridge_raw is not None:
+        try:
+            bridge_val = int(bridge_raw)
+            if bridge_val < 300:
+                return max(0, bridge_val)
+        except ValueError:
+            pass
+    return 1800
+
+def _agy_default_gogc():
+    return os.environ.get("GOGC") or os.environ.get("LUMA_AGY_GOGC", "40")
+
+def _normalize_agy_cwd(cwd):
+    target = "/workspace" if cwd is None or cwd == "" else cwd
+    return os.path.realpath(target)
+
+def _probe_agy_binary(argv0, cwd, browser_config=""):
+    binary = shutil.which(argv0)
+    if not binary:
+        raise Rejected(tr("未找到 agy；请在当前运行环境的普通终端安装 agy（1.5.0 及以上）并完成原生登录。",
+                          "agy not found; install agy (1.5.0 or newer) in a regular terminal of the current environment and sign in."))
+    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN and shutil.which is _ORIG_SHUTIL_WHICH
+    cache_key = None
+    if use_cache:
+        try:
+            real_bin = os.path.realpath(binary)
+            st = os.stat(real_bin)
+            cache_key = (real_bin, st.st_mtime_ns, st.st_size)
+        except OSError:
+            cache_key = None
+        if cache_key is not None:
+            with _AGY_ACP_VERSION_CACHE_LOCK:
+                cached_ver = _AGY_ACP_VERSION_CACHE.get(cache_key)
+            if cached_ver is not None:
+                if cached_ver < (1, 5, 0):
+                    raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
+                                      "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
+                return
+    env = os.environ.copy()
+    env["LUMA_LANG"] = lang_code()
+    if browser_config:
+        env["LUMA_BROWSER_CONFIG"] = browser_config
+    try:
+        version = subprocess.run([argv0, "--version"], env=env, cwd=cwd,
+                                 capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Rejected(tr("agy 版本探测失败；请在普通终端核对 agy 安装状态。",
+                          "Failed to probe agy version; check agy installation in a regular terminal.")) from exc
+    match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
+    if version.returncode or not match:
+        raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
+                          "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
+    parsed_ver = tuple(map(int, match.groups()))
+    if cache_key is not None:
+        with _AGY_ACP_VERSION_CACHE_LOCK:
+            if len(_AGY_ACP_VERSION_CACHE) >= 16:
+                _AGY_ACP_VERSION_CACHE.clear()
+            _AGY_ACP_VERSION_CACHE[cache_key] = parsed_ver
+    if parsed_ver < (1, 5, 0):
+        raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
+                          "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
+
+def _write_private_redirect_json(path, payload):
+    target = pathlib.Path(path)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+        os.replace(str(tmp), str(target))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+def _close_peer_quietly(peer):
+    if peer is None:
+        return
+    peer.event = lambda _frame: None
+    peer.exited = lambda _err: None
+    try:
+        peer.close()
+    except Exception:
+        pass
+
+class _StandbyEntry:
+    def __init__(self, skip_permissions, cwd, browser_file):
+        self.skip_permissions = bool(skip_permissions)
+        self.cwd = cwd
+        self.norm_cwd = _normalize_agy_cwd(cwd)
+        self.browser_file = str(browser_file)
+        self.peer = None
+        self.info = None
+        self.buffered_events = []
+        self.ready = False
+        self.cancelled = False
+        self.claimed = False
+        self.created_ts = time.monotonic()
+        self.ready_ts = 0.0
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.worker_thread = None
+
+    def on_event(self, frame):
+        with self.lock:
+            if not self.claimed and len(self.buffered_events) < 64:
+                self.buffered_events.append(frame)
+
+    def on_exit(self, _error):
+        with self.lock:
+            self.ready = False
+        self.done.set()
+
+    def close(self):
+        with self.lock:
+            self.cancelled = True
+            self.ready = False
+            peer = self.peer
+            self.peer = None
+        self.done.set()
+        _close_peer_quietly(peer)
+        try:
+            pathlib.Path(self.browser_file).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+class _AgyStandbyPool:
+    def __init__(self, state_dir):
+        self.state_dir = pathlib.Path(state_dir)
+        self.standby_dir = self.state_dir / ".agy-standby"
+        self.lock = threading.Lock()
+        self.entry = None
+        self.last_client_ts = time.monotonic()
+
+    def _entry_alive_locked(self, entry):
+        if entry is None or entry.cancelled:
+            return False
+        if not entry.done.is_set():
+            return True
+        if not entry.ready or entry.peer is None:
+            return False
+        if entry.peer.closed or entry.peer.proc.poll() is not None:
+            return False
+        return True
+
+    def prewarm(self, cwd="/workspace", skip_permissions=False, replace=False, client_ts=None):
+        ttl = agy_standby_ttl_sec()
+        if ttl <= 0:
+            return False
+        resolved_cwd = _normalize_agy_cwd(cwd)
+        if not os.path.isdir(resolved_cwd):
+            fallback = "/workspace" if os.path.isdir("/workspace") else "/"
+            resolved_cwd = _normalize_agy_cwd(fallback)
+        skip = bool(skip_permissions)
+        stale = None
+        with self.lock:
+            if client_ts is not None:
+                self.last_client_ts = max(self.last_client_ts, client_ts)
+            else:
+                self.last_client_ts = time.monotonic()
+            cur = self.entry
+            if cur is not None and not self._entry_alive_locked(cur):
+                stale = cur
+                self.entry = None
+                cur = None
+            if cur is not None:
+                matches = cur.skip_permissions == skip and cur.norm_cwd == resolved_cwd
+                if matches or not replace:
+                    return False
+                stale = cur
+                self.entry = None
+            try:
+                self.standby_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError:
+                return False
+            browser_file = self.standby_dir / f"browser-{uuid.uuid4().hex}.json"
+            entry = _StandbyEntry(skip, resolved_cwd, browser_file)
+            self.entry = entry
+        if stale is not None:
+            threading.Thread(target=stale.close, daemon=True, name="LumaAgyStandbyClose").start()
+        worker = threading.Thread(target=self._warm_worker, args=(entry,), daemon=True, name="LumaAgyPrewarm")
+        entry.worker_thread = worker
+        worker.start()
+        return True
+
+    def _warm_worker(self, entry):
+        relay = None
+        peer = None
+        handed_off = False
+        ok = False
+        try:
+            _probe_agy_binary("agy", entry.cwd)
+            with entry.lock:
+                if entry.cancelled:
+                    return
+            _write_private_redirect_json(entry.browser_file, {})
+            def abort_interactive(*_args):
+                entry.close()
+            relay = BrowserRelay(abort_interactive, abort_interactive)
+            env = os.environ.copy()
+            env["LUMA_LANG"] = lang_code()
+            env["LUMA_BROWSER_CONFIG"] = entry.browser_file
+            env["GOGC"] = _agy_default_gogc()
+            env.update(relay.xdg_environment(os.environ.get("PATH", "")))
+            command = [
+                "agy",
+                "acp",
+                "--stdio",
+                *(["--dangerously-skip-permissions"] if entry.skip_permissions else []),
+                "--add-dir",
+                entry.cwd,
+            ]
+            peer = Peer(command, entry.cwd, entry.on_event, entry.on_exit, env)
+            with entry.lock:
+                if entry.cancelled:
+                    return
+                entry.peer = peer
+                handed_off = True
+                peer.start_read()
+            client_caps = {
+                "fs": {"readTextFile": False, "writeTextFile": False},
+                "terminal": False,
+                "elicitation": {"form": {}},
+            }
+            info = peer.call(
+                "initialize",
+                {"protocolVersion": 1, "clientInfo": {"name": "luma", "version": "1"}, "clientCapabilities": client_caps},
+                timeout=20,
+                pause_for_user=False,
+            )
+            if info.get("protocolVersion") != 1:
+                return
+            if not any(m.get("id") == "oauth-personal" for m in info.get("authMethods", [])):
+                return
+            peer.call("authenticate", {"methodId": "oauth-personal"}, timeout=30, pause_for_user=False)
+            with self.lock:
+                with entry.lock:
+                    if not entry.cancelled and not peer.closed and peer.proc.poll() is None:
+                        entry.info = info
+                        entry.ready = True
+                        entry.ready_ts = time.monotonic()
+                        ok = True
+        except Exception:
+            ok = False
+        finally:
+            if relay is not None:
+                try:
+                    relay.close()
+                except Exception:
+                    pass
+            if peer is not None and not handed_off:
+                _close_peer_quietly(peer)
+            if not ok:
+                with self.lock:
+                    if self.entry is entry:
+                        self.entry = None
+                entry.close()
+            entry.done.set()
+
+    def claim(self, skip_permissions, session_cwd):
+        skip = bool(skip_permissions)
+        norm_session_cwd = _normalize_agy_cwd(session_cwd)
+        stale = None
+        candidate = None
+        with self.lock:
+            self.last_client_ts = time.monotonic()
+            cur = self.entry
+            if cur is None:
+                return None
+            if not self._entry_alive_locked(cur):
+                stale = cur
+                self.entry = None
+            elif cur.skip_permissions == skip and norm_session_cwd == _normalize_agy_cwd(cur.cwd):
+                candidate = cur
+                self.entry = None
+            else:
+                stale = cur
+                self.entry = None
+        if stale is not None:
+            threading.Thread(target=stale.close, daemon=True, name="LumaAgyStandbyClose").start()
+            return None
+        if candidate is None:
+            return None
+        candidate.done.wait(timeout=35.0)
+        with candidate.lock:
+            if candidate.cancelled or not candidate.ready or candidate.peer is None:
+                should_close = True
+            elif candidate.peer.closed or candidate.peer.proc.poll() is not None:
+                should_close = True
+            else:
+                candidate.claimed = True
+                peer = candidate.peer
+                candidate.peer = None
+                info = candidate.info
+                browser_file = candidate.browser_file
+                buffered = list(candidate.buffered_events)
+                candidate.buffered_events.clear()
+                should_close = False
+        if should_close:
+            candidate.close()
+            return None
+        return peer, info, browser_file, buffered
+
+    def has_live(self):
+        with self.lock:
+            cur = self.entry
+            if cur is None:
+                return False
+            if self._entry_alive_locked(cur):
+                return True
+            self.entry = None
+        cur.close()
+        return False
+
+    def reap_if_expired(self, last_client_ts=None):
+        ttl = agy_standby_ttl_sec()
+        now = time.monotonic()
+        to_close = None
+        with self.lock:
+            ref_ts = max(self.last_client_ts, last_client_ts or 0.0)
+            cur = self.entry
+            if cur is None:
+                return False
+            if not self._entry_alive_locked(cur) or ttl <= 0 or (now - ref_ts) >= ttl:
+                to_close = cur
+                self.entry = None
+        if to_close is not None:
+            to_close.close()
+            return True
+        return False
+
+    def close_all(self):
+        with self.lock:
+            cur = self.entry
+            self.entry = None
+        if cur is not None:
+            cur.close()
+            worker = getattr(cur, "worker_thread", None)
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(timeout=2.0)
+
+def _standby_pool_for(state_dir, create=True):
+    key = str(pathlib.Path(state_dir))
+    with _AGY_STANDBY_POOLS_LOCK:
+        pool = _AGY_STANDBY_POOLS.get(key)
+        if pool is None and create:
+            pool = _AgyStandbyPool(state_dir)
+            _AGY_STANDBY_POOLS[key] = pool
+        return pool
+
+def prewarm_agy_standby(state_dir, cwd="/workspace", skip_permissions=False, replace=False, client_ts=None):
+    return _standby_pool_for(state_dir, create=True).prewarm(cwd=cwd, skip_permissions=skip_permissions, replace=replace, client_ts=client_ts)
+
+def claim_agy_standby(state_dir, skip_permissions, session_cwd):
+    pool = _standby_pool_for(state_dir, create=False)
+    return None if pool is None else pool.claim(skip_permissions, session_cwd)
+
+def has_live_agy_standby(state_dir):
+    pool = _standby_pool_for(state_dir, create=False)
+    return False if pool is None else pool.has_live()
+
+def reap_idle_agy_standby(state_dir, last_client_ts=None):
+    pool = _standby_pool_for(state_dir, create=False)
+    return False if pool is None else pool.reap_if_expired(last_client_ts)
+
+def close_agy_standby(state_dir):
+    pool = _standby_pool_for(state_dir, create=False)
+    if pool is not None:
+        pool.close_all()
 
 def _full_access_option():
     return {
@@ -187,13 +588,17 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
     def _reset_parent_tracking(self):
         with self.lock:
             self.transcript_versions = {}
+            self._clear_child_tail_states()
             self.parent_offset = 0
+            self.parent_full_offset = 0
+            self.parent_full_last_index = -1
             self.parent_calls = []
             self.parent_children = set()
             self.parent_turn_settled = False
             self.background_tasks = set()
             self.settled_background_tasks = set()
             self.background_task_rows = {}
+            self.background_task_specs = {}
             self.background_task_logs = {}
             self.background_task_log_state = {}
             self.background_task_tailed = set()
@@ -283,23 +688,70 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         return super().release_blocker()
 
     def discover_binary(self):
-        if not shutil.which(self.argv[0]):
-            raise Rejected(tr("未找到 agy；请在当前运行环境的普通终端安装 agy（1.5.0 及以上）并完成原生登录。",
-                              "agy not found; install agy (1.5.0 or newer) in a regular terminal of the current environment and sign in."))
-        env = os.environ.copy()
-        env["LUMA_LANG"] = lang_code()
+        _probe_agy_binary(self.argv[0], self.config["cwd"], self.config.get("browserConfig", ""))
+
+    def _cleanup_standby_browser_file(self):
+        browser_file = getattr(self, "_standby_browser_file", None)
+        self._standby_browser_file = None
+        if browser_file:
+            try:
+                pathlib.Path(browser_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _take_preauthenticated_acp(self):
+        owner_dir = self.config.get("ownerDirectory")
+        if not owner_dir:
+            return None
+        state_dir = str(pathlib.Path(owner_dir).parent)
+        skip = self._saved_skip_permissions()
+        claimed = claim_agy_standby(state_dir, skip, self.config["cwd"])
+        if claimed is None:
+            return None
+        peer, info, browser_file, buffered_events = claimed
+        self.authenticating = False
+        self.auth_cancelled = False
+        self.auth_url_rejected = False
+        self.skip_permissions_active = skip
+        self.native_mode = ""
+        self.base_mode = self._saved_base_mode()
+        self.auth_browser = None
+        self._cleanup_standby_browser_file()
         if self.config.get("browserConfig"):
-            env["LUMA_BROWSER_CONFIG"] = self.config["browserConfig"]
-        try:
-            version = subprocess.run([self.argv[0], "--version"], env=env, cwd=self.config["cwd"],
-                                     capture_output=True, timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise Rejected(tr("agy 版本探测失败；请在普通终端核对 agy 安装状态。",
-                              "Failed to probe agy version; check agy installation in a regular terminal.")) from exc
-        match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
-        if version.returncode or not match or tuple(map(int, match.groups())) < (1, 5, 0):
-            raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
-                              "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
+            try:
+                _write_private_redirect_json(browser_file, {"redirect": self.config["browserConfig"]})
+                self._standby_browser_file = browser_file
+            except OSError:
+                try:
+                    peer.close()
+                except Exception:
+                    pass
+                try:
+                    pathlib.Path(browser_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None
+        else:
+            try:
+                pathlib.Path(browser_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+        dead = False
+        with peer.lock:
+            if peer.closed or peer.proc.poll() is not None:
+                dead = True
+            else:
+                peer.waiting_for_user = lambda: bool(self.pending_requests)
+                peer.event = self.event
+                peer.exited = self.exited
+                self.peer = peer
+        if dead:
+            self._cleanup_standby_browser_file()
+            _close_peer_quietly(peer)
+            return None
+        for ev in buffered_events:
+            self.event(ev)
+        return info
 
     def start(self, argv):
         self.authenticating = False
@@ -308,6 +760,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         self.skip_permissions_active = self._saved_skip_permissions()
         self.native_mode = ""
         self.base_mode = self._saved_base_mode()
+        self._cleanup_standby_browser_file()
         self.auth_browser = BrowserRelay(self.open_auth_browser, self.reject_auth_browser)
         command = [
             *argv,
@@ -315,8 +768,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             "--add-dir",
             self.config["cwd"],
         ]
+        overrides = dict(self.auth_browser.xdg_environment(os.environ.get("PATH", "")))
+        overrides["GOGC"] = _agy_default_gogc()
         try:
-            AcpSession.start(self, command, self.auth_browser.xdg_environment(os.environ.get("PATH", "")))
+            AcpSession.start(self, command, overrides)
         except Exception:
             self.auth_browser.close()
             raise
@@ -324,6 +779,9 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
     def _close_current_peer(self):
         self.tail_stop.set()
         self.tail_wake.set()
+        tail_thread = getattr(self, "tail_thread", None)
+        if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
+            tail_thread.join(timeout=2.0)
         self._clear_live_process_tasks()
         peer, self.peer = self.peer, None
         browser = getattr(self, "auth_browser", None)
@@ -331,20 +789,35 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         if peer:
             peer.event = lambda _frame: None
             peer.exited = lambda _error: None
-            with peer.write_lock:
-                peer.closed = True
-                if peer.proc.stdin and not peer.proc.stdin.closed:
+            peer.closed = True
+            write_lock = getattr(peer, "write_lock", None)
+            eof_sent = False
+            if peer.proc.stdin and not peer.proc.stdin.closed:
+                if write_lock is not None:
+                    if write_lock.acquire(blocking=False):
+                        try:
+                            if not peer.proc.stdin.closed:
+                                peer.proc.stdin.close()
+                            eof_sent = True
+                        except OSError:
+                            pass
+                        finally:
+                            write_lock.release()
+                else:
                     try:
                         peer.proc.stdin.close()
+                        eof_sent = True
                     except OSError:
                         pass
-            try:
-                peer.proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
+            if eof_sent:
+                try:
+                    peer.proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             peer.close()
         if browser:
             browser.close()
+        self._cleanup_standby_browser_file()
 
     def authenticate(self, info):
         try:
@@ -429,6 +902,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             if not settle_rows:
                 self.settled_background_tasks.clear()
             self.background_task_rows.clear()
+            if hasattr(self, "background_task_specs"):
+                self.background_task_specs.clear()
             if hasattr(self, "background_task_logs"):
                 self.background_task_logs.clear()
             if hasattr(self, "background_task_log_state"):
@@ -440,6 +915,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             self.in_autonomous_turn = False
             self.autonomous_running = False
             self.autonomous_open_tools.clear()
+            self.autonomous_row_ids.clear()
+            self.autonomous_catchup.clear()
+            self.catchup_tool_ids.clear()
+            self.catchup_tool_rows.clear()
             self.steer_submission = None
             if hasattr(self, "active_prompts"):
                 self.active_prompts.clear()
@@ -459,6 +938,17 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         if was_autonomous:
             self.update(running=False)
 
+    def destroy_resources(self):
+        self.tail_stop.set()
+        self.tail_wake.set()
+        tail_thread = getattr(self, "tail_thread", None)
+        if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
+            tail_thread.join(timeout=2.0)
+        with self.lock:
+            self._reset_parent_tracking()
+        self._cleanup_standby_browser_file()
+        super().destroy_resources()
+
     def finish_observer_close(self):
         self.tail_stop.set()
         self.tail_wake.set()
@@ -467,6 +957,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             tail_thread.join(timeout=2.0)
         with self.lock:
             self._clear_live_process_tasks()
+            self._reset_parent_tracking()
+        self._cleanup_standby_browser_file()
         super().finish_observer_close()
 
     def stop(self):
@@ -480,6 +972,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     row = self.rows.get(rid)
                     if row and row.get("status") in ("running", "in_progress", "pending"):
                         self.row({**row, "status": "cancelled"})
+                self.autonomous_row_ids.clear()
                 self.update(running=False)
         return result
 
@@ -505,8 +998,12 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             if ev == iv:
                 continue
             if "<truncated" in ev:
-                prefix = ev.split("<truncated", 1)[0].rstrip("\n\"\\")
+                prefix = ev.split("<truncated", 1)[0].rstrip("\n\"\\.")
                 if prefix and iv.startswith(prefix[:60]):
+                    continue
+            if "<truncated" in iv:
+                prefix = iv.split("<truncated", 1)[0].rstrip("\n\"\\.")
+                if prefix and ev.startswith(prefix[:60]):
                     continue
             return False
         return True
@@ -525,7 +1022,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     ):
                         changes = {"status": u["status"]}
                         if "content" in u and not old_auto.get("outcome"):
-                            changes["outcome"] = clean_agy_tool_output(display_content(u["content"]))
+                            out_text = clean_agy_tool_output(display_content(u["content"]))
+                            if _plan_tool_kind(old_auto.get("toolName", "")) != "exit_plan_mode":
+                                out_text = truncate_tool_text(out_text, _PARENT_TOOL_TEXT_LIMIT)
+                            changes["outcome"] = out_text
                         self.row({**old_auto, **changes})
                 return self._accept_catchup()
             if tc_id and f"tool-{tc_id}" in self.rows:
@@ -533,8 +1033,14 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 if u.get("status") in ("completed", "failed", "cancelled") and old.get("status") in ("running", "in_progress", "pending"):
                     changes = {"status": u["status"]}
                     if "content" in u and not old.get("outcome"):
-                        changes["outcome"] = clean_agy_tool_output(display_content(u["content"]))
+                        out_text = clean_agy_tool_output(display_content(u["content"]))
+                        if _plan_tool_kind(old.get("toolName", "")) != "exit_plan_mode":
+                            out_text = truncate_tool_text(out_text, _PARENT_TOOL_TEXT_LIMIT)
+                        changes["outcome"] = out_text
                     self.row({**old, **changes})
+                if len(self.catchup_tool_ids) > 256:
+                    self.catchup_tool_ids.clear()
+                    self.catchup_tool_rows.clear()
                 self.catchup_tool_ids.add(tc_id)
                 return self._accept_catchup()
             incoming_name = u.get("name") or ""
@@ -691,7 +1197,26 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             raw_params = parsed_in if isinstance(parsed_in, dict) else {}
                         except (ValueError, TypeError):
                             raw_params = {}
-                if tool_name == "invoke_subagent":
+                if tool_name == "update_steps":
+                    cur_status = row.get("status", "")
+                    if cur_status == "failed":
+                        if row.get("kind") == "task_plan":
+                            self.row({**row, "kind": "tool"})
+                    else:
+                        ok, entries = parse_agy_steps(raw_params)
+                        if ok:
+                            if row.get("kind") != "task_plan":
+                                self.row({**row, "kind": "task_plan"})
+                            self.set_task_plan(
+                                build_task_plan(
+                                    "agySteps",
+                                    entries,
+                                    self.current_user_turn_ordinal(),
+                                    turn_id=row.get("turnId", ""),
+                                    source_item_id=ident,
+                                )
+                            )
+                elif tool_name == "invoke_subagent":
                     child_id, uri = invoke_child(row.get("outcome", ""))
                     if child_id:
                         self.register_child(
@@ -739,6 +1264,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 tid = "" if has_raw_exit else extract_agy_bg_task_id(raw_outcome, tool_name)
                 cleaned_outcome = clean_agy_tool_output(raw_outcome)
                 plan_kind = _plan_tool_kind(tool_name, u.get("title", ""))
+                need_tail_wake = False
                 with self.lock:
                     keep_running = False
                     preserve_settled = False
@@ -752,8 +1278,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                     self.background_task_logs = {}
                                 self.background_task_logs[tid] = log_path
                                 if getattr(self, "history_loaded", False):
-                                    self.ensure_child_tail()
-                                    self._wake_transcript_tail()
+                                    need_tail_wake = True
                             if is_agy_oneshot_timer(raw_outcome, tool_name, raw_params):
                                 self.oneshot_timers.add(tid)
                                 cond = agy_timer_condition(raw_params)
@@ -764,13 +1289,25 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             preserve_settled = True
                             if not cleaned_outcome and prev_tool_outcome:
                                 cleaned_outcome = prev_tool_outcome
+                    elif tool_name in ("run_command", "schedule", "run_workflow"):
+                        specs = getattr(self, "background_task_specs", {})
+                        claimed_rows = set(self.background_task_rows.values())
+                        if ident not in claimed_rows:
+                            for utid in list(self.background_tasks):
+                                if utid in self.background_task_rows:
+                                    continue
+                                spec = specs.get(utid)
+                                if spec and spec[0] == tool_name and self._tool_params_match(spec[1], raw_params):
+                                    self.background_task_rows[utid] = ident
+                                    keep_running = True
+                                    break
                     cur = self.rows.get(ident)
                     if cur:
                         updates = {}
                         final_outcome = (
                             _plan_tool_outcome(plan_kind, raw_params, cleaned_outcome, cur.get("status", ""))
                             if plan_kind
-                            else cleaned_outcome
+                            else truncate_tool_text(cleaned_outcome, _PARENT_TOOL_TEXT_LIMIT)
                         )
                         if plan_kind:
                             expected_title = _plan_tool_title(plan_kind)
@@ -778,6 +1315,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                 updates["text"] = expected_title
                             if cur.get("toolName") != plan_kind:
                                 updates["toolName"] = plan_kind
+                        elif isinstance(cur.get("input"), str) and len(cur["input"]) > _PARENT_TOOL_TEXT_LIMIT:
+                            updates["input"] = compact_tool_input(raw_params, _PARENT_TOOL_TEXT_LIMIT)
                         if final_outcome != raw_outcome:
                             updates["outcome"] = final_outcome
                         if keep_running and cur.get("status") in ("completed", "succeeded"):
@@ -786,6 +1325,9 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             updates["status"] = prev_tool_status
                         if updates:
                             self.row({**cur, **updates})
+                if need_tail_wake:
+                    self.ensure_child_tail()
+                    self._wake_transcript_tail()
             with self.lock:
                 if u.get("sessionUpdate") == "user_message_chunk" and self.chunk_id in getattr(self, "steered_submissions", ()):
                     self.steered_submissions.discard(self.chunk_id)
@@ -885,6 +1427,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 return
             for child_id, agent in list(self.subagents.items()):
                 if agent.get("itemId") and agent["itemId"] in self.rows:
+                    self.swarm_call_args.pop(child_id, None)
+                    self.child_call_args.pop(child_id, None)
                     continue
                 if child_id in self.swarm_call_args:
                     matched = self._find_swarm_row_id(child_id, self.swarm_call_args[child_id])
@@ -892,15 +1436,21 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     matched = self._find_invoke_row_id(child_id, self.child_call_args.get(child_id, {}))
                 if matched:
                     self.subagent(child_id, itemId=matched)
+                    self.swarm_call_args.pop(child_id, None)
+                    self.child_call_args.pop(child_id, None)
 
     def register_swarm_child(self, child_id, ident, turn, worker, params=None, siblings=None, step_index=None):
         with self.lock:
-            self.swarm_call_args[child_id] = {
+            entry = {
                 "params": dict(params) if isinstance(params, dict) else {},
                 "siblings": set(siblings) if siblings else {child_id},
             }
             old = self.subagents.get(child_id, {})
-            anchor = ident or self._find_swarm_row_id(child_id, self.swarm_call_args[child_id])
+            anchor = ident or self._find_swarm_row_id(child_id, entry)
+            if anchor and anchor in self.rows:
+                self.swarm_call_args.pop(child_id, None)
+            else:
+                self.swarm_call_args[child_id] = entry
             wname = worker.get("name", "") or old.get("name", "")
             wrole = worker.get("role", "") or old.get("role", "") or "swarm"
             wtask = worker.get("task", "") or old.get("task", "")
@@ -924,7 +1474,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
 
     def register_child(self, child_id, ident, turn, type_name, role, task, uri, model=""):
         with self.lock:
-            saved_args = self.child_call_args.setdefault(child_id, {})
+            saved_args = dict(self.child_call_args.get(child_id, {}))
             if type_name:
                 saved_args["TypeName"] = type_name
             if role:
@@ -935,6 +1485,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 saved_args["Model"] = model
             old = self.subagents.get(child_id, {})
             anchor = ident or self._find_invoke_row_id(child_id, saved_args)
+            if anchor and anchor in self.rows:
+                self.child_call_args.pop(child_id, None)
+            else:
+                self.child_call_args[child_id] = saved_args
             display_name = role or type_name or old.get("name", "")
             display_role = (
                 type_name
@@ -959,24 +1513,35 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             self.ensure_child_tail()
 
     def restart_child_tail(self):
-        self.tail_stop.set()
-        self.tail_wake.set()
-        self.tail_stop = threading.Event()
-        self.tail_wake = threading.Event()
-        self.tail_thread = threading.Thread(
-            target=self.tail_children,
-            args=(self.tail_stop, self.tail_wake),
-            name="LumaAgyAcpChildLog",
-            daemon=True,
-        )
-        self.tail_thread.start()
+        with self.lock:
+            old_stop = self.tail_stop
+            old_wake = self.tail_wake
+            old_thread = self.tail_thread
+            old_stop.set()
+            old_wake.set()
+        if old_thread is not None and old_thread.is_alive() and threading.current_thread() is not old_thread:
+            old_thread.join(timeout=2.0)
+        with self.lock:
+            self.tail_stop = threading.Event()
+            self.tail_wake = threading.Event()
+            self.tail_thread = threading.Thread(
+                target=self.tail_children,
+                args=(self.tail_stop, self.tail_wake),
+                name="LumaAgyAcpChildLog",
+                daemon=True,
+            )
+            self.tail_thread.start()
 
     def _record_autonomous_row(self, row_id, catchup_spec):
         spec = {**catchup_spec, "row_id": row_id} if catchup_spec else None
         if row_id not in self.autonomous_row_ids:
             self.autonomous_row_ids.append(row_id)
+            if len(self.autonomous_row_ids) > 512:
+                del self.autonomous_row_ids[:-512]
             if spec:
                 self.autonomous_catchup.append(spec)
+                if len(self.autonomous_catchup) > 128:
+                    del self.autonomous_catchup[:-128]
         elif spec:
             for existing in self.autonomous_catchup:
                 if existing.get("row_id") == row_id:
@@ -997,6 +1562,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         was_tailed = hasattr(self, "background_task_tailed") and tid in self.background_task_tailed
         if hasattr(self, "background_task_tailed"):
             self.background_task_tailed.discard(tid)
+        if hasattr(self, "background_task_specs"):
+            self.background_task_specs.pop(tid, None)
         rid = self.background_task_rows.pop(tid, "")
         if rid and rid in self.rows:
             cur = self.rows[rid]
@@ -1007,10 +1574,11 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     updates["completedAtMs"] = settled_at_ms
             if outcome:
                 if was_tailed:
-                    updates["outcome"] = outcome
+                    updates["outcome"] = truncate_tool_text(outcome, _PARENT_TOOL_TEXT_LIMIT)
                 else:
                     existing = (cur.get("outcome") or "").strip()
-                    updates["outcome"] = f"{existing}\n{outcome}" if existing and outcome not in existing else outcome
+                    combined = f"{existing}\n{outcome}" if existing and outcome not in existing else outcome
+                    updates["outcome"] = truncate_tool_text(combined, _PARENT_TOOL_TEXT_LIMIT)
             if updates:
                 self.row({**cur, **updates})
 
@@ -1071,16 +1639,26 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             raw_mime = (entry.get("mime_type") or entry.get("mimeType") or mimetypes.guess_type(local_path)[0] or "").split(";", 1)[0].strip().lower()
             norm_mime = "image/jpeg" if raw_mime == "image/jpg" else raw_mime
             p = pathlib.Path(local_path)
-            if norm_mime in ("image/png", "image/jpeg", "image/webp", "image/gif") and p.is_file():
-                try:
-                    size = p.stat().st_size
-                    if 0 < size <= 20 * 1024 * 1024:
-                        raw_bytes = p.read_bytes()
-                        block = {"type": "image", "data": base64.b64encode(raw_bytes).decode(), "mimeType": norm_mime}
-                        resolved.extend(self.media([block]))
+            try:
+                is_img_file = norm_mime in ("image/png", "image/jpeg", "image/webp", "image/gif") and p.is_file()
+            except (OSError, ValueError):
+                is_img_file = False
+            if is_img_file:
+                if self.config.get("ownerDirectory"):
+                    cached = self.cache_media_file(p, norm_mime)
+                    if cached is not None:
+                        resolved.append(cached)
                         continue
-                except OSError:
-                    pass
+                else:
+                    try:
+                        size = p.stat().st_size
+                        if 0 < size <= 20 * 1024 * 1024:
+                            raw_bytes = p.read_bytes()
+                            block = {"type": "image", "data": base64.b64encode(raw_bytes).decode(), "mimeType": norm_mime}
+                            resolved.extend(self.media([block]))
+                            continue
+                    except OSError:
+                        pass
             resolved.append({"source": local_path, "name": p.name, "mimeType": norm_mime or "application/octet-stream"})
         return resolved
 
@@ -1118,6 +1696,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     if pidx == target_index:
                         res = full_peek
                         full_peek = None
+                        self.parent_full_last_index = pidx
                         return res
                     if type(pidx) is int and pidx > target_index:
                         return read_full_step(full_path, target_index)
@@ -1125,39 +1704,63 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 if full_handle is None and not full_eof:
                     try:
                         full_handle = open(full_path, "rb")
+                        fsize = os.fstat(full_handle.fileno()).st_size
+                        if fsize < self.parent_full_offset or target_index <= self.parent_full_last_index:
+                            self.parent_full_offset = 0
+                            self.parent_full_last_index = -1
+                        full_handle.seek(self.parent_full_offset)
                     except OSError:
                         full_eof = True
                         return None
                 if full_handle is not None and not full_eof:
                     while True:
+                        line_pos = full_handle.tell()
                         fline = full_handle.readline()
                         if not fline or not fline.endswith(b"\n"):
                             full_eof = True
                             break
+                        next_pos = full_handle.tell()
+                        unique_idx = _line_unique_step_index(fline)
+                        if unique_idx is not None and unique_idx < target_index:
+                            self.parent_full_offset = next_pos
+                            self.parent_full_last_index = unique_idx
+                            continue
                         try:
                             fstep = json.loads(fline)
                         except ValueError:
+                            self.parent_full_offset = next_pos
                             continue
                         if not isinstance(fstep, dict):
+                            self.parent_full_offset = next_pos
                             continue
                         fidx = fstep.get("step_index")
                         if fidx == target_index:
+                            self.parent_full_offset = next_pos
+                            self.parent_full_last_index = fidx
                             return fstep
                         if type(fidx) is int and fidx > target_index:
                             full_peek = fstep
+                            self.parent_full_offset = line_pos
                             return read_full_step(full_path, target_index)
+                        self.parent_full_offset = next_pos
+                        if type(fidx) is int:
+                            self.parent_full_last_index = fidx
                 return read_full_step(full_path, target_index)
 
             try:
                 with open(path, "rb") as source:
                     if os.fstat(source.fileno()).st_size < self.parent_offset:
                         self.parent_offset = 0
+                        self.parent_full_offset = 0
+                        self.parent_full_last_index = -1
                         self.parent_calls = []
                         self.parent_children.clear()
                         self.parent_turn_settled = False
                         self.background_tasks.clear()
                         self.settled_background_tasks.clear()
                         self.background_task_rows.clear()
+                        if hasattr(self, "background_task_specs"):
+                            self.background_task_specs.clear()
                         if hasattr(self, "background_task_logs"):
                             self.background_task_logs.clear()
                         if hasattr(self, "background_task_log_state"):
@@ -1169,6 +1772,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                         self.in_autonomous_turn = False
                         self.autonomous_running = False
                         self.autonomous_open_tools.clear()
+                        self.autonomous_row_ids.clear()
                         self.swarm_groups.clear()
                         self.swarm_workers.clear()
                         self.swarm_call_args.clear()
@@ -1176,6 +1780,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                         self.swarm_stopped_steps.clear()
                         self.child_step_highs.clear()
                         self.handled_swarm_rows.clear()
+                        self.set_task_plan(None)
                     source.seek(self.parent_offset)
                     while True:
                         line = source.readline()
@@ -1188,8 +1793,17 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             continue
                         if not isinstance(step, dict):
                             continue
-                        if step.get("truncated_fields"):
-                            step = _next_full_step(step.get("step_index")) or step
+                        trunc_fields = step.get("truncated_fields")
+                        if trunc_fields:
+                            skip_full = (
+                                not hydrate_history
+                                and not self.in_autonomous_turn
+                                and step.get("type") == "PLANNER_RESPONSE"
+                                and isinstance(trunc_fields, list)
+                                and "tool_calls" not in trunc_fields
+                            )
+                            if not skip_full:
+                                step = _next_full_step(step.get("step_index")) or step
                         kind = step.get("type")
                         state = step.get("status")
                         index = step.get("step_index")
@@ -1200,6 +1814,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             self.in_autonomous_turn = False
                             self.autonomous_running = False
                             self._settle_autonomous_open_tools("cancelled")
+                            self.autonomous_row_ids.clear()
                             if hydrate_history:
                                 user_body, has_req = _extract_agy_user_text(step.get("content"))
                                 media_list = self._resolve_transcript_media(step.get("media"))
@@ -1307,7 +1922,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             ):
                                 self.in_autonomous_turn = True
                                 self.autonomous_streamed = False
-                            calls = [c for c in step.get("tool_calls", []) if isinstance(c, dict)]
+                            raw_calls = step.get("tool_calls")
+                            calls = [c for c in (raw_calls if isinstance(raw_calls, list) else []) if isinstance(c, dict)]
                             self.parent_calls = list(calls)
                             emit_rows = hydrate_history or (self.in_autonomous_turn and not self.autonomous_streamed)
                             row_prefix = "agy-hist" if hydrate_history else "agy-auto"
@@ -1348,11 +1964,24 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                         "search_web": "search",
                                         "read_url_content": "fetch",
                                     }.get(cname, "")
+                                    row_kind = "tool"
+                                    if cname == "update_steps" and state != "ERROR":
+                                        ok_steps, parsed_steps = parse_agy_steps(params)
+                                        if ok_steps:
+                                            row_kind = "task_plan"
+                                            self.set_task_plan(
+                                                build_task_plan(
+                                                    "agySteps",
+                                                    parsed_steps,
+                                                    self.current_user_turn_ordinal(),
+                                                    source_item_id=rid,
+                                                )
+                                            )
                                     self.row({
-                                        **item(rid, "tool", str(title), status=tool_init_status, kind="tool", timestampMs=step_ts),
+                                        **item(rid, "tool", str(title), status=tool_init_status, kind=row_kind, timestampMs=step_ts),
                                         "toolName": plan_kind or cname,
                                         **({"toolKind": inferred_kind} if inferred_kind else {}),
-                                        "input": json.dumps(params, ensure_ascii=False),
+                                        "input": json.dumps(params, ensure_ascii=False) if plan_kind else compact_tool_input(params, _PARENT_TOOL_TEXT_LIMIT),
                                         **({"outcome": init_outcome} if init_outcome else {}),
                                         "origin": "native",
                                     })
@@ -1370,6 +1999,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                     self.in_autonomous_turn = False
                                     self.autonomous_running = False
                                     self._settle_autonomous_open_tools("failed" if state == "ERROR" else "cancelled")
+                                    self.autonomous_row_ids.clear()
                             else:
                                 self.parent_turn_settled = False
                                 if self.in_autonomous_turn:
@@ -1401,7 +2031,11 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                                 old_params = parsed
                                         except (ValueError, TypeError):
                                             pass
-                                    final_out = _plan_tool_outcome(plan_kind, old_params, cleaned_output, tool_status) if plan_kind else cleaned_output
+                                    final_out = (
+                                        _plan_tool_outcome(plan_kind, old_params, cleaned_output, tool_status)
+                                        if plan_kind
+                                        else truncate_tool_text(cleaned_output, _PARENT_TOOL_TEXT_LIMIT)
+                                    )
                                     if tid and tid in getattr(self, "background_task_tailed", ()) and old_tool.get("outcome"):
                                         final_out = old_tool["outcome"]
                                     elif not final_out and old_tool.get("outcome"):
@@ -1410,6 +2044,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                     tool_updates = {
                                         "status": tool_status,
                                         "outcome": final_out,
+                                        **({"kind": "tool"} if tool_status == "failed" and old_tool.get("kind") == "task_plan" else {}),
                                         **({"media": gen_media} if gen_media else {}),
                                     }
                                     start_ts = old_tool.get("timestampMs") or t_created or step_ts
@@ -1431,6 +2066,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                         cond = agy_timer_condition(head_params)
                                         if cond:
                                             self.conditional_timers[tid] = cond
+                                    if head_name:
+                                        if not hasattr(self, "background_task_specs"):
+                                            self.background_task_specs = {}
+                                        self.background_task_specs[tid] = (head_name, dict(head_params) if isinstance(head_params, dict) else {})
                                     if tool_row_id:
                                         self.background_task_rows[tid] = tool_row_id
                                     elif tid not in self.background_task_rows:
@@ -1469,7 +2108,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                         if self._tool_params_match(params, r_params):
                                             if needs_outcome:
                                                 tool_row_id = r["id"]
-                                                fb_updates = {"outcome": cleaned_output}
+                                                fb_out = cleaned_output if _plan_tool_kind(cname) == "exit_plan_mode" else truncate_tool_text(cleaned_output, _PARENT_TOOL_TEXT_LIMIT)
+                                                fb_updates = {"outcome": fb_out}
                                                 if not r.get("timestampMs") and (t_created or step_ts):
                                                     fb_updates["timestampMs"] = t_created or step_ts
                                                 if r.get("status") not in ("running", "in_progress", "pending") and done_ts:
@@ -1542,6 +2182,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                 self.in_autonomous_turn = False
                                 self.autonomous_running = False
                                 self._settle_autonomous_open_tools("failed")
+                                self.autonomous_row_ids.clear()
             except OSError:
                 return
             finally:
@@ -1559,16 +2200,19 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         with self.lock:
             if self.close_pending or self.released:
                 return
-        steps = self.changed_transcript(path)
-        if steps is None:
+        polled = self.poll_child_transcript(ident, path)
+        if polled is None:
             return
+        messages, state, last_idx = polled
         with self.lock:
             if self.close_pending or self.released:
                 return
             reply_detail = self.child_replies.get(ident, "")
-            self.apply_child_transcript(
+            self._apply_child_projection(
                 ident,
-                steps,
+                messages,
+                state,
+                last_idx,
                 reply_detail=reply_detail,
                 protected=("manage_subagents", "server_restart", "swarm:killed"),
             )
@@ -1621,8 +2265,14 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             with self.lock:
                 if self.close_pending or self.released:
                     return
-            self.refresh_child_log(ident, path)
-        self.refresh_background_task_logs()
+            try:
+                self.refresh_child_log(ident, path)
+            except Exception as exc:
+                self.diagnostic("agy-acp-child-tail-error", exc)
+        try:
+            self.refresh_background_task_logs()
+        except Exception as exc:
+            self.diagnostic("agy-acp-bg-tail-error", exc)
         if settle_exited:
             with self.lock:
                 if self.close_pending or self.released:
@@ -1644,7 +2294,10 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             wake.clear()
             if stop.is_set():
                 return
-            self.sync_transcripts_once()
+            try:
+                self.sync_transcripts_once()
+            except Exception as exc:
+                self.diagnostic("agy-acp-tail-error", exc)
 
     def _restore_native_options(self, is_new):
         pending_initial = self.config.get("pendingInitialModel")
@@ -1731,12 +2384,13 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     "agy did not return an available model catalog (network or proxy may be unavailable); closed incomplete connection, check network and reconnect",
                 ))
             self._restore_native_options(is_new)
-        except Exception:
+        except Exception as exc:
             self._close_current_peer()
             self.update(
                 connected=False,
                 connecting=False,
                 catalogState="error",
+                error=str(exc),
                 models=[],
                 model=self.config.get("selectedModel") or self.config.get("model", ""),
                 effort=self.config.get("selectedEffort", ""),
@@ -1758,6 +2412,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         )
 
     def _refresh_agy_metrics(self, acp_usage_dict=None):
+        from .metrics import agy_acp_usage, agy_session_metrics
         native_id = self.data.get("nativeId") or self.config.get("nativeId", "")
         model = self.data.get("model") or self.config.get("selectedModel") or self.config.get("model", "")
         rows = agy_session_metrics(native_id, model=model, acp_usage_dict=acp_usage_dict)
@@ -1785,6 +2440,26 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         self._refresh_agy_metrics()
         return {}
 
+    def _apply_initial_permission(self):
+        if self.config.get("nativeId"):
+            return
+        if any(k in self.config for k in ("skipPermissions", "selectedPermission", "selectedBaseMode", "selectedNativeMode")):
+            return
+        initial = self.config.get("permission")
+        if not isinstance(initial, str):
+            return
+        initial = initial.strip()
+        if not initial or initial == "plan":
+            return
+        if initial == FULL_ACCESS:
+            self.config["skipPermissions"] = True
+            self.config["selectedPermission"] = FULL_ACCESS
+        else:
+            self.config["skipPermissions"] = False
+            self.config["selectedBaseMode"] = initial
+            self.config["selectedPermission"] = initial
+        self.save()
+
     def connect(self):
         self.update(historyReady=False)
         if self.config.get("nativeProtocol") != AGY_ACP_PROTOCOL:
@@ -1795,6 +2470,8 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                               "Previous native session creation result is unknown; attach using the original ID from CLI session list instead of recreating"))
         self.discover_binary()
         is_new = not bool(self.config.get("nativeId"))
+        if is_new:
+            self._apply_initial_permission()
         if is_new and self.config.get("model") and not self.config.get("selectedModel") and self.config.get("pendingInitialModel") != self.config.get("model"):
             self.config["pendingInitialModel"] = self.config["model"]
             self.save()
@@ -2001,6 +2678,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 self.autonomous_running = False
                 self.parent_turn_settled = False
                 self._settle_autonomous_open_tools("cancelled")
+                self.autonomous_row_ids.clear()
                 if not self._has_active_prompt() and self.data.get("error") and getattr(self, "delivery_storage_error", None) is None:
                     self.update(error=None)
                 self.preexisting_tool_ids = {k[5:] for k in self.rows if k.startswith("tool-")}
@@ -2115,6 +2793,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             if self.steer_submission == next_id:
                                 self.steer_submission = None
                                 cleared_steer = True
+                            self.echoed_user_submission = bool(self.config.get("consumedSubmissions", {}).get(next_id))
                             self.update(running=True, error=str(exc))
                         else:
                             self.update(error=str(exc))
@@ -2135,11 +2814,43 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     self.update(running=False, requests=[], error=str(exc))
             except Exception as exc:
                 with self.lock:
-                    uncertain_steer = is_steer and self.current_submission != ident
-                if uncertain_steer:
-                    self._steer_uncertain(ident, exc)
-                else:
-                    self.prompt_uncertain(ident, exc)
+                    self._ensure_prompt_tracking()
+                    was_current = self.current_submission == ident
+                    uncertain_steer = is_steer and not was_current
+                    if uncertain_steer:
+                        self._steer_uncertain(ident, exc)
+                    else:
+                        self.prompt_uncertain(ident, exc)
+                    if ident in self.active_prompts:
+                        self.active_prompts.remove(ident)
+                    self.steered_submissions.discard(ident)
+                    if ident in self.pending_echo_submissions:
+                        self.pending_echo_submissions.remove(ident)
+                    cleared_steer = False
+                    if self.steer_submission == ident:
+                        self.steer_submission = None
+                        cleared_steer = True
+                    if self.active_prompts:
+                        if was_current:
+                            next_id = self.active_prompts[0]
+                            self.current_submission = next_id
+                            if self.steer_submission == next_id:
+                                self.steer_submission = None
+                                cleared_steer = True
+                            self.echoed_user_submission = bool(self.config.get("consumedSubmissions", {}).get(next_id))
+                            self.update(running=True)
+                        if cleared_steer:
+                            self.delivery_wake.set()
+                        return
+                    if self.current_submission is not None and not was_current:
+                        if cleared_steer:
+                            self.delivery_wake.set()
+                        return
+                    self.current_submission = None
+                    self.steer_submission = None
+                    self.finish_chunk("unknown")
+                    self.settle_incomplete_rows("unknown")
+                    self.update(running=False)
 
         threading.Thread(target=dispatch, daemon=True, name="LumaAgyAcpSteer" if is_steer else "LumaAgyAcpPrompt").start()
         return False
@@ -2152,6 +2863,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             self.in_autonomous_turn = False
             self.autonomous_running = False
             self._settle_autonomous_open_tools("cancelled")
+            self.autonomous_row_ids.clear()
             self.refresh_parent_log()
             if isinstance(result, dict) and result.get("stopReason") == "end_turn":
                 self._settle_turn_streamed_tools()

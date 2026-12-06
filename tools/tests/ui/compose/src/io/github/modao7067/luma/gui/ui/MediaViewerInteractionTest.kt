@@ -234,7 +234,7 @@ class MediaViewerInteractionTest {
         rule.onNodeWithText("在系统浏览器打开").assertDoesNotExist()
         rule.onNodeWithText("关闭当前标签页").assertDoesNotExist()
 
-        rule.onNodeWithTag("action-menu-carrier").performTouchInput { click(Offset(2f, 2f)) }
+        rule.onNodeWithTag("attached-browser-pane").performTouchInput { click(Offset(16f, height - 16f)) }
         rule.waitForIdle()
         rule.runOnIdle { back.onBackPressed() }
         rule.waitForIdle()

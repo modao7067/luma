@@ -52,6 +52,10 @@ def load_credentials():
         raise RuntimeError(_tr('当前会话未绑定 Luma 浏览器，请从 Luma 会话启动 CLI', 'Current session is not bound to Luma Browser; launch the CLI from a Luma session'))
     with open(config, encoding='utf-8') as f:
         credentials = json.load(f)
+    redirect = credentials.get('redirect') if isinstance(credentials, dict) else None
+    if isinstance(redirect, str) and redirect:
+        with open(redirect, encoding='utf-8') as f:
+            credentials = json.load(f)
     if credentials.get('host') != '127.0.0.1':
         raise RuntimeError(_tr('非法浏览器接口地址', 'Invalid browser endpoint address'))
     port = credentials.get('port')

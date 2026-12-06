@@ -23,9 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -104,44 +103,43 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
     }
     val hiddenCount = browser.entries.size - shown.size
 
+    val density = LocalDensity.current
+    val contentBottomInset = maxOf(
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+        with(density) { WindowInsets.ime.getBottom(this).toDp() },
+    )
+    val backShift = internalBackProgress.value
+
     Surface(Modifier.fillMaxSize(), color = colors.background) {
-        LiquidScaffold(
-            wrapTop = false,
-            wrapBottom = false,
-            topBar = {
-                DetailPageHeader(
-                    title = when {
-                        browser.picking -> tr("引用文件", "Reference files")
-                        selecting -> tr("选择要引用的项目", "Select items to reference")
-                        else -> tr("文件", "Files")
-                    },
-                    onBack = ::back,
-                    subtitle = browser.path,
-                    backLabel = if (history.isEmpty() && !selecting) tr("关闭文件", "Close files") else tr("返回上一个位置", "Back"),
+        Column(Modifier.fillMaxSize()) {
+            NativeDetailTopBar(
+                onBack = ::back,
+                title = when {
+                    browser.picking -> tr("引用文件", "Reference files")
+                    selecting -> tr("选择要引用的项目", "Select items to reference")
+                    else -> tr("文件", "Files")
+                },
+                subtitle = browser.path,
+                backContentDescription = if (history.isEmpty() && !selecting) tr("关闭文件", "Close files") else tr("返回上一个位置", "Back"),
+                showDivider = true,
+            ) {
+                NativeTopBarIconButton(
+                    onClick = actions::closeFiles,
+                    contentDescription = tr("关闭", "Close"),
                 ) {
-                    val closeElastic = rememberElasticPress()
-                    LiquidGlass(
-                        Modifier.size(FloatingChromeSize)
-                            .liquidClickable(press = closeElastic, onClick = actions::closeFiles)
-                            .semantics { contentDescription = tr("关闭", "Close") },
-                        cornerRadius = FloatingChromeRadius,
-                        press = closeElastic,
-                    ) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ComposerGlyph("close") } }
+                    ComposerGlyph("close")
                 }
-            },
-            bottomBar = {},
-        ) { padding ->
-            val backShift = internalBackProgress.value
+            }
             Column(
                 Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
                     .graphicsLayer {
                         if (backShift > 0f) {
                             translationX = backShift * 42.dp.toPx()
                             alpha = (1f - backShift.coerceAtLeast(0f) * 0.28f).coerceIn(0f, 1f)
                         }
-                    }
-                    .padding(top = padding.calculateTopPadding()),
+                    },
             ) {
                 val crumbScroll = rememberScrollState()
                 LaunchedEffect(browser.path) {
@@ -149,7 +147,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
                 }
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(crumbScroll)
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -215,7 +213,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
                         start = 12.dp,
                         end = 12.dp,
                         top = 4.dp,
-                        bottom = 16.dp + if (selecting) 0.dp else padding.calculateBottomPadding(),
+                        bottom = 16.dp + if (selecting) 0.dp else contentBottomInset,
                     ),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {

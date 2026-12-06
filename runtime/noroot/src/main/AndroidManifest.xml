@@ -20,7 +20,7 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-        <activity android:name="io.github.modao7067.luma.SetupActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+        <activity android:name="io.github.modao7067.luma.SetupActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden">
             </activity>
         <activity android:name="io.github.modao7067.luma.MainActivity" android:enableOnBackInvokedCallback="true" android:exported="false" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden" />
         <service android:name="io.github.modao7067.luma.ShellService" android:exported="false" android:foregroundServiceType="specialUse">

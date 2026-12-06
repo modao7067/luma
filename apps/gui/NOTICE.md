@@ -4,7 +4,9 @@ Luma's first-party application code is licensed under GPL-3.0-only. The complete
 
 ## Provider and menu icons
 
-GUI VectorDrawables use Lobe Icons, official pi artwork and the CodeBuddy mark under MIT, plus Google Material Design Icons under Apache-2.0. Exact revisions, resource mappings and bundled licenses are listed in [`PROVIDER-ICONS.md`](PROVIDER-ICONS.md). Brand trademarks remain with their respective owners.
+GUI VectorDrawables use Lobe Icons, official pi artwork and the CodeBuddy mark under MIT, Google Material Design Icons under Apache-2.0, and selected Lucide Icons under ISC (with Feather-derived icons under MIT). Exact revisions, resource mappings and bundled licenses for provider and Material menu icons are listed in [`PROVIDER-ICONS.md`](PROVIDER-ICONS.md). Brand trademarks remain with their respective owners.
+
+Lucide Icons (`https://lucide.dev`, `https://github.com/lucide-icons/lucide`, commit `8e3f283942b76e31d97515695d2cc250db1f2fa4`) provides `icons/text-wrap.svg` (alias `wrap-text`, `ic_menu_wrap_text.xml`), `icons/move-horizontal.svg` (`ic_menu_no_wrap.xml`), `icons/a-large-small.svg` (`ic_menu_font_size.xml`), `icons/ellipsis-vertical.svg` (`ic_menu_more.xml`), `icons/vibrate.svg` (`ic_menu_vibrate.xml`), and `icons/spline.svg` (`ic_menu_cursor_trail.xml`). The full ISC license and the Feather MIT notice for `ellipsis-vertical` (alias `more-vertical`) are packaged in [`lucide_icons_license.txt`](app/src/main/res/raw/lucide_icons_license.txt).
 
 ## Liquid glass, press and menu motion
 

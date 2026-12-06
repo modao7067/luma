@@ -166,6 +166,26 @@ class ClientTest(unittest.TestCase):
                     else:
                         os.environ['LUMA_BROWSER_CONFIG'] = old
 
+            real_cfg = pathlib.Path(directory) / 'real-session.json'
+            redirect_cfg = pathlib.Path(directory) / 'standby-redirect.json'
+            real_cfg.write_text(json.dumps({'host': '127.0.0.1', 'port': 41234, 'token': 'tok-1'}))
+            redirect_cfg.write_text(json.dumps({'redirect': str(real_cfg)}))
+            old = os.environ.get('LUMA_BROWSER_CONFIG')
+            os.environ['LUMA_BROWSER_CONFIG'] = str(redirect_cfg)
+            try:
+                creds = mod.load_credentials()
+                self.assertEqual(creds['port'], 41234)
+                self.assertEqual(creds['token'], 'tok-1')
+                real_cfg.write_text(json.dumps({'host': '127.0.0.1', 'port': 45678, 'token': 'tok-2'}))
+                creds2 = mod.load_credentials()
+                self.assertEqual(creds2['port'], 45678)
+                self.assertEqual(creds2['token'], 'tok-2')
+            finally:
+                if old is None:
+                    os.environ.pop('LUMA_BROWSER_CONFIG', None)
+                else:
+                    os.environ['LUMA_BROWSER_CONFIG'] = old
+
     def test_actions_js_markdown_scheme_sanitization_and_select_semantics(self):
         asset = pathlib.Path(__file__).resolve().parents[3] / 'apps/gui/app/src/main/assets/browser/actions.js'
         source = asset.read_text(encoding='utf-8')

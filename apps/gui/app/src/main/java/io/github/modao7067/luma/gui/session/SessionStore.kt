@@ -52,6 +52,7 @@ data class SessionRecord(
     var lastActiveAt: Long = 0L,
     var unread: Boolean = false,
     val processDurations: MutableMap<String, Long> = linkedMapOf(),
+    val initialPermission: String = "",
 )
 data class StoredSubmission(
     val id: String, val text: String, val images: List<StoredImage> = emptyList(), val skills: List<DraftSkill> = emptyList(),
@@ -133,7 +134,8 @@ internal fun decodeSessionIndex(root: JSONObject): List<SessionRecord> {
             initialNativeTitle = value.stringOrNull("initialNativeTitle") ?: value.getString("title").trim().takeIf {
                 !value.has("initialNativeTitle") && value.optBoolean("needsName", value.stringOrNull("threadId") == null) &&
                     !value.optBoolean("useNativeTitle") && it.isNotEmpty()
-            }).also { record ->
+            },
+            initialPermission = value.optString("initialPermission")).also { record ->
                 if (value.has("manualTitle")) record.manualTitle = value.stringOrNull("manualTitle")?.takeIf { it.isNotBlank() }
                 if (value.has("nativeTitle")) record.nativeTitle = SessionTitlePolicy.validNativeTitle(record.cli, value.stringOrNull("nativeTitle"))
                 record.messageTitle = value.stringOrNull("messageTitle")?.takeIf { it.isNotBlank() }
@@ -175,6 +177,7 @@ internal fun encodeSessionIndex(records: Collection<SessionRecord>): JSONObject 
             "submissionSkills" to JSONArray(r.submissionSkills), "useNativeTitle" to r.useNativeTitle,
             "manualTitle" to r.manualTitle, "nativeTitle" to r.nativeTitle, "messageTitle" to r.messageTitle,
             "initialNativeTitle" to r.initialNativeTitle,
+            "initialPermission" to r.initialPermission.takeIf { it.isNotBlank() },
             "draftRevision" to r.draftRevision, "submissionDraftRevision" to r.submissionDraftRevision,
             "submissionState" to r.submissionState, "submissionDeadlineMs" to r.submissionDeadlineMs, "submissionRecovery" to r.submissionRecovery,
             "submissionExternal" to r.submissionExternal,
@@ -220,37 +223,39 @@ class SessionStore internal constructor(
     }
     fun save(records: Collection<SessionRecord>, onCommitted: (() -> Unit)? = null) {
         verifyWritableTarget()
-        enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, onCommitted)
+        enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, onCommitted, trackForFlush = true)
     }
     fun saveDurable(records: Collection<SessionRecord>) {
         verifyWritableTarget()
-        val seq = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null)
-        awaitWrite(baseFile.absolutePath, seq)
+        val batch = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null, trackForFlush = false)
+        awaitBatch(batch)
     }
     suspend fun saveDurableAsync(
         records: Collection<SessionRecord>,
         dispatcher: CoroutineDispatcher = Dispatchers.IO,
     ) {
         verifyWritableTarget()
-        val seq = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null)
-        withContext(dispatcher) { awaitWrite(baseFile.absolutePath, seq) }
+        val batch = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null, trackForFlush = false)
+        withContext(dispatcher) { awaitBatch(batch) }
     }
     fun flush() = drainWrites(baseFile.absolutePath, rethrowError = true)
+    private class BatchState {
+        var done = false
+        var failure: Throwable? = null
+    }
     private data class PendingWrite(
-        val seq: Long,
         val target: File,
         val records: List<SessionRecord>,
         val navigation: SessionNavigation,
         val writer: (File, ByteArray) -> Unit,
         val callbacks: List<() -> Unit>,
+        val batch: BatchState,
     )
     private companion object {
         private val writeLock = Object()
         private val pendingWrites = LinkedHashMap<String, PendingWrite>()
         private val activeByKey = HashMap<String, Int>()
-        private val completedSeq = HashMap<String, Long>()
-        private val batchErrors = HashMap<String, Pair<Long, Throwable>>()
-        private var nextSeq = 0L
+        private val lastAsyncBatch = HashMap<String, BatchState>()
         private var workerStarted = false
         private fun defaultWriteAtomic(target: File, bytes: ByteArray) {
             val atomic = AtomicFile(target)
@@ -285,17 +290,16 @@ class SessionStore internal constructor(
                         writeFailure = failure
                     } finally {
                         synchronized(writeLock) {
-                            val rem = (activeByKey[key] ?: 1) - 1
-                            if (rem <= 0) activeByKey.remove(key) else activeByKey[key] = rem
-                            val prevSeq = completedSeq[key] ?: 0L
-                            if (next.seq >= prevSeq) {
-                                completedSeq[key] = next.seq
-                                if (writeFailure != null) {
-                                    batchErrors[key] = next.seq to writeFailure
-                                } else {
-                                    batchErrors.remove(key)
+                            next.batch.failure = writeFailure
+                            next.batch.done = true
+                            if (writeFailure == null) {
+                                val tracked = lastAsyncBatch[key]
+                                if (tracked != null && tracked.done) {
+                                    lastAsyncBatch.remove(key)
                                 }
                             }
+                            val rem = (activeByKey[key] ?: 1) - 1
+                            if (rem <= 0) activeByKey.remove(key) else activeByKey[key] = rem
                             writeLock.notifyAll()
                         }
                         if (writeFailure == null && next.callbacks.isNotEmpty()) {
@@ -314,28 +318,29 @@ class SessionStore internal constructor(
             navigation: SessionNavigation,
             writer: (File, ByteArray) -> Unit,
             onCommitted: (() -> Unit)?,
-        ): Long = synchronized(writeLock) {
+            trackForFlush: Boolean,
+        ): BatchState = synchronized(writeLock) {
             ensureWorkerLocked()
-            val seq = ++nextSeq
             val key = target.absolutePath
+            val existing = pendingWrites[key]
+            val batch = existing?.batch ?: BatchState()
             val merged = buildList {
-                pendingWrites[key]?.callbacks?.let(::addAll)
+                existing?.callbacks?.let(::addAll)
                 if (onCommitted != null) add(onCommitted)
             }
-            pendingWrites[key] = PendingWrite(seq, target, records, navigation, writer, merged)
+            pendingWrites[key] = PendingWrite(target, records, navigation, writer, merged, batch)
+            if (trackForFlush) {
+                lastAsyncBatch[key] = batch
+            }
             writeLock.notifyAll()
-            seq
+            batch
         }
-        private fun awaitWrite(key: String, minSeq: Long) {
+        private fun awaitBatch(batch: BatchState) {
             synchronized(writeLock) {
-                while ((completedSeq[key] ?: 0L) < minSeq) {
+                while (!batch.done) {
                     writeLock.wait()
                 }
-                val err = batchErrors[key]
-                if (err != null && err.first >= minSeq) {
-                    batchErrors.remove(key)
-                    throw asIoException(err.second)
-                }
+                batch.failure?.let { throw asIoException(it) }
             }
         }
         private fun drainWrites(key: String, rethrowError: Boolean) {
@@ -343,9 +348,9 @@ class SessionStore internal constructor(
                 while (pendingWrites.containsKey(key) || (activeByKey[key] ?: 0) > 0) {
                     writeLock.wait()
                 }
-                val err = batchErrors.remove(key)
-                if (rethrowError && err != null) {
-                    throw asIoException(err.second)
+                val batch = lastAsyncBatch.remove(key)
+                if (rethrowError && batch?.failure != null) {
+                    throw asIoException(batch.failure!!)
                 }
             }
         }

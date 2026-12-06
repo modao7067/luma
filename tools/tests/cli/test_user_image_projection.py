@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import pathlib
 import sys
 import tempfile
@@ -105,26 +106,46 @@ class UserImageProjection(unittest.TestCase):
             media_cache.mkdir(parents=True)
             existing = media_cache / 'existing.webp'
             existing.write_bytes(b'RIFF\x00\x00\x00\x00WEBP')
-            chown_calls = []
-            chmod_calls = []
-            real_stat = pathlib.Path.stat
-            fake_stat = mock.Mock(st_uid=10764, st_gid=10764)
+            outside = pathlib.Path(tmp) / 'outside.txt'
+            outside.write_text('keep-root', encoding='utf-8')
+            symlink_entry = media_cache / 'evil.webp'
+            symlink_entry.symlink_to(outside)
+            fchown_calls = []
+            fchmod_calls = []
+            fd_paths = {}
+            real_lstat = os.lstat
+            real_open = os.open
+            fake_stat = mock.Mock(st_uid=10764, st_gid=10764, st_mode=0o040755)
 
-            def stat_with_app_owner(path, *args, **kwargs):
-                if path == app_root:
+            def lstat_with_app_owner(path, *args, **kwargs):
+                if pathlib.Path(path) == app_root:
                     return fake_stat
-                return real_stat(path, *args, **kwargs)
+                return real_lstat(path, *args, **kwargs)
+
+            def tracked_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                dir_fd = kwargs.get('dir_fd')
+                if dir_fd is not None and dir_fd in fd_paths:
+                    fd_paths[fd] = str(pathlib.Path(fd_paths[dir_fd]) / str(path))
+                else:
+                    fd_paths[fd] = str(path)
+                return fd
 
             with mock.patch('luma_cli.base.os.geteuid', return_value=0), \
-                 mock.patch('pathlib.Path.stat', autospec=True, side_effect=stat_with_app_owner), \
-                 mock.patch('luma_cli.base.os.chown', side_effect=lambda p, u, g: chown_calls.append((str(p), u, g))), \
-                 mock.patch('luma_cli.base.os.chmod', side_effect=lambda p, m: chmod_calls.append((str(p), m))):
+                 mock.patch('luma_cli.base.os.lstat', side_effect=lstat_with_app_owner), \
+                 mock.patch('luma_cli.base.os.open', side_effect=tracked_open), \
+                 mock.patch('luma_cli.base.os.fchown', side_effect=lambda fd, u, g: fchown_calls.append((fd_paths.get(fd), u, g))), \
+                 mock.patch('luma_cli.base.os.fchmod', side_effect=lambda fd, m: fchmod_calls.append((fd_paths.get(fd), m))):
                 Manager(str(sessions_dir))
                 ensure_root_media_cache_access(sessions_dir, existing)
-            self.assertIn((str(sessions_dir), 0o711), chmod_calls)
-            self.assertIn((str(media_cache), 0o700), chmod_calls)
-            self.assertIn((str(media_cache), 10764, 10764), chown_calls)
-            self.assertIn((str(existing), 0o600), chmod_calls)
-            self.assertIn((str(existing), 10764, 10764), chown_calls)
+                ensure_root_media_cache_access(sessions_dir, symlink_entry)
+                ensure_root_media_cache_access(sessions_dir, outside)
+            self.assertIn((str(sessions_dir), 0o711), fchmod_calls)
+            self.assertIn((str(media_cache), 0o700), fchmod_calls)
+            self.assertIn((str(media_cache), 10764, 10764), fchown_calls)
+            self.assertIn((str(existing), 0o600), fchmod_calls)
+            self.assertIn((str(existing), 10764, 10764), fchown_calls)
+            self.assertNotIn((str(symlink_entry), 10764, 10764), fchown_calls)
+            self.assertNotIn((str(outside), 10764, 10764), fchown_calls)
 
 if __name__ == '__main__': unittest.main(verbosity=2)

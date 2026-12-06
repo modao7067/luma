@@ -492,7 +492,7 @@ public final class ShizukuBridge {
         }
     }
 
-    private static final class RemoteProcessAdapter extends Process {
+    static final class RemoteProcessAdapter extends Process {
         private final IBinder remote;
         private OutputStream os;
         private InputStream is;
@@ -616,9 +616,16 @@ public final class ShizukuBridge {
                 reply.recycle();
                 data.recycle();
             }
+            closeStreams();
+        }
+
+        synchronized void closeStreams() {
             closeQuietly(os);
             closeQuietly(is);
             closeQuietly(es);
+            os = null;
+            is = null;
+            es = null;
         }
 
         @Override
@@ -646,10 +653,6 @@ public final class ShizukuBridge {
         }
     }
 
-    private static final Set<String> SHELL_OPERATORS = new HashSet<>(Arrays.asList(
-        "|", "||", "&", "&&", ";", "<", "<<", ">", ">>", "2>", "2>>", "2>&1", "&>", "!", "(", ")"
-    ));
-
     private static final Pattern EMBEDDED_GUEST_PATH = Pattern.compile(
         "(?<![A-Za-z0-9_.\\-/])(/(?:workspace|root|tmp)(?:/[^\\s'\"`;|&<>()]+)*)"
     );
@@ -670,7 +673,6 @@ public final class ShizukuBridge {
 
     public static String shellQuoteIfNeeded(String token) {
         if (token.isEmpty()) return "''";
-        if (SHELL_OPERATORS.contains(token)) return token;
         boolean safe = true;
         for (int i = 0; i < token.length(); i++) {
             char c = token.charAt(i);

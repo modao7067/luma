@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <signal.h>
@@ -17,8 +18,12 @@
 
 static int throw_runtime_exception(JNIEnv* env, char const* message)
 {
+    if ((*env)->ExceptionCheck(env)) return -1;
     jclass exClass = (*env)->FindClass(env, "java/lang/RuntimeException");
-    (*env)->ThrowNew(env, exClass, message);
+    if (exClass != NULL) {
+        (*env)->ThrowNew(env, exClass, message);
+        (*env)->DeleteLocalRef(env, exClass);
+    }
     return -1;
 }
 
@@ -48,6 +53,7 @@ static int create_subprocess(JNIEnv* env,
             ptsname_r(ptm, devname, sizeof(devname))
 #endif
        ) {
+        close(ptm);
         return throw_runtime_exception(env, "Cannot grantpt()/unlockpt()/ptsname_r() on /dev/ptmx");
     }
 
@@ -64,6 +70,7 @@ static int create_subprocess(JNIEnv* env,
 
     pid_t pid = fork();
     if (pid < 0) {
+        close(ptm);
         return throw_runtime_exception(env, "Fork failed");
     } else if (pid > 0) {
         *pProcessId = (int) pid;
@@ -78,7 +85,7 @@ static int create_subprocess(JNIEnv* env,
         setsid();
 
         int pts = open(devname, O_RDWR);
-        if (pts < 0) exit(-1);
+        if (pts < 0) _exit(-1);
         ioctl(pts, TIOCSCTTY, 0);
 
         dup2(pts, 0);
@@ -128,59 +135,106 @@ JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
         jint cell_width,
         jint cell_height)
 {
-    jsize size = args ? (*env)->GetArrayLength(env, args) : 0;
+    if (!cmd || !cwd || !processIdArray || (*env)->GetArrayLength(env, processIdArray) < 1) {
+        return throw_runtime_exception(env, "Invalid arguments to createSubprocess()");
+    }
+
+    jsize argc = args ? (*env)->GetArrayLength(env, args) : 0;
     char** argv = NULL;
-    if (size > 0) {
-        argv = (char**) malloc((size + 1) * sizeof(char*));
-        if (!argv) return throw_runtime_exception(env, "Couldn't allocate argv array");
-        for (int i = 0; i < size; ++i) {
+    jsize envc = envVars ? (*env)->GetArrayLength(env, envVars) : 0;
+    char** envp = NULL;
+    char const* cmd_cwd = NULL;
+    char const* cmd_utf8 = NULL;
+    int procId = 0;
+    int ptm = -1;
+
+    if (argc > 0) {
+        argv = (char**) calloc((size_t) argc + 1, sizeof(char*));
+        if (!argv) {
+            throw_runtime_exception(env, "Couldn't allocate argv array");
+            goto cleanup;
+        }
+        for (jsize i = 0; i < argc; ++i) {
             jstring arg_java_string = (jstring) (*env)->GetObjectArrayElement(env, args, i);
+            if (!arg_java_string || (*env)->ExceptionCheck(env)) {
+                if (arg_java_string) (*env)->DeleteLocalRef(env, arg_java_string);
+                throw_runtime_exception(env, "Null or invalid element in argv");
+                goto cleanup;
+            }
             char const* arg_utf8 = (*env)->GetStringUTFChars(env, arg_java_string, NULL);
-            if (!arg_utf8) return throw_runtime_exception(env, "GetStringUTFChars() failed for argv");
+            if (!arg_utf8) {
+                (*env)->DeleteLocalRef(env, arg_java_string);
+                throw_runtime_exception(env, "GetStringUTFChars() failed for argv");
+                goto cleanup;
+            }
             argv[i] = strdup(arg_utf8);
             (*env)->ReleaseStringUTFChars(env, arg_java_string, arg_utf8);
+            (*env)->DeleteLocalRef(env, arg_java_string);
+            if (!argv[i]) {
+                throw_runtime_exception(env, "strdup() failed for argv");
+                goto cleanup;
+            }
         }
-        argv[size] = NULL;
     }
 
-    size = envVars ? (*env)->GetArrayLength(env, envVars) : 0;
-    char** envp = NULL;
-    if (size > 0) {
-        envp = (char**) malloc((size + 1) * sizeof(char *));
-        if (!envp) return throw_runtime_exception(env, "malloc() for envp array failed");
-        for (int i = 0; i < size; ++i) {
+    if (envc > 0) {
+        envp = (char**) calloc((size_t) envc + 1, sizeof(char*));
+        if (!envp) {
+            throw_runtime_exception(env, "calloc() for envp array failed");
+            goto cleanup;
+        }
+        for (jsize i = 0; i < envc; ++i) {
             jstring env_java_string = (jstring) (*env)->GetObjectArrayElement(env, envVars, i);
+            if (!env_java_string || (*env)->ExceptionCheck(env)) {
+                if (env_java_string) (*env)->DeleteLocalRef(env, env_java_string);
+                throw_runtime_exception(env, "Null or invalid element in envVars");
+                goto cleanup;
+            }
             char const* env_utf8 = (*env)->GetStringUTFChars(env, env_java_string, 0);
-            if (!env_utf8) return throw_runtime_exception(env, "GetStringUTFChars() failed for env");
+            if (!env_utf8) {
+                (*env)->DeleteLocalRef(env, env_java_string);
+                throw_runtime_exception(env, "GetStringUTFChars() failed for env");
+                goto cleanup;
+            }
             envp[i] = strdup(env_utf8);
             (*env)->ReleaseStringUTFChars(env, env_java_string, env_utf8);
+            (*env)->DeleteLocalRef(env, env_java_string);
+            if (!envp[i]) {
+                throw_runtime_exception(env, "strdup() failed for env");
+                goto cleanup;
+            }
         }
-        envp[size] = NULL;
     }
 
-    int procId = 0;
-    char const* cmd_cwd = (*env)->GetStringUTFChars(env, cwd, NULL);
-    char const* cmd_utf8 = cmd_cwd ? (*env)->GetStringUTFChars(env, cmd, NULL) : NULL;
-    int ptm = -1;
-    if (cmd_utf8) {
-        ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, cell_width, cell_height);
-        (*env)->ReleaseStringUTFChars(env, cmd, cmd_utf8);
-    }
+    cmd_cwd = (*env)->GetStringUTFChars(env, cwd, NULL);
+    if (!cmd_cwd) goto cleanup;
+    cmd_utf8 = (*env)->GetStringUTFChars(env, cmd, NULL);
+    if (!cmd_utf8) goto cleanup;
+
+    ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, cell_width, cell_height);
+
+cleanup:
+    if (cmd_utf8) (*env)->ReleaseStringUTFChars(env, cmd, cmd_utf8);
     if (cmd_cwd) (*env)->ReleaseStringUTFChars(env, cwd, cmd_cwd);
-
     if (argv) {
-        for (char** tmp = argv; *tmp; ++tmp) free(*tmp);
+        for (jsize i = 0; i < argc; ++i) free(argv[i]);
         free(argv);
     }
     if (envp) {
-        for (char** tmp = envp; *tmp; ++tmp) free(*tmp);
+        for (jsize i = 0; i < envc; ++i) free(envp[i]);
         free(envp);
     }
 
-    if (!cmd_utf8) return -1; // Preserve the pending JNI allocation exception after cleanup.
+    if (ptm < 0 || (*env)->ExceptionCheck(env)) {
+        if (ptm >= 0) close(ptm);
+        return -1;
+    }
 
     int* pProcId = (int*) (*env)->GetPrimitiveArrayCritical(env, processIdArray, NULL);
-    if (!pProcId) return throw_runtime_exception(env, "JNI call GetPrimitiveArrayCritical(processIdArray, &isCopy) failed");
+    if (!pProcId) {
+        close(ptm);
+        return throw_runtime_exception(env, "JNI call GetPrimitiveArrayCritical(processIdArray, &isCopy) failed");
+    }
 
     *pProcId = procId;
     (*env)->ReleasePrimitiveArrayCritical(env, processIdArray, pProcId, 0);
@@ -190,15 +244,16 @@ JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
 
 JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyWindowSize(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd, jint rows, jint cols, jint cell_width, jint cell_height)
 {
+    if (fd < 0) return;
     struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) cols, .ws_xpixel = (unsigned short) (cols * cell_width), .ws_ypixel = (unsigned short) (rows * cell_height) };
     ioctl(fd, TIOCSWINSZ, &sz);
 }
 
 JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyUTF8Mode(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd)
 {
+    if (fd < 0) return;
     struct termios tios;
-    tcgetattr(fd, &tios);
-    if ((tios.c_iflag & IUTF8) == 0) {
+    if (tcgetattr(fd, &tios) == 0 && (tios.c_iflag & IUTF8) == 0) {
         tios.c_iflag |= IUTF8;
         tcsetattr(fd, TCSANOW, &tios);
     }
@@ -206,19 +261,22 @@ JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyUTF8Mode(JNIEnv* TERMU
 
 JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_waitFor(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
 {
-    int status;
-    waitpid(pid, &status, 0);
+    int status = 0;
+    pid_t res;
+    do {
+        res = waitpid(pid, &status, 0);
+    } while (res == -1 && errno == EINTR);
+    if (res < 0) return -1;
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
         return -WTERMSIG(status);
     } else {
-        // Should never happen - waitpid(2) says "One of the first three macros will evaluate to a non-zero (true) value".
         return 0;
     }
 }
 
 JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_close(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fileDescriptor)
 {
-    close(fileDescriptor);
+    if (fileDescriptor >= 0) close(fileDescriptor);
 }

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import io.github.modao7067.luma.gui.session.ConversationItem
+import io.github.modao7067.luma.gui.session.TaskPlan
 import io.github.modao7067.luma.gui.ui.thirdparty.miuix.OverScrollState
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -230,15 +231,18 @@ internal fun ConversationProcessRowItem(
     fallbackDurationMs: Long? = null,
     turnOpen: Boolean = false,
     expansionState: ProcessGroupExpansionState? = null,
+    taskPlan: TaskPlan? = null,
+    taskPlanExpandedByDefault: Boolean = false,
 ) {
     var rowIntroduced by rememberSaveable(identity, rowKey) { mutableStateOf(!animateArrival) }
     LaunchedEffect(Unit) { rowIntroduced = true }
     val processContent: @Composable () -> Unit = {
         Column(
             Modifier.padding(top = topSpacing),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (entries.isNotEmpty() || turnOpen) {
+            val hasProcessBody = entries.isNotEmpty() || turnOpen
+            if (hasProcessBody) {
                 ProcessGroup(
                     entries,
                     cli = cli,
@@ -248,6 +252,17 @@ internal fun ConversationProcessRowItem(
                     fallbackDurationMs = fallbackDurationMs,
                     turnOpen = turnOpen,
                     expansionState = expansionState,
+                    taskPlan = taskPlan,
+                    taskPlanExpandedByDefault = taskPlanExpandedByDefault,
+                    taskPlanIdentity = identity,
+                )
+            } else if (taskPlan != null) {
+                TaskPlanTree(
+                    identity = identity,
+                    plan = taskPlan,
+                    expandByDefault = taskPlanExpandedByDefault,
+                    running = false,
+                    indented = false,
                 )
             }
         }
@@ -260,6 +275,87 @@ internal fun ConversationProcessRowItem(
 }
 
 internal val LocalManualLayoutToggle = compositionLocalOf<(() -> Unit)?> { null }
+
+internal class ObservableReaderSet<T>(
+    private val delegate: LinkedHashSet<T> = LinkedHashSet(),
+) : MutableSet<T> by delegate {
+    var revision by mutableIntStateOf(0)
+        private set
+
+    override fun add(element: T): Boolean = delegate.add(element).also { if (it) revision++ }
+
+    override fun remove(element: T): Boolean = delegate.remove(element).also { if (it) revision++ }
+
+    override fun addAll(elements: Collection<T>): Boolean = delegate.addAll(elements).also { if (it) revision++ }
+
+    override fun removeAll(elements: Collection<T>): Boolean = delegate.removeAll(elements).also { if (it) revision++ }
+
+    override fun retainAll(elements: Collection<T>): Boolean = delegate.retainAll(elements).also { if (it) revision++ }
+
+    override fun clear() {
+        if (delegate.isNotEmpty()) {
+            delegate.clear()
+            revision++
+        }
+    }
+}
+
+internal class ConversationViewportAnchorHost(
+    private val list: LazyListState,
+    private val tailFollow: ConversationTailFollow,
+    private val scope: CoroutineScope,
+    private val viewportTopWindowY: () -> Float,
+    private val viewportBottomWindowY: () -> Float,
+    private val topChromeGapPx: Int,
+) {
+    val gestureRevision: Int get() = tailFollow.gestureRevision
+
+    fun collapseToolBody(
+        readHeaderTopWindowY: () -> Float?,
+        onCollapse: () -> Unit,
+    ) {
+        val headerTop = readHeaderTopWindowY()
+        val targetY = viewportTopWindowY()
+        val toolbarBottom = targetY - topChromeGapPx
+        tailFollow.notifyToolBodyCollapse()
+        if (headerTop == null || !headerTop.isFinite() || viewportBottomWindowY() <= targetY ||
+            headerTop >= toolbarBottom - 0.5f
+        ) {
+            onCollapse()
+            return
+        }
+        val startRev = tailFollow.gestureRevision
+        scope.launch {
+            tailFollow.anchoringInProgress = true
+            try {
+                val delta = headerTop - targetY
+                if (abs(delta) > 1f) {
+                    list.animateScrollBy(delta, spatialPxSpring())
+                }
+                if (tailFollow.gestureRevision != startRev) return@launch
+                withFrameNanos { }
+                if (tailFollow.gestureRevision != startRev) return@launch
+                val afterTop = readHeaderTopWindowY()
+                if (afterTop != null) {
+                    val residual = afterTop - targetY
+                    if (abs(residual) > 2f && ((residual < 0f && list.canScrollBackward) || (residual > 0f && list.canScrollForward))) {
+                        list.animateScrollBy(residual, spatialPxSpring())
+                        if (tailFollow.gestureRevision != startRev) return@launch
+                        withFrameNanos { }
+                    }
+                }
+            } finally {
+                tailFollow.anchoringInProgress = false
+            }
+            if (tailFollow.gestureRevision == startRev) {
+                tailFollow.suppressFollowUntilNanos = System.nanoTime() + 900_000_000L
+                onCollapse()
+            }
+        }
+    }
+}
+
+internal val LocalConversationViewportAnchor = compositionLocalOf<ConversationViewportAnchorHost?> { null }
 
 internal fun conversationTailDistance(
     list: LazyListState,
@@ -286,6 +382,8 @@ internal class ConversationTailFollow(
     internal var heldTotalPx = 0
     internal var anyRevealAnimating by mutableStateOf(false)
     internal var collapseSettling by mutableStateOf(false)
+    internal var preserveCollapseViewport by mutableStateOf(false)
+        private set
     internal val manualLayoutPulse = mutableIntStateOf(0)
     internal fun resetReadingSpace() {
         readingSpaceActive = false
@@ -302,7 +400,12 @@ internal class ConversationTailFollow(
     var userNavigated = false
         private set
 
-    fun notifyManualLayoutToggle() {
+    fun notifyManualLayoutToggle() = notifyManualLayoutToggle(preserveCollapseViewport = false)
+
+    fun notifyToolBodyCollapse() = notifyManualLayoutToggle(preserveCollapseViewport = true)
+
+    private fun notifyManualLayoutToggle(preserveCollapseViewport: Boolean) {
+        this.preserveCollapseViewport = preserveCollapseViewport
         followingTail = false
         suppressFollowUntilNanos = System.nanoTime() + 900_000_000L
         gestureRevision++
@@ -312,6 +415,7 @@ internal class ConversationTailFollow(
     val nestedScrollConnection = object : NestedScrollConnection {
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
             if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                preserveCollapseViewport = false
                 gestureRevision++
                 userNavigated = true
                 lastDragTowardTail = available.y < 0f
@@ -340,7 +444,7 @@ internal class ConversationTailFollow(
             if (towardTail) scope.launch {
                 withFrameNanos { }
                 snapshotFlow { !list.isScrollInProgress && !overscrollState.isOverScrollActive }.first { it }
-                if (revision == gestureRevision) {
+                if (revision == gestureRevision && !anyRevealAnimating && !collapseSettling && collapseHoldPx == 0) {
                     val distance = conversationTailDistance(list, readingSpaceBottomPx)
                     if (!readingSpaceActive && distance != null && distance in 1..nearBottomPx) {
                         list.animateScrollBy(distance.toFloat(), spatialSpring())
@@ -355,6 +459,7 @@ internal class ConversationTailFollow(
     }
 
     suspend fun jumpToTail(list: LazyListState = this.list) {
+        preserveCollapseViewport = false
         gestureRevision++
         lastDragTowardTail = false
         collapseHoldPx = 0
@@ -374,6 +479,7 @@ internal class ConversationTailFollow(
         list: LazyListState = this.list,
     ) {
         if (index < 0) return
+        preserveCollapseViewport = false
         val startRev = ++gestureRevision
         lastDragTowardTail = false
         collapseHoldPx = 0
@@ -578,16 +684,31 @@ internal fun rememberConversationTailFollow(
             Triple(
                 navigation.anyRevealAnimating,
                 navigation.collapseHoldPx > 0,
-                navigation.gestureRevision to (list.isScrollInProgress || navigation.overscrollState.isOverScrollActive),
+                navigation.gestureRevision to (list.isScrollInProgress || navigation.overscrollState.isOverScrollActive || navigation.anchoringInProgress),
             )
         }.collectLatest { (animating, hasHold, gestureAndScrolling) ->
                 if (animating || !hasHold) return@collectLatest
                 if (gestureAndScrolling.second) return@collectLatest
+                delay(120L)
                 withFrameNanos { }
-                if (navigation.anyRevealAnimating || navigation.collapseHoldPx <= 0) return@collectLatest
+                if (navigation.anyRevealAnimating || navigation.collapseHoldPx <= 0 || navigation.gestureRevision != gestureAndScrolling.first) return@collectLatest
                 val info = list.layoutInfo
                 val last = info.visibleItemsInfo.lastOrNull { it.index == info.totalItemsCount - 1 }
-                if (last == null || !list.canScrollBackward) {
+                val hold = navigation.collapseHoldPx
+                val deficitPx = if (last != null && list.canScrollBackward) {
+                    val usableEnd = info.viewportEndOffset - info.afterContentPadding
+                    val naturalBottom = last.offset + (last.size - hold).coerceAtLeast(0)
+                    (usableEnd - naturalBottom).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                val startHold = minOf(hold, deficitPx)
+                if (navigation.preserveCollapseViewport) {
+                    navigation.heldTotalPx = (navigation.heldTotalPx - (hold - startHold)).coerceAtLeast(0)
+                    navigation.collapseHoldPx = startHold
+                    return@collectLatest
+                }
+                if (startHold <= 0) {
                     navigation.collapseHoldPx = 0
                     navigation.heldTotalPx = 0
                     navigation.collapseSettling = false
@@ -596,20 +717,6 @@ internal fun rememberConversationTailFollow(
                     }
                     return@collectLatest
                 }
-                val usableEnd = info.viewportEndOffset - info.afterContentPadding
-                val naturalSize = (last.size - navigation.collapseHoldPx).coerceAtLeast(0)
-                val naturalBottom = last.offset + naturalSize
-                val deficitPx = (usableEnd - naturalBottom).coerceAtLeast(0)
-                if (deficitPx <= 0) {
-                    navigation.collapseHoldPx = 0
-                    navigation.heldTotalPx = 0
-                    navigation.collapseSettling = false
-                    if (!list.canScrollForward && (conversationTailDistance(list, navigation.readingSpaceBottomPx) ?: 0) == 0) {
-                        navigation.followingTail = true
-                    }
-                    return@collectLatest
-                }
-                val startHold = minOf(navigation.collapseHoldPx, deficitPx)
                 val startRev = navigation.gestureRevision
                 navigation.collapseSettling = true
                 navigation.collapseHoldPx = startHold
@@ -650,6 +757,7 @@ internal fun rememberConversationTailFollow(
             var prevLastSize = initLast?.let { (it.size - navigation.readingSpaceBottomPx.coerceAtLeast(0)).coerceAtLeast(0) } ?: 0
             var prevAfterContentPadding = initInfo.afterContentPadding
             var prevReadingSpaceActive = navigation.readingSpaceActive
+            var deferredTailFollow = false
             snapshotFlow {
                 val info = list.layoutInfo
                 val last = info.visibleItemsInfo.lastOrNull()
@@ -680,17 +788,28 @@ internal fun rememberConversationTailFollow(
                 prevLastSize = snap.lastSize
                 prevAfterContentPadding = snap.afterContentPadding
                 prevReadingSpaceActive = snap.readingSpaceActive
-                if (snap.holdingCollapse || navigation.anchoringInProgress || snap.readingSpaceActive || System.nanoTime() < navigation.suppressFollowUntilNanos) {
+                if (!snap.following) {
+                    deferredTailFollow = false
+                }
+                if (snap.holdingCollapse) {
+                    if (snap.following && (itemAdded || tailGrew || paddingGrew || readingSpaceExhausted)) {
+                        deferredTailFollow = true
+                    }
+                    return@collect
+                }
+                if (navigation.anchoringInProgress || snap.readingSpaceActive || System.nanoTime() < navigation.suppressFollowUntilNanos) {
                     return@collect
                 }
                 if (snap.atBottom && !snap.scrolling) {
                     navigation.followingTail = true
                 }
                 if (!snap.following || snap.scrolling || snap.totalItems <= 0) return@collect
-                if (itemAdded && snap.lastVisibleIndex in 0 until (snap.totalItems - 1)) {
+                val shouldCatchUp = deferredTailFollow
+                deferredTailFollow = false
+                if ((itemAdded || shouldCatchUp) && snap.lastVisibleIndex in 0 until (snap.totalItems - 1)) {
                     list.scrollToItem(snap.totalItems - 1)
                     conversationTailDistance(list, navigation.readingSpaceBottomPx)?.takeIf { it > 0 }?.let { list.scrollBy(it.toFloat()) }
-                } else if ((tailGrew || paddingGrew || readingSpaceExhausted) && snap.tailDistance != null && snap.tailDistance > 0) {
+                } else if ((tailGrew || paddingGrew || readingSpaceExhausted || shouldCatchUp) && snap.tailDistance != null && snap.tailDistance > 0) {
                     list.scrollBy(snap.tailDistance.toFloat())
                 }
             }

@@ -10,9 +10,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 
 final class ToolbarIcon extends Drawable {
-    enum Kind { KEYBOARD, WINDOWS, MORE, BACK }
+    enum Kind { KEYBOARD, WINDOWS, MORE, BACK, PLUS, CLOSE }
 
-    private static final int ICON_COLOR = 0xffc6d3df;
+    private static final int ICON_COLOR = LumaUi.ICON;
     private static final float STROKE_WIDTH = 1.7f;
 
     private final Kind kind;
@@ -34,7 +34,7 @@ final class ToolbarIcon extends Drawable {
         fillPaint.setColor(ICON_COLOR);
         fillPaint.setStyle(Paint.Style.FILL);
 
-        badgePaint.setColor(0xffabefdc);
+        badgePaint.setColor(LumaUi.ACCENT);
         badgePaint.setStyle(Paint.Style.FILL);
         badgePaint.setTextAlign(Paint.Align.CENTER);
         badgePaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -79,7 +79,13 @@ final class ToolbarIcon extends Drawable {
         canvas.translate(getBounds().left, getBounds().top);
         canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
 
-        if (kind == Kind.KEYBOARD) {
+        if (kind == Kind.CLOSE) {
+            canvas.drawLine(7.5f, 7.5f, 16.5f, 16.5f, strokePaint);
+            canvas.drawLine(16.5f, 7.5f, 7.5f, 16.5f, strokePaint);
+        } else if (kind == Kind.PLUS) {
+            canvas.drawLine(12f, 6.5f, 12f, 17.5f, strokePaint);
+            canvas.drawLine(6.5f, 12f, 17.5f, 12f, strokePaint);
+        } else if (kind == Kind.KEYBOARD) {
             canvas.drawRoundRect(3.25f, 5.25f, 20.75f, 18.75f, 3.2f, 3.2f, strokePaint);
             float[] cols = {6.9f, 10.3f, 13.7f, 17.1f};
             float[] rows = {8.85f, 11.85f};

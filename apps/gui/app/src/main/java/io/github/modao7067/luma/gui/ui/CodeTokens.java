@@ -1795,7 +1795,13 @@ public final class CodeTokens {
                     expectSubcommand = false;
                 } else {
                     emitToken(sink, count, limit, start, end, COMMAND);
-                    int slash = text.lastIndexOf('/', end - 1);
+                    int slash = -1;
+                    for (int p = end - 1; p >= start; p--) {
+                        if (text.charAt(p) == '/') {
+                            slash = p;
+                            break;
+                        }
+                    }
                     int baseStart = slash >= start ? slash + 1 : start;
                     int baseLen = end - baseStart;
                     String baseName = baseLen > 0 && baseLen <= 20 ? text.substring(baseStart, end).toLowerCase(Locale.ROOT) : null;
@@ -2228,9 +2234,10 @@ public final class CodeTokens {
         if (p >= end) return false;
         if (text.charAt(p) == '(') return true;
         if (text.charAt(p) != '<') return false;
+        int scanLimit = Math.min(end, p + 256);
         int depth = 1;
         p++;
-        while (p < end && depth > 0) {
+        while (p < scanLimit && depth > 0) {
             char ch = text.charAt(p);
             if (ch == '\n' || ch == '\r' || ch == ';') return false;
             if (ch == '<') depth++;
@@ -2699,9 +2706,12 @@ public final class CodeTokens {
                 char next = text.charAt(c.at + 1);
                 if (next != '/' && next != '*') {
                     int scan = c.at + 1;
+                    int regexLimit = Math.min(c.end, c.at + 2048);
+                    int regexSteps = 0;
                     boolean inClass = false;
                     int closeAt = -1;
-                    while (scan < c.end) {
+                    while (scan < regexLimit) {
+                        if ((++regexSteps & 1023) == 0 && checkpoint != null) checkpoint.run();
                         char rc = text.charAt(scan);
                         if (rc == '\n' || rc == '\r') break;
                         if (rc == '\\') {
@@ -2983,11 +2993,11 @@ public final class CodeTokens {
                         while (c.has() && Character.isDigit(c.get())) c.step();
                         break;
                     }
-                    if (c.get() == 'i' && c.at + 4 <= c.end && text.regionMatches(c.at, "isize", 0, 5)) {
+                    if (c.get() == 'i' && c.at + 5 <= c.end && text.regionMatches(c.at, "isize", 0, 5)) {
                         c.at += 5;
                         break;
                     }
-                    if (c.get() == 'u' && c.at + 4 <= c.end && text.regionMatches(c.at, "usize", 0, 5)) {
+                    if (c.get() == 'u' && c.at + 5 <= c.end && text.regionMatches(c.at, "usize", 0, 5)) {
                         c.at += 5;
                         break;
                     }
@@ -3270,7 +3280,15 @@ public final class CodeTokens {
                     int tagStart = c.at;
                     while (c.has() && (Character.isLetterOrDigit(c.get()) || c.get() == '_' || c.get() == '-' || c.get() == '.' || c.get() == ':')) c.step();
                     int tagEnd = c.at;
-                    boolean typeTag = Character.isUpperCase(text.charAt(tagStart)) || text.indexOf('.', tagStart) >= 0 && text.indexOf('.', tagStart) < tagEnd;
+                    boolean typeTag = Character.isUpperCase(text.charAt(tagStart));
+                    if (!typeTag) {
+                        for (int p = tagStart; p < tagEnd; p++) {
+                            if (text.charAt(p) == '.') {
+                                typeTag = true;
+                                break;
+                            }
+                        }
+                    }
                     if (count < limit) {
                         sink.token(tagStart, tagEnd, typeTag ? TYPE : KEYWORD);
                         count++;

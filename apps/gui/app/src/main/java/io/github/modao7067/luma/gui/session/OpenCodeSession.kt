@@ -62,6 +62,12 @@ internal class OpenCodeSession(
     private class PartDeltaState(val buffer: StringBuilder = StringBuilder(), var ended: Boolean = false)
     private data class DeltaSnapshot(val text: String, val ended: Boolean)
     private data class CachedProjection(val rawJson: String, val overlaySignature: Int, val items: List<ConversationItem>)
+    private data class RefreshProjectionBatch(
+        val entries: LinkedHashMap<String, CachedProjection>,
+        val metrics: List<Metric>?,
+        val subAgents: List<SubAgentState>?,
+        val taskPlan: TaskPlan?,
+    )
     private val deltaLock = Any()
     private val liveDeltas = linkedMapOf<PartDeltaKey, PartDeltaState>()
     private val pendingDeltaIds = linkedSetOf<String>()
@@ -84,6 +90,10 @@ internal class OpenCodeSession(
         if (raw.optJSONObject("metadata")?.optString("source") == "subagent") return true
         return raw.optJSONArray("content")?.objects()?.any { it.optString("type") == "tool" && it.optString("name") == "subagent" } == true
     }
+    private fun hasTodoContent(raw: JSONObject?): Boolean {
+        if (raw == null) return false
+        return raw.optJSONArray("content")?.objects()?.any { it.optString("type") == "tool" && it.optString("name") == "todowrite" } == true
+    }
     private fun syncHistoryIndexLocked() {
         val ids = history.keys.toList()
         val subIds = history.entries.filter { hasSubAgentContent(it.value) }.map { it.key }
@@ -103,30 +113,44 @@ internal class OpenCodeSession(
         if (deltaPublishJob?.isActive == true) return
         val attempt = lifecycle
         deltaPublishJob = scope.launch {
-            delay(50)
-            var updated = false
-            sync.withLock {
-                if (lifecycle != attempt || client == null) return@withLock
-                val parentId = record.threadId ?: return@withLock
-                val targetIds = consumePendingDeltaIds().filter { history.containsKey(it) }
-                if (targetIds.isEmpty()) return@withLock
-                val targetSnapshots = targetIds.associateWith { history.getValue(it) }
-                val orderedIds = history.keys.toList()
-                val missingIds = orderedIds.filter { it !in projectedCache && it !in targetSnapshots }.associateWith { history.getValue(it) }
-                val cwd = record.cwd
-                val sessionId = record.id
-                val updates = withContext(Dispatchers.Default) {
-                    (targetSnapshots + missingIds).mapValues { (_, raw) -> projectSingleMessage(sessionId, cwd, parentId, raw) }
+            try {
+                while (isActive && lifecycle == attempt && client != null) {
+                    delay(50)
+                    var updated = false
+                    sync.withLock {
+                        if (lifecycle != attempt || client == null) return@withLock
+                        val parentId = record.threadId ?: return@withLock
+                        val targetIds = consumePendingDeltaIds().filter { history.containsKey(it) }
+                        if (targetIds.isEmpty()) return@withLock
+                        val targetSnapshots = targetIds.associateWith { history.getValue(it) }
+                        val orderedIds = history.keys.toList()
+                        val missingIds = orderedIds.filter { it !in projectedCache && it !in targetSnapshots }.associateWith { history.getValue(it) }
+                        val cwd = record.cwd
+                        val sessionId = record.id
+                        val updates = withContext(Dispatchers.Default) {
+                            (targetSnapshots + missingIds).mapValues { (_, raw) -> projectSingleMessage(sessionId, cwd, parentId, raw) }
+                        }
+                        updates.forEach { (id, cached) -> projectedCache[id] = cached }
+                        projectedCache.keys.retainAll(history.keys)
+                        val projectedMessages = flattenProjected(orderedIds)
+                        if (projectedMessages != view.messages) {
+                            view = view.copy(messages = projectedMessages)
+                            updated = true
+                        }
+                    }
+                    if (updated) publish()
+                    val more = synchronized(deltaLock) { pendingDeltaIds.isNotEmpty() }
+                    if (!more) break
                 }
-                updates.forEach { (id, cached) -> projectedCache[id] = cached }
-                projectedCache.keys.retainAll(history.keys)
-                val projectedMessages = flattenProjected(orderedIds)
-                if (projectedMessages != view.messages) {
-                    view = view.copy(messages = projectedMessages)
-                    updated = true
+            } finally {
+                if (deltaPublishJob === currentCoroutineContext()[Job]) {
+                    deltaPublishJob = null
+                }
+                val nextId = synchronized(deltaLock) { pendingDeltaIds.firstOrNull() }
+                if (nextId != null && lifecycle == attempt && client != null && deltaPublishJob?.isActive != true) {
+                    scheduleDeltaPublish(nextId)
                 }
             }
-            if (updated) publish()
         }
     }
     private fun flattenProjected(orderedIds: List<String>): List<ConversationItem> {
@@ -245,6 +269,37 @@ internal class OpenCodeSession(
             finally { publish() }
         }
     }
+    private suspend fun createNativeSession(api: OpenCodeClient) {
+        try {
+            api.call("/api/session", "POST", obj("id" to record.threadId, "title" to record.initialNativeTitle.takeUnless { record.useNativeTitle },
+                "location" to obj("directory" to record.cwd)))
+            record.creationUnknown = false; record.needsName = false; persist()
+        } catch (e: OpenCodeRejected) {
+            if (e.status in listOf(400, 401, 403, 404, 422)) {
+                record.threadId = null; record.creationUnknown = false; persist()
+            }
+            throw e
+        }
+    }
+    internal suspend fun ensureNativeSessionCreated(api: OpenCodeClient) {
+        if (record.threadId == null) {
+            record.threadId = "ses_" + UUID.randomUUID().toString().replace("-", "")
+            record.creationUnknown = true; persist()
+            createNativeSession(api)
+        } else if (record.creationUnknown) {
+            try {
+                val native = api.call(path).getJSONObject("data")
+                check(native.getString("id") == record.threadId) { tr("OpenCode 返回了不同会话", "OpenCode returned a different session") }
+                record.creationUnknown = false; record.needsName = false; persist()
+            } catch (e: OpenCodeRejected) {
+                if (e.status == 404) {
+                    createNativeSession(api)
+                } else {
+                    throw e
+                }
+            }
+        }
+    }
     suspend fun connect() {
         val previous = job
         close(); val attempt = lifecycle
@@ -257,20 +312,7 @@ internal class OpenCodeSession(
             try {
                 val target = runtime.connectOpenCode(record.environment); endpoint = target
                 val api = OpenCodeClient(target.url, target.authToken!!); client = api
-                if (record.threadId == null) {
-                    record.threadId = "ses_" + UUID.randomUUID().toString().replace("-", "")
-                    record.creationUnknown = true; persist()
-                    try {
-                        api.call("/api/session", "POST", obj("id" to record.threadId, "title" to record.initialNativeTitle.takeUnless { record.useNativeTitle },
-                            "location" to obj("directory" to record.cwd)))
-                        record.creationUnknown = false; record.needsName = false; persist()
-                    } catch (e: OpenCodeRejected) {
-                        if (e.status in listOf(400, 401, 403, 404, 422)) {
-                            record.threadId = null; record.creationUnknown = false; persist()
-                        }
-                        throw e
-                    }
-                }
+                ensureNativeSessionCreated(api)
                 bindBrowser(record.threadId!!)
                 var initialSubscribe = true
                 suspend fun rebindIfBridgeDead(failed: OpenCodeClient): OpenCodeClient {
@@ -539,6 +581,10 @@ internal class OpenCodeSession(
         val targetIds = if (all) orderedIds else (ids + pendingDeltas).distinct().filter { history.containsKey(it) }
         val recomputeMetrics = all || view.metrics.isEmpty() || targetIds.any { id -> history[id]?.has("tokens") == true }
         val recomputeSubAgents = all || targetIds.any { id -> hasSubAgentContent(history[id]) }
+        val previousTaskPlan = view.taskPlan
+        val recomputeTaskPlan = all ||
+            targetIds.any { id -> hasTodoContent(history[id]) } ||
+            (ids.isNotEmpty() && previousTaskPlan != null && ids.any { id -> previousTaskPlan.sourceItemId.startsWith("$id:") })
         val existingCache = HashMap(projectedCache)
         val historyEntries = if (all) {
             history.toMap()
@@ -552,7 +598,7 @@ internal class OpenCodeSession(
         val activeIdsCopy = activeIds
         val nativeSessionCopy = nativeSession
         val nativeModelsCopy = nativeModels
-        val (updatedEntries, nextMetrics, nextSubAgents) = withContext(Dispatchers.Default) {
+        val (updatedEntries, nextMetrics, nextSubAgents, nextTaskPlan) = withContext(Dispatchers.Default) {
             val built = LinkedHashMap<String, CachedProjection>(historyEntries.size)
             for ((id, raw) in historyEntries) {
                 val (effective, overlaySig) = if (parentId != null) overlayMessageDeltas(parentId, raw) else (raw to 0)
@@ -566,7 +612,8 @@ internal class OpenCodeSession(
             }
             val metricsOut = if (recomputeMetrics) OpenCodeProjection.metrics(nativeSessionCopy, messages, nativeModelsCopy) else null
             val subAgentsOut = if (recomputeSubAgents) OpenCodeProjection.subAgents(messages, childSnapshotCopy, activeIdsCopy, parentId) else null
-            Triple(built, metricsOut, subAgentsOut)
+            val taskPlanOut = if (recomputeTaskPlan) OpenCodeProjection.taskPlan(messages, previousTaskPlan) else previousTaskPlan
+            RefreshProjectionBatch(built, metricsOut, subAgentsOut, taskPlanOut)
         }
         projectedCache.keys.retainAll(history.keys)
         projectedCache.putAll(updatedEntries)
@@ -588,6 +635,7 @@ internal class OpenCodeSession(
             metrics = nextMetrics ?: view.metrics,
             subAgents = nextSubAgents ?: view.subAgents,
             messages = projectedMessages,
+            taskPlan = nextTaskPlan,
         )
         if (all) reconcileUnconfirmedIdle()
     }

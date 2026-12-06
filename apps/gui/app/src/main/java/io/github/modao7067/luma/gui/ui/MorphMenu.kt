@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
@@ -783,7 +782,7 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
                                 contentCaptured[0] = true
                                 drawLayer(contentLayer)
                             }
-                            .padding(vertical = 8.dp)
+                            .padding(vertical = 5.dp)
                             .verticalScroll(scrollState),
                         content = entry.content,
                     )
@@ -856,7 +855,7 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
                     shape = PlatterClipShape(platter.width / sx, platter.height / sy, r / sx, r / sy)
                     clip = true
                 } else if (backTime() <= 0f) {
-                    shape = RoundedCornerShape(CardRadius)
+                    shape = LumaCardShape(CardRadius)
                     clip = true
                 }
             }

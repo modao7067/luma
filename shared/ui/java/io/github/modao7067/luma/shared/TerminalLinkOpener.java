@@ -1,6 +1,7 @@
 package io.github.modao7067.luma.shared;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.*;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -27,6 +28,7 @@ final class TerminalLinkOpener implements AutoCloseable {
             r->{Thread t=new Thread(r,"LumaFilePreview");t.setDaemon(true);return t;},new ThreadPoolExecutor.DiscardOldestPolicy());
     private TerminalPreviewView active;
     private TerminalView owner;
+    private AlertDialog confirmationDialog;
     private Future<?> pending;
     private volatile TerminalFileTransfer.Cancellation activeTransfer;
     private volatile File pdf,pendingInstall;
@@ -41,7 +43,15 @@ final class TerminalLinkOpener implements AutoCloseable {
         activeTransfer=null;
         if(current!=null)current.cancel();
     }
+    private void dismissConfirmation(){
+        AlertDialog dialog=confirmationDialog;
+        confirmationDialog=null;
+        if(dialog!=null){
+            try{dialog.dismiss();}catch(RuntimeException ignored){}
+        }
+    }
     boolean dismiss(){
+        dismissConfirmation();
         if(active==null)return false;
         generation++;pageGeneration++;cancelTransfer();if(pending!=null)pending.cancel(true);
         if(owner!=null)owner.setFilePreview(null);
@@ -49,6 +59,7 @@ final class TerminalLinkOpener implements AutoCloseable {
         active=null;owner=null;if(pdf!=null){pdf.delete();pdf=null;}pageBusy=false;return true;
     }
     boolean open(String target,TerminalView source){
+        if(target==null||target.isEmpty())return false;
         if(TerminalLinks.isSystemUri(target)){openSystem(Uri.parse(target));return true;}
         String path=target;Uri uri=Uri.parse(target);
         if("file".equalsIgnoreCase(uri.getScheme())){
@@ -117,23 +128,82 @@ final class TerminalLinkOpener implements AutoCloseable {
         });
     }
     private void openSystem(Uri uri){
+        if(closed||activity.isFinishing()||activity.isDestroyed()||uri==null)return;
+        String scheme=uri.getScheme()==null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         Intent intent=TerminalSystemLinks.intent(uri);
+        if("http".equals(scheme)||"https".equals(scheme)){
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            launchSystemIntent(intent);
+            return;
+        }
+        confirmAction(
+            com.termux.terminal.LumaLang.tr("打开外部链接","Open external link"),
+            com.termux.terminal.LumaLang.tr("协议：","Scheme: ")+scheme+"\n"+uri.toString(),
+            com.termux.terminal.LumaLang.tr("打开","Open"),
+            ()->launchSystemIntent(intent),
+            null
+        );
+    }
+    private void launchSystemIntent(Intent intent){
         try{activity.startActivity(intent);}catch(ActivityNotFoundException|SecurityException e){message(com.termux.terminal.LumaLang.tr("没有可打开此链接的应用，或系统未允许访问","No app can open this link, or access was denied"));}
     }
     private void openExternal(File file,String name){
-        if(name.toLowerCase(Locale.ROOT).endsWith(".apk")&&!activity.getPackageManager().canRequestPackageInstalls()){
+        if(name.toLowerCase(Locale.ROOT).endsWith(".apk")){
+            boolean needsPermission=!activity.getPackageManager().canRequestPackageInstalls();
+            String detail=needsPermission
+                ? com.termux.terminal.LumaLang.tr("将请求允许安装应用并打开安装器：\n","Will request install permission and open installer for:\n")+name
+                : com.termux.terminal.LumaLang.tr("将使用系统安装器打开：\n","Will open system installer for:\n")+name;
+            confirmAction(
+                com.termux.terminal.LumaLang.tr("确认安装应用","Confirm app install"),
+                detail,
+                com.termux.terminal.LumaLang.tr("继续","Continue"),
+                ()->proceedApkExternal(file,name),
+                file::delete
+            );
+            return;
+        }
+        launchExternal(file,name);
+    }
+    private void proceedApkExternal(File file,String name){
+        if(!activity.getPackageManager().canRequestPackageInstalls()){
             if(pendingInstall!=null)pendingInstall.delete();pendingInstall=file;pendingInstallName=name;
             message(com.termux.terminal.LumaLang.tr("请允许 Luma 安装应用，返回后继续打开安装器","Allow Luma to install apps, then return to continue"));
             try{activity.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+activity.getPackageName())),INSTALL_PERMISSION_REQUEST);}
             catch(ActivityNotFoundException e){message(com.termux.terminal.LumaLang.tr("无法打开安装权限设置","Failed to open install permission settings"));pendingInstall=null;pendingInstallName=null;file.delete();}return;
         }
+        launchExternal(file,name);
+    }
+    private void launchExternal(File file,String name){
         Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".terminal-files").appendPath(file.getName()).appendPath(name).build();
         Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,TerminalFileProvider.mime(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);intent.setClipData(ClipData.newRawUri(name,uri));
         try{activity.startActivity(intent);}catch(ActivityNotFoundException|SecurityException e){message(com.termux.terminal.LumaLang.tr("没有可打开此类文件的应用，或系统未允许访问","No app can open this file type, or access was denied"));}
     }
+    private void confirmAction(String title,String body,String positiveLabel,Runnable onConfirm,Runnable onCancel){
+        dismissConfirmation();
+        if(closed||activity.isFinishing()||activity.isDestroyed()){
+            if(onCancel!=null)onCancel.run();
+            return;
+        }
+        boolean[] confirmed={false};
+        AlertDialog dialog=new AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setMessage(body)
+            .setPositiveButton(positiveLabel,(d,w)->{
+                confirmed[0]=true;
+                onConfirm.run();
+            })
+            .setNegativeButton(com.termux.terminal.LumaLang.tr("取消","Cancel"),null)
+            .create();
+        dialog.setOnDismissListener(d->{
+            if(confirmationDialog==dialog)confirmationDialog=null;
+            if(!confirmed[0]&&onCancel!=null)onCancel.run();
+        });
+        confirmationDialog=dialog;
+        dialog.show();
+    }
     boolean onActivityResult(int request,int result,Intent data){
         if(request!=INSTALL_PERMISSION_REQUEST)return false;File file=pendingInstall;String name=pendingInstallName;pendingInstall=null;pendingInstallName=null;
-        if(file!=null){if(activity.getPackageManager().canRequestPackageInstalls())openExternal(file,name);else{file.delete();message(com.termux.terminal.LumaLang.tr("未允许安装应用","App installation permission not granted"));}}return true;
+        if(file!=null){if(activity.getPackageManager().canRequestPackageInstalls())launchExternal(file,name);else{file.delete();message(com.termux.terminal.LumaLang.tr("未允许安装应用","App installation permission not granted"));}}return true;
     }
     private void trim(File dir,File keep){
         trim(dir,keep,pendingInstall,pdf,System.currentTimeMillis(),CACHE_BUDGET_BYTES);

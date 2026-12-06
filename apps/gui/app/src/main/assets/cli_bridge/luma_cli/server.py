@@ -1,9 +1,9 @@
 import fcntl
 import hmac
+import importlib
 import json
 import os
 import re
-import shutil
 import signal
 import threading
 import time
@@ -12,37 +12,77 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from .i18n import set_lang, tr
 from .transport import Rejected, Conflict
-from .base import ensure_root_media_cache_access
-from .pi import PiSession
-from .pi_native import PiNativeSession, probe_pi_native
-from .acp import AcpSession
-from .dsh import DshSession
-from .kimi import KimiSession
-from .kimi_web import KimiWebSession
-from .kimi_web_transport import (
-    PROTOCOL as KIMI_WEB_PROTOCOL,
-    KimiWebIncompatible,
-    has_live_kimi_gateway,
-    reap_idle_kimi_gateway,
-)
-from .claude import ClaudeSession
-from .claude_pty import CLAUDE_PTY_PROTOCOL, CLAUDE_STREAM_PROTOCOL, ClaudePtySession
-from .antigravity import AntigravitySession
-from .antigravity_agy_acp import AntigravityAgyAcpSession, AGY_ACP_PROTOCOL
-from .antigravity_cli import AntigravityCliSession, PROTOCOL as AGY_PROTOCOL
-from .qoder import QoderSession
-from .codebuddy import CodeBuddySession
-from .grok import GrokSession
-from .native_owner import foreground_terminal_protects, reap_recorded_owner, recorded_owner_alive, stop_recorded_owner
 
-ADAPTERS = {"pi": PiSession, "DeepSeek Harness": DshSession,
-            "Kimi Code": KimiSession, "Claude Code": ClaudeSession, "Antigravity": AntigravitySession,
-            "Qoder CLI": QoderSession, "Grok Build": GrokSession, "CodeBuddy Code": CodeBuddySession}
-NATIVE_PROTOCOLS = {"CodeBuddy Code": ["codebuddy-http-acp"], "Antigravity": [AGY_ACP_PROTOCOL, AGY_PROTOCOL, "antigravity-acp"],
-    "Claude Code": [CLAUDE_STREAM_PROTOCOL, CLAUDE_PTY_PROTOCOL],
-    "Kimi Code": [KIMI_WEB_PROTOCOL, "kimi-acp"],
+KIMI_WEB_PROTOCOL = "kimi-web-v1"
+CLAUDE_PTY_PROTOCOL = "claude-tui-pty-v1"
+CLAUDE_STREAM_PROTOCOL = "claude-stream-json"
+AGY_ACP_PROTOCOL = "antigravity-agy-acp"
+AGY_PROTOCOL = "antigravity-cli-stream-json"
+
+_ADAPTER_SPECS = {
+    "pi": ("pi", "PiSession"),
+    "DeepSeek Harness": ("dsh", "DshSession"),
+    "Kimi Code": ("kimi", "KimiSession"),
+    "Claude Code": ("claude", "ClaudeSession"),
+    "Antigravity": ("antigravity", "AntigravitySession"),
+    "Qoder CLI": ("qoder", "QoderSession"),
+    "Grok Build": ("grok", "GrokSession"),
+    "CodeBuddy Code": ("codebuddy", "CodeBuddySession"),
+}
+
+class _LazyAdapters(dict):
+    def __init__(self, specs):
+        super().__init__({name: None for name in specs})
+        self._specs = specs
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if value is None and key in self._specs:
+            module_name, attr = self._specs[key]
+            value = getattr(importlib.import_module("." + module_name, __package__), attr)
+            super().__setitem__(key, value)
+        return value
+
+    def get(self, key, default=None):
+        if key not in self:
+            return default
+        return self[key]
+
+    def values(self):
+        return [self[key] for key in self]
+
+    def items(self):
+        return [(key, self[key]) for key in self]
+
+ADAPTERS = _LazyAdapters(_ADAPTER_SPECS)
+NATIVE_PROTOCOLS = {
+    "CodeBuddy Code": ["codebuddy-http-acp"],
+    "Antigravity": ["antigravity-agy-acp", "antigravity-cli-stream-json", "antigravity-acp"],
+    "Claude Code": ["claude-stream-json", "claude-tui-pty-v1"],
+    "Kimi Code": ["kimi-web-v1", "kimi-acp"],
     "pi": ["pi-rpc", "pi-native-sdk-v1"],
-    "Grok Build": ["grok-acp", "grok-private-leader-v1"]}
+    "Grok Build": ["grok-acp", "grok-private-leader-v1"],
+}
+
+def probe_pi_native(binary=None):
+    from .pi_native import probe_pi_native as _probe
+    return _probe(binary)
+
+def foreground_terminal_protects(config):
+    from .native_owner import foreground_terminal_protects as _fn
+    return _fn(config)
+
+def reap_recorded_owner(config, max_client_idle_sec, idle_tracker=None):
+    from .native_owner import reap_recorded_owner as _fn
+    return _fn(config, max_client_idle_sec, idle_tracker)
+
+def recorded_owner_alive(config):
+    from .native_owner import recorded_owner_alive as _fn
+    return _fn(config)
+
+def stop_recorded_owner(config):
+    from .native_owner import stop_recorded_owner as _fn
+    return _fn(config)
 
 def carrier_revision():
     directory = Path(__file__).absolute().parent.parent.name
@@ -86,7 +126,9 @@ class Manager:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        ensure_root_media_cache_access(self.directory)
+        if os.geteuid() == 0:
+            from .base import ensure_root_media_cache_access
+            ensure_root_media_cache_access(self.directory)
         self.sessions = {}
         self.save_locks = {}
         self.lock = threading.RLock()
@@ -96,14 +138,19 @@ class Manager:
         self.last_activity = time.monotonic()
         self.adopted = set()
         self.destroying = set()
+        self.retiring = set()
         self.detached_owner_idle = {}
         self.observer_locks = {}
         self.shutting_down = False
         self.hook_base_url = None
         self._hook_routes = {}
         self._fallback_hook_server = None
+        self._compat_hook_servers = {}
         self._watch_cond = threading.Condition(threading.Lock())
         self._watch_seq = 0
+        self._agy_standby_enabled = False
+        self._agy_standby_last_client_ts = 0.0
+        self._agy_active_connects = 0
 
     def notify_watch(self):
         with self._watch_cond:
@@ -144,6 +191,8 @@ class Manager:
             self._hook_routes.clear()
             fallback_server = self._fallback_hook_server
             self._fallback_hook_server = None
+            compat_servers = list(self._compat_hook_servers.values())
+            self._compat_hook_servers.clear()
         self.notify_watch()
         for _, sess in sessions:
             try:
@@ -156,49 +205,97 @@ class Manager:
                 fallback_server.server_close()
             except Exception:
                 pass
+        for entry in compat_servers:
+            srv = entry["server"]
+            thread = entry["thread"]
+            try:
+                if threading.current_thread() is not thread:
+                    srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
         with self.lock:
             for key in set(lock_keys) | set(self.observer_locks):
                 self._release_observer_lock(key)
+            agy_standby = self._agy_standby_enabled
+        if agy_standby:
+            try:
+                from .antigravity_agy_acp import close_agy_standby
+                close_agy_standby(self.directory)
+            except Exception:
+                pass
+
+    def _make_hook_handler(self):
+        manager_ref = self
+        class HookOnlyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args): pass
+            def _reply(self, status, value):
+                data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try: self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError): pass
+            def do_POST(self):
+                path = urlparse(self.path).path
+                if self.headers.get("Origin") or not path.startswith("/hooks/"):
+                    self.close_connection = True
+                    self._reply(403, {"message": "Forbidden"})
+                    return
+                hook_key = path[len("/hooks/"):].strip("/")
+                if "/" in hook_key or not hook_key:
+                    self._reply(404, {"message": "Unknown hook endpoint"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 <= length <= 4 * 1024 * 1024:
+                        self.close_connection = True
+                        self._reply(413, {"message": "Hook payload too large"})
+                        return
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    payload = json.loads(raw) if raw.strip() else {}
+                except (ValueError, OSError):
+                    self._reply(400, {"message": "Invalid hook payload"})
+                    return
+                status, result = manager_ref.dispatch_hook(hook_key, self.headers.get("Authorization", ""), payload)
+                self._reply(status, result)
+        return HookOnlyHandler
 
     def _ensure_hook_base_url(self):
         with self.lock:
             if self.hook_base_url:
                 return self.hook_base_url
-            manager_ref = self
-            class HookOnlyHandler(BaseHTTPRequestHandler):
-                protocol_version = "HTTP/1.1"
-                def log_message(self, *args): pass
-                def do_POST(self):
-                    path = urlparse(self.path).path
-                    if self.headers.get("Origin") or not path.startswith("/hooks/"):
-                        body = b'{"message":"Forbidden"}'
-                        self.send_response(403)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                    hook_key = path[len("/hooks/"):].strip("/")
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                        raw = self.rfile.read(length) if 0 < length <= 4 * 1024 * 1024 else b"{}"
-                        payload = json.loads(raw) if raw.strip() else {}
-                    except (ValueError, OSError):
-                        payload = {}
-                    status, result = manager_ref.dispatch_hook(hook_key, self.headers.get("Authorization", ""), payload)
-                    data = json.dumps(result, ensure_ascii=False).encode("utf-8")
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    try: self.wfile.write(data)
-                    except (BrokenPipeError, ConnectionResetError): pass
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), HookOnlyHandler)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), self._make_hook_handler())
             srv.daemon_threads = True
             self._fallback_hook_server = srv
             self.hook_base_url = f"http://127.0.0.1:{srv.server_address[1]}"
             threading.Thread(target=srv.serve_forever, daemon=True, name="LumaHookFallback").start()
             return self.hook_base_url
+
+    def ensure_compat_hook_port(self, key, port):
+        if type(port) is not int or not 1 <= port <= 65535:
+            return False
+        with self.lock:
+            if self.shutting_down:
+                return False
+            if self.hook_base_url and urlparse(self.hook_base_url).port == port:
+                return True
+            existing = self._compat_hook_servers.get(port)
+            if existing is not None:
+                existing["keys"].add(key)
+                return True
+            try:
+                srv = ThreadingHTTPServer(("127.0.0.1", port), self._make_hook_handler())
+            except OSError:
+                return False
+            srv.daemon_threads = True
+            thread = threading.Thread(target=srv.serve_forever, daemon=True, name=f"LumaHookCompat-{port}")
+            self._compat_hook_servers[port] = {"server": srv, "thread": thread, "keys": {key}}
+            thread.start()
+            return True
 
     def register_hook(self, key, token, callback):
         base_url = self._ensure_hook_base_url()
@@ -207,10 +304,28 @@ class Manager:
         return f"{base_url}/hooks/{key}"
 
     def unregister_hook(self, key, token=None):
+        to_close = []
         with self.lock:
             entry = self._hook_routes.get(key)
+            removed = False
             if entry is not None and (token is None or entry[0] == token):
                 self._hook_routes.pop(key, None)
+                removed = True
+            if removed or entry is None:
+                for port in list(self._compat_hook_servers):
+                    compat = self._compat_hook_servers[port]
+                    compat["keys"].discard(key)
+                    if not compat["keys"]:
+                        to_close.append(self._compat_hook_servers.pop(port))
+        for compat in to_close:
+            srv = compat["server"]
+            thread = compat["thread"]
+            try:
+                if threading.current_thread() is not thread:
+                    srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
 
     def dispatch_hook(self, key, auth_header, payload):
         with self.lock:
@@ -288,11 +403,11 @@ class Manager:
 
     def _acquire_observer_lock(self, key):
         with self.lock:
-            if self.shutting_down or key in self.destroying:
+            if self.shutting_down or key in self.destroying or key in self.retiring:
                 raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
             if key in self.observer_locks:
                 return
-            handle = self._open_and_flock(key, fcntl.LOCK_SH, retries=3, delay=0.002)
+            handle = self._open_and_flock(key, fcntl.LOCK_EX, retries=3, delay=0.002)
             if handle is None:
                 raise Conflict(tr("该会话正由另一 CLI 桥服务观察", "Session is currently observed by another CLI bridge service"))
             self.observer_locks[key] = handle
@@ -305,7 +420,7 @@ class Manager:
 
     def _has_remote_observer(self, key):
         with self.lock:
-            if key in self.sessions or key in self.observer_locks or key in self.destroying:
+            if key in self.sessions or key in self.observer_locks or key in self.destroying or key in self.retiring:
                 return True
         lock_path = self.directory / f".{key}.observer"
         try:
@@ -346,8 +461,9 @@ class Manager:
                 and not native and not p.get("nativeProtocol")
                 and not (self.directory / (key + ".json")).exists()):
             probed = default_new_protocol(cli)
+        retire_old = None
         with self.lock:
-            if self.shutting_down or key in self.destroying:
+            if self.shutting_down or key in self.destroying or key in self.retiring:
                 raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
             if p.get("nativeProtocol") and p["nativeProtocol"] not in NATIVE_PROTOCOLS.get(cli, []):
                 raise Rejected(tr("未知原生协议", "Unknown native protocol"))
@@ -377,17 +493,30 @@ class Manager:
             if native and not path.exists() and config.get("nativeProtocol", "").endswith(("-sdk-v1", "-leader-v1")):
                 raise Rejected(tr("该原生双端入口仅连接本 App 已保存的执行宿主；不能另起相同 ID 的第二个进程", "This native dual-end entry only attaches to an execution host saved by Luma; cannot launch a second process with the same ID"))
             config["ownerDirectory"] = str(self.directory / (key + ".native"))
-            adapter = ADAPTERS[cli]
-            if cli == "Kimi Code" and config.get("nativeProtocol") in (None, KIMI_WEB_PROTOCOL): adapter = KimiWebSession
-            if cli == "pi" and config.get("nativeProtocol") == "pi-native-sdk-v1": adapter = PiNativeSession
-            if cli == "Claude Code" and config.get("nativeProtocol") == CLAUDE_PTY_PROTOCOL: adapter = ClaudePtySession
-            if cli == "Antigravity":
+            if cli == "Kimi Code" and config.get("nativeProtocol") in (None, KIMI_WEB_PROTOCOL):
+                from .kimi_web import KimiWebSession
+                adapter = KimiWebSession
+            elif cli == "pi" and config.get("nativeProtocol") == "pi-native-sdk-v1":
+                from .pi_native import PiNativeSession
+                adapter = PiNativeSession
+            elif cli == "Claude Code" and config.get("nativeProtocol") == CLAUDE_PTY_PROTOCOL:
+                from .claude_pty import ClaudePtySession
+                adapter = ClaudePtySession
+            elif cli == "Antigravity":
                 protocol = config.get("nativeProtocol") or ("antigravity-acp" if path.exists() or old or native else AGY_ACP_PROTOCOL)
                 if protocol not in ("antigravity-acp", AGY_PROTOCOL, AGY_ACP_PROTOCOL): raise Rejected(tr("未知 Antigravity 原生协议", "Unknown Antigravity native protocol"))
                 if p.get("nativeProtocol") and p["nativeProtocol"] != protocol: raise Rejected(tr("原生协议身份不可变更", "Native protocol identity cannot be changed"))
                 config["nativeProtocol"] = protocol
-                if protocol == AGY_ACP_PROTOCOL: adapter = AntigravityAgyAcpSession
-                elif protocol == AGY_PROTOCOL: adapter = AntigravityCliSession
+                if protocol == AGY_ACP_PROTOCOL:
+                    from .antigravity_agy_acp import AntigravityAgyAcpSession
+                    adapter = AntigravityAgyAcpSession
+                elif protocol == AGY_PROTOCOL:
+                    from .antigravity_cli import AntigravityCliSession
+                    adapter = AntigravityCliSession
+                else:
+                    adapter = ADAPTERS[cli]
+            else:
+                adapter = ADAPTERS[cli]
             if (config["cli"], config["cwd"]) != (cli, cwd): raise Rejected(tr("会话索引与原有运行环境不符", "Session record does not match existing runtime environment"))
             if config.get("nativeId") and native and native != config["nativeId"]: raise Rejected(tr("原生会话身份不匹配", "Native session identity mismatch"))
             identity = config.get("nativeId") or native
@@ -407,53 +536,96 @@ class Manager:
                     if same_protocol and recorded_owner_alive(other_config) is not False:
                         raise Rejected(tr("该原生会话仍由已有记录的原生宿主持有，请打开已有会话；不能启动第二个执行进程", "This native session is still held by a recorded native host; open the existing session instead of starting a second process"))
             config["browserConfig"] = p.get("browserConfig", config.get("browserConfig", ""))
+            if p.get("standby") is True and cli == "Antigravity":
+                self._agy_standby_enabled = True
+                self._agy_standby_last_client_ts = time.monotonic()
+            elif cli == "Antigravity" and self._agy_standby_enabled:
+                self._agy_standby_last_client_ts = time.monotonic()
             save_lock = self.save_locks.setdefault(key, threading.RLock())
             def save():
                 with save_lock:
                     _write_json_atomic(path, config)
             self._acquire_observer_lock(key)
             if old:
-                old.retire_observer()
-                if self.sessions.get(key) is old:
-                    del self.sessions[key]
+                self.retiring.add(key)
+                retire_old = old
+            else:
+                try:
+                    save()
+                    session = adapter(config, save)
+                    session._watch_notify = self.notify_watch
+                    if hasattr(session, "attach_hook_manager"):
+                        session.attach_hook_manager(self)
+                    session.touch()
+                    session.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
+                    self.sessions[key] = session
+                except Exception:
+                    if key not in self.sessions:
+                        self._release_observer_lock(key)
+                    raise
+        if retire_old is not None:
             try:
-                save()
-                session = adapter(config, save)
-                session._watch_notify = self.notify_watch
-                if hasattr(session, "attach_hook_manager"):
-                    session.attach_hook_manager(self)
-                session.touch()
-                session.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
-                self.sessions[key] = session
-            except Exception:
-                if key not in self.sessions:
-                    self._release_observer_lock(key)
+                retire_old.retire_observer()
+            except BaseException:
+                with self.lock:
+                    self.retiring.discard(key)
                 raise
+            try:
+                with self.lock:
+                    if self.shutting_down or key in self.destroying:
+                        raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
+                    if self.sessions.get(key) is retire_old:
+                        del self.sessions[key]
+                    try:
+                        save()
+                        session = adapter(config, save)
+                        session._watch_notify = self.notify_watch
+                        if hasattr(session, "attach_hook_manager"):
+                            session.attach_hook_manager(self)
+                        session.touch()
+                        session.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
+                        self.sessions[key] = session
+                    except Exception:
+                        if key not in self.sessions:
+                            self._release_observer_lock(key)
+                        raise
+            finally:
+                with self.lock:
+                    self.retiring.discard(key)
+        is_agy_acp = cli == "Antigravity" and config.get("nativeProtocol") == "antigravity-agy-acp"
         with self.lock:
             self.active_connects += 1
+            if is_agy_acp:
+                self._agy_active_connects += 1
             self.touch()
         def establish():
             nonlocal session
             try:
-                try:
-                    session.connect()
-                except KimiWebIncompatible:
-                    if not kimi_fallback_allowed:
-                        raise
-                    if session.peer:
-                        session.peer.close()
-                    notice = tr("当前 Kimi Web 协议不兼容，已自动回退到 ACP 协议。", "Current Kimi Web protocol is incompatible; automatically fell back to ACP.")
-                    config["nativeProtocol"] = "kimi-acp"
-                    config["protocolFallbackNotice"] = notice
-                    save()
-                    fallback = KimiSession(config, save)
-                    fallback._watch_notify = self.notify_watch
-                    fallback.touch()
-                    fallback.update(connecting=True, nativeProtocol="kimi-acp", permissionNotice=notice)
-                    with self.lock:
-                        if self.sessions.get(key) is session:
-                            self.sessions[key] = fallback
-                    session = fallback
+                if kimi_fallback_allowed:
+                    from .kimi_web_transport import KimiWebIncompatible
+                    try:
+                        session.connect()
+                    except KimiWebIncompatible:
+                        if session.peer:
+                            try:
+                                session.peer.close()
+                            except Exception as close_exc:
+                                session.diagnostic("connect-close-failed", close_exc)
+                        notice = tr("当前 Kimi Web 协议不兼容，已自动回退到 ACP 协议。", "Current Kimi Web protocol is incompatible; automatically fell back to ACP.")
+                        config["nativeProtocol"] = "kimi-acp"
+                        config["protocolFallbackNotice"] = notice
+                        save()
+                        from .kimi import KimiSession
+                        fallback = KimiSession(config, save)
+                        fallback._watch_notify = self.notify_watch
+                        fallback.touch()
+                        fallback.update(connecting=True, nativeProtocol="kimi-acp", permissionNotice=notice)
+                        with self.lock:
+                            if self.sessions.get(key) is session:
+                                self.sessions[key] = fallback
+                        session = fallback
+                        session.connect()
+                else:
                     session.connect()
                 if config.get("initialTitle") and not config.get("initialTitleApplied") and session.data["capabilities"].get("rename"):
                     session.rename(config["initialTitle"])
@@ -462,7 +634,11 @@ class Manager:
                 session.start_delivery_worker()
             except Exception as exc:
                 session.diagnostic("connect-failed", exc)
-                if session.peer: session.peer.close()
+                if session.peer:
+                    try:
+                        session.peer.close()
+                    except Exception as close_exc:
+                        session.diagnostic("connect-close-failed", close_exc)
                 session.update(connected=False, connecting=False, error=str(exc))
                 if not background:
                     with self.lock:
@@ -474,6 +650,8 @@ class Manager:
                 session.touch()
                 with self.lock:
                     self.active_connects = max(0, self.active_connects - 1)
+                    if is_agy_acp:
+                        self._agy_active_connects = max(0, self._agy_active_connects - 1)
                     self.touch()
         if background: threading.Thread(target=establish, daemon=True, name="LumaCliConnect").start()
         else: establish()
@@ -549,7 +727,12 @@ class Manager:
         threads = [threading.Thread(target=one, args=(sess,), daemon=True) for _, sess in candidates]
         for t in threads: t.start()
         for t in threads: t.join(max(0, deadline - time.monotonic()))
-        reap_idle_kimi_gateway(self.directory, 0)
+        if (self.directory / ".kimi-web" / "gateway.json").exists():
+            from .kimi_web_transport import reap_idle_kimi_gateway
+            reap_idle_kimi_gateway(self.directory, 0)
+        if self._agy_standby_enabled:
+            from .antigravity_agy_acp import close_agy_standby
+            close_agy_standby(self.directory)
 
     def reap_detached_owners(self, max_client_idle_sec):
         with self.reap_lock:
@@ -564,7 +747,7 @@ class Manager:
                     continue
                 instance_id = cfg["nativeOwner"].get("instanceId")
                 with self.lock:
-                    if key in self.sessions or key in self.observer_locks or key in self.destroying:
+                    if key in self.sessions or key in self.observer_locks or key in self.destroying or key in self.retiring:
                         if isinstance(instance_id, str) and instance_id:
                             self.detached_owner_idle.pop(instance_id, None)
                         continue
@@ -575,7 +758,7 @@ class Manager:
                     continue
                 try:
                     with self.lock:
-                        if key in self.sessions or key in self.observer_locks or key in self.destroying:
+                        if key in self.sessions or key in self.observer_locks or key in self.destroying or key in self.retiring:
                             if isinstance(instance_id, str) and instance_id:
                                 self.detached_owner_idle.pop(instance_id, None)
                             continue
@@ -602,11 +785,22 @@ class Manager:
                     self._release_flock_handle(key, reap_handle, unlink=True)
             for stale in [k for k in list(self.detached_owner_idle) if k not in seen_instances]:
                 self.detached_owner_idle.pop(stale, None)
-            reap_idle_kimi_gateway(self.directory, max_client_idle_sec)
+            if (self.directory / ".kimi-web" / "gateway.json").exists():
+                from .kimi_web_transport import reap_idle_kimi_gateway
+                reap_idle_kimi_gateway(self.directory, max_client_idle_sec)
+            if self._agy_standby_enabled:
+                from .antigravity_agy_acp import reap_idle_agy_standby
+                reap_idle_agy_standby(self.directory, self._agy_standby_last_client_ts)
 
     def has_live_detached_owners(self):
-        if has_live_kimi_gateway(self.directory):
-            return True
+        if self._agy_standby_enabled:
+            from .antigravity_agy_acp import has_live_agy_standby
+            if has_live_agy_standby(self.directory):
+                return True
+        if (self.directory / ".kimi-web" / "gateway.json").exists():
+            from .kimi_web_transport import has_live_kimi_gateway
+            if has_live_kimi_gateway(self.directory):
+                return True
         for path in sorted(self.directory.glob("*.json")):
             key = path.stem
             if self._has_remote_observer(key):
@@ -632,6 +826,86 @@ class Manager:
             if key not in self.sessions: raise Conflict(tr("会话运行资源尚未连接，请使用原会话身份重新连接", "Session runtime resources not attached; reconnect using original session identity"))
             return self.sessions[key]
 
+    def _has_live_antigravity_acp_session(self):
+        with self.lock:
+            if self._agy_active_connects > 0:
+                return True
+            for sess in self.sessions.values():
+                if (sess.config.get("cli") == "Antigravity"
+                        and sess.config.get("nativeProtocol") == "antigravity-agy-acp"
+                        and not sess.released
+                        and not sess.close_pending):
+                    return True
+        return False
+
+    def _infer_agy_standby_target(self, cwd_hint=None, skip_hint=None):
+        cwd = cwd_hint if isinstance(cwd_hint, str) and cwd_hint else ""
+        if isinstance(skip_hint, bool) and cwd:
+            return skip_hint, cwd
+        candidates = []
+        for path in self.directory.glob("*.json"):
+            try:
+                st = path.stat()
+                cfg = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(cfg, dict) or cfg.get("cli") != "Antigravity":
+                continue
+            proto = cfg.get("nativeProtocol")
+            if proto and proto != "antigravity-agy-acp":
+                continue
+            candidates.append((st.st_mtime_ns, cfg))
+        if candidates:
+            _, latest = max(candidates, key=lambda item: item[0])
+            inferred_skip = bool(latest["skipPermissions"]) if "skipPermissions" in latest else (
+                latest.get("selectedPermission") == "always-proceed"
+                or (not latest.get("nativeId") and latest.get("permission") == "always-proceed")
+            )
+            inferred_cwd = cwd or (latest.get("cwd") if isinstance(latest.get("cwd"), str) and latest.get("cwd") else "/workspace")
+            return (skip_hint if isinstance(skip_hint, bool) else inferred_skip), inferred_cwd
+        return (bool(skip_hint) if isinstance(skip_hint, bool) else False), (cwd or "/workspace")
+
+    def _maybe_refill_agy_standby(self, released_session):
+        if released_session.config.get("cli") != "Antigravity" or released_session.config.get("nativeProtocol") != "antigravity-agy-acp":
+            return
+        with self.lock:
+            if not self._agy_standby_enabled or self.shutting_down:
+                return
+            last_client_ts = self._agy_standby_last_client_ts
+        if self._has_live_antigravity_acp_session():
+            return
+        from .antigravity_agy_acp import agy_standby_ttl_sec, prewarm_agy_standby
+        ttl = agy_standby_ttl_sec()
+        if ttl <= 0 or (time.monotonic() - last_client_ts) >= ttl:
+            return
+        skip = released_session._saved_skip_permissions() if hasattr(released_session, "_saved_skip_permissions") else False
+        cwd = released_session.config.get("cwd") or "/workspace"
+        prewarm_agy_standby(self.directory, cwd=cwd, skip_permissions=skip, replace=False, client_ts=last_client_ts)
+
+    def prewarm(self, payload):
+        cli = payload.get("cli") if isinstance(payload, dict) else None
+        if cli != "Antigravity" or "Antigravity" not in ADAPTERS:
+            return {"prewarmed": False}
+        now = time.monotonic()
+        with self.lock:
+            if self.shutting_down:
+                return {"prewarmed": False}
+            self._agy_standby_enabled = True
+            self._agy_standby_last_client_ts = now
+        replace = bool(payload.get("replace"))
+        from .antigravity_agy_acp import prewarm_agy_standby, _standby_pool_for
+        pool = _standby_pool_for(self.directory, create=True)
+        with pool.lock:
+            pool.last_client_ts = max(pool.last_client_ts, now)
+        if not replace and self._has_live_antigravity_acp_session():
+            return {"prewarmed": False, "reason": "session_active"}
+        skip_raw = payload.get("skipPermissions")
+        skip_hint = skip_raw if isinstance(skip_raw, bool) else None
+        cwd_hint = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+        skip, cwd = self._infer_agy_standby_target(cwd_hint=cwd_hint, skip_hint=skip_hint)
+        started = prewarm_agy_standby(self.directory, cwd=cwd, skip_permissions=skip, replace=replace, client_ts=now)
+        return {"prewarmed": bool(started), "skipPermissions": skip, "cwd": cwd}
+
     def release(self, key, payload):
         with self.lock:
             self.touch()
@@ -642,6 +916,7 @@ class Manager:
                 del self.sessions[key]
                 self._release_observer_lock(key)
             self.touch()
+        self._maybe_refill_agy_standby(session)
         self.notify_watch()
         return result
 
@@ -654,7 +929,7 @@ class Manager:
         session = None
         with self.lock:
             self.touch()
-            if self.shutting_down or key in self.destroying:
+            if self.shutting_down or key in self.destroying or key in self.retiring:
                 raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
             self.destroying.add(key)
             session = self.sessions.pop(key, None)
@@ -675,15 +950,22 @@ class Manager:
             with self.lock:
                 save_lock = self.save_locks.pop(key, None) if delete_state else self.save_locks.setdefault(key, threading.RLock())
             if delete_state:
-                if save_lock:
-                    with save_lock:
-                        path.unlink(missing_ok=True)
-                        path.with_suffix(".tmp").unlink(missing_ok=True)
-                else:
+                def _unlink_state():
                     path.unlink(missing_ok=True)
                     path.with_suffix(".tmp").unlink(missing_ok=True)
+                    for tmp_file in self.directory.glob(f".{path.name}.*.tmp"):
+                        try:
+                            tmp_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if save_lock:
+                    with save_lock:
+                        _unlink_state()
+                else:
+                    _unlink_state()
                 native_dir = self.directory / (key + ".native")
                 if not native_dir.is_symlink():
+                    import shutil
                     shutil.rmtree(native_dir, ignore_errors=True)
             elif path.exists() and isinstance(recorded, dict) and "nativeOwner" in recorded:
                 with save_lock:
@@ -765,7 +1047,9 @@ def serve(port, password_file, directory):
             expected_header = ("Bearer " + token).encode("utf-8")
             if self.headers.get("Origin") or not hmac.compare_digest(auth_header, expected_header):
                 self.close_connection = True; self.reply(401, {"message": "Authentication required"}); return
-            set_lang(self.headers.get("X-Luma-Lang"))
+            lang_header = self.headers.get("X-Luma-Lang")
+            if lang_header:
+                set_lang(lang_header)
             watch_peek = self.command == "GET" and self.headers.get("X-Luma-Watch") == "1"
             if not watch_peek:
                 with manager.lock:
@@ -808,6 +1092,8 @@ def serve(port, password_file, directory):
                         self.close_connection = True
                         raise Rejected(tr("请求大小无效", "Invalid request size"))
                     payload = json.loads(self.rfile.read(length))
+                if path == "/prewarm" and self.command == "POST":
+                    self.reply(200, manager.prewarm(payload)); return
                 if path == "/sessions/connect" and self.command == "POST":
                     session = manager.connect(payload, background=True); result = session.snapshot()
                 else:
@@ -874,6 +1160,7 @@ def serve(port, password_file, directory):
                             if manager.sessions.get(sid) is sess:
                                 del manager.sessions[sid]
                                 manager._release_observer_lock(sid)
+                        manager._maybe_refill_agy_standby(sess)
                     except Exception:
                         pass
                 try:

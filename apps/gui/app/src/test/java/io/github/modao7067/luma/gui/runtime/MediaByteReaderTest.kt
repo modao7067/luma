@@ -1,12 +1,21 @@
 package io.github.modao7067.luma.gui.runtime
 
+import okhttp3.Dns
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
 import java.net.ServerSocket
+import java.net.SocketAddress
 import java.net.URI
+import java.net.UnknownHostException
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class MediaByteReaderTest {
@@ -74,11 +83,35 @@ class MediaByteReaderTest {
         val dir=temp()
         try {
             val address="http://127.0.0.1:${server.localPort}"
-            assertEquals("application/pdf",read("$address/redirect",destination=File(dir,"pdf")))
+            try { read("$address/redirect",destination=File(dir,"blocked-ssrf"));fail("private network allowed by default") } catch (_: java.io.IOException) {}
+            assertEquals("application/pdf",MediaByteReader.read("$address/redirect","/child 中文",File(dir,"pdf"),"application/octet-stream",{ null },{ _,_,_ -> error("Unexpected guest IO") },allowPrivateNetwork=true))
             assertNull(seen.get());assertEquals("/图 像.pdf",pathSeen.get())
-            try { read("$address/loop",destination=File(dir,"loop"));fail("redirect loop") } catch (_: java.io.IOException) {}
-            try { read("$address/short",destination=File(dir,"short"));fail("truncated response accepted") } catch (_: java.io.IOException) {}
+            try { MediaByteReader.read("$address/loop","/child 中文",File(dir,"loop"),"application/octet-stream",{ null },{ _,_,_ -> error("Unexpected guest IO") },allowPrivateNetwork=true);fail("redirect loop") } catch (_: java.io.IOException) {}
+            try { MediaByteReader.read("$address/short","/child 中文",File(dir,"short"),"application/octet-stream",{ null },{ _,_,_ -> error("Unexpected guest IO") },allowPrivateNetwork=true);fail("truncated response accepted") } catch (_: java.io.IOException) {}
         } finally { server.close();serving.join(1000);dir.deleteRecursively() }
+    }
+    @Test fun privateAddressesAndHttpsDowngradesAndGzipSvgAreBlocked() {
+        for (privateIp in listOf("127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.1", "0.0.0.0", "224.0.0.1", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::127.0.0.1")) {
+            assertTrue(privateIp, MediaByteReader.isPrivateOrReservedAddress(java.net.InetAddress.getByName(privateIp)))
+        }
+        for (publicIp in listOf("1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111")) {
+            assertFalse(publicIp, MediaByteReader.isPrivateOrReservedAddress(java.net.InetAddress.getByName(publicIp)))
+        }
+        try {
+            MediaByteReader.checkRedirectAllowed("https", "http")
+            fail("https->http downgrade allowed")
+        } catch (_: java.io.IOException) {}
+        MediaByteReader.checkRedirectAllowed("https", "https")
+        val dir = temp()
+        try {
+            for (target in listOf("https://127.0.0.1/secret", "https://169.254.169.254/latest/meta-data", "https://[::1]/secret", "https://[fc00::1]/secret")) {
+                try {
+                    read(target, destination = File(dir, "blocked"))
+                    fail("Expected private address block for $target")
+                } catch (_: java.io.IOException) {}
+            }
+        } finally { dir.deleteRecursively() }
+        assertEquals("application/gzip", MediaSourcePolicy.sniff(byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00), "image/svg+xml"))
     }
     @Test fun documentContextAndHttpPolicyArePreservedWithoutNetworkFallback() {
         assertEquals("/child/docs",MediaSourcePolicy.documentDirectory("docs/readme.md","/child"))
@@ -132,6 +165,167 @@ class MediaByteReaderTest {
                 assertEquals("/child/asset.apk",path);assertEquals(MediaDownloads.MAX_BYTES,limit);file.writeText("opaque bytes")
             },limit=MediaDownloads.MAX_BYTES)
         }finally{dir.deleteRecursively()}
+    }
+
+    @Test fun dnsResolutionIsBoundToActualConnectAndExplicitProxyIsRespected() {
+        val dir = temp()
+        val directSelector = object : ProxySelector() {
+            override fun select(uri: URI?): List<Proxy> = listOf(Proxy.NO_PROXY)
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {}
+        }
+        try {
+            val lookupCalls = AtomicInteger(0)
+            val dialed = mutableListOf<String>()
+            val rebindingDns = Dns {
+                if (lookupCalls.incrementAndGet() == 1) listOf(InetAddress.getByName("93.184.216.34"))
+                else listOf(InetAddress.getByName("127.0.0.1"))
+            }
+            try {
+                MediaByteReader.readWithNetworkHooks(
+                    "https://rebind.example.test/img.png",
+                    null,
+                    File(dir, "rebind"),
+                    "image/png",
+                    { null },
+                    { _, _, _ -> error("Unexpected guest IO") },
+                    allowPrivateNetwork = false,
+                    dns = rebindingDns,
+                    proxySelector = directSelector,
+                    onValidatedConnect = { endpoint ->
+                        dialed += endpoint.address.hostAddress
+                        throw IOException("probe-stop")
+                    },
+                )
+                fail("expected probe-stop")
+            } catch (exc: IOException) {
+                assertEquals("probe-stop", exc.message)
+            }
+            assertEquals(1, lookupCalls.get())
+            assertEquals(listOf("93.184.216.34"), dialed)
+
+            dialed.clear()
+            val mixedDns = Dns { listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("127.0.0.1")) }
+            try {
+                MediaByteReader.readWithNetworkHooks(
+                    "https://mixed.example.test/img.png",
+                    null,
+                    File(dir, "mixed"),
+                    "image/png",
+                    { null },
+                    { _, _, _ -> error("Unexpected guest IO") },
+                    allowPrivateNetwork = false,
+                    dns = mixedDns,
+                    proxySelector = directSelector,
+                    onValidatedConnect = { endpoint ->
+                        dialed += endpoint.address.hostAddress
+                        throw IOException("should-not-connect")
+                    },
+                )
+                fail("mixed private DNS allowed")
+            } catch (_: IOException) {}
+            assertTrue(dialed.isEmpty())
+
+            for (blocked in listOf("https://127.0.0.1/secret", "https://0x7f000001/secret", "https://2130706433/secret", "https://0177.0.0.1/secret", "https://127.1/secret", "https://[::1]/secret", "https://localhost/secret")) {
+                try {
+                    MediaByteReader.readWithNetworkHooks(
+                        blocked,
+                        null,
+                        File(dir, "lit"),
+                        "image/png",
+                        { null },
+                        { _, _, _ -> error("Unexpected guest IO") },
+                        allowPrivateNetwork = false,
+                        dns = Dns { error("DNS should not run for $blocked") },
+                        proxySelector = directSelector,
+                        onValidatedConnect = { error("Connect should not run for $blocked") },
+                    )
+                    fail("Expected block for $blocked")
+                } catch (_: IOException) {}
+            }
+
+            val proxyHits = AtomicInteger(0)
+            val proxyServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+            val proxyThread = Thread {
+                while (!proxyServer.isClosed) {
+                    try {
+                        proxyServer.accept().use { socket ->
+                            socket.soTimeout = 5000
+                            val reader = socket.getInputStream().bufferedReader()
+                            reader.readLine()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            proxyHits.incrementAndGet()
+                            val body = "%PDF-proxied"
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                            socket.getOutputStream().write(resp.toByteArray())
+                        }
+                    } catch (_: IOException) {
+                        if (proxyServer.isClosed) break
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            val proxySelector = object : ProxySelector() {
+                override fun select(uri: URI?): List<Proxy> =
+                    listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort)))
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {}
+            }
+            try {
+                val out = File(dir, "proxied.pdf")
+                val mime = MediaByteReader.readWithNetworkHooks(
+                    "http://public.example.test/doc.pdf",
+                    null,
+                    out,
+                    "application/octet-stream",
+                    { null },
+                    { _, _, _ -> error("Unexpected guest IO") },
+                    allowPrivateNetwork = false,
+                    dns = Dns { throw UnknownHostException("remote-dns-only") },
+                    proxySelector = proxySelector,
+                )
+                assertEquals("application/pdf", mime)
+                assertEquals("%PDF-proxied", out.readText())
+                assertEquals(1, proxyHits.get())
+
+                for (blockedViaProxy in listOf("http://127.0.0.1/secret", "http://localhost/secret")) {
+                    try {
+                        MediaByteReader.readWithNetworkHooks(
+                            blockedViaProxy,
+                            null,
+                            File(dir, "proxy-blocked"),
+                            "application/octet-stream",
+                            { null },
+                            { _, _, _ -> error("Unexpected guest IO") },
+                            allowPrivateNetwork = false,
+                            dns = Dns { throw UnknownHostException("remote-dns-only") },
+                            proxySelector = proxySelector,
+                        )
+                        fail("Expected block via proxy for $blockedViaProxy")
+                    } catch (_: IOException) {}
+                }
+                try {
+                    MediaByteReader.readWithNetworkHooks(
+                        "http://lan.example.test/secret",
+                        null,
+                        File(dir, "proxy-lan-blocked"),
+                        "application/octet-stream",
+                        { null },
+                        { _, _, _ -> error("Unexpected guest IO") },
+                        allowPrivateNetwork = false,
+                        dns = Dns { listOf(InetAddress.getByName("192.168.1.5")) },
+                        proxySelector = proxySelector,
+                    )
+                    fail("Expected LAN block via proxy")
+                } catch (_: IOException) {}
+                assertEquals(1, proxyHits.get())
+            } finally {
+                proxyServer.close()
+                proxyThread.join(1000)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
 }
