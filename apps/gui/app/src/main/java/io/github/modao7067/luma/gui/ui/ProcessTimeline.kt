@@ -105,7 +105,7 @@ internal data class ConversationRow(
     val entries: List<ConversationItem>,
     val agents: List<SubAgentState> = emptyList(),
     val taskPlan: TaskPlan? = null,
-    val taskPlanExpandedByDefault: Boolean = false,
+    val taskPlanRunning: Boolean = false,
 ) {
     val process: Boolean get() = id.startsWith("process:") || entries.firstOrNull()?.role == "tool" || agents.isNotEmpty() || taskPlan != null
 }
@@ -193,7 +193,7 @@ internal fun sessionConversationRows(
         if (lastProcessIdx != null) {
             mutable[lastProcessIdx] = mutable[lastProcessIdx].copy(
                 taskPlan = displayedPlan.plan,
-                taskPlanExpandedByDefault = displayedPlan.expandByDefault,
+                taskPlanRunning = displayedPlan.running,
             )
         } else {
             val firstAssistantIdx = (turnStartIdx until turnEndIdx).firstOrNull { !mutable[it].process && mutable[it].entries.firstOrNull()?.role == "assistant" }
@@ -201,7 +201,7 @@ internal fun sessionConversationRows(
                 id = "process:task-plan:$targetOrdinal",
                 entries = emptyList(),
                 taskPlan = displayedPlan.plan,
-                taskPlanExpandedByDefault = displayedPlan.expandByDefault,
+                taskPlanRunning = displayedPlan.running,
             )
             if (firstAssistantIdx != null) {
                 mutable.add(firstAssistantIdx, synthetic)
@@ -1000,7 +1000,7 @@ internal fun ProcessGroup(
     turnOpen: Boolean = false,
     expansionState: ProcessGroupExpansionState? = null,
     taskPlan: TaskPlan? = null,
-    taskPlanExpandedByDefault: Boolean = false,
+    taskPlanRunning: Boolean = false,
     taskPlanIdentity: String = "",
 ) {
     val expansion = expansionState ?: remember(initiallyExpanded, initiallyOpenItem, previewDetailClosing) {
@@ -1101,7 +1101,7 @@ internal fun ProcessGroup(
         }
     }
     val hasPinnedEntries = entries.any { expansion.isItemPinned(it.id) }
-    val planRetained = taskPlan != null && taskPlanExpandedByDefault
+    val planRetained = taskPlan != null && taskPlanRunning
     val hasManualOpenEntry = entries.any { entry ->
         val retained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
         retained && (
@@ -1371,8 +1371,7 @@ internal fun ProcessGroup(
                                 TaskPlanTree(
                                     identity = taskPlanIdentity.ifEmpty { effectiveDurationKey },
                                     plan = taskPlan,
-                                    expandByDefault = taskPlanExpandedByDefault,
-                                    running = turnOpen,
+                                    running = taskPlanRunning,
                                     indented = false,
                                 )
                             }

@@ -288,7 +288,7 @@ public final class MainActivity extends Activity {
         try {
             String sidebarSlot = isSessionTerminal() ? "" : ("{key:'SIDEBAR',display:'" + com.termux.terminal.LumaLang.tr("窗口列表","Windows") + "'},");
             extraKeys.reload(new VirtualKeysInfo(
-                "[[{key:'CTRL',display:'Ctrl'},{key:'ESC',display:'Esc',popup:'`'},{key:'TAB',display:'Tab',popup:{key:'BACKTAB',display:'⇤'}},{key:'ALT',display:'Alt'}," +
+                "[[{key:'ESC',display:'Esc',popup:'`'},{key:'CTRL',display:'Ctrl'},{key:'TAB',display:'Tab',popup:{key:'BACKTAB',display:'⇤'}},{key:'ALT',display:'Alt'}," +
                 "{key:'DPAD',display:'" + com.termux.terminal.LumaLang.tr("方向键","Arrow keys") + "'}," +
                 sidebarSlot +
                 "{key:'PASTE',display:'" + com.termux.terminal.LumaLang.tr("粘贴","Paste") + "'}," +

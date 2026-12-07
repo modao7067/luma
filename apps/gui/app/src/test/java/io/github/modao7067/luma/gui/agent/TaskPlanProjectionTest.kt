@@ -153,7 +153,7 @@ class TaskPlanProjectionTest {
         )
     }
 
-    @Test fun taskPlanLifecycleExpandsRunningCollapsesOnEndHidesOnDoneAndNeverSticksAcrossTurns() {
+    @Test fun taskPlanStaysRunningThroughProgressAndCollapsesOnSettlementOrTurnEnd() {
         val activePlan = TaskPlan(
             source = "agySteps",
             turnOrdinal = 1,
@@ -170,22 +170,25 @@ class TaskPlanProjectionTest {
         )
         val liveDisplayed = resolveDisplayedTaskPlan(turn1Tools, activePlan, activeTurnId = "turn-1", loading = false)
         assertNotNull(liveDisplayed)
-        assertTrue(liveDisplayed!!.expandByDefault)
+        assertTrue(liveDisplayed!!.running)
 
         val (liveRows, _) = sessionConversationRows(turn1Tools, emptyList(), loading = false, activeTurnId = "turn-1", taskPlan = activePlan)
         val liveProcess = liveRows.last()
         assertEquals(listOf("t1"), liveProcess.entries.map { it.id })
         assertEquals(activePlan, liveProcess.taskPlan)
-        assertTrue(liveProcess.taskPlanExpandedByDefault)
+        assertTrue(liveProcess.taskPlanRunning)
 
-        val turn1WithReply = turn1Tools + ConversationItem("a1", "assistant", "Waiting for your input")
-        val replyDisplayed = resolveDisplayedTaskPlan(turn1WithReply, activePlan, activeTurnId = "turn-1", loading = false)
-        assertNotNull(replyDisplayed)
-        assertFalse(replyDisplayed!!.expandByDefault)
+        val turn1WithReply = turn1Tools + ConversationItem("a1", "assistant", "Checks are running; I will continue.")
+        val (progressRows, openProcessRowId) = sessionConversationRows(
+            turn1WithReply, emptyList(), loading = false, activeTurnId = "turn-1", taskPlan = activePlan,
+        )
+        assertNull(openProcessRowId)
+        assertTrue(progressRows.first { it.process }.taskPlanRunning)
+        assertEquals("a1", progressRows.last().entries.single().id)
 
         val endedDisplayed = resolveDisplayedTaskPlan(turn1WithReply, activePlan, activeTurnId = null, loading = false)
         assertNotNull(endedDisplayed)
-        assertFalse(endedDisplayed!!.expandByDefault)
+        assertFalse(endedDisplayed!!.running)
         val (endedRows, _) = sessionConversationRows(
             listOf(
                 ConversationItem("u1", "user", "Do task"),
@@ -200,7 +203,7 @@ class TaskPlanProjectionTest {
         val endedProcess = endedRows.first { it.process }
         assertFalse(processGroupHasActive(endedProcess.entries, turnOpen = false))
         assertEquals(activePlan, endedProcess.taskPlan)
-        assertFalse(endedProcess.taskPlanExpandedByDefault)
+        assertFalse(endedProcess.taskPlanRunning)
 
         val completedPlan = activePlan.copy(
             entries = listOf(
@@ -214,7 +217,7 @@ class TaskPlanProjectionTest {
         assertTrue(taskPlanHeaderText(completedPlan, collapsed = true, running = false).contains("3/3"))
         val completedDisplayed = resolveDisplayedTaskPlan(turn1Tools, completedPlan, activeTurnId = "turn-1", loading = false)
         assertNotNull(completedDisplayed)
-        assertFalse(completedDisplayed!!.expandByDefault)
+        assertFalse(completedDisplayed!!.running)
         assertEquals(1, completedDisplayed.targetUserOrdinal)
 
         val failedSettledPlan = activePlan.copy(
@@ -229,7 +232,7 @@ class TaskPlanProjectionTest {
         assertTrue(taskPlanHeaderText(failedSettledPlan, collapsed = true, running = false).contains("3/3"))
         val failedSettledDisplayed = resolveDisplayedTaskPlan(turn1Tools, failedSettledPlan, activeTurnId = "turn-1", loading = false)
         assertNotNull(failedSettledDisplayed)
-        assertFalse(failedSettledDisplayed!!.expandByDefault)
+        assertFalse(failedSettledDisplayed!!.running)
 
         val turn2Unrelated = turn1WithReply + listOf(
             ConversationItem("u2", "user", "New unrelated question"),
@@ -237,16 +240,17 @@ class TaskPlanProjectionTest {
         )
         val staleDisplayed = resolveDisplayedTaskPlan(turn2Unrelated, activePlan, activeTurnId = "turn-2", loading = false)
         assertNotNull(staleDisplayed)
-        assertFalse(staleDisplayed!!.expandByDefault)
+        assertFalse(staleDisplayed!!.running)
         assertEquals(1, staleDisplayed.targetUserOrdinal)
         val (turn2Rows, _) = sessionConversationRows(turn2Unrelated, emptyList(), loading = false, activeTurnId = "turn-2", taskPlan = activePlan)
         val turn1ProcessRow = turn2Rows.first { it.process }
         val turn2ProcessRow = turn2Rows.last { it.process }
         assertEquals(activePlan, turn1ProcessRow.taskPlan)
-        assertFalse(turn1ProcessRow.taskPlanExpandedByDefault)
+        assertFalse(turn1ProcessRow.taskPlanRunning)
         assertNull(turn2ProcessRow.taskPlan)
 
         val degradedPlan = activePlan.copy(knownStatus = false)
+        assertTrue(resolveDisplayedTaskPlan(turn1WithReply, degradedPlan, activeTurnId = "turn-1", loading = false)!!.running)
         assertNull(resolveDisplayedTaskPlan(turn1WithReply, degradedPlan, activeTurnId = null, loading = false))
         assertNull(resolveDisplayedTaskPlan(turn2Unrelated, degradedPlan, activeTurnId = "turn-2", loading = false))
 

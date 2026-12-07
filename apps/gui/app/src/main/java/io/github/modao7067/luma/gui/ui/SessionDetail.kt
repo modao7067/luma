@@ -768,7 +768,7 @@ private fun SessionDetailContent(
                                                 turnOpen = row.id == openProcessRowId,
                                                 expansionState = anchoring.processExpansionState(rowKey),
                                                 taskPlan = row.taskPlan,
-                                                taskPlanExpandedByDefault = row.taskPlanExpandedByDefault,
+                                                taskPlanRunning = row.taskPlanRunning,
                                             )
                                         } else {
                                             val entry = row.entries.first()
@@ -895,7 +895,7 @@ private fun SessionDetailContent(
                                                                 turnOpen = row.id == openProcessRowId,
                                                                 expansionState = anchoring.processExpansionState(rowKey),
                                                                 taskPlan = row.taskPlan,
-                                                                taskPlanExpandedByDefault = row.taskPlanExpandedByDefault,
+                                                                taskPlanRunning = row.taskPlanRunning,
                                                             )
                                                         } else {
                                                             val entry = row.entries.first()

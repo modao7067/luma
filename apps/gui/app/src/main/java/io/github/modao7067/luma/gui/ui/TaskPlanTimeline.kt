@@ -66,7 +66,7 @@ import kotlinx.coroutines.flow.collectLatest
 
 internal data class DisplayedTaskPlan(
     val plan: TaskPlan,
-    val expandByDefault: Boolean,
+    val running: Boolean,
     val targetUserOrdinal: Int,
 )
 
@@ -94,17 +94,13 @@ internal fun resolveDisplayedTaskPlan(
         else -> latestUserOrdinal
     }
     val isLatestTurn = latestUserOrdinal == 0 || targetOrdinal == latestUserOrdinal
-    val lastUserIndex = messages.indexOfLast { it.role == "user" && it.delivery != "rejected" }
-    val tailSlice = if (lastUserIndex >= 0) messages.subList(lastUserIndex + 1, messages.size) else messages
-    val lastMeaningful = tailSlice.lastOrNull { !(it.role == "tool" && it.kind == "task_plan") }
-    val hasTrailingAssistant = isLatestTurn && lastMeaningful?.role == "assistant" && lastMeaningful.text.isNotBlank()
-    if (!taskPlan.knownStatus && (!isLatestTurn || !turnActive || hasTrailingAssistant)) {
+    val planTurnActive = isLatestTurn && turnActive
+    if (!taskPlan.knownStatus && !planTurnActive) {
         return null
     }
-    val expandByDefault = isLatestTurn && turnActive && !hasTrailingAssistant && !taskPlan.isAllSettled
     return DisplayedTaskPlan(
         plan = taskPlan,
-        expandByDefault = expandByDefault,
+        running = planTurnActive && !taskPlan.isAllSettled,
         targetUserOrdinal = targetOrdinal,
     )
 }
@@ -184,7 +180,6 @@ private fun rememberTaskPlanSpinPhase(enabled: Boolean): State<Float> {
 internal fun TaskPlanTree(
     identity: String,
     plan: TaskPlan,
-    expandByDefault: Boolean,
     running: Boolean,
     indented: Boolean,
     modifier: Modifier = Modifier,
@@ -196,22 +191,21 @@ internal fun TaskPlanTree(
     val onManualLayoutToggle = LocalManualLayoutToggle.current
     var manualExpanded by rememberSaveable(identity, plan.turnOrdinal, plan.source) { mutableStateOf<Boolean?>(null) }
     var showAll by rememberSaveable(identity, plan.turnOrdinal, plan.source) { mutableStateOf(false) }
-    LaunchedEffect(expandByDefault) {
+    LaunchedEffect(running) {
         manualExpanded = null
     }
-    val expanded = manualExpanded ?: expandByDefault
-    val planRunning = running && !plan.isAllSettled
+    val expanded = manualExpanded ?: running
     val hasInProgress = plan.entries.any { it.status == TaskPlanEntryStatus.InProgress }
-    val spinPhase = rememberTaskPlanSpinPhase(expanded && planRunning && hasInProgress)
-    val headerIconTint = if (planRunning) palette.emphasis else palette.text
+    val spinPhase = rememberTaskPlanSpinPhase(expanded && running && hasInProgress)
+    val headerIconTint = if (running) palette.emphasis else palette.text
     val window = remember(plan.entries, showAll) {
         if (showAll) TaskPlanVisibleWindow(plan.entries, 0, 0) else selectTaskPlanWindow(plan.entries)
     }
-    val headerLabel = remember(plan, expanded, planRunning, langCode) {
+    val headerLabel = remember(plan, expanded, running, langCode) {
         buildAnnotatedString {
             val title = tr("执行计划", "Plan")
             val ratio = "${plan.settledCount}/${plan.entries.size}"
-            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = if (planRunning) palette.emphasis else palette.text)) {
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = if (running) palette.emphasis else palette.text)) {
                 append(title)
             }
             withStyle(SpanStyle(color = palette.separator)) { append(" · ") }
@@ -221,11 +215,11 @@ internal fun TaskPlanTree(
                 withStyle(SpanStyle(color = palette.emphasis, fontWeight = FontWeight.Medium)) {
                     append(tr("${plan.failedCount} 失败", "${plan.failedCount} failed"))
                 }
-            } else if (!planRunning && plan.hasIncomplete) {
+            } else if (!running && plan.hasIncomplete) {
                 withStyle(SpanStyle(color = palette.text)) {
                     append(tr(" 未完成", " incomplete"))
                 }
-            } else if (!expanded && planRunning) {
+            } else if (!expanded && running) {
                 val active = plan.entries.firstOrNull { it.status == TaskPlanEntryStatus.InProgress }
                 if (active != null) {
                     withStyle(SpanStyle(color = palette.separator)) { append(" · ") }
@@ -312,7 +306,7 @@ internal fun TaskPlanTree(
                     TaskPlanEntryRow(
                         entry = entry,
                         isLast = isLast,
-                        running = planRunning,
+                        running = running,
                         spinPhaseProvider = { spinPhase.value },
                         palette = palette,
                         guideColor = guideColor,

@@ -232,7 +232,7 @@ internal fun ConversationProcessRowItem(
     turnOpen: Boolean = false,
     expansionState: ProcessGroupExpansionState? = null,
     taskPlan: TaskPlan? = null,
-    taskPlanExpandedByDefault: Boolean = false,
+    taskPlanRunning: Boolean = false,
 ) {
     var rowIntroduced by rememberSaveable(identity, rowKey) { mutableStateOf(!animateArrival) }
     LaunchedEffect(Unit) { rowIntroduced = true }
@@ -253,15 +253,14 @@ internal fun ConversationProcessRowItem(
                     turnOpen = turnOpen,
                     expansionState = expansionState,
                     taskPlan = taskPlan,
-                    taskPlanExpandedByDefault = taskPlanExpandedByDefault,
+                    taskPlanRunning = taskPlanRunning,
                     taskPlanIdentity = identity,
                 )
             } else if (taskPlan != null) {
                 TaskPlanTree(
                     identity = identity,
                     plan = taskPlan,
-                    expandByDefault = taskPlanExpandedByDefault,
-                    running = false,
+                    running = taskPlanRunning,
                     indented = false,
                 )
             }

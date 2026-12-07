@@ -18,6 +18,9 @@ import androidx.compose.ui.unit.dp
 import io.github.modao7067.luma.gui.session.ConversationItem
 import io.github.modao7067.luma.gui.session.SessionSummary
 import io.github.modao7067.luma.gui.session.SessionView
+import io.github.modao7067.luma.gui.session.TaskPlan
+import io.github.modao7067.luma.gui.session.TaskPlanEntry
+import io.github.modao7067.luma.gui.session.TaskPlanEntryStatus
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -34,6 +37,46 @@ import org.robolectric.annotation.*
 class ProcessStatusInteractionTest {
     private val scale = object : MotionDurationScale { override var scaleFactor by mutableFloatStateOf(1f) }
     @get:Rule val rule = createComposeRule(effectContext = scale)
+
+    @Test fun taskPlanStaysExpandedWhenAssistantReportsProgress() {
+        scale.scaleFactor = 0f
+        val plan = TaskPlan(
+            source = "agySteps",
+            turnOrdinal = 1,
+            entries = listOf(TaskPlanEntry("Verify output", TaskPlanEntryStatus.InProgress, activeText = "Verifying output")),
+        )
+        var messages by mutableStateOf(listOf(
+            ConversationItem("user", "user", "Verify the output"),
+            ConversationItem("plan", "tool", "update_steps", kind = "task_plan", outcome = "succeeded"),
+            ConversationItem("check", "tool", "Run check", kind = "tool", outcome = "succeeded"),
+        ))
+        var activeTurnId by mutableStateOf<String?>("turn-1")
+        rule.setContent {
+            MaterialTheme {
+                val (rows, openProcessRowId) = sessionConversationRows(messages, emptyList(), false, activeTurnId, plan)
+                val row = rows.single { it.taskPlan != null }
+                ConversationProcessRowItem(
+                    identity = "session",
+                    rowKey = row.id,
+                    animateArrival = false,
+                    topSpacing = 0.dp,
+                    entries = row.entries,
+                    cli = "Antigravity",
+                    turnOpen = row.id == openProcessRowId,
+                    taskPlan = row.taskPlan,
+                    taskPlanRunning = row.taskPlanRunning,
+                )
+            }
+        }
+        val activeStep = rule.onNodeWithText("Verifying output")
+        activeStep.assertIsDisplayed()
+        rule.runOnIdle {
+            messages = messages + ConversationItem("progress", "assistant", "The first check passed. I will continue.")
+        }
+        activeStep.assertIsDisplayed()
+        rule.runOnIdle { activeTurnId = null }
+        rule.onNodeWithTag("task-plan-tree").assertIsNotDisplayed()
+    }
 
     @Test fun nativeClockStopsWhenHiddenBackgroundedOrMotionDisabledWithoutRecomposition() {
         var enabled by mutableStateOf(true)
