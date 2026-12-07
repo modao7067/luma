@@ -52,6 +52,7 @@ AndroidSVG is used only for static, local SVG rendering. Entity expansion and ex
 | Node.js 24.22.1, npm 12.2.1, pnpm 12.15.0 (inside the rootfs / `assets/pnpm`) | Node: MIT; npm: Artistic-2.0; pnpm: MIT | Keep license files (`/usr/local/LICENSE` in the image, `THIRD-PARTY-NOTICES.md` in pnpm). |
 | tmux 3.5a-3, libevent-core 2.1.12, jemalloc 5.3.0-3 (`cli_bridge/native/tmux-debian-arm64.zip`) | ISC / BSD-3-Clause / BSD-2-Clause | Debian copyright files are inside the archive; recipe `tools/build-native-tmux.py`, package pins `tools/native/tmux/packages.json`. |
 | `libluma_vt_jni.so` (Ghostty + Luma JNI) | MIT (Ghostty) + GPL-3.0-only (Luma glue) | Built with `shared/terminal-ghostty/build-native.py`. |
+| Root service launcher (`libluma_service_launch.so`) | GPL-3.0-only (Luma launcher) + MIT and other permissive notices (statically linked musl libc) | Launcher source and recipe: `runtime/root/src/main/cpp/service-launch.c` and `runtime/root/scripts/build-service-launch.sh`. The packaged libc notices are in `runtime/root/src/main/assets/licenses/musl-COPYRIGHT.txt`. |
 | `libtermux.so` | GPL-3.0-only | Built from `shared/terminal-emulator/upstream-native-source/termux.c` via `shared/terminal-emulator/build-native.sh`. |
 
 ### Fonts (all fetched / generated at build time, none committed)
