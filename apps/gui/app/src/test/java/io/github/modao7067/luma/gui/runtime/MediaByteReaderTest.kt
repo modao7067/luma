@@ -118,6 +118,8 @@ class MediaByteReaderTest {
         assertEquals("https://example.test/docs/",MediaSourcePolicy.documentDirectory("https://example.test/docs/readme.md","/child"))
         assertEquals("https://example.test/docs/",MediaSourcePolicy.documentDirectory("docs/readme.md","https://example.test/"))
         assertEquals("中文 file.pdf",MediaSourcePolicy.name("file:/tmp/中文%20file.pdf"))
+        assertEquals("docs",MediaSourcePolicy.name("/tmp/docs/"))
+        assertEquals("docs",MediaSourcePolicy.name("file:///tmp/docs/"))
         assertEquals("https://example.test/docs/image%20one.png",MediaSourcePolicy.relativeHttp("image one.png","https://example.test/docs/"))
         val dir=temp()
         try {

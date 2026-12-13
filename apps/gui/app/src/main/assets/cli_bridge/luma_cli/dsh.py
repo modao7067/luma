@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import threading
 import uuid
-from .acp import AcpSession
+from .acp import AcpSession, _now_ms
 from .balances import account_rows, official_result, official_rows
 from .base import item, text
 from .i18n import tr
@@ -96,27 +96,32 @@ class DshSession(AcpSession):
         if not getattr(self, 'history_protocol', False) or not self.data.get('historyReady'): return None
         return 'process' if any(r.get('role') == 'user' and r.get('origin') != 'local' for r in self.rows.values()) else None
 
-    supported_acp_version = re.compile(r'^0\.2\.\d+(?:-[0-9A-Za-z.-]+)?$')
+    supported_acp_version = re.compile(r'^0\.(?:2|3)\.\d+(?:-[0-9A-Za-z.-]+)?$')
 
     def start(self, argv):
         self.permission_protocol = False
         self.permission_revision = 0
-        self.permission_unavailable = tr('当前 DSH 版本未提供已验证的权限扩展；保留官方 ACP。', 'Current DSH version lacks verified permission extensions; keeping official ACP.')
+        if not getattr(self, '_disable_patch', False):
+            self.permission_unavailable = tr('当前 DSH 版本未提供已验证的权限扩展；保留官方 ACP。', 'Current DSH version lacks verified permission extensions; keeping official ACP.')
         self.permission_patch = None
         self.permission_module = None
+        self._patch_attempted = False
         self.commands = set()
-        self.stream_attempt = None
+        self.stream_blocks = {}
         self.live_streamed = set()
         self.native_queue = []
         self.question_requests = {}
         self.steered_submissions = set()
+        self.native_todos = False
         executable = shutil.which(argv[0])
         manifest = pathlib.Path(executable).resolve().parent.parent / 'package.json' if executable else None
         try:
             package = json.loads(manifest.read_text())
         except (OSError, ValueError, AttributeError):
             package = {}
-        if package.get('name') == '@deepseek-ai/dsh' and self.supported_acp_version.fullmatch(str(package.get('version', ''))):
+        if (not getattr(self, '_disable_patch', False)
+                and package.get('name') == '@deepseek-ai/dsh'
+                and self.supported_acp_version.fullmatch(str(package.get('version', '')))):
             source = pathlib.Path(__file__).with_name('dsh_acp.mjs').absolute()
             with tempfile.NamedTemporaryFile('w', prefix='luma-dsh-acp-', suffix='.mjs', dir='/tmp', delete=False) as f:
                 f.write(source.read_text()); self.permission_module = pathlib.Path(f.name)
@@ -133,6 +138,7 @@ class DshSession(AcpSession):
             ]
             with tempfile.NamedTemporaryFile('w', prefix='luma-dsh-acp-', suffix='.json', dir='/tmp', delete=False) as f:
                 json.dump(patch, f); self.permission_patch = pathlib.Path(f.name)
+            self._patch_attempted = True
             argv = [*argv, '--patch', str(self.permission_patch)]
         try:
             super().start(argv)
@@ -148,6 +154,8 @@ class DshSession(AcpSession):
         self.permission_module = None
 
     def exited(self, error):
+        if getattr(self, '_suppress_exit', False):
+            return
         self.remove_patch()
         super().exited(error)
 
@@ -159,12 +167,47 @@ class DshSession(AcpSession):
         try: return super().finish_observer_close()
         finally: self.remove_patch()
 
+    def _fallback_reason(self, exc):
+        detail = str(exc).strip()
+        diag = getattr(getattr(self, 'peer', None), 'diagnostic', None)
+        if diag:
+            lines = [ln.strip() for ln in bytes(diag).decode('utf-8', 'replace').splitlines() if ln.strip()]
+            if lines:
+                tail = lines[-1][:240]
+                if tail and tail not in detail:
+                    detail = f'{detail} ({tail})' if detail else tail
+        return detail or tr('DSH 扩展补丁初始化失败，已降级到官方 ACP', 'DSH extension patch failed to initialize; degraded to official ACP')
+
     def connect(self):
         restoring = bool(self.config.get('nativeId'))
         self.update(historyReady=False)
-        super().connect()
+        self._disable_patch = False
+        self._patch_attempted = False
+        self._suppress_exit = False
+        self.initialize_info = None
+        try:
+            super().connect()
+        except Exception as exc:
+            if not getattr(self, '_patch_attempted', False) or getattr(self, 'initialize_info', None) is not None:
+                raise
+            self.permission_unavailable = self._fallback_reason(exc)
+            self.diagnostic('dsh-patch-fallback', exc)
+            old_peer = self.peer
+            self.peer = None
+            self._suppress_exit = True
+            try:
+                if old_peer is not None:
+                    try: old_peer.close()
+                    except Exception: pass
+                self.remove_patch()
+            finally:
+                self._suppress_exit = False
+            self._disable_patch = True
+            self.update(error=None)
+            super().connect()
         self.update(historyReady=False)
         meta = self.initialize_info.get('_meta', {})
+        self.native_todos = meta.get('lumaTodos', {}).get('available') is True
         history = meta.get('lumaHistory', {})
         self.history_protocol = history.get('protocol') == 1 and history.get('available') is True
         if self.history_protocol and restoring:
@@ -229,6 +272,7 @@ class DshSession(AcpSession):
     def restore_history(self):
         messages, offset, through = [], 0, None
         subagents = []
+        todo_snapshot = None
         while True:
             params = {'sessionId': self.data['nativeId'], 'offset': offset}
             if through is not None: params['throughSeq'] = through
@@ -239,6 +283,8 @@ class DshSession(AcpSession):
             through = restored.get('throughSeq')
             if isinstance(restored.get('subagents'), list) and not subagents:
                 subagents = list(restored['subagents'])
+            if isinstance(restored.get('todoSnapshot'), dict):
+                todo_snapshot = restored['todoSnapshot']
             page = restored.get('messages')
             if not isinstance(page, list) or any(not isinstance(row, dict) or not isinstance(row.get('id'), str) for row in page):
                 raise Rejected(tr('DSH 原生历史格式不兼容', 'Incompatible native DSH history format'))
@@ -255,16 +301,37 @@ class DshSession(AcpSession):
         with self.lock:
             if self.data['running']: raise Rejected(tr('会话已开始运行，不能覆盖实时输出', 'Session is already running; cannot overwrite live output'))
             user_ordinal = 0
+            user_ordinals_by_seq = []
             latest_plan = None
+            latest_plan_seq = -1
             for row in messages:
                 if row.get('role') == 'user':
                     user_ordinal += 1
-                elif row.get('role') == 'tool' and (row.get('toolName') == 'todo_write' or row.get('text') == 'todo_write') and row.get('status') != 'failed':
+                    row_seq = row.get('eventSeq')
+                    if isinstance(row_seq, int):
+                        user_ordinals_by_seq.append((row_seq, user_ordinal))
+                elif row.get('role') == 'tool' and (row.get('toolName') == 'todo_write' or row.get('text') == 'todo_write') and row.get('status') == 'completed':
                     ok_todo, todo_entries = parse_todo_write(row.get('input'))
                     if ok_todo:
                         row = {**row, 'kind': 'task_plan', 'toolName': 'todo_write'}
                         latest_plan = build_task_plan('dshTodo', todo_entries, user_ordinal, turn_id=row.get('turnId', ''), source_item_id=row.get('id', ''))
+                        row_seq = row.get('eventSeq')
+                        if isinstance(row_seq, int):
+                            latest_plan_seq = row_seq
                 self.row(row)
+            if isinstance(todo_snapshot, dict) and isinstance(todo_snapshot.get('todos'), list):
+                snap_seq = todo_snapshot.get('eventSeq')
+                if not isinstance(snap_seq, int) or snap_seq >= latest_plan_seq:
+                    ok_todo, todo_entries = parse_todo_write({'todos': todo_snapshot.get('todos')})
+                    if ok_todo:
+                        snap_ordinal = user_ordinal
+                        if isinstance(snap_seq, int) and user_ordinals_by_seq:
+                            matching = [ord_val for ev_seq, ord_val in user_ordinals_by_seq if ev_seq <= snap_seq]
+                            if matching:
+                                snap_ordinal = matching[-1]
+                        snap_turn = todo_snapshot.get('turnId') if isinstance(todo_snapshot.get('turnId'), str) else ''
+                        snap_source = f'todo-event-{snap_seq}' if isinstance(snap_seq, int) else ''
+                        latest_plan = build_task_plan('dshTodo', todo_entries, snap_ordinal, turn_id=snap_turn, source_item_id=snap_source)
             self.set_task_plan(latest_plan)
             for sub in subagents:
                 if isinstance(sub, dict) and sub.get('id'):
@@ -295,54 +362,74 @@ class DshSession(AcpSession):
         if not self.permission_protocol: raise Rejected(tr('当前 DSH ACP 未提供可用的会话权限切换', 'Current DSH ACP does not support session permission switching'))
         self.apply_permissions(self.call('luma/permissions/read', {'sessionId': self.data['nativeId']}))
 
-    def _append_stream_delta(self, kind, delta_text):
-        if not delta_text: return
-        role = 'reasoning' if kind == 'agent_thought_chunk' else 'assistant'
-        row_kind = 'reasoning' if role == 'reasoning' else ''
-        if self.chunk_kind != kind:
-            self.finish_chunk()
-            self.chunk_kind = kind
-            self.chunk_id = str(uuid.uuid4())
-        old = self.rows.get(self.chunk_id, item(self.chunk_id, role, '', kind=row_kind))
-        self.row({**old, 'text': old.get('text', '') + delta_text, 'status': 'running'})
-
     def _handle_stream_frame(self, value):
         frame = value.get('frame')
         if not isinstance(frame, dict): return
         ftype = frame.get('type')
-        attempt_id = frame.get('attemptId', '')
-        if ftype == 'start':
-            self.finish_chunk()
-            self.stream_attempt = attempt_id
-            self.live_streamed = set()
-        elif ftype == 'chunk':
-            chunk = frame.get('chunk')
-            if not isinstance(chunk, dict): return
-            ctype = chunk.get('type')
-            if ctype == 'text-delta' and chunk.get('text'):
-                self.live_streamed.add('agent_message_chunk')
-                self._append_stream_delta('agent_message_chunk', chunk['text'])
-            elif ctype == 'reasoning-delta' and chunk.get('text'):
-                self.live_streamed.add('agent_thought_chunk')
-                self._append_stream_delta('agent_thought_chunk', chunk['text'])
-        elif ftype == 'end':
-            self.finish_chunk()
+        if ftype in ('start', 'end'):
+            for block in getattr(self, 'stream_blocks', {}).values():
+                self.finish_chunk(end_ms=block['end'], chunk_id=block['id'])
+            self.stream_blocks = {}
+            if ftype == 'start':
+                self.finish_chunk()
+                self.chunk_kind = self.chunk_id = None
+                self.live_streamed = set()
+            return
+        chunk = frame.get('chunk')
+        if ftype != 'chunk' or not isinstance(chunk, dict): return
+        ctype = chunk.get('type')
+        final = ctype == 'block-end'
+        if final:
+            content = chunk.get('block') or {}
+            kind = content.get('type')
+        elif ctype == 'block-start':
+            kind = chunk.get('blockType')
+        elif ctype in ('reasoning-delta', 'text-delta'):
+            kind = ctype.removesuffix('-delta')
+        else: return
+        if kind not in ('reasoning', 'text'): return
+        index = chunk.get('index', kind)
+        ts = frame.get('time')
+        if type(ts) is not int or ts <= 0: ts = _now_ms()
+        if index not in self.stream_blocks:
+            self.stream_blocks[index] = {'id': str(uuid.uuid4()), 'start': ts}
+        block = self.stream_blocks[index]
+        block['end'] = ts
+        if ctype == 'block-start': return
+        ident = block['id']
+        old = self.rows.get(ident)
+        body = content.get('text') if final else (old or {}).get('text', '') + (chunk.get('text') or '')
+        if body:
+            thought = kind == 'reasoning'
+            self.live_streamed.add('agent_thought_chunk' if thought else 'agent_message_chunk')
+            self.row(item(ident, 'reasoning' if thought else 'assistant', body,
+                          kind='reasoning' if thought else '', timestampMs=block['start'],
+                          status='completed' if final else 'running', completedAtMs=ts if final and thought else None))
+        elif final and old:
+            self.finish_chunk(end_ms=ts, chunk_id=ident)
+        if final: self.stream_blocks.pop(index)
 
     def _handle_question_request(self, value):
         req_id = str(value.get('requestId', ''))
         if not req_id: return
         if not hasattr(self, 'question_requests'): self.question_requests = {}
         self.question_requests[req_id] = value
-        intent = value.get('intent') or {}
         raw_questions = value.get('questions') or []
+        first_q = raw_questions[0] if raw_questions and isinstance(raw_questions[0], dict) else {}
+        intent = value.get('intent') or first_q.get('intent') or {}
         if isinstance(intent, dict) and intent.get('kind') == 'plan-review':
-            plan_q = raw_questions[0] if raw_questions and isinstance(raw_questions[0], dict) else {}
-            body = plan_q.get('question', tr('请审阅当前计划', 'Please review the current plan'))
+            plan_q = first_q
+            detail = plan_q.get('detail') or ''
+            prompt_text = plan_q.get('question') or tr('请审阅当前计划', 'Please review the current plan')
+            body = detail if detail else prompt_text
+            raw_opts = [o.get('label', '') for o in (plan_q.get('options') or []) if isinstance(o, dict) and o.get('label')]
+            opts = raw_opts if raw_opts else [tr('批准计划 (Approve)', 'Approve plan'), tr('拒绝/取消', 'Reject / Cancel')]
             questions = [{
-                'id': '0',
+                'id': str(plan_q.get('id') or '0'),
                 'header': plan_q.get('header', 'Plan'),
-                'prompt': body,
-                'options': [tr('批准计划 (Approve)', 'Approve plan'), tr('拒绝/取消', 'Reject / Cancel')],
+                'prompt': prompt_text if detail else body,
+                'options': opts,
+                'optionValues': opts,
                 'multiple': False,
             }]
             self.request(
@@ -352,18 +439,24 @@ class DshSession(AcpSession):
             )
             return
         questions = []
+        body_parts = []
         for idx, q in enumerate(raw_questions):
             if not isinstance(q, dict): continue
+            q_detail = q.get('detail') or ''
+            if q_detail:
+                body_parts.append(q_detail)
             opts = [o.get('label', '') for o in (q.get('options') or []) if isinstance(o, dict) and o.get('label')]
             questions.append({
-                'id': str(idx),
+                'id': str(q.get('id') or idx),
                 'header': q.get('header', f'Q{idx + 1}'),
                 'prompt': q.get('question', ''),
                 'options': opts,
+                'optionValues': opts,
                 'multiple': bool(q.get('multiSelect', False)),
+                'allowOther': (q.get('intent') or {}).get('kind') != 'approval',
             })
         self.request(
-            req_id, {**value, '_cancelChoice': 'deny'}, 'Answer', '',
+            req_id, {**value, '_cancelChoice': 'deny'}, 'Answer', '\n\n'.join(body_parts),
             [{'id': 'allow', 'label': tr('提交', 'Submit')}, {'id': 'deny', 'label': tr('跳过', 'Skip')}],
             questions, submit_choice='allow', skip_choice='deny',
         )
@@ -374,62 +467,48 @@ class DshSession(AcpSession):
         if not qreq:
             return super().answer(p)
         choice = p.get('choice', '')
-        intent = qreq.get('intent') or {}
         raw_questions = qreq.get('questions') or []
+        first_q = raw_questions[0] if raw_questions and isinstance(raw_questions[0], dict) else {}
+        intent = qreq.get('intent') or first_q.get('intent') or {}
+        payload = {'sessionId': self.data['nativeId'], 'requestId': req_id}
         if choice in ('deny', 'cancel'):
-            self.call('luma/questions/answer', {
-                'sessionId': self.data['nativeId'],
-                'requestId': req_id,
-                'cancelled': True,
-            })
-            self.question_requests.pop(req_id, None)
-            self.answered(req_id)
-            return {}
-        if choice != 'allow':
+            payload['cancelled'] = True
+        elif choice == 'allow':
+            plan = isinstance(intent, dict) and intent.get('kind') == 'plan-review'
+            has_ids = any(isinstance(q, dict) and q.get('id') for q in raw_questions)
+            answer_map = p.get('answers') or {}
+            answers = [] if has_ids else {}
+            for idx, q in enumerate(raw_questions):
+                q_id = str(q.get('id') or idx)
+                q_text = q.get('question', '')
+                vals = answer_map.get(q_id) if isinstance(answer_map, dict) else None
+                if not isinstance(vals, list) or not vals or any(not isinstance(v, str) or not v.removeprefix('\x00raw:').strip() for v in vals):
+                    raise Rejected(tr('请回答：', 'Please answer: ') + q_text)
+                if (plan or not q.get('multiSelect')) and len(vals) != 1:
+                    raise Rejected(tr('此问题只允许一个回答', 'Only one answer is allowed for this question'))
+                labels = {o['label'] for o in q.get('options') or [] if isinstance(o, dict) and o.get('label')}
+                if plan and not labels:
+                    if vals[0] in ('拒绝/取消', 'Reject / Cancel'):
+                        payload['cancelled'] = True
+                        break
+                    approve = intent.get('approve', 'Approve')
+                    labels = {approve}
+                    if vals[0] in ('批准计划 (Approve)', 'Approve plan', 'Approve'):
+                        vals = [approve]
+                if has_ids:
+                    selected = [v for v in vals if v in labels and not v.startswith('\x00raw:')]
+                    custom = ', '.join(v.removeprefix('\x00raw:').strip() for v in vals if v not in selected)
+                    if custom and (q.get('intent') or {}).get('kind') == 'approval':
+                        raise Rejected(tr('无效审批选项', 'Invalid approval choice'))
+                    answers.append({'id': q_id, 'selected': selected, **({'custom': custom} if custom else {})})
+                else:
+                    answers[q_text] = ', '.join(v.removeprefix('\x00raw:').strip() for v in vals)
+            if not payload.get('cancelled'):
+                if not answers: raise Rejected(tr('缺少回答', 'Missing answer'))
+                payload['answers'] = answers
+        else:
             raise Rejected(tr('无效审批选项', 'Invalid approval choice'))
-        if isinstance(intent, dict) and intent.get('kind') == 'plan-review':
-            plan_q = raw_questions[0] if raw_questions and isinstance(raw_questions[0], dict) else {}
-            q_text = plan_q.get('question', '')
-            vals = (p.get('answers') or {}).get('0') or []
-            val = vals[0] if vals else 'Approve'
-            if val in ('批准计划 (Approve)', 'Approve plan', 'Approve'):
-                ans = {q_text: intent.get('approve', 'Approve')}
-                self.call('luma/questions/answer', {
-                    'sessionId': self.data['nativeId'],
-                    'requestId': req_id,
-                    'answers': ans,
-                })
-            elif val in ('拒绝/取消', 'Reject / Cancel'):
-                self.call('luma/questions/answer', {
-                    'sessionId': self.data['nativeId'],
-                    'requestId': req_id,
-                    'cancelled': True,
-                })
-            else:
-                ans = {q_text: val}
-                self.call('luma/questions/answer', {
-                    'sessionId': self.data['nativeId'],
-                    'requestId': req_id,
-                    'answers': ans,
-                })
-            self.question_requests.pop(req_id, None)
-            self.answered(req_id)
-            return {}
-        answers = {}
-        for idx, q in enumerate(raw_questions):
-            if not isinstance(q, dict): continue
-            q_text = q.get('question', '')
-            vals = (p.get('answers') or {}).get(str(idx)) or []
-            if not vals:
-                raise Rejected(tr('请回答：', 'Please answer: ') + q_text)
-            if not q.get('multiSelect') and len(vals) != 1:
-                raise Rejected(tr('此问题只允许一个回答', 'Only one answer is allowed for this question'))
-            answers[q_text] = ', '.join(vals)
-        self.call('luma/questions/answer', {
-            'sessionId': self.data['nativeId'],
-            'requestId': req_id,
-            'answers': answers,
-        })
+        self.call('luma/questions/answer', payload)
         self.question_requests.pop(req_id, None)
         self.answered(req_id)
         return {}
@@ -490,14 +569,14 @@ class DshSession(AcpSession):
                 if sub_id:
                     pending_cmd = getattr(self, 'pending_command_texts', {}).get(sub_id)
                     if isinstance(pending_cmd, str) and sub_id not in self.rows:
-                        self.row(item(sub_id, 'user', pending_cmd, origin='native', status='completed'))
+                        self.row(item(sub_id, 'user', pending_cmd, origin='native', status='completed', timestampMs=_now_ms()))
                     if sub_id in self.config.get('receipts', {}):
                         self.receipt(sub_id, 'accepted')
                         self.consumed(sub_id)
                 msg = value.get('message') or value.get('text') or ''
                 if isinstance(msg, str) and msg.strip():
                     row_id = f'{sub_id}:cmd' if sub_id else str(uuid.uuid4())
-                    self.row(item(row_id, 'assistant', msg.strip(), status='completed'))
+                    self.row(item(row_id, 'assistant', msg.strip(), status='completed', timestampMs=_now_ms()))
                 if sub_id and sub_id == self.current_submission:
                     self.finish_chunk()
                     self.current_submission = None
@@ -519,6 +598,23 @@ class DshSession(AcpSession):
                     for it in items if isinstance(it, dict) and it.get('id')
                 ]
                 self.update(queue=list(self.native_queue))
+            return
+        if method == 'luma/todos/updated':
+            value = frame.get('params', {})
+            if value.get('sessionId') == self.data['nativeId'] and isinstance(value.get('todos'), list):
+                ok_todo, todo_entries = parse_todo_write({'todos': value.get('todos')})
+                if ok_todo:
+                    self.native_todos = True
+                    turn_id = value.get('turnId') if isinstance(value.get('turnId'), str) else ''
+                    seq_val = value.get('seq')
+                    source_id = f'todo-event-{seq_val}' if isinstance(seq_val, int) else ''
+                    self.set_task_plan(build_task_plan(
+                        'dshTodo',
+                        todo_entries,
+                        self.current_user_turn_ordinal(),
+                        turn_id=turn_id,
+                        source_item_id=source_id,
+                    ))
             return
         if method == 'luma/subagents/updated':
             value = frame.get('params', {})
@@ -546,7 +642,8 @@ class DshSession(AcpSession):
                     self.finish_chunk()
                     self.chunk_id = steer_id
                     self.chunk_kind = 'user_message_chunk'
-                    self.row(item(steer_id, 'user', '', origin='native'))
+                    prev_ts = self.rows.get(steer_id, {}).get('timestampMs') or _now_ms()
+                    self.row(item(steer_id, 'user', '', origin='native', timestampMs=prev_ts))
         super().event(frame)
         if method == 'session/update':
             update = frame.get('params', {}).get('update', {})
@@ -555,16 +652,11 @@ class DshSession(AcpSession):
                 ident = 'tool-' + update['toolCallId']
                 row = self.rows.get(ident, {})
                 tname = row.get('toolName') or update.get('name') or update.get('title') or ''
-                if tname == 'todo_write':
-                    if row.get('status') == 'failed':
-                        if row.get('kind') == 'task_plan':
-                            self.row({**row, 'kind': 'tool'})
-                    else:
-                        raw_in = update.get('rawInput') if 'rawInput' in update else row.get('input')
-                        ok_todo, todo_entries = parse_todo_write(raw_in)
-                        if ok_todo:
-                            if row.get('kind') != 'task_plan':
-                                self.row({**row, 'kind': 'task_plan', 'toolName': 'todo_write'})
+                if tname == 'todo_write' and row.get('status') == 'completed':
+                    ok_todo, todo_entries = parse_todo_write(row.get('input'))
+                    if ok_todo:
+                        self.row({**row, 'kind': 'task_plan', 'toolName': 'todo_write'})
+                        if not getattr(self, 'native_todos', False):
                             self.set_task_plan(build_task_plan('dshTodo', todo_entries, self.current_user_turn_ordinal(), source_item_id=ident))
 
     def queue_change(self, data):
@@ -646,7 +738,7 @@ class DshSession(AcpSession):
                     self.config.setdefault('submissionNativeIds', {})[ident] = native_msg_id
                 self.finish_chunk()
                 self.chunk_id = self.chunk_kind = None
-                self.row(item(ident, 'user', body, origin='native', status='completed'))
+                self.row(item(ident, 'user', body, origin='native', status='completed', timestampMs=_now_ms()))
                 if not hasattr(self, 'steered_echo_queue'):
                     self.steered_echo_queue = []
                 self.steered_echo_queue.append((ident, body))
@@ -675,14 +767,14 @@ class DshSession(AcpSession):
                 finally:
                     self.pending_command_texts.pop(ident, None)
                 if res.get('handled') is True:
-                    self.row(item(ident, 'user', stripped, origin='native', status='completed'))
+                    self.row(item(ident, 'user', stripped, origin='native', status='completed', timestampMs=_now_ms()))
                     snap = res.get('snapshot')
                     if isinstance(snap, dict):
                         try: self.apply_permissions(snap)
                         except Exception: pass
                     out_text = res.get('text', '')
                     if isinstance(out_text, str) and out_text.strip():
-                        self.row(item(f'{ident}:cmd', 'assistant', out_text.strip(), status='completed'))
+                        self.row(item(f'{ident}:cmd', 'assistant', out_text.strip(), status='completed', timestampMs=_now_ms()))
                     if ident in self.config.get('receipts', {}):
                         self.receipt(ident, 'accepted')
                     self.consumed(ident)

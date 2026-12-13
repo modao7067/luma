@@ -1,8 +1,10 @@
 package io.github.modao7067.luma.gui.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.unit.dp
 
 internal data class ContentBlockColors(
     val surface: Color,
@@ -32,18 +34,21 @@ internal data class ProcessCardColors(
     val linkText: Color,
 )
 
+internal fun contentBlockBorder(colors: ColorScheme): BorderStroke =
+    BorderStroke(0.5.dp, if (codePaletteDark(colors)) Color.White.copy(alpha = 0.10f) else Color(0xFF0B0B0B).copy(alpha = 0.09f))
+
 internal fun contentBlockColors(colors: ColorScheme): ContentBlockColors =
     if (codePaletteDark(colors)) {
         ContentBlockColors(
-            surface = colors.surfaceContainerHigh,
-            header = colors.surfaceContainerHighest,
+            surface = colors.surfaceContainerLow,
+            header = colors.surfaceContainer,
             selected = colors.surfaceBright,
             tab = colors.surfaceContainer,
         )
     } else {
         ContentBlockColors(
-            surface = colors.surfaceContainer,
-            header = colors.surfaceContainerHigh,
+            surface = colors.surfaceContainerLow,
+            header = colors.surfaceContainer,
             selected = colors.surfaceContainerLowest,
             tab = colors.surfaceContainerHighest,
         )

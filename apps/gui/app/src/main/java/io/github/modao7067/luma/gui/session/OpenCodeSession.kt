@@ -23,6 +23,9 @@ internal class OpenCodeSession(
     private val approval: () -> Unit = {},
     private val childChanged: (String) -> Unit = {},
     private val persistCheckpoint: () -> Unit = persist,
+    private val persistCheckpointAsync: (suspend () -> Unit)? = null,
+    private val onPersistenceBlocked: (() -> Long)? = null,
+    private val submissionMutex: Mutex = Mutex(),
 ) {
     private var lifecycle = 0
     private var job = SupervisorJob()
@@ -75,15 +78,23 @@ internal class OpenCodeSession(
     private val subAgentToolMessageIds = HashSet<String>()
     private val projectedCache = linkedMapOf<String, CachedProjection>()
     private var deltaPublishJob: Job? = null
+    private var lastDeltaPublishNs = 0L
+    private var deltaFlushImmediate = false
+    private var deltaSleepWake: CompletableDeferred<Unit>? = null
     private val path get() = "/api/session/${record.threadId ?: error(tr("会话尚未建立", "Session is not created yet"))}"
     private fun publish() { changed(view, models) }
     private fun clearLiveDeltas() {
-        deltaPublishJob?.cancel()
+        val job = deltaPublishJob
         deltaPublishJob = null
+        lastDeltaPublishNs = 0L
         synchronized(deltaLock) {
             liveDeltas.clear()
             pendingDeltaIds.clear()
+            deltaFlushImmediate = false
+            deltaSleepWake?.complete(Unit)
+            deltaSleepWake = null
         }
+        job?.cancel()
     }
     private fun hasSubAgentContent(raw: JSONObject?): Boolean {
         if (raw == null) return false
@@ -108,14 +119,55 @@ internal class OpenCodeSession(
         if (pendingDeltaIds.isEmpty()) emptyList()
         else pendingDeltaIds.toList().also { pendingDeltaIds.clear() }
     }
-    private fun scheduleDeltaPublish(messageId: String) {
-        synchronized(deltaLock) { pendingDeltaIds.add(messageId) }
+    private fun scheduleDeltaPublish(messageId: String, immediate: Boolean = false) {
+        val wake: CompletableDeferred<Unit>? = synchronized(deltaLock) {
+            pendingDeltaIds.add(messageId)
+            if (immediate) {
+                deltaFlushImmediate = true
+                deltaSleepWake
+            } else null
+        }
+        wake?.complete(Unit)
         if (deltaPublishJob?.isActive == true) return
         val attempt = lifecycle
         deltaPublishJob = scope.launch {
+            var cancelled = false
             try {
                 while (isActive && lifecycle == attempt && client != null) {
-                    delay(50)
+                    val flushNow = synchronized(deltaLock) {
+                        if (deltaFlushImmediate) {
+                            deltaFlushImmediate = false
+                            true
+                        } else false
+                    }
+                    if (!flushNow) {
+                        val nowNs = System.nanoTime()
+                        val elapsedMs = if (lastDeltaPublishNs == 0L) Long.MAX_VALUE else (nowNs - lastDeltaPublishNs) / 1_000_000L
+                        if (elapsedMs < OPENCODE_DELTA_PUBLISH_INTERVAL_MS) {
+                            val waitMs = (OPENCODE_DELTA_PUBLISH_INTERVAL_MS - elapsedMs).coerceIn(1L, OPENCODE_DELTA_PUBLISH_INTERVAL_MS)
+                            val sleeper = CompletableDeferred<Unit>()
+                            val alreadyImmediate = synchronized(deltaLock) {
+                                if (deltaFlushImmediate) {
+                                    deltaFlushImmediate = false
+                                    true
+                                } else {
+                                    deltaSleepWake = sleeper
+                                    false
+                                }
+                            }
+                            if (!alreadyImmediate) {
+                                try {
+                                    withTimeoutOrNull(waitMs) { sleeper.await() }
+                                } finally {
+                                    synchronized(deltaLock) {
+                                        if (deltaSleepWake === sleeper) deltaSleepWake = null
+                                        deltaFlushImmediate = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!isActive || lifecycle != attempt || client == null) break
                     var updated = false
                     sync.withLock {
                         if (lifecycle != attempt || client == null) return@withLock
@@ -138,17 +190,27 @@ internal class OpenCodeSession(
                             updated = true
                         }
                     }
-                    if (updated) publish()
+                    if (updated) {
+                        lastDeltaPublishNs = System.nanoTime()
+                        publish()
+                    }
                     val more = synchronized(deltaLock) { pendingDeltaIds.isNotEmpty() }
                     if (!more) break
                 }
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
             } finally {
+                synchronized(deltaLock) { deltaSleepWake = null }
                 if (deltaPublishJob === currentCoroutineContext()[Job]) {
                     deltaPublishJob = null
                 }
-                val nextId = synchronized(deltaLock) { pendingDeltaIds.firstOrNull() }
-                if (nextId != null && lifecycle == attempt && client != null && deltaPublishJob?.isActive != true) {
-                    scheduleDeltaPublish(nextId)
+                val next = synchronized(deltaLock) {
+                    val id = pendingDeltaIds.firstOrNull()
+                    if (id != null) id to deltaFlushImmediate else null
+                }
+                if (!cancelled && next != null && lifecycle == attempt && client != null && deltaPublishJob?.isActive != true) {
+                    scheduleDeltaPublish(next.first, immediate = next.second)
                 }
             }
         }
@@ -263,7 +325,7 @@ internal class OpenCodeSession(
             try { block() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (e is IOException && e !is OpenCodeRejected) synchronizer?.invalidate(all = true)
+                if (e is IOException && e !is OpenCodeRejected && e !is SubmissionPersistenceFailure) synchronizer?.invalidate(all = true)
                 view = view.copy(error = e.message ?: tr("OpenCode 操作失败", "OpenCode operation failed"))
             }
             finally { publish() }
@@ -442,6 +504,7 @@ internal class OpenCodeSession(
                 "session.reasoning.started", "session.text.started" -> {
                     val kind = if (type.startsWith("session.reasoning.")) "reasoning" else "text"
                     val ordinal = data.optInt("ordinal", 0)
+                    lastDeltaPublishNs = 0L
                     synchronized(deltaLock) { liveDeltas.remove(PartDeltaKey(sessionId, messageId, kind, ordinal)) }
                     synchronizer?.invalidate(ids = listOf(messageId))
                     return
@@ -469,7 +532,7 @@ internal class OpenCodeSession(
                         state.ended = true
                         messageId in knownHistoryIds
                     }
-                    if (known) scheduleDeltaPublish(messageId)
+                    if (known) scheduleDeltaPublish(messageId, immediate = true)
                     synchronizer?.invalidate(ids = listOf(messageId))
                     return
                 }
@@ -720,9 +783,81 @@ internal class OpenCodeSession(
         if (images.isNotEmpty()) check(models.find { it.id == record.model }?.supportsImages == true) { tr("当前模型未声明图片能力", "Current model does not support images") }
         val id = external?.id ?: ("msg_" + UUID.randomUUID().toString().replace("-", ""))
         val files = OpenCodeProjection.promptFiles(text, images, record.cwd)
-        val body = obj("id" to id, "text" to text, "files" to files, "skills" to JSONArray(skills.map { obj("id" to it.id) }), "delivery" to if (view.activeTurnId != null && view.capabilities.steer) "steer" else "queue")
+        val skillsJson = JSONArray(skills.map { obj("id" to it.id) })
         val attempt = lifecycle
         val api = checkNotNull(client)
+        val settingsMap = mapOf("model" to record.model, "effort" to record.effort, "permission" to view.permission).filterValues { it.isNotBlank() }
+        val asyncPersist = persistCheckpointAsync
+        if (asyncPersist != null) {
+            var dispatched = false
+            try {
+                SubmissionLedger.admitAsync(
+                    record = record,
+                    id = id,
+                    mutex = submissionMutex,
+                    persistAsync = asyncPersist,
+                    input = external,
+                    initialBusy = view.activeTurnId != null,
+                    settings = settingsMap,
+                    onOptimisticUpdated = ::publish,
+                    onPersistenceFailed = { onPersistenceBlocked?.invoke() ?: 0L },
+                    onQueuedLocal = ::publish,
+                    setSending = { sending ->
+                        if (sending) {
+                            admitting.add(id)
+                            view = view.copy(sending = true, awaitingHandshake = view.activeTurnId == null, error = null)
+                            publish()
+                        } else {
+                            admitting.remove(id)
+                            view = view.copy(sending = false, awaitingHandshake = false)
+                            publish()
+                        }
+                    },
+                    isRejected = { it is OpenCodeRejected && it.status in listOf(400, 401, 403, 404, 422) },
+                    releaseMutexBeforeReply = false,
+                    onUnknown = { e ->
+                        val detail = if (e is OpenCodeRejected) "HTTP ${e.status}" else e.javaClass.simpleName
+                        val cause = if (e is OpenCodeRejected) "HTTP_${e.status}" else e.javaClass.simpleName.replace(Regex("[^A-Za-z0-9_]"), "").take(80)
+                        val notice = tr("OpenCode 发送结果待同步（$detail）", "OpenCode send result awaiting sync ($detail)")
+                        deliveryNotice = id to notice; view = view.copy(error = notice)
+                        runtime.recordOpenCodeDelivery(record.environment, "event=admission-unknown cause=$cause")
+                        publish()
+                    },
+                    onResponse = {
+                        SubmissionLedger.accepted(record, id = id); persist()
+                    },
+                ) {
+                    val liveClient = client
+                    if (lifecycle != attempt || liveClient == null || liveClient !== api || !view.connected || view.configuring) {
+                        OptimisticSubmissionPlan(dispatchNow = false, busy = true)
+                    } else {
+                        val liveTurnActive = view.activeTurnId != null
+                        val body = obj(
+                            "id" to id,
+                            "text" to text,
+                            "files" to files,
+                            "skills" to skillsJson,
+                            "delivery" to if (liveTurnActive && view.capabilities.steer) "steer" else "queue",
+                        )
+                        OptimisticSubmissionPlan(
+                            dispatchNow = true,
+                            busy = liveTurnActive,
+                            send = {
+                                dispatched = true
+                                val response = liveClient.call(path + "/prompt", "POST", body)
+                                val result = response.getJSONObject("data")
+                                check(result.getString("id") == id) { tr("提交标识不匹配", "Submission ID mismatch") }
+                                response
+                            },
+                        )
+                    }
+                }
+            } finally {
+                if (dispatched && currentCoroutineContext().isActive && lifecycle == attempt && client === api) synchronizer?.invalidate(all = true)
+            }
+            return
+        }
+        val body = obj("id" to id, "text" to text, "files" to files, "skills" to skillsJson, "delivery" to if (view.activeTurnId != null && view.capabilities.steer) "steer" else "queue")
         try {
             SubmissionLedger.admit(
                 record = record,
@@ -730,6 +865,7 @@ internal class OpenCodeSession(
                 persist = persistCheckpoint,
                 input = external,
                 busy = view.activeTurnId != null,
+                settings = settingsMap,
                 setSending = { sending ->
                     if (sending) {
                         admitting.add(id)
@@ -738,6 +874,7 @@ internal class OpenCodeSession(
                     } else {
                         admitting.remove(id)
                         view = view.copy(sending = false, awaitingHandshake = false)
+                        publish()
                     }
                 },
                 isRejected = { it is OpenCodeRejected && it.status in listOf(400, 401, 403, 404, 422) },
@@ -747,6 +884,7 @@ internal class OpenCodeSession(
                     val notice = tr("OpenCode 发送结果待同步（$detail）", "OpenCode send result awaiting sync ($detail)")
                     deliveryNotice = id to notice; view = view.copy(error = notice)
                     runtime.recordOpenCodeDelivery(record.environment, "event=admission-unknown cause=$cause")
+                    publish()
                 },
             ) {
                 val response = api.call(path + "/prompt", "POST", body)
@@ -890,7 +1028,8 @@ internal fun reconcileOpenCodeIdleSubmissions(
 ): Set<String> {
     val rejected = LinkedHashSet<String>()
     for (message in record.submissions) {
-        if (message.state in setOf("pending", "unknown") &&
+        if (message.durablePersisted &&
+            message.state in setOf("pending", "unknown") &&
             !message.queuePresentation &&
             !message.dismissed &&
             message.id !in admitting &&
@@ -904,3 +1043,5 @@ internal fun reconcileOpenCodeIdleSubmissions(
     }
     return rejected
 }
+
+private const val OPENCODE_DELTA_PUBLISH_INTERVAL_MS = 50L

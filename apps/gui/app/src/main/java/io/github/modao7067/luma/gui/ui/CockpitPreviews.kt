@@ -416,3 +416,19 @@ internal fun ReasoningStateLabelsPreview() = ProcessFixture(
     processFixture.take(2) + ConversationItem("thinking-live", "tool", "思考", "继续核对文件路径和访问权限。", kind = "reasoning", outcome = "running"),
     expanded = true,
 )
+
+internal val planReviewFixture = UserRequest(
+    id = "review",
+    title = "Plan Review",
+    body = "# 迁移阅读进度\n\n先保留旧记录，再按章节合并。\n\n1. 核对书签和当前位置。\n2. 验证离线阅读后再切换。",
+    questions = listOf(RequestQuestion("plan-review", "Plan review", "Approve this plan and leave plan mode?",
+        options = listOf("Approve", "Keep planning"), optionValues = listOf("Approve", "Keep planning"))),
+    submitChoice = "allow",
+    skipChoice = "deny",
+)
+
+@Preview(name = "Plan review", widthDp = 393, heightDp = 700)
+@Composable
+internal fun PlanReviewPreview() = LumaTheme(seedArgb = 0xFF6750A4.toInt(), darkTheme = false) {
+    SessionTypography { RequestSheet(planReviewFixture, previewActions) {} }
+}

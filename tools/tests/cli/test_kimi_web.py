@@ -1089,5 +1089,160 @@ class KimiWebTest(unittest.TestCase):
             api.request('POST', '/shutdown', {})
             self.assertEqual(fake_conn.request.call_args.args[3], {'Authorization': 'Bearer tok', 'Content-Type': 'application/json'})
 
+    def test_kimi_web_clears_transient_timeout_on_refresh_prompt_and_survives_single_observe_timeout(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = self.session(root)
+            s.update(connected=True, error='timed out')
+            s.refresh()
+            self.assertIsNone(s.snapshot()['error'])
+
+            s.update(error='Real validation error')
+            s.refresh()
+            self.assertEqual(s.snapshot()['error'], 'Real validation error')
+            self.assertTrue(s.prompt({'submissionId': 'p-clear', 'text': 'hello'}))
+            self.assertIsNone(s.snapshot()['error'])
+
+            s.update(error='timed out')
+            gateway = mock.Mock(api=s.api)
+            calls = {'n': 0}
+            orig_refresh = s.refresh
+            def flaky_refresh():
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise TimeoutError('timed out')
+                return orig_refresh()
+            with mock.patch('luma_cli.kimi_web.gateway_for', return_value=gateway), \
+                    mock.patch('luma_cli.kimi_web.KimiWebPeer', Peer), \
+                    mock.patch('luma_cli.kimi_web.time.sleep', return_value=None):
+                s.connect()
+                try:
+                    self.assertIsNone(s.snapshot()['error'])
+                    with mock.patch.object(s, 'refresh', side_effect=flaky_refresh):
+                        s.refresh_wake.set()
+                        deadline = time.monotonic() + 3.0
+                        while calls['n'] < 2 and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertGreaterEqual(calls['n'], 2)
+                        self.assertFalse(s.peer.closed)
+                        self.assertTrue(s.snapshot()['connected'])
+                        self.assertIsNone(s.snapshot()['error'])
+                finally:
+                    s.stop_observation()
+
+    def test_failed_kap_turn_preserves_completed_items_and_todo_plan(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = KimiWebSession({
+                'id': 'local',
+                'cli': 'Kimi Code',
+                'cwd': root,
+                'nativeId': 'native',
+                'nativeProtocol': PROTOCOL,
+                'receipts': {},
+                'deliveries': {},
+                'consumedSubmissions': {},
+            }, lambda: None)
+            snapshot = {
+                'turns': [
+                    {
+                        'turn_id': 'turn-failed',
+                        'ordinal': 0,
+                        'kind': 'agent',
+                        'status': 'ended',
+                        'outcome': 'failed',
+                        'end_reason': 'error',
+                        'error': {'message': 'Upstream timeout'},
+                        'items': [
+                            {'type': 'user_message', 'item_id': 'u0', 'prompt_ids': ['p0'], 'origin': {'kind': 'user'}, 'text': 'fix dsh', 'attachments': []},
+                            {'type': 'reasoning', 'item_id': 'r0', 'status': 'ended', 'outcome': 'completed', 'text': 'Inspecting dsh'},
+                            {
+                                'type': 'tool_call',
+                                'item_id': 'todo0',
+                                'name': 'TodoList',
+                                'status': 'ended',
+                                'outcome': 'completed',
+                                'input': {'todos': [{'content': 'Fix resume', 'status': 'in_progress'}]},
+                                'output': 'ok',
+                            },
+                            {
+                                'type': 'tool_call',
+                                'item_id': 'ok-tool',
+                                'name': 'Read',
+                                'status': 'ended',
+                                'outcome': 'completed',
+                                'input': {'file_path': '/tmp/a'},
+                                'output': 'contents',
+                            },
+                            {
+                                'type': 'tool_call',
+                                'item_id': 'bad-tool',
+                                'name': 'Bash',
+                                'status': 'ended',
+                                'outcome': 'failed',
+                                'input': {'command': 'false'},
+                                'error': 'exit 1',
+                            },
+                            {
+                                'type': 'tool_call',
+                                'item_id': 'cut-tool',
+                                'name': 'Grep',
+                                'status': 'ended',
+                                'outcome': 'interrupted',
+                                'input': {'pattern': 'x'},
+                                'error': 'interrupted',
+                            },
+                            {'type': 'assistant_message', 'item_id': 'a0', 'status': 'ended', 'outcome': 'completed', 'text': 'Progress update'},
+                        ],
+                    }
+                ]
+            }
+            rows = s.project_turns(snapshot)
+            self.assertEqual(rows['r0']['status'], 'completed')
+            self.assertEqual(rows['todo0']['status'], 'completed')
+            self.assertEqual(rows['todo0']['kind'], 'task_plan')
+            self.assertIsNotNone(s._last_task_plan)
+            self.assertEqual(rows['ok-tool']['status'], 'completed')
+            self.assertEqual(rows['bad-tool']['status'], 'failed')
+            self.assertEqual(rows['cut-tool']['status'], 'cancelled')
+            self.assertEqual(rows['a0']['status'], 'completed')
+            self.assertEqual(rows['turn-failed:error']['status'], 'failed')
+
+    def test_turns_and_transcript_project_duration_timestamps(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = self.session(root)
+            rows = s.project_turns({
+                'turns': [{
+                    'turn_id': 't-ts',
+                    'status': 'ended',
+                    'outcome': 'completed',
+                    'started_at': '2026-04-01T10:00:00Z',
+                    'items': [
+                        {'type': 'user_message', 'item_id': 'u1', 'prompt_ids': ['p1'], 'origin': {'kind': 'user'}, 'text': 'hi', 'created_at': '2026-04-01T10:00:00Z'},
+                        {'type': 'reasoning', 'item_id': 'r1', 'status': 'ended', 'outcome': 'completed', 'text': 'think', 'started_at': '2026-04-01T10:00:01Z', 'ended_at': '2026-04-01T10:00:03Z'},
+                        {'type': 'tool_call', 'item_id': 'tc1', 'name': 'Bash', 'status': 'ended', 'outcome': 'completed', 'started_at': '2026-04-01T10:00:03Z', 'duration_ms': 2500, 'input': {'command': 'echo 1'}, 'output': '1'},
+                        {'type': 'assistant_message', 'item_id': 'a1', 'status': 'ended', 'outcome': 'completed', 'text': 'done', 'started_at': '2026-04-01T10:00:06Z'},
+                    ],
+                }]
+            })
+            self.assertEqual(rows['p1']['timestampMs'], 1775037600000)
+            self.assertEqual(rows['r1']['timestampMs'], 1775037601000)
+            self.assertEqual(rows['r1']['completedAtMs'], 1775037603000)
+            self.assertEqual(rows['tc1']['timestampMs'], 1775037603000)
+            self.assertEqual(rows['tc1']['completedAtMs'], 1775037605500)
+            self.assertEqual(rows['a1']['timestampMs'], 1775037606000)
+            legacy_rows = s.project({
+                'items': [{
+                    'kind': 'turn', 'turnId': 'lt0', 'ordinal': 0, 'state': 'completed',
+                    'triggerPromptId': 'lp0', 'origin': {'kind': 'user'}, 'prompt': 'hi',
+                    'startedAt': '2026-04-01T10:00:00Z',
+                    'steps': [{'state': 'completed', 'frames': [
+                        {'kind': 'tool', 'frameId': 'lf1', 'name': 'Read', 'state': 'done',
+                         'startedAt': '2026-04-01T10:00:02Z', 'endedAt': '2026-04-01T10:00:04Z'},
+                    ]}],
+                }]
+            })
+            self.assertEqual(legacy_rows['lp0']['timestampMs'], 1775037600000)
+            self.assertEqual(legacy_rows['lf1']['timestampMs'], 1775037602000)
+            self.assertEqual(legacy_rows['lf1']['completedAtMs'], 1775037604000)
+
 if __name__ == '__main__':
     unittest.main()

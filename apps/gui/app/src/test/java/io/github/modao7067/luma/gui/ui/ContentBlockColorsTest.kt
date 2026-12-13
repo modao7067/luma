@@ -21,6 +21,8 @@ class ContentBlockColorsTest {
             for (color in listOf(palette.surface, palette.header, palette.selected, palette.tab)) {
                 assertEquals(1f, color.alpha, 0f)
             }
+            assertEquals(scheme.surfaceContainerLow, palette.surface)
+            assertEquals(scheme.surfaceContainer, palette.header)
             assertNotEquals(scheme.background, palette.surface)
             assertNotEquals(palette.surface, palette.header)
             assertNotEquals(palette.selected, palette.tab)

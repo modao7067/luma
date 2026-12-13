@@ -5,6 +5,7 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
 import io.github.modao7067.luma.gui.agent.*
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
 import io.github.modao7067.luma.gui.runtime.NativeCliRuntimePolicy
@@ -25,6 +26,9 @@ internal class NativeCliSession(
     private var resetCatalogOnSnapshot: Boolean = false,
     private val persistCheckpoint: () -> Unit = persist,
     private val onPermissionConfigured: (String) -> Unit = {},
+    private val persistCheckpointAsync: (suspend () -> Unit)? = null,
+    private val onPersistenceBlocked: (() -> Long)? = null,
+    private val submissionMutex: Mutex = Mutex(),
 ) {
     private var job = SupervisorJob()
     private var scope = CoroutineScope(job + Dispatchers.Main.immediate)
@@ -45,6 +49,7 @@ internal class NativeCliSession(
     private var reliableDelivery = false
     private var agyFallbackMetrics = emptyList<Metric>()
     private var agyFallbackKey = ""
+    private var dismissedBridgeError: String? = null
     private val admitting = mutableSetOf<String>()
     private val answering = mutableSetOf<String>()
     private var fastPollDeadlineNs = 0L
@@ -79,7 +84,7 @@ internal class NativeCliSession(
         if (s.optBoolean("unchanged") || s.optLong("revision", -1) < revision) return
         revision = s.optLong("revision", -1); snapshot = s
         val oldRequests = view.requests.map { it.id }.toSet()
-        val before = listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.queuePresentation, it.takebackState) }, record.nativeProtocol)
+        val before = listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)
         if (record.nativeProtocol != null) check(s.stringOrNull("nativeProtocol") == record.nativeProtocol) { tr("服务未确认同一原生协议，已拒绝同步", "Service did not confirm matching native protocol; sync refused") }
         s.stringOrNull("nativeProtocol")?.takeIf { it.isNotBlank() }?.let {
             check(record.nativeProtocol == null || record.nativeProtocol == it) { tr("原生协议身份改变，已拒绝同步", "Native protocol identity changed; sync refused") }
@@ -111,6 +116,12 @@ internal class NativeCliSession(
             }
             fresh.copy(queue = filteredQueue, requests = fresh.requests.map { it.copy(answering = it.id in answering) })
         }
+        val bridgeError = NativeCliStatePolicy.error(s)
+        if (bridgeError == null || bridgeError != dismissedBridgeError) {
+            dismissedBridgeError = null
+        } else if (view.error == dismissedBridgeError) {
+            view = view.copy(error = null)
+        }
         if (record.cli == "Antigravity" && view.metrics.none { it.label == "上下文" || it.label == "Context" }) {
             if (agyFallbackMetrics.isNotEmpty()) {
                 view = view.copy(metrics = agyFallbackMetrics)
@@ -140,6 +151,7 @@ internal class NativeCliSession(
         s.optJSONObject("deliveries")?.let { deliveries -> deliveries.keys().forEach { id ->
             when (val state = deliveries.optJSONObject(id)?.optString("state")) {
                 "queued" -> {
+                    SubmissionLedger.markNativeDispatched(record, id)
                     val msg = SubmissionLedger.find(record, id)
                     if (!nativeRunning && msg != null && !msg.queuePresentation) {
                         SubmissionLedger.state(record, id, "pending")
@@ -147,12 +159,19 @@ internal class NativeCliSession(
                         SubmissionLedger.state(record, id, "queued")
                     }
                 }
-                "unknown", "cancelled" -> SubmissionLedger.state(record, id, state)
-                "dispatching" -> SubmissionLedger.state(record, id, "pending")
+                "unknown" -> {
+                    SubmissionLedger.markNativeDispatched(record, id)
+                    SubmissionLedger.state(record, id, state)
+                }
+                "cancelled" -> SubmissionLedger.state(record, id, state)
+                "dispatching" -> {
+                    SubmissionLedger.markNativeDispatched(record, id)
+                    SubmissionLedger.state(record, id, "pending")
+                }
             }
         } }
         if (reliableDelivery && s.has("deliveries") && s.has("receipts")) {
-            record.submissions.filter { it.state in setOf("pending", "unknown") && it.id !in admitting &&
+            record.submissions.filter { it.durablePersisted && !it.nativeDispatched && it.state in setOf("pending", "unknown") && it.id !in admitting &&
                 NativeCliStatePolicy.recoverableAbsence(record, it.id) &&
                 !s.getJSONObject("deliveries").has(it.id) && !s.getJSONObject("receipts").has(it.id)
             }.forEach { SubmissionLedger.state(record, it.id, "local") }
@@ -175,7 +194,7 @@ internal class NativeCliSession(
         } }
         s.optJSONObject("consumedSubmissions")?.let { consumed -> consumed.keys().forEach { id -> if (consumed.optBoolean(id)) SubmissionLedger.consumed(record, id) } }
         HostQueueTakeback.reconcile(record, s)?.let { view = view.copy(error = it) }
-        if (titleChanged || messageTitleChanged || before != listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.queuePresentation, it.takebackState) }, record.nativeProtocol)) persist()
+        if (titleChanged || messageTitleChanged || before != listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)) persist()
         val currentPendingIds = record.submissions.asSequence().filter { !it.dismissed && it.state == "pending" }.map { it.id }.toSet()
         if (view.activeTurnId != null || currentPendingIds.isEmpty()) {
             fastPollDeadlineNs = 0L
@@ -207,6 +226,7 @@ internal class NativeCliSession(
         watchSseSupported = null
         fastPollDeadlineNs = 0L
         lastPendingIds = emptySet()
+        dismissedBridgeError = null
         view = view.copy(loading = true, connected = false, error = null); publish()
         withContext(scope.coroutineContext) {
             try {
@@ -324,13 +344,16 @@ internal class NativeCliSession(
         check(result.optBoolean("released") && result.optString("nativeId") == record.threadId) { tr("休眠未确认原生身份", "Dormancy release did not confirm native identity") }
     }
 
-    internal val canDispatchLocal: Boolean get() {
+    private fun canDispatchFor(excludingId: String? = null): Boolean {
         if (!view.connected || view.loading || view.configuring || record.threadId.isNullOrBlank()) return false
         if (reliableDelivery) return true
         if (!snapshot.has("running")) return false
         if (view.capabilities.steer || view.capabilities.queue) return true
-        return view.activeTurnId == null && admitting.isEmpty() && record.submissions.none { it.state in setOf("pending", "unknown") }
+        return view.activeTurnId == null && admitting.isEmpty() && record.submissions.none {
+            it.id != excludingId && ((!it.durablePersisted && !SubmissionLedger.hasExternalEvidence(it)) || it.state in setOf("pending", "unknown"))
+        }
     }
+    internal val canDispatchLocal: Boolean get() = canDispatchFor(null)
     fun submit(steer: Boolean) = run { submitInput(steer) }
     suspend fun submitManaged(input: ManagedSubmission) = submitInput(false, input)
     suspend fun submitFirstDraft() = submitInput(false)
@@ -340,7 +363,7 @@ internal class NativeCliSession(
             val latest = SubmissionLedger.find(record, external.id)?.takeIf(SubmissionLedger::isLocal) ?: return
             ManagedSubmission(latest.id, latest.text, latest.images, latest.skills, true)
         } else external
-        val dispatchNow = canDispatchLocal && (input?.prepared == true || record.submissions.none(SubmissionLedger::isLocal))
+        val dispatchNow = canDispatchLocal && (input?.prepared == true || record.submissions.none(SubmissionLedger::blocksLaterLocalDispatch))
         if (input?.prepared == true && !dispatchNow) return
         val text = input?.text ?: record.draft
         val images = input?.images?.map { it.path } ?: record.images.map { it.path }
@@ -350,8 +373,73 @@ internal class NativeCliSession(
         check(images.isEmpty() || view.capabilities.images) { tr("当前模型不支持图片", "Current model does not support images") }
         check(skills.size <= view.capabilities.maxSkills) { tr("此 CLI 每条消息最多选择 ${view.capabilities.maxSkills} 个 Skill", "Up to ${view.capabilities.maxSkills} skills can be selected per message for this CLI") }
         val id = input?.id ?: UUID.randomUUID().toString()
+        val imagesJson = JSONArray(images)
+        val skillsJson = JSONArray(skills)
+        val settingsMap = mapOf("model" to record.model, "effort" to record.effort, "permission" to view.permission).filterValues { it.isNotBlank() }
+        val asyncPersist = persistCheckpointAsync
+        if (asyncPersist != null) {
+            val startEpoch = epoch
+            val startApi = api
+            SubmissionLedger.admitAsync(
+                record = record,
+                id = id,
+                mutex = submissionMutex,
+                persistAsync = asyncPersist,
+                input = input,
+                initialBusy = view.activeTurnId != null,
+                initialDispatchNow = dispatchNow,
+                settings = settingsMap,
+                onOptimisticUpdated = ::publish,
+                onPersistenceFailed = { onPersistenceBlocked?.invoke() ?: 0L },
+                onQueuedLocal = ::publish,
+                setSending = { sending ->
+                    if (sending) {
+                        admitting.add(id)
+                        armTurnStartBurst()
+                        view = view.copy(sending = true, awaitingHandshake = view.activeTurnId == null, error = null)
+                        publish()
+                        watchSignals?.trySend(Unit)
+                    } else {
+                        admitting.remove(id)
+                        if (view.activeTurnId == null && record.submissions.any { !it.dismissed && it.state == "pending" }) {
+                            armTurnStartBurst()
+                        }
+                        view = view.copy(sending = false, awaitingHandshake = false)
+                        publish()
+                    }
+                },
+                isRejected = { it is NativeCliRejected },
+                releaseMutexBeforeReply = false,
+                onResponse = ::apply,
+            ) {
+                val liveApi = api
+                val canNow = epoch == startEpoch &&
+                    liveApi != null &&
+                    liveApi === startApi &&
+                    canDispatchFor(id) &&
+                    (input?.prepared == true || record.submissions.none { it.id != id && SubmissionLedger.isLocal(it) })
+                if (!canNow) {
+                    OptimisticSubmissionPlan(dispatchNow = false, busy = true)
+                } else {
+                    val liveTurnActive = view.activeTurnId != null
+                    val body = obj(
+                        "submissionId" to id,
+                        "text" to text,
+                        "steer" to ((steer || !reliableDelivery) && liveTurnActive && view.capabilities.steer),
+                        "images" to imagesJson,
+                        "skills" to skillsJson,
+                    )
+                    OptimisticSubmissionPlan(
+                        dispatchNow = true,
+                        busy = liveTurnActive,
+                        send = { liveApi.call("$path/${if (reliableDelivery) "submit" else "send"}", body) },
+                    )
+                }
+            }
+            return
+        }
         val body = obj("submissionId" to id, "text" to text, "steer" to ((steer || !reliableDelivery) && view.activeTurnId != null && view.capabilities.steer),
-            "images" to JSONArray(images), "skills" to JSONArray(skills))
+            "images" to imagesJson, "skills" to skillsJson)
         SubmissionLedger.admit(
             record = record,
             id = id,
@@ -359,7 +447,7 @@ internal class NativeCliSession(
             input = input,
             busy = view.activeTurnId != null,
             dispatchNow = dispatchNow,
-            settings = mapOf("model" to record.model, "effort" to record.effort, "permission" to view.permission).filterValues { it.isNotBlank() },
+            settings = settingsMap,
             onQueuedLocal = ::publish,
             setSending = { sending ->
                 if (sending) {
@@ -473,7 +561,17 @@ internal class NativeCliSession(
     fun refreshDashboard() = run {
         check(view.connected)
         if (record.cli == "Antigravity") agyFallbackKey = ""
-        action("refresh")
+        try {
+            action("refresh")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (view.connected && (e is java.net.SocketTimeoutException || NativeCliStatePolicy.isTransientTimeoutError(e.message))) {
+                pullLatest()
+                return@run
+            }
+            throw e
+        }
     }
     fun plugins() = PluginCatalog(skills = NativeCliProjection.skills(snapshot), mcp = NativeCliProjection.mcp(snapshot),
         error = snapshot.stringOrNull("mcpError") ?: if (snapshot.optBoolean("mcpAvailable")) null else tr("MCP：此 CLI 协议未提供配置清单；保留原生配置。", "MCP: configuration listing is not exposed by this CLI protocol; native config remains active."))
@@ -486,7 +584,11 @@ internal class NativeCliSession(
         check(kind == "skill") { tr("未知清单类型", "Unknown inventory kind") }
         return NativeCliProjection.skills(snapshot).map { ReadOnlyEntry(it.name, tr("CLI 原生 Skill", "CLI native skill"), it.path.takeIf(String::isNotBlank)) }
     }
-    fun dismissError() { view = view.copy(error = null); publish() }
+    fun dismissError() {
+        dismissedBridgeError = NativeCliStatePolicy.error(snapshot)
+        view = view.copy(error = null)
+        publish()
+    }
     internal fun onLocaleChanged() {
         agyFallbackMetrics = emptyList()
         agyFallbackKey = ""
@@ -509,7 +611,7 @@ internal class NativeCliSession(
         }
     }
     fun close() {
-        epoch++; job.cancel(); watchSignals?.close(); watchSignals = null; watchSseSupported = null; fastPollDeadlineNs = 0L; lastPendingIds = emptySet(); api?.close(); api = null; endpoint = null; answering.clear()
+        epoch++; job.cancel(); watchSignals?.close(); watchSignals = null; watchSseSupported = null; fastPollDeadlineNs = 0L; lastPendingIds = emptySet(); dismissedBridgeError = null; api?.close(); api = null; endpoint = null; answering.clear()
         view = view.copy(connected = false, canOpenTui = false, loading = false, sending = false, configuring = false, queueBusy = false, requests = emptyList(), connection = tr("界面已断开 · 后端任务不受影响", "UI detached · Backend tasks unaffected"))
     }
 }

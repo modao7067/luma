@@ -703,8 +703,11 @@ internal fun processEntryContext(item: ConversationItem, cli: String): String {
 
 internal fun processInputLanguage(item: ConversationItem, cli: String): String = processInputPresentation(item, cli).language
 
+internal val ConversationItem.hasToolErrorOutput: Boolean
+    get() = outcome == "failed" && kind != "commandExecution" && kind != "reasoning"
+
 internal fun processOutputLanguage(item: ConversationItem): String = when {
-    item.outcome == "failed" -> tr("output · 错误", "output · error")
+    item.hasToolErrorOutput -> tr("output · 错误", "output · error")
     item.kind == "fileChange" -> "diff"
     else -> "output"
 }
@@ -712,7 +715,7 @@ internal fun processOutputLanguage(item: ConversationItem): String = when {
 internal fun processInputCaption(item: ConversationItem, cli: String): String = processInputPresentation(item, cli).caption
 
 internal fun processOutputCaption(item: ConversationItem): String = when {
-    item.outcome == "failed" -> "Error"
+    item.hasToolErrorOutput -> "Error"
     item.kind == "fileChange" -> "Diff"
     else -> "Output"
 }

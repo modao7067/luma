@@ -53,18 +53,116 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import io.github.modao7067.luma.gui.session.*
 
+@Stable
+private class CockpitStateSlices(
+    initial: CockpitState,
+    currentSessionId: () -> String?,
+    currentBlankKey: () -> String,
+) {
+    var fullState by mutableStateOf(initial)
+    var sessions by mutableStateOf(initial.sessions)
+    var selectedId by mutableStateOf(initial.selected?.summary?.id)
+    var blankKey by mutableStateOf(initial.blank.key)
+    var mediaCwd by mutableStateOf(initial.selected?.summary?.cwd ?: initial.blank.cwd)
+    var photoCaptureEnabled by mutableStateOf(true)
+    var browserOpen by mutableStateOf(initial.browserOpen)
+    var fileBrowser by mutableStateOf(initial.fileBrowser)
+    var filePreview by mutableStateOf(initial.filePreview)
+    var inventory by mutableStateOf(initial.inventory)
+    var hasInventory by mutableStateOf(initial.inventory != null)
+    var currentSessionIdProvider: () -> String? = currentSessionId
+    var currentBlankKeyProvider: () -> String = currentBlankKey
+    val lastViews = HashMap<String, SessionView>()
+    private var cachedModelsRef: List<ModelOption>? = null
+    private var cachedModelId: String? = null
+    private var cachedModelSupportsImages: Boolean = true
+
+    init {
+        initial.selected?.let { lastViews[it.summary.id] = it }
+        photoCaptureEnabled = computePhotoCaptureEnabled(initial)
+    }
+
+    private fun computePhotoCaptureEnabled(state: CockpitState): Boolean {
+        val selected = state.selected
+        val modelId = selected?.summary?.model
+        val modelSupportsImages = if (state.models === cachedModelsRef && modelId == cachedModelId) {
+            cachedModelSupportsImages
+        } else {
+            val resolved = state.models.find { it.id == modelId }?.supportsImages != false
+            cachedModelsRef = state.models
+            cachedModelId = modelId
+            cachedModelSupportsImages = resolved
+            resolved
+        }
+        return !state.creating &&
+            selected?.preparingFirstSend != true &&
+            selected?.capabilities?.images != false &&
+            modelSupportsImages
+    }
+
+    fun update(
+        next: CockpitState,
+        currentSessionId: () -> String?,
+        currentBlankKey: () -> String,
+    ) {
+        currentSessionIdProvider = currentSessionId
+        currentBlankKeyProvider = currentBlankKey
+        val sel = next.selected
+        if (sel != null) {
+            lastViews[sel.summary.id] = sel
+        }
+        if (fullState !== next) fullState = next
+        if (sessions !== next.sessions && sessions != next.sessions) sessions = next.sessions
+        val nextSelectedId = sel?.summary?.id
+        if (selectedId != nextSelectedId) selectedId = nextSelectedId
+        val nextBlankKey = next.blank.key
+        if (blankKey != nextBlankKey) blankKey = nextBlankKey
+        val nextMediaCwd = sel?.summary?.cwd ?: next.blank.cwd
+        if (mediaCwd != nextMediaCwd) mediaCwd = nextMediaCwd
+        val nextPhotoEnabled = computePhotoCaptureEnabled(next)
+        if (photoCaptureEnabled != nextPhotoEnabled) photoCaptureEnabled = nextPhotoEnabled
+        if (browserOpen != next.browserOpen) browserOpen = next.browserOpen
+        if (fileBrowser != next.fileBrowser) fileBrowser = next.fileBrowser
+        if (filePreview != next.filePreview) filePreview = next.filePreview
+        if (inventory != next.inventory) inventory = next.inventory
+        val nextHasInventory = next.inventory != null
+        if (hasInventory != nextHasInventory) hasInventory = nextHasInventory
+    }
+}
+
 @Composable
 fun CockpitScreen(state: CockpitState, actions: CockpitActions, previewDrawerOpen: Boolean = false,
                   currentSessionId: () -> String? = { state.selected?.summary?.id },
-                  currentBlankKey: () -> String = { state.blank.key }) =
-    SessionTypography {
-        ProvideLumaHaptics {
-            val owner = state.selected?.summary?.id ?: "blank:${state.blank.key}"
-            MediaViewerHost(owner, actions, MediaContext(state.selected?.summary?.id, state.selected?.summary?.cwd ?: state.blank.cwd)) {
-                CockpitContent(state, actions, previewDrawerOpen, currentSessionId, currentBlankKey)
-            }
-        }
+                  currentBlankKey: () -> String = { state.blank.key }) {
+    val slices = remember { CockpitStateSlices(state, currentSessionId, currentBlankKey) }
+    slices.update(state, currentSessionId, currentBlankKey)
+    CockpitRoot(slices, actions, previewDrawerOpen)
+}
+
+@Composable
+private fun CockpitRoot(
+    slices: CockpitStateSlices,
+    actions: CockpitActions,
+    previewDrawerOpen: Boolean,
+) = SessionTypography {
+    ProvideLumaHaptics {
+        CockpitMediaHost(slices, actions, previewDrawerOpen)
     }
+}
+
+@Composable
+private fun CockpitMediaHost(
+    slices: CockpitStateSlices,
+    actions: CockpitActions,
+    previewDrawerOpen: Boolean,
+) {
+    val selectedId = slices.selectedId
+    val owner = selectedId ?: "blank:${slices.blankKey}"
+    val mediaContext = remember(selectedId, slices.mediaCwd) { MediaContext(selectedId, slices.mediaCwd) }
+    MediaViewerHost(owner, actions, mediaContext) {
+        CockpitContent(slices, actions, previewDrawerOpen)
+    }
+}
 
 private sealed interface CockpitSecondaryPage {
     data object Usage : CockpitSecondaryPage
@@ -74,7 +172,7 @@ private sealed interface CockpitSecondaryPage {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CockpitContent(state: CockpitState, actions: CockpitActions, previewDrawerOpen: Boolean, currentSessionId: () -> String?, currentBlankKey: () -> String) {
+private fun CockpitContent(slices: CockpitStateSlices, actions: CockpitActions, previewDrawerOpen: Boolean) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val browser = rememberAgentBrowser()
@@ -125,45 +223,44 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
             pickerError = null
         }
     }
-    val selected = state.selected
+    val stableCurrentSessionId = remember(slices) { { slices.currentSessionIdProvider() } }
+    val stableCurrentBlankKey = remember(slices) { { slices.currentBlankKeyProvider() } }
+    val photoOwnerKey = remember(actions, slices) {
+        { actions.environment + ":" + (slices.currentSessionIdProvider()?.let { "session:$it" } ?: "blank:${slices.currentBlankKeyProvider()}") }
+    }
     val capture = rememberPhotoCapture(
-        ownerKey = { actions.environment + ":" + (currentSessionId()?.let { "session:$it" } ?: "blank:${currentBlankKey()}") },
-        enabled = !state.creating && selected?.preparingFirstSend != true && selected?.capabilities?.images != false &&
-            state.models.find { it.id == selected?.summary?.model }?.supportsImages != false,
+        ownerKey = photoOwnerKey,
+        enabled = slices.photoCaptureEnabled,
         onImage = actions::addImage,
-        onError = {
-            pickerSessionMismatch = false
-            pickerError = it
+        onError = remember {
+            { err: String ->
+                pickerSessionMismatch = false
+                pickerError = err
+            }
         },
     )
-    val lastViews = remember { HashMap<String, SessionView>() }
+    val latestTakePhoto = rememberUpdatedState(capture.launch)
+    val stableTakePhoto = remember { { latestTakePhoto.value() } }
+    val takePhotoEnabled = capture.available && !capture.busy
     val seenSaveableIds = remember { HashSet<String>() }
-    selected?.let {
-        lastViews[it.summary.id] = it
-        seenSaveableIds.add(it.summary.id)
+    val activeSessionId = slices.selectedId
+    if (activeSessionId != null) {
+        seenSaveableIds.add(activeSessionId)
     }
-    val activeSessionId = selected?.summary?.id
     LaunchedEffect(browser, activeSessionId) {
         browser?.setActiveChatSession(activeSessionId)
     }
     LaunchedEffect(activeSessionId) {
         if (activeSessionId != null) kotlinx.coroutines.delay(250)
-        lastViews.keys.retainAll(setOfNotNull(activeSessionId))
+        slices.lastViews.keys.retainAll(setOfNotNull(activeSessionId))
     }
-    val aliveSessionIds = remember(state.sessions) { state.sessions.map { it.id }.toSet() }
-    LaunchedEffect(aliveSessionIds) {
-        val removed = seenSaveableIds - aliveSessionIds
-        removed.forEach { id ->
-            savedScreens.removeState(id)
-            seenSaveableIds.remove(id)
-        }
-    }
+    CockpitSaveableCleanup(slices, savedScreens, seenSaveableIds)
     val picker = if (!LocalInspectionMode.current) {
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
             val target = pickerSessionId
             pickerSessionId = null
             if (uris.isNotEmpty()) {
-                val current = currentSessionId()?.let { "session:$it" } ?: "blank:${currentBlankKey()}"
+                val current = slices.currentSessionIdProvider()?.let { "session:$it" } ?: "blank:${slices.currentBlankKeyProvider()}"
                 if (target == null || target != current) {
                     pickerError = null
                     pickerSessionMismatch = true
@@ -182,10 +279,26 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
             pickerError = tr("无法打开图片选择器", "Unable to open image picker")
         }
     }
+    val latestLaunchPicker = rememberUpdatedState(::launchImagePicker)
+    val stableLaunchPicker = remember { { owner: String -> latestLaunchPicker.value(owner) } }
+    val stableOpenDrawer = remember(drawer, scope) { { scope.launch { openDrawer() }; Unit } }
+    val stableCloseDrawer = remember(drawer, scope) { { scope.launch { closeDrawer() }; Unit } }
+    val stableOpenSettings = remember { { usageOpen = false; settingsOpen = true } }
+    val stableOpenUsage = remember { { settingsOpen = false; usageOpen = true } }
+    val stableSidebarOpen = remember(actions, stableCloseDrawer) { { id: String -> actions.openSession(id); stableCloseDrawer() } }
+    val stableSidebarNew = remember(actions, stableCloseDrawer) { { cli: String -> actions.createDefaultCliSession(cli); stableCloseDrawer() } }
+    val stableSidebarRename = remember(actions) { { id: String, title: String -> actions.renameSession(id, title) } }
+    val stableSidebarArchive = remember(actions) { { id: String -> actions.archiveSession(id) } }
+    val stableSidebarRenameRequested = remember(stableCloseDrawer) {
+        { target: SessionSummary ->
+            sidebarRenaming = target
+            stableCloseDrawer()
+        }
+    }
     val keyboard = LocalSoftwareKeyboardController.current
-    val browserActive = state.browserOpen && selected != null
-    var retainedBrowserSessionId by remember { mutableStateOf(selected?.summary?.id?.takeIf { state.browserOpen }) }
-    if (selected != null && state.browserOpen) retainedBrowserSessionId = selected.summary.id
+    val browserActive = slices.browserOpen && activeSessionId != null
+    var retainedBrowserSessionId by remember { mutableStateOf(activeSessionId?.takeIf { slices.browserOpen }) }
+    if (activeSessionId != null && slices.browserOpen) retainedBrowserSessionId = activeSessionId
     val browserOffset = remember { Animatable(if (browserActive) 1f else 0f) }
     val latestBrowserActive by rememberUpdatedState(browserActive)
     val fallbackSlideWidthPx = (viewportWidth.takeIf { it > 0 } ?: with(density) { 412.dp.roundToPx() }).toFloat()
@@ -198,8 +311,9 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         if (!browserActive) retainedBrowserSessionId = null
     }
 
+    val liveFileBrowser = slices.fileBrowser
     val liveSecondaryPage: CockpitSecondaryPage? = when {
-        state.fileBrowser != null -> CockpitSecondaryPage.Files(state.fileBrowser)
+        liveFileBrowser != null -> CockpitSecondaryPage.Files(liveFileBrowser)
         settingsOpen -> CockpitSecondaryPage.Settings
         usageOpen -> CockpitSecondaryPage.Usage
         else -> null
@@ -218,7 +332,7 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
         if (!secondaryActive) retainedSecondaryPage = null
     }
 
-    val liveInlinePreview = state.filePreview?.takeIf { state.inventory == null }
+    val liveInlinePreview = slices.filePreview?.takeIf { !slices.hasInventory }
     var retainedInlinePreview by remember { mutableStateOf(liveInlinePreview) }
     if (liveInlinePreview != null) retainedInlinePreview = liveInlinePreview
     val previewActive = liveInlinePreview != null
@@ -232,7 +346,7 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
 
     fun dismissSecondaryPage() {
         when {
-            state.fileBrowser != null -> actions.closeFiles()
+            slices.fileBrowser != null -> actions.closeFiles()
             settingsOpen -> settingsOpen = false
             usageOpen -> usageOpen = false
         }
@@ -336,19 +450,15 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                             ) {
                                 Row(Modifier.fillMaxSize()) {
                                     Box(Modifier.weight(1f).fillMaxHeight()) {
-                                        SessionSidebar(
-                                            state.sessions,
-                                            selected?.summary?.id,
-                                            onOpen = { actions.openSession(it); scope.launch { closeDrawer() } },
-                                            onNew = { cli -> actions.createDefaultCliSession(cli); scope.launch { closeDrawer() } },
+                                        CockpitSidebarSlot(
+                                            slices = slices,
                                             enabledClis = enabledClis,
-                                            onRename = { id, title -> actions.renameSession(id, title) },
-                                            onArchive = { id -> actions.archiveSession(id) },
-                                            onRenameRequested = { target ->
-                                                sidebarRenaming = target
-                                                scope.launch { closeDrawer() }
-                                            },
                                             freezeOrder = drawerVisible,
+                                            onOpen = stableSidebarOpen,
+                                            onNew = stableSidebarNew,
+                                            onRename = stableSidebarRename,
+                                            onArchive = stableSidebarArchive,
+                                            onRenameRequested = stableSidebarRenameRequested,
                                         )
                                     }
                                     VerticalDivider(
@@ -379,43 +489,30 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                                         ),
                                 ) {
                                     AnimatedContent(
-                                        targetState = selected?.summary?.id,
+                                        targetState = activeSessionId,
                                         transitionSpec = {
                                             fadeIn(menuMotionSpec(true)) togetherWith fadeOut(menuMotionSpec(false))
                                         },
                                         label = "cockpit-session-transition",
                                     ) { sessionId ->
-                                        val activeView = if (sessionId == null) null else state.selected?.takeIf { it.summary.id == sessionId } ?: lastViews[sessionId]
-                                        if (activeView == null) {
-                                            BlankConversation(
-                                                state, actions, currentSessionId, currentBlankKey,
-                                                onPickImages = { launchImagePicker("blank:${state.blank.key}") },
-                                                onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
-                                                onDrawer = { scope.launch { openDrawer() } },
-                                                onNew = { actions.createDefaultCliSession(state.blank.cli) },
-                                                onSettings = { usageOpen = false; settingsOpen = true },
-                                                onUsage = { settingsOpen = false; usageOpen = true },
-                                            )
-                                        } else {
-                                            savedScreens.SaveableStateProvider(activeView.summary.id) {
-                                                SessionDetail(
-                                                    state,
-                                                    activeView,
-                                                    actions,
-                                                    onPickImages = { launchImagePicker("session:${activeView.summary.id}") },
-                                                    onTakePhoto = capture.launch, takePhotoEnabled = capture.available && !capture.busy,
-                                                    onDrawer = { scope.launch { openDrawer() } },
-                                                    onNew = { actions.createDefaultCliSession(activeView.summary.cli) },
-                                                    onSettings = { usageOpen = false; settingsOpen = true },
-                                                    onUsage = { settingsOpen = false; usageOpen = true },
-                                                    currentSessionId = currentSessionId,
-                                                )
-                                            }
-                                        }
+                                        CockpitActiveConversationSlot(
+                                            sessionId = sessionId,
+                                            slices = slices,
+                                            actions = actions,
+                                            savedScreens = savedScreens,
+                                            currentSessionId = stableCurrentSessionId,
+                                            currentBlankKey = stableCurrentBlankKey,
+                                            launchImagePicker = stableLaunchPicker,
+                                            onTakePhoto = stableTakePhoto,
+                                            takePhotoEnabled = takePhotoEnabled,
+                                            onDrawer = stableOpenDrawer,
+                                            onSettings = stableOpenSettings,
+                                            onUsage = stableOpenUsage,
+                                        )
                                     }
                                 }
                             }
-                            val browserOwnerId = selected?.summary?.id?.takeIf { browserActive } ?: retainedBrowserSessionId
+                            val browserOwnerId = activeSessionId?.takeIf { browserActive } ?: retainedBrowserSessionId
                             if (browserOwnerId != null && browserVisible) {
                                 Row(
                                     Modifier
@@ -435,8 +532,12 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                                         onBack = actions::closeBrowser,
                                         modifier = Modifier.weight(1f).fillMaxHeight(),
                                         onQuoteSelection = { quote ->
-                                            val existing = selected?.draft.orEmpty()
-                                            actions.draft(if (existing.isBlank()) quote else existing.trimEnd() + "\n\n" + quote)
+                                            if (actions is SessionController) {
+                                                actions.appendDraft(browserOwnerId, quote)
+                                            } else {
+                                                val existing = slices.fullState.selected?.draft.orEmpty()
+                                                actions.draft(if (existing.isBlank()) quote else existing.trimEnd() + "\n\n" + quote)
+                                            }
                                             actions.closeBrowser()
                                         },
                                     )
@@ -644,9 +745,117 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
             Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    state.inventory?.let { inventory ->
+    CockpitInventoryDialogs(slices, actions)
+}
+
+@Composable
+private fun CockpitSaveableCleanup(
+    slices: CockpitStateSlices,
+    savedScreens: androidx.compose.runtime.saveable.SaveableStateHolder,
+    seenSaveableIds: HashSet<String>,
+) {
+    val sessions = slices.sessions
+    val aliveSessionIds = remember(sessions) { sessions.map { it.id }.toSet() }
+    LaunchedEffect(aliveSessionIds) {
+        val removed = seenSaveableIds - aliveSessionIds
+        removed.forEach { id ->
+            savedScreens.removeState(id)
+            seenSaveableIds.remove(id)
+        }
+    }
+}
+
+@Composable
+private fun CockpitSidebarSlot(
+    slices: CockpitStateSlices,
+    enabledClis: Set<String>,
+    freezeOrder: Boolean,
+    onOpen: (String) -> Unit,
+    onNew: (String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onArchive: (String) -> Unit,
+    onRenameRequested: (SessionSummary) -> Unit,
+) {
+    SessionSidebar(
+        slices.sessions,
+        slices.selectedId,
+        onOpen = onOpen,
+        onNew = onNew,
+        enabledClis = enabledClis,
+        onRename = onRename,
+        onArchive = onArchive,
+        onRenameRequested = onRenameRequested,
+        freezeOrder = freezeOrder,
+    )
+}
+
+@Composable
+private fun CockpitActiveConversationSlot(
+    sessionId: String?,
+    slices: CockpitStateSlices,
+    actions: CockpitActions,
+    savedScreens: androidx.compose.runtime.saveable.SaveableStateHolder,
+    currentSessionId: () -> String?,
+    currentBlankKey: () -> String,
+    launchImagePicker: (String) -> Unit,
+    onTakePhoto: () -> Unit,
+    takePhotoEnabled: Boolean,
+    onDrawer: () -> Unit,
+    onSettings: () -> Unit,
+    onUsage: () -> Unit,
+) {
+    val fullState = slices.fullState
+    val activeView = if (sessionId == null) null else fullState.selected?.takeIf { it.summary.id == sessionId } ?: slices.lastViews[sessionId]
+    if (activeView == null) {
+        val blankKey = fullState.blank.key
+        val blankCli = fullState.blank.cli
+        val onPickBlankImages = remember(blankKey, launchImagePicker) { { launchImagePicker("blank:$blankKey") } }
+        val onNewBlank = remember(actions, blankCli) { { actions.createDefaultCliSession(blankCli) } }
+        BlankConversation(
+            fullState,
+            actions,
+            currentSessionId,
+            currentBlankKey,
+            onPickImages = onPickBlankImages,
+            onTakePhoto = onTakePhoto,
+            takePhotoEnabled = takePhotoEnabled,
+            onDrawer = onDrawer,
+            onNew = onNewBlank,
+            onSettings = onSettings,
+            onUsage = onUsage,
+        )
+    } else {
+        val viewId = activeView.summary.id
+        val viewCli = activeView.summary.cli
+        val onPickSessionImages = remember(viewId, launchImagePicker) { { launchImagePicker("session:$viewId") } }
+        val onNewSession = remember(actions, viewCli) { { actions.createDefaultCliSession(viewCli) } }
+        savedScreens.SaveableStateProvider(viewId) {
+            SessionDetail(
+                fullState,
+                activeView,
+                actions,
+                onPickImages = onPickSessionImages,
+                onTakePhoto = onTakePhoto,
+                takePhotoEnabled = takePhotoEnabled,
+                onDrawer = onDrawer,
+                onNew = onNewSession,
+                onSettings = onSettings,
+                onUsage = onUsage,
+                currentSessionId = currentSessionId,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CockpitInventoryDialogs(
+    slices: CockpitStateSlices,
+    actions: CockpitActions,
+) {
+    val inventory = slices.inventory
+    inventory?.let { inv ->
         LiquidModalDialog(
-            title = inventory.title,
+            title = inv.title,
             onDismiss = actions::closeInventory,
             confirmButton = {
                 TextButton(onClick = actions::closeInventory) { Text(tr("关闭", "Close")) }
@@ -658,12 +867,12 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                     .heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (inventory.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                inventory.error?.let { item { Text(inventoryFetchErrorLabel(inventory.title), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
-                if (!inventory.loading && inventory.error == null && inventory.entries.isEmpty()) {
+                if (inv.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                inv.error?.let { item { Text(inventoryFetchErrorLabel(inv.title), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) } }
+                if (!inv.loading && inv.error == null && inv.entries.isEmpty()) {
                     item { Text(tr("没有配置项", "No items"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
                 }
-                items(inventory.entries) { entry ->
+                items(inv.entries) { entry ->
                     Surface(
                         shape = LumaCardShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.6f),
@@ -683,7 +892,7 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                MenuIcon(if (inventory.title == "Skill") MenuSymbol.SKILL else MenuSymbol.MCP, size = 18.dp)
+                                MenuIcon(if (inv.title == "Skill") MenuSymbol.SKILL else MenuSymbol.MCP, size = 18.dp)
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(entry.name, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
@@ -701,8 +910,8 @@ private fun CockpitContent(state: CockpitState, actions: CockpitActions, preview
             }
         }
     }
-    if (state.inventory != null) {
-        state.filePreview?.let { FilePreviewDialog(it, actions) }
+    if (inventory != null) {
+        slices.filePreview?.let { FilePreviewDialog(it, actions) }
     }
 }
 

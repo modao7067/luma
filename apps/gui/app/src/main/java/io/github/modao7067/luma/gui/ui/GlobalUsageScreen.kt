@@ -275,6 +275,7 @@ internal data class UsagePeriodBucket(
     val totalTokens: Long,
     val costUsd: Double,
     val byCli: Map<String, UsageBucketCliValue>,
+    val endDate: String = date,
 )
 
 internal data class ProviderUsageTotal(
@@ -327,6 +328,7 @@ internal data class UsageActivitySummary(
     val longestStreak: Int = 0,
     val peakDayDate: String? = null,
     val peakDayTokens: Long = 0L,
+    val activeMonths: Int = 0,
 )
 
 internal data class PricingSourceItem(
@@ -377,6 +379,7 @@ internal data class GlobalUsageSummary(
     val hasRolling30dCost: Boolean = false,
     val activity: UsageActivitySummary = UsageActivitySummary(),
     val pricingSource: UsagePricingSource = UsagePricingSource(),
+    val bucketSize: Int = 1,
 )
 
 internal data class UsageLimitWindow(
@@ -456,6 +459,7 @@ internal fun parseGlobalUsageSummary(json: JSONObject): GlobalUsageSummary {
             add(
                 UsagePeriodBucket(
                     date = b.safeString("date"),
+                    endDate = b.safeString("endDate").ifBlank { b.safeString("date") },
                     label = b.safeString("label"),
                     totalTokens = b.optLong("totalTokens", 0L),
                     costUsd = b.optDouble("costUsd", 0.0).takeIf { it.isFinite() } ?: 0.0,
@@ -549,6 +553,7 @@ internal fun parseGlobalUsageSummary(json: JSONObject): GlobalUsageSummary {
         UsageActivitySummary(
             days = actDays,
             activeDays = actObj.optInt("activeDays", 0),
+            activeMonths = actObj.optInt("activeMonths", 0),
             currentStreak = actObj.optInt("currentStreak", 0),
             longestStreak = actObj.optInt("longestStreak", 0),
             peakDayDate = actObj.safeString("peakDayDate").takeIf { it.isNotBlank() && it != "null" },
@@ -597,6 +602,7 @@ internal fun parseGlobalUsageSummary(json: JSONObject): GlobalUsageSummary {
         generatedAt = json.safeString("generatedAt"),
         period = json.safeString("period", "custom").ifBlank { "custom" },
         days = json.optInt("days", 30),
+        bucketSize = json.optInt("bucketSize", 1).coerceAtLeast(1),
         granularity = json.safeString("granularity", "day").ifBlank { "day" },
         totals = totals,
         buckets = buckets,
@@ -2130,8 +2136,37 @@ private fun UsageStatsPage(
     }
 }
 
+internal fun GlobalUsageSummary.activePeriodCount(): Int = when {
+    period == "all" && granularity == "month" && activity.activeMonths > 0 -> activity.activeMonths
+    period == "all" && granularity == "day" && activity.activeDays > 0 -> activity.activeDays
+    else -> buckets.count { it.totalTokens > 0L }
+}
+
+internal fun UsagePeriodBucket.detailTitle(): String {
+    if (endDate == date) return tr("$date 明细", "$date details")
+    val last = if (date.take(4) == endDate.take(4)) endDate.removePrefix(date.take(5)) else endDate
+    return "$date – $last"
+}
+
+private fun GlobalUsageSummary.overviewTitle(periodOption: UsagePeriodOption): String {
+    val title = tr("${periodOption.label}总览", "${periodOption.label} overview")
+    if (periodOption != UsagePeriodOption.ALL) return title
+    val interval = when {
+        granularity == "day" && bucketSize == 1 -> return title
+        granularity == "day" -> tr("每 ${bucketSize} 天", "Every $bucketSize days")
+        granularity != "month" -> return title
+        bucketSize == 1 -> tr("每月", "Monthly")
+        bucketSize == 3 -> tr("每季度", "Quarterly")
+        bucketSize == 6 -> tr("每半年", "Half-yearly")
+        bucketSize == 12 -> tr("每年", "Yearly")
+        bucketSize % 12 == 0 -> tr("每 ${bucketSize / 12} 年", "Every ${bucketSize / 12} years")
+        else -> tr("每 ${bucketSize} 个月", "Every $bucketSize months")
+    }
+    return tr("$title · $interval", "All time · $interval")
+}
+
 @Composable
-private fun UsageStatsHeroCard(
+internal fun UsageStatsHeroCard(
     summary: GlobalUsageSummary,
     selectedPeriod: UsagePeriodOption,
     environment: String,
@@ -2140,10 +2175,11 @@ private fun UsageStatsHeroCard(
 ) {
     val totals = summary.totals
     val hasApproximate = totals.modelPricedCostUsd > 0.0
-    var selectedBucketIdx by remember(summary.period, summary.buckets.size) { mutableStateOf<Int?>(null) }
+    var selectedBucketIdx by remember(
+        summary.period, summary.granularity, summary.bucketSize, summary.buckets.firstOrNull()?.date, summary.buckets.size,
+    ) { mutableStateOf<Int?>(null) }
     val activeBucket = selectedBucketIdx?.let { summary.buckets.getOrNull(it) }
     val providers = remember(summary.byProvider) { summary.byProvider.map { it.cli } }
-    val onSelectBucket = remember { { idx: Int? -> selectedBucketIdx = idx } }
 
     Surface(
         shape = LumaCardShape(22.dp),
@@ -2160,8 +2196,7 @@ private fun UsageStatsHeroCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (activeBucket != null) tr("${activeBucket.date} 明细", "${activeBucket.date} details")
-                    else tr("${selectedPeriod.label}总览", "${selectedPeriod.label} overview"),
+                    activeBucket?.detailTitle() ?: summary.overviewTitle(selectedPeriod),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (activeBucket != null) colors.onSurface else colors.onSurfaceVariant,
                     maxLines = 1,
@@ -2292,7 +2327,7 @@ private fun UsageStatsHeroCard(
                     buckets = summary.buckets,
                     providers = providers,
                     selectedIndex = selectedBucketIdx,
-                    onSelectBucket = onSelectBucket,
+                    onSelectBucket = { selectedBucketIdx = it },
                 )
             }
         }
@@ -2831,6 +2866,7 @@ private fun UsageStackedBarChart(
             Modifier
                 .fillMaxWidth()
                 .height(172.dp)
+                .testTag("usage-stacked-bars")
                 .pointerInput(buckets.size) {
                     detectTapGestures { offset ->
                         if (buckets.isEmpty() || size.width <= 0) return@detectTapGestures
@@ -3040,7 +3076,7 @@ private fun TotalsMetricGrid(summary: GlobalUsageSummary) {
     val cacheHitPct = if (totalInput > 0L) ((totals.cachedInputTokens.toDouble() / totalInput.toDouble()) * 100.0).roundToInt() else 0
     val unpricedPct = if (totals.totalTokens > 0L) ((totals.unpricedTokens.toDouble() / totals.totalTokens.toDouble()) * 100.0).roundToInt() else 0
 
-    val activeBuckets = summary.buckets.count { it.totalTokens > 0L }
+    val activeBuckets = summary.activePeriodCount()
     val avgPerActive = if (activeBuckets > 0) totals.totalTokens / activeBuckets else 0L
     val avgTitle = when (summary.granularity) {
         "hour" -> tr("时均 Token", "Per active hour")

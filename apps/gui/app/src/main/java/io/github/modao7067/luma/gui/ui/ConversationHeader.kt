@@ -29,6 +29,70 @@ import androidx.compose.ui.window.DialogWindowProvider
 import io.github.modao7067.luma.gui.runtime.NativeCliRuntimePolicy
 import io.github.modao7067.luma.gui.session.*
 
+internal data class ConversationHeaderState(
+    val hasSession: Boolean,
+    val sessionId: String? = null,
+    val title: String? = null,
+    val environment: String = "",
+    val cwd: String = "/workspace",
+    val model: String = "",
+    val modelLabel: String = "",
+    val cli: String = "Codex",
+    val effort: String = "",
+    val connected: Boolean = false,
+    val connection: String = tr("未连接", "Disconnected"),
+    val isRunning: Boolean = false,
+    val canOpenTui: Boolean = false,
+    val cliServiceUpdateRequired: Boolean = false,
+    val cliServiceUpdateAvailable: Boolean = false,
+    val cliServiceUpdateImpact: String = "",
+    val metrics: List<Metric> = emptyList(),
+    val blankCli: String = "Codex",
+    val effectiveError: String? = null,
+    val showErrorDot: Boolean = false,
+    val hasDismissError: Boolean = false,
+    val previewDashboard: Boolean = false,
+    val previewMore: Boolean = false,
+)
+
+internal fun conversationHeaderState(
+    view: SessionView?,
+    blankCli: String = "Codex",
+    hasError: Boolean = view?.error != null,
+    errorText: String? = null,
+    hasDismissError: Boolean = false,
+    previewDashboard: Boolean = false,
+    previewMore: Boolean = false,
+): ConversationHeaderState {
+    val effectiveError = errorText?.takeIf { it.isNotBlank() } ?: view?.error?.takeIf { it.isNotBlank() }
+    val summary = view?.summary
+    return ConversationHeaderState(
+        hasSession = view != null,
+        sessionId = summary?.id,
+        title = summary?.title,
+        environment = summary?.environment.orEmpty(),
+        cwd = summary?.cwd ?: "/workspace",
+        model = summary?.model.orEmpty(),
+        modelLabel = summary?.modelLabel.orEmpty(),
+        cli = summary?.cli ?: blankCli,
+        effort = view?.effort.orEmpty(),
+        connected = view?.connected == true,
+        connection = view?.connection.orEmpty(),
+        isRunning = view?.activeTurnId != null,
+        canOpenTui = view?.canOpenTui == true,
+        cliServiceUpdateRequired = view?.cliServiceUpdateRequired == true,
+        cliServiceUpdateAvailable = view?.cliServiceUpdateAvailable == true,
+        cliServiceUpdateImpact = view?.cliServiceUpdateImpact.orEmpty(),
+        metrics = view?.metrics.orEmpty(),
+        blankCli = blankCli,
+        effectiveError = effectiveError,
+        showErrorDot = hasError || effectiveError != null,
+        hasDismissError = hasDismissError,
+        previewDashboard = previewDashboard,
+        previewMore = previewMore,
+    )
+}
+
 @Composable
 internal fun ConversationHeader(
     view: SessionView?,
@@ -45,15 +109,85 @@ internal fun ConversationHeader(
     errorText: String? = null,
     onDismissError: (() -> Unit)? = null,
 ) {
-    val effectiveError = errorText?.takeIf { it.isNotBlank() } ?: view?.error?.takeIf { it.isNotBlank() }
-    val showErrorDot = hasError || effectiveError != null
+    val header = conversationHeaderState(
+        view = view,
+        blankCli = blankCli,
+        hasError = hasError,
+        errorText = errorText,
+        hasDismissError = onDismissError != null,
+        previewDashboard = previewDashboard,
+        previewMore = previewMore,
+    )
+    ConversationHeader(
+        header = header,
+        actions = actions,
+        onDrawer = onDrawer,
+        onNew = onNew,
+        onTerminal = onTerminal,
+        onSettings = onSettings,
+        onUsage = onUsage,
+        onDismissError = onDismissError,
+    )
+}
+
+@Composable
+internal fun ConversationHeader(
+    header: ConversationHeaderState,
+    actions: CockpitActions,
+    onDrawer: () -> Unit,
+    onNew: () -> Unit,
+    onTerminal: () -> Unit = { actions.openShell(actions.environment, "/workspace") },
+    onSettings: () -> Unit = {},
+    onUsage: () -> Unit = {},
+    onDismissError: (() -> Unit)? = null,
+) {
+    val normalized = if (header.hasDismissError == (onDismissError != null)) header else header.copy(hasDismissError = onDismissError != null)
+    val cached = remember { arrayOfNulls<ConversationHeaderState>(1) }
+    val stableHeader = cached[0]?.takeIf { it == normalized } ?: normalized.also { cached[0] = it }
+    val latestDrawer = rememberUpdatedState(onDrawer)
+    val latestNew = rememberUpdatedState(onNew)
+    val latestTerminal = rememberUpdatedState(onTerminal)
+    val latestSettings = rememberUpdatedState(onSettings)
+    val latestUsage = rememberUpdatedState(onUsage)
+    val latestDismissError = rememberUpdatedState(onDismissError)
+    val stableDrawer = remember { { latestDrawer.value() } }
+    val stableNew = remember { { latestNew.value() } }
+    val stableTerminal = remember { { latestTerminal.value() } }
+    val stableSettings = remember { { latestSettings.value() } }
+    val stableUsage = remember { { latestUsage.value() } }
+    val stableDismissError = remember { { latestDismissError.value?.invoke(); Unit } }
+    ConversationHeaderContent(
+        header = stableHeader,
+        actions = actions,
+        onDrawer = stableDrawer,
+        onNew = stableNew,
+        onTerminal = stableTerminal,
+        onSettings = stableSettings,
+        onUsage = stableUsage,
+        onDismissError = stableDismissError,
+    )
+}
+
+@Composable
+private fun ConversationHeaderContent(
+    header: ConversationHeaderState,
+    actions: CockpitActions,
+    onDrawer: () -> Unit,
+    onNew: () -> Unit,
+    onTerminal: () -> Unit,
+    onSettings: () -> Unit,
+    onUsage: () -> Unit,
+    onDismissError: () -> Unit,
+) {
+    val effectiveError = header.effectiveError
+    val showErrorDot = header.showErrorDot
     val chromeHeight = FloatingChromeSize
     val chromeRadius = FloatingChromeRadius
-    var more by remember { mutableStateOf(previewMore) }
-    var dashboard by remember { mutableStateOf(previewDashboard) }
-    var renaming by remember(view?.summary?.id) { mutableStateOf(false) }
-    var bridgeUpdateConfirm by remember(view?.summary?.id) { mutableStateOf(false) }
-    val bridgeUpdateOffered = view?.let { it.cliServiceUpdateRequired || it.cliServiceUpdateAvailable } == true
+    var more by remember { mutableStateOf(header.previewMore) }
+    var dashboard by remember { mutableStateOf(header.previewDashboard) }
+    var renaming by remember(header.sessionId) { mutableStateOf(false) }
+    var bridgeUpdateConfirm by remember(header.sessionId) { mutableStateOf(false) }
+    val bridgeUpdateOffered = header.hasSession && (header.cliServiceUpdateRequired || header.cliServiceUpdateAvailable)
     if (!bridgeUpdateOffered && bridgeUpdateConfirm) {
         SideEffect { bridgeUpdateConfirm = false }
     }
@@ -89,7 +223,7 @@ internal fun ConversationHeader(
                     .fillMaxWidth()
                     .morphAnchor(dashboardAnchor, enabled = true, elastic = dashboardElastic, onOpen = {
                         dashboard = true
-                        if (view?.connected == true) actions.refreshDashboard()
+                        if (header.connected) actions.refreshDashboard()
                     })
                     .semantics { contentDescription = tr("会话 Dashboard", "Session dashboard") },
             ) {
@@ -109,15 +243,15 @@ internal fun ConversationHeader(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                         Text(
-                            view?.summary?.title?.let { if (it == "未命名会话" || it == "Untitled session") tr("未命名会话", "Untitled session") else it } ?: tr("新会话", "New session"),
+                            header.title?.let { if (it == "未命名会话" || it == "Untitled session") tr("未命名会话", "Untitled session") else it } ?: tr("新会话", "New session"),
                             style = MaterialTheme.typography.titleSmall.copy(fontSize = 16.sp, lineHeight = 20.sp),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         val subtitle = modelEffortLabel(
-                            view?.summary?.let { it.modelLabel.ifBlank { it.model } }.orEmpty(),
-                            view?.effort.orEmpty(),
-                        ).ifBlank { cliDisplayLabel(view?.summary?.cli ?: blankCli) }
+                            if (header.hasSession) header.modelLabel.ifBlank { header.model } else "",
+                            header.effort,
+                        ).ifBlank { cliDisplayLabel(if (header.hasSession) header.cli else header.blankCli) }
                         Text(
                             subtitle,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp),
@@ -126,11 +260,11 @@ internal fun ConversationHeader(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (view != null || showErrorDot) {
+                    if (header.hasSession || showErrorDot) {
                         val dotState = when {
                             showErrorDot -> 3
-                            view?.activeTurnId != null -> 2
-                            view?.connected == true -> 1
+                            header.isRunning -> 2
+                            header.connected -> 1
                             else -> 0
                         }
                         val dotColor = when (dotState) {
@@ -145,7 +279,7 @@ internal fun ConversationHeader(
                                 .glyphPulse(dotState)
                                 .size(7.dp)
                                 .background(dotColor, CircleShape)
-                                .semantics { stateDescription = if (showErrorDot) tr("连接异常", "Connection error") else if (view?.connected == true) tr("已连接", "Connected") else tr("连接中", "Connecting") },
+                                .semantics { stateDescription = if (showErrorDot) tr("连接异常", "Connection error") else if (header.connected) tr("已连接", "Connected") else tr("连接中", "Connecting") },
                         )
                     }
                 }
@@ -160,16 +294,16 @@ internal fun ConversationHeader(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Dashboard", style = MaterialTheme.typography.titleMedium)
-                    if (view != null) {
+                    if (header.hasSession) {
                         Surface(
-                            color = if (view.connected) colors.secondaryContainer.copy(alpha = 0.7f) else colors.surfaceContainerHighest,
+                            color = if (header.connected) colors.secondaryContainer.copy(alpha = 0.7f) else colors.surfaceContainerHighest,
                             shape = LumaCardShape(10.dp),
                         ) {
                             Text(
-                                view.connection,
+                                header.connection,
                                 Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (view.connected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                                color = if (header.connected) colors.onSecondaryContainer else colors.onSurfaceVariant,
                             )
                         }
                     }
@@ -197,7 +331,7 @@ internal fun ConversationHeader(
                                     .heightIn(max = 160.dp)
                                     .verticalScroll(rememberScrollState()),
                             )
-                            if (onDismissError != null) {
+                            if (header.hasDismissError) {
                                 Row(
                                     Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.End,
@@ -205,7 +339,7 @@ internal fun ConversationHeader(
                                     TextButton(
                                         onClick = {
                                             onDismissError()
-                                            if (view == null) dashboard = false
+                                            if (!header.hasSession) dashboard = false
                                         },
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                                         modifier = Modifier.height(30.dp),
@@ -221,8 +355,8 @@ internal fun ConversationHeader(
                         }
                     }
                 }
-                if (view != null) {
-                    val visibleMetrics = dashboardMetrics(view.metrics)
+                if (header.hasSession) {
+                    val visibleMetrics = dashboardMetrics(header.metrics)
                     if (visibleMetrics.isNotEmpty()) {
                         Surface(
                             color = colors.surfaceContainer.copy(alpha = 0.55f),
@@ -249,7 +383,7 @@ internal fun ConversationHeader(
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.outlineVariant.copy(alpha = 0.4f))
                     ActionMenuItem(tr("刷新", "Reconnect"), MenuSymbol.REFRESH, iconContainer = true, onClick = actions::reconnect)
                 }
-                ActionMenuItem(tr("终端", "Terminal"), MenuSymbol.TERMINAL, iconContainer = true, enabled = view?.let { it.canOpenTui } == true, onClick = { dashboard = false; actions.openTui() })
+                ActionMenuItem(tr("终端", "Terminal"), MenuSymbol.TERMINAL, iconContainer = true, enabled = header.canOpenTui, onClick = { dashboard = false; actions.openTui() })
             }
         }
         Box {
@@ -275,14 +409,14 @@ internal fun ConversationHeader(
             ) {
                 if (bridgeUpdateOffered) {
                     ActionMenuItem(tr("更新CLI桥服务", "Update CLI bridge"), MenuSymbol.REFRESH, warning = true, iconContainer = true,
-                        description = if (view?.cliServiceUpdateRequired == true) tr("CLI 桥需要更新", "CLI bridge update required") else tr("可选 · 新版 CLI 桥可用", "Optional · Newer CLI bridge available"),
+                        description = if (header.cliServiceUpdateRequired) tr("CLI 桥需要更新", "CLI bridge update required") else tr("可选 · 新版 CLI 桥可用", "Optional · Newer CLI bridge available"),
                         onClick = { more = false; bridgeUpdateConfirm = true })
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
                 }
-                ActionMenuItem(tr("重命名", "Rename"), MenuSymbol.EDIT, iconContainer = true, enabled = view != null, onClick = { more = false; renaming = true })
+                ActionMenuItem(tr("重命名", "Rename"), MenuSymbol.EDIT, iconContainer = true, enabled = header.hasSession, onClick = { more = false; renaming = true })
                 ActionMenuItem(tr("终端", "Terminal"), MenuSymbol.TERMINAL, iconContainer = true, enabled = true, onClick = { more = false; onTerminal() })
-                ActionMenuItem(tr("浏览器", "Browser"), MenuSymbol.BROWSER, iconContainer = true, enabled = view != null, onClick = { more = false; actions.openBrowser() })
-                ActionMenuItem(tr("文件", "Files"), MenuSymbol.FOLDER, iconContainer = true, enabled = view != null, onClick = { more = false; actions.browseFiles(view!!.summary.cwd) })
+                ActionMenuItem(tr("浏览器", "Browser"), MenuSymbol.BROWSER, iconContainer = true, enabled = header.hasSession, onClick = { more = false; actions.openBrowser() })
+                ActionMenuItem(tr("文件", "Files"), MenuSymbol.FOLDER, iconContainer = true, enabled = header.hasSession, onClick = { more = false; actions.browseFiles(header.cwd) })
                 ActionMenuItem(tr("用量", "Usage"), MenuSymbol.SPEED, iconContainer = true, enabled = true, onClick = { more = false; onUsage() })
                 ActionMenuItem(tr("设置", "Settings"), MenuSymbol.SETTINGS, iconContainer = true, enabled = true, onClick = { more = false; onSettings() })
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = colors.outlineVariant.copy(alpha = 0.4f))
@@ -290,7 +424,7 @@ internal fun ConversationHeader(
             }
         }
     }
-    if (bridgeUpdateConfirm && bridgeUpdateOffered && view != null) {
+    if (bridgeUpdateConfirm && bridgeUpdateOffered) {
         AlertDialog(
             onDismissRequest = { bridgeUpdateConfirm = false },
             title = { Text(tr("更新CLI桥服务", "Update CLI bridge service")) },
@@ -299,7 +433,7 @@ internal fun ConversationHeader(
                 ActionWindowPolicy(window, enabled = true, filterImeInsets = true)
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(NativeCliRuntimePolicy.restartWarning)
-                    if (view.cliServiceUpdateImpact.isNotBlank()) Text(view.cliServiceUpdateImpact)
+                    if (header.cliServiceUpdateImpact.isNotBlank()) Text(header.cliServiceUpdateImpact)
                 }
             },
             confirmButton = {
@@ -310,15 +444,32 @@ internal fun ConversationHeader(
             dismissButton = { TextButton(onClick = { bridgeUpdateConfirm = false }) { Text(tr("取消", "Cancel")) } },
         )
     }
-    if (renaming && view != null) SessionRenameDialog(view.summary, actions::renameSession, onDismiss = { renaming = false })
+    if (renaming && header.hasSession && header.sessionId != null) {
+        SessionRenameDialog(
+            SessionSummary(
+                id = header.sessionId,
+                title = header.title.orEmpty(),
+                environment = header.environment,
+                cwd = header.cwd,
+                model = header.model,
+                cli = header.cli,
+                modelLabel = header.modelLabel,
+            ),
+            actions::renameSession,
+            onDismiss = { renaming = false },
+        )
+    }
 }
+
+private val HeaderGlyphFractions = floatArrayOf(0.24f, 0.5f, 0.76f)
 
 @Composable
 private fun HeaderGlyph(more: Boolean) {
     val color = LocalContentColor.current
     Canvas(Modifier.size(20.dp)) {
         val stroke = 1.9.dp.toPx()
-        for ((index, fraction) in listOf(0.24f, 0.5f, 0.76f).withIndex()) {
+        for (index in HeaderGlyphFractions.indices) {
+            val fraction = HeaderGlyphFractions[index]
             if (more) {
                 drawCircle(color, radius = 1.65.dp.toPx(), center = Offset(size.width / 2f, size.height * fraction))
             } else {

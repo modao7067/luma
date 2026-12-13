@@ -1708,13 +1708,10 @@ private fun ColumnScope.QuestionSheetContent(
             )
         }
 
-        if (structuredBody.leadText.isNotBlank() && !boilerplateLead) {
-            Text(
-                structuredBody.leadText,
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
-                color = palette.textSecondary,
-            )
-        }
+        ApprovalBodyBlock(
+            if (boilerplateLead) structuredBody.copy(leadText = "") else structuredBody,
+            palette,
+        )
 
         AnimatedContent(
             targetState = stepIndex to request.questions.getOrNull(stepIndex),

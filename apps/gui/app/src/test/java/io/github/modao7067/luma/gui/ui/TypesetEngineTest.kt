@@ -83,6 +83,36 @@ class TypesetEngineTest {
         assertTrue(layout.lines.last().right <= width + 0.5f)
     }
 
+    @Test fun lineBeforeUnfittableTokenStaysRaggedInsteadOfOpeningHoles() {
+        val prefix = "这一行后面紧跟一个很长的标识符 "
+        val code = "SEMIBOLDFALLBACKWEIGHT"
+        val suffix = " 它放不进第一行，所以第一行只能留下空位，而不应该把字距拉开去硬凑两端对齐的效果。"
+        val text = prefix + code + suffix
+        val runs = listOf(
+            TypesetRunInput(0, prefix.length, 0, TypesetSpanKind.NORMAL),
+            TypesetRunInput(prefix.length, prefix.length + code.length, 1, TypesetSpanKind.CODE),
+            TypesetRunInput(prefix.length + code.length, text.length, 0, TypesetSpanKind.NORMAL),
+        )
+        val width = 320f
+        val layout = TypesetEngine.layout(text, runs, width, TypesetMode.JUSTIFY, measurer)
+        assertTrue(layout.justifiedParagraph)
+        val first = layout.lines.first()
+        assertTrue("first line should end before the code token", first.charEnd <= prefix.length)
+        val naturalPrefix = measurer.measureWidth(prefix.trimEnd(), 0, prefix.trimEnd().length, 0)
+        assertTrue("loose line must keep natural spacing: right=${first.right} natural=$naturalPrefix", first.right <= naturalPrefix + 1f)
+        val dump = layout.lines.joinToString(" | ") { "${text.substring(it.charStart, minOf(it.charEnd, text.length))}@${it.right}" }
+        var flushLines = 0
+        for (i in 0 until layout.lines.lastIndex) {
+            val line = layout.lines[i]
+            if (abs(line.right - width) <= 2f) {
+                flushLines++
+            } else {
+                assertTrue("ragged line must not be scaled: $dump", line.pieces.all { it.scaleX == 1f })
+            }
+        }
+        assertTrue("ordinary lines stay flush: $dump", flushLines >= 1)
+    }
+
     @Test fun balancedHeadingPreventsSingleCharacterOrphanLine() {
         val heading = "三、Luma 场景下最值得先想透的 4 个发散点"
         val naturalWidth = measurer.measureWidth(heading, 0, heading.length, 0)

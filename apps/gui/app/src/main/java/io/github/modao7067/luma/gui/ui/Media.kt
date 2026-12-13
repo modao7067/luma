@@ -45,16 +45,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import io.github.modao7067.luma.gui.session.*
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal data class MediaContext(val sessionId: String? = null, val cwd: String? = null)
+internal val MediaFrameCache = BoundedMediaFrameCache()
 internal val LocalMediaContext = compositionLocalOf { MediaContext() }
 internal val LocalMediaActions = compositionLocalOf<CockpitActions?> { null }
 internal val LocalOpenMedia = compositionLocalOf<((MediaResource, Offset?) -> Unit)?> { null }
@@ -68,12 +67,18 @@ internal fun MediaResource.inContext(context: MediaContext) = copy(
     sessionId = sessionId ?: context.sessionId, cwd = cwd ?: context.cwd,
 )
 internal fun mediaTitle(resource: MediaResource): String = resource.name.ifBlank {
-    if (resource.source.startsWith("data:")) tr("图片", "Image") else Uri.decode(resource.source.substringBefore('?').substringAfterLast('/')).ifBlank { tr("附件", "Attachment") }
+    if (resource.source.startsWith("data:")) tr("图片", "Image") else Uri.decode(resource.source.substringBefore('?').trimEnd('/').substringAfterLast('/')).ifBlank { tr("附件", "Attachment") }
 }
 internal fun mediaIsImage(resource: MediaResource) = resource.mimeType.startsWith("image/") ||
     resource.source.startsWith("data:image/") || resource.source.substringBefore('?').substringAfterLast('.').lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif", "svg")
 internal fun mediaIsPdf(resource: MediaResource) = resource.mimeType == "application/pdf" || resource.source.substringBefore('?').endsWith(".pdf", true)
-internal fun mediaIsDirectory(resource: MediaResource) = resource.mimeType == "inode/directory" || resource.mimeType == "application/x-directory"
+internal fun mediaIsDirectory(resource: MediaResource) = resource.mimeType == "inode/directory" || resource.mimeType == "application/x-directory" ||
+    (resource.mimeType.isBlank() && mediaSourceNamesDirectory(resource.source))
+
+internal fun mediaSourceNamesDirectory(source: String): Boolean {
+    if (source.startsWith("data:") || source.startsWith("http:") || source.startsWith("https:") || source.startsWith("content:")) return false
+    return source.substringBefore('?').substringBefore('#').endsWith('/')
+}
 
 @Composable
 internal fun MediaViewerHost(
@@ -164,17 +169,11 @@ private fun rememberMediaFrame(resource: MediaResource, maxDimension: Int, page:
     val ownerKey = LocalMediaOwnerKey.current
     val bound = resource.inContext(LocalMediaContext.current)
     val cacheOwner = remember(ownerKey, actions) { "${actions?.environment.orEmpty()}:$ownerKey" }
-    val warmCached = remember(bound, maxDimension, page, retry, override, cacheOwner) {
-        if (retry == 0 && override == null) {
-            MediaFrameCache.findExactFrame(
-                owner = cacheOwner,
-                sessionId = bound.sessionId.orEmpty(),
-                cwd = bound.cwd.orEmpty(),
-                source = bound.source,
-                maxDimension = maxDimension,
-                page = page,
-            )
-        } else null
+    val key = remember(cacheOwner, bound, maxDimension, page) {
+        MediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, maxDimension, page)
+    }
+    val warmCached = remember(key, retry, override) {
+        if (retry == 0 && override == null) MediaFrameCache.preview(key) else null
     }
     return produceState(
         initialValue = warmCached?.let { FrameState(frame = it) } ?: FrameState(),
@@ -186,19 +185,8 @@ private fun rememberMediaFrame(resource: MediaResource, maxDimension: Int, page:
                 val resolved = requireNotNull(actions) { tr("无法读取", "Unable to read") }.let { act ->
                     if (retry > 0) act.resolveMedia(bound, forceRefresh = true) else act.resolveMedia(bound)
                 }
-                val key = MediaFrameKey(
-                    owner = cacheOwner,
-                    sessionId = bound.sessionId.orEmpty(),
-                    cwd = bound.cwd.orEmpty(),
-                    source = bound.source,
-                    resolvedFileStamp = resolvedFileStamp(resolved),
-                    maxDimension = maxDimension,
-                    page = page,
-                )
-                MediaFrameCache.get(key) ?: withContext(Dispatchers.IO) {
-                    decodeMediaFrame(context, resolved, maxDimension, page).also { decoded ->
-                        MediaFrameCache.put(key, decoded)
-                    }
+                MediaFrameCache.getOrDecode(key, resolved) {
+                    decodeMediaFrame(context, resolved, maxDimension, page)
                 }
             }
             FrameState(frame = frame)
@@ -267,9 +255,23 @@ internal fun MediaImageCard(
     collapseOnFailure: Boolean = false,
     blockHorizontalSwipe: Boolean = true,
     onLoadFailed: (() -> Unit)? = null,
+    failureCard: Boolean = false,
+    matchReplyWidth: Boolean = false,
 ) {
     val bound = resource.inContext(LocalMediaContext.current)
-    val state = rememberMediaFrame(bound, if (crop) 256 else 768)
+    var retry by remember(bound) { mutableIntStateOf(0) }
+    val state = rememberMediaFrame(bound, if (crop) MEDIA_GRID_DIMENSION else MEDIA_CARD_DIMENSION, retry = retry)
+    if (failureCard && (state.error != null || (retry > 0 && state.frame == null))) {
+        MediaLoadFailedCard(
+            resource = bound,
+            error = state.error,
+            retrying = state.error == null,
+            matchReplyWidth = matchReplyWidth,
+            onRetry = { retry++ },
+            testTag = mediaCardTag(resource),
+        )
+        return
+    }
     if (collapseOnFailure && state.error != null) {
         LaunchedEffect(bound, state.error) { onLoadFailed?.invoke() }
         return
@@ -312,13 +314,67 @@ internal fun MediaImageCard(
     }
 }
 
+private fun mediaCardWidth(matchReplyWidth: Boolean): Modifier =
+    if (matchReplyWidth) Modifier.fillMaxWidth() else Modifier.widthIn(max = 320.dp).fillMaxWidth()
+
+@Composable
+private fun MediaLoadFailedCard(
+    resource: MediaResource,
+    error: String?,
+    retrying: Boolean,
+    matchReplyWidth: Boolean,
+    onRetry: () -> Unit,
+    testTag: String,
+) {
+    val open = LocalOpenMedia.current
+    val interactive = LocalSessionInteractive.current
+    val haptic = LocalHapticFeedback.current
+    var origin by remember { mutableStateOf<Offset?>(null) }
+    val colors = MaterialTheme.colorScheme
+    val title = mediaTitle(resource)
+    val status = if (retrying) tr("正在重试…", "Retrying…")
+        else listOfNotNull(tr("无法加载", "Failed to load"), error?.takeIf { it.isNotBlank() }).joinToString(" · ")
+    Surface(shape = LumaCardShape(12.dp), color = contentBlockColors(colors).surface, border = contentBlockBorder(colors),
+        modifier = mediaCardWidth(matchReplyWidth)
+            .onGloballyPositioned { origin = it.positionInRoot() + Offset(it.size.width / 2f, it.size.height / 2f) }
+            .clip(LumaCardShape(12.dp))
+            .blockHorizontalPageSwipe(enabled = open != null && interactive, allowVerticalScroll = true)
+            .clickable(enabled = open != null && interactive) {
+                haptic.tick()
+                open?.invoke(resource, origin)
+            }
+            .semantics { contentDescription = tr("图片无法加载：$title", "Image failed to load: $title") }
+            .testTag(testTag)) {
+        Row(Modifier.padding(start = 12.dp, end = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            MenuIcon(MenuSymbol.IMAGE, size = 24.dp)
+            Column(Modifier.weight(1f).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                Text(status, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                if (retrying) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    IconButton(
+                        onClick = { haptic.tick(); onRetry() },
+                        enabled = interactive,
+                        modifier = Modifier.semantics { contentDescription = tr("重新加载", "Reload") }.testTag("$testTag:retry"),
+                    ) { MenuIcon(MenuSymbol.REFRESH, size = 20.dp) }
+                }
+            }
+        }
+    }
+}
+
 internal fun isStaticUnpreviewableMedia(resource: MediaResource): Boolean {
     val src = resource.source.trim()
     return src.isEmpty() || src.startsWith("codex-file:") || src.startsWith("luma-error:")
 }
 
-private fun mediaFailureKey(resource: MediaResource): String =
-    "${resource.sessionId.orEmpty()}|${resource.cwd.orEmpty()}|${resource.source}"
+private data class MediaFailureKey(val sessionId: String, val cwd: String, val source: String)
+
+private fun mediaFailureKey(resource: MediaResource) =
+    MediaFailureKey(resource.sessionId.orEmpty(), resource.cwd.orEmpty(), resource.source)
 
 @Composable
 internal fun MessageMedia(
@@ -328,7 +384,7 @@ internal fun MessageMedia(
 ) {
     val mediaContext = LocalMediaContext.current
     val previewableItems = remember(items) { items.filterNot(::isStaticUnpreviewableMedia) }
-    val failedKeys = remember(mediaContext, previewableItems) { mutableStateMapOf<String, Boolean>() }
+    val failedKeys = remember(mediaContext, previewableItems) { mutableStateMapOf<MediaFailureKey, Boolean>() }
     val visibleItems = previewableItems.filterNot { failedKeys[mediaFailureKey(it.inContext(mediaContext))] == true }
     SideEffect { onVisibilityChanged?.invoke(visibleItems.isNotEmpty()) }
     if (visibleItems.isEmpty()) return
@@ -391,13 +447,8 @@ internal fun MessageMedia(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             visibleItems.forEach { resource ->
-                val failureKey = mediaFailureKey(resource.inContext(mediaContext))
                 key(resource.source, resource.sessionId, resource.cwd) {
-                    MediaImageCard(
-                        resource,
-                        collapseOnFailure = true,
-                        onLoadFailed = { failedKeys[failureKey] = true },
-                    )
+                    MediaImageCard(resource, failureCard = true, matchReplyWidth = true)
                 }
             }
         }
@@ -405,18 +456,9 @@ internal fun MessageMedia(
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.Start) {
         visibleItems.forEach { resource ->
-            val failureKey = mediaFailureKey(resource.inContext(mediaContext))
             key(resource.source, resource.sessionId, resource.cwd) {
-                if (mediaIsImage(resource)) MediaImageCard(
-                    resource,
-                    collapseOnFailure = true,
-                    onLoadFailed = { failedKeys[failureKey] = true },
-                )
-                else MediaFileCard(
-                    resource,
-                    collapseOnFailure = true,
-                    onLoadFailed = { failedKeys[failureKey] = true },
-                )
+                if (mediaIsImage(resource)) MediaImageCard(resource, failureCard = true, matchReplyWidth = true)
+                else MediaFileCard(resource, failureCard = true, matchReplyWidth = true)
             }
         }
     }
@@ -433,6 +475,8 @@ internal fun MediaFileCard(
     clickable: Boolean = true,
     collapseOnFailure: Boolean = false,
     onLoadFailed: (() -> Unit)? = null,
+    failureCard: Boolean = false,
+    matchReplyWidth: Boolean = false,
 ) {
     val bound = resource.inContext(LocalMediaContext.current)
     val open = LocalOpenMedia.current
@@ -445,12 +489,15 @@ internal fun MediaFileCard(
                 catch (_: Exception) { bound }
         }
     }
-    if (mediaIsImage(metadata)) { MediaImageCard(metadata, collapseOnFailure = collapseOnFailure, onLoadFailed = onLoadFailed); return }
+    if (mediaIsImage(metadata)) {
+        MediaImageCard(metadata, collapseOnFailure = collapseOnFailure, onLoadFailed = onLoadFailed, failureCard = failureCard, matchReplyWidth = matchReplyWidth)
+        return
+    }
     var origin by remember { mutableStateOf<Offset?>(null) }
     val haptic = LocalHapticFeedback.current
     val isDir = mediaIsDirectory(metadata)
-    Surface(shape = LumaCardShape(12.dp), color = contentBlockColors(MaterialTheme.colorScheme).surface,
-        modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().onGloballyPositioned { origin = it.positionInRoot() }
+    Surface(shape = LumaCardShape(12.dp), color = contentBlockColors(MaterialTheme.colorScheme).surface, border = contentBlockBorder(MaterialTheme.colorScheme),
+        modifier = mediaCardWidth(matchReplyWidth).onGloballyPositioned { origin = it.positionInRoot() }
             .clip(LumaCardShape(12.dp))
             .blockHorizontalPageSwipe(enabled = (isDir || open != null) && interactive, allowVerticalScroll = true)
             .clickable(enabled = (isDir || open != null) && interactive) {
@@ -490,19 +537,14 @@ internal fun MediaViewerScreen(resource: MediaResource, previewLoading: Boolean 
     val state = when {
         previewError != null -> FrameState(error = previewError)
         previewLoading -> FrameState()
-        raster -> rememberMediaFrame(bound, 2048, page, retry)
+        raster -> rememberMediaFrame(bound, MEDIA_VIEWER_DIMENSION, page, retry)
         else -> FrameState()
     }
     val hasFixtureFrame = LocalMediaFixtureFrame.current != null
     val placeholderFrame = remember(bound, page, retry, state.frame, state.error, previewLoading, previewError, cacheOwner, raster, hasFixtureFrame) {
         if (retry == 0 && !previewLoading && previewError == null && state.frame == null && state.error == null && raster && !hasFixtureFrame) {
-            MediaFrameCache.findPreviewFrame(
-                owner = cacheOwner,
-                sessionId = bound.sessionId.orEmpty(),
-                cwd = bound.cwd.orEmpty(),
-                source = bound.source,
-                page = page,
-            )
+            val card = MediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, MEDIA_CARD_DIMENSION, page)
+            MediaFrameCache.preview(card) ?: MediaFrameCache.preview(card.copy(maxDimension = MEDIA_GRID_DIMENSION))
         } else null
     }
     val activeFrame = state.frame ?: placeholderFrame

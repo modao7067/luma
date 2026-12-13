@@ -35,6 +35,7 @@ internal data class PunctuationTrim(
 )
 
 internal interface TypesetMeasurer {
+    fun prewarmSingleCharWidths(text: String, start: Int, end: Int, styleId: Int) {}
     fun measureWidth(text: String, start: Int, end: Int, styleId: Int): Float
     fun measureCharAdvances(text: String, start: Int, end: Int, styleId: Int, outAdvances: FloatArray) {
         val len = end - start
@@ -129,12 +130,24 @@ internal object TypesetEngine {
     private const val FITNESS_DEMERIT = 3_000f
     private const val MAX_HZ_EXPAND = 1.022f
     private const val MIN_HZ_SHRINK = 0.980f
+    private const val KP_LOOSE_TOLERANCE = 1.65f
 
     private const val TIER_PUNCT = 0
     private const val TIER_CJK_LATIN = 1
     private const val TIER_WORD = 2
     private const val TIER_CJK = 3
     private const val TIER_RIGID = 4
+    private val ZERO_PUNCTUATION_TRIM = PunctuationTrim()
+
+    private class AdvanceScratch {
+        var buf: FloatArray = FloatArray(0)
+        fun ensure(len: Int): FloatArray {
+            if (buf.size < len) {
+                buf = FloatArray(max(len, buf.size * 2))
+            }
+            return buf
+        }
+    }
 
     private enum class AtomClass {
         CJK_IDEOGRAPH,
@@ -303,6 +316,7 @@ internal object TypesetEngine {
             normalizedRuns
         }
 
+        val advanceScratch = AdvanceScratch()
         for (segIdx in segments.indices) {
             val seg = segments[segIdx]
             val segStart = seg.first
@@ -415,6 +429,7 @@ internal object TypesetEngine {
                     charLeft = charLeft,
                     charRight = charRight,
                     placeholders = placeholders,
+                    advanceScratch = advanceScratch,
                 )
                 allLines.add(builtLine)
                 var nextContentStart = if (isLastLineOfSeg) items.size else endBreak + 1
@@ -923,6 +938,7 @@ internal object TypesetEngine {
                 continue
             }
 
+            measurer.prewarmSingleCharWidths(text, rStart, rEnd, run.styleId)
             var i = rStart
             while (i < rEnd) {
                 val ch = text[i]
@@ -986,7 +1002,7 @@ internal object TypesetEngine {
                 val trim = if (cls == AtomClass.CJK_OPEN || cls == AtomClass.CJK_CLOSE || cls == AtomClass.CJK_STOP || cls == AtomClass.CJK_MID) {
                     measurer.measurePunctuationTrim(ch, run.styleId)
                 } else {
-                    PunctuationTrim()
+                    ZERO_PUNCTUATION_TRIM
                 }
                 val box = KpBox(
                     width = w,
@@ -1103,23 +1119,8 @@ internal object TypesetEngine {
         addBox: (KpBox) -> Unit,
         addPenalty: (KpPenalty) -> Unit,
     ) {
-        val segments = ArrayList<Pair<Int, Int>>(4)
-        var s = start
-        var i = start
-        while (i < end) {
-            val c = text[i]
-            val next = nextGraphemeEnd(text, i, end)
-            if ((c == '-' || c == '–' || c == '—' || c == '/') && next < end && i > s) {
-                segments.add(s to next)
-                s = next
-            }
-            i = next
-        }
-        if (s < end) segments.add(s to end)
-
         var emittedFirst = false
-        for (segIndex in segments.indices) {
-            val (segS, segE) = segments[segIndex]
+        fun emitSegment(segS: Int, segE: Int) {
             val segWidth = measurer.measureWidth(text, segS, segE, styleId)
             val hyphenPoints = if (allowHyphenation && isPureAsciiAlpha(text, segS, segE) && segE - segS >= 7) {
                 englishHyphenationPoints(text, segS, segE)
@@ -1179,6 +1180,32 @@ internal object TypesetEngine {
                 addBox(box)
             }
         }
+
+        var hasInternalDelim = false
+        for (k in (start + 1) until (end - 1)) {
+            val c = text[k]
+            if (c == '-' || c == '–' || c == '—' || c == '/') {
+                hasInternalDelim = true
+                break
+            }
+        }
+        if (!hasInternalDelim) {
+            emitSegment(start, end)
+            return
+        }
+
+        var s = start
+        var i = start
+        while (i < end) {
+            val c = text[i]
+            val next = nextGraphemeEnd(text, i, end)
+            if ((c == '-' || c == '–' || c == '—' || c == '/') && next < end && i > s) {
+                emitSegment(s, next)
+                s = next
+            }
+            i = next
+        }
+        if (s < end) emitSegment(s, end)
     }
 
     private fun solveKnuthPlassMultiPass(
@@ -1186,7 +1213,7 @@ internal object TypesetEngine {
         targetWidth: Float,
         emWidth: Float,
     ): BreakChain {
-        val pass1 = solveKnuthPlass(items, targetWidth, emWidth, tolerance = 1.65f, allowHyphens = false, emergencyStretch = 0f)
+        val pass1 = solveKnuthPlass(items, targetWidth, emWidth, tolerance = KP_LOOSE_TOLERANCE, allowHyphens = false, emergencyStretch = 0f)
         if (pass1 != null && !pass1.hadOverfull) return pass1
         val pass2 = solveKnuthPlass(items, targetWidth, emWidth, tolerance = 3.25f, allowHyphens = true, emergencyStretch = 0f)
         if (pass2 != null && !pass2.hadOverfull) return pass2
@@ -1588,6 +1615,7 @@ internal object TypesetEngine {
         charLeft: FloatArray,
         charRight: FloatArray,
         placeholders: MutableList<TypesetPlaceholderPlacement>,
+        advanceScratch: AdvanceScratch,
     ): TypesetLine {
         var contentStart = if (isFirstLine) 0 else startIdx + 1
         while (contentStart < endIdx && items[contentStart] !is KpBox) contentStart++
@@ -1602,6 +1630,7 @@ internal object TypesetEngine {
         var printableTextWidth = 0f
         var primaryStretch = 0f
         var secondaryStretch = 0f
+        var totalStretch = 0f
         var primaryShrink = 0f
         var secondaryShrink = 0f
         var startTrim = 0f
@@ -1629,6 +1658,7 @@ internal object TypesetEngine {
                 }
                 is KpGlue -> {
                     naturalWidth += it.width
+                    totalStretch += it.stretch
                     if (it.tier == TIER_PUNCT || it.tier == TIER_CJK_LATIN || it.tier == TIER_WORD) {
                         primaryStretch += it.stretch
                         primaryShrink += it.shrink
@@ -1649,7 +1679,8 @@ internal object TypesetEngine {
         if (justify && targetWidth.isFinite() && contentStart < contentEnd) {
             val effectiveTarget = targetWidth + endHang
             var delta = effectiveTarget - naturalWidth
-            if (delta > 0.25f) {
+            val looseLine = delta > 0.25f && (totalStretch <= 0.001f || delta / totalStretch > KP_LOOSE_TOLERANCE)
+            if (delta > 0.25f && !looseLine) {
                 if (printableTextWidth > 0f && delta > primaryStretch * 0.55f) {
                     val maxHzGain = printableTextWidth * (MAX_HZ_EXPAND - 1f)
                     val hzGain = min(maxHzGain, delta * 0.42f)
@@ -1743,6 +1774,7 @@ internal object TypesetEngine {
                         charLine = charLine,
                         charLeft = charLeft,
                         charRight = charRight,
+                        advanceScratch = advanceScratch,
                     )
 
                     if (it.kind == TypesetSpanKind.INLINE_OBJECT && it.objectId != null) {
@@ -1856,6 +1888,7 @@ internal object TypesetEngine {
         charLine: IntArray,
         charLeft: FloatArray,
         charRight: FloatArray,
+        advanceScratch: AdvanceScratch,
     ) {
         val len = pieceEnd - pieceStart
         if (len <= 0) return
@@ -1867,7 +1900,7 @@ internal object TypesetEngine {
             }
             return
         }
-        val advances = FloatArray(len)
+        val advances = advanceScratch.ensure(len)
         measurer.measureCharAdvances(text, pieceStart, pieceEnd, styleId, advances)
         var rawTotal = 0f
         for (k in 0 until len) {

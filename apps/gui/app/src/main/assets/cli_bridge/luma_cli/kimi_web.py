@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
-from .base import Session, item, _same_json
+from .base import Session, item, parse_ts_ms, _same_json
 from .i18n import tr
 from .kimi import _parse_agent_output
 from .kimi_web_transport import PROTOCOL, KimiWebPeer, KimiWebRejected, gateway_for
@@ -175,7 +175,7 @@ class KimiWebSession(Session):
             if self.config.get("nativeProtocol") != PROTOCOL:
                 self.config["nativeProtocol"] = PROTOCOL
                 self.save()
-            self.update(connected=True, historyReady=True, nativeProtocol=PROTOCOL, canOpenTui=False,
+            self.update(connected=True, historyReady=True, nativeProtocol=PROTOCOL, canOpenTui=False, error=None,
                 capabilities={"queue": True, "steer": True, "stop": True, "images": True,
                     "skills": False, "compact": True, "rename": True})
             self.refresh_thread = threading.Thread(target=self.observe, daemon=True, name="LumaKimiWebSync")
@@ -188,6 +188,7 @@ class KimiWebSession(Session):
             raise
 
     def observe(self):
+        consecutive_timeouts = 0
         try:
             while self.peer and not self.peer.closed:
                 if not self.refresh_wake.wait(30):
@@ -196,7 +197,16 @@ class KimiWebSession(Session):
                 if self.peer.closed:
                     break
                 time.sleep(.2)
-                self.refresh()
+                try:
+                    self.refresh()
+                    consecutive_timeouts = 0
+                except TimeoutError as error:
+                    consecutive_timeouts += 1
+                    self.diagnostic("kimi-web-refresh-timeout", error)
+                    if consecutive_timeouts >= 3:
+                        raise
+                    time.sleep(1.0)
+                    self.refresh_wake.set()
         except Exception as error:
             if self.peer and not self.peer.closed:
                 self.peer.close()
@@ -372,7 +382,7 @@ class KimiWebSession(Session):
                 if raw is not None:
                     out.extend(self.attachment(raw))
             return out
-        def user(ident, body, ids, turn_id):
+        def user(ident, body, ids, turn_id, ts=0):
             resources = media(ids)
             for part in prompts.get(ident.removeprefix(prefix) if prefix else ident, []):
                 if part.get("type") != "image":
@@ -389,7 +399,7 @@ class KimiWebSession(Session):
                 else:
                     extra = []
                 resources.extend(r for r in extra if not any(old["source"] == r["source"] for old in resources))
-            rows[ident] = item(ident, "user", body, origin="native", media=resources, status="completed", turnId=turn_id)
+            rows[ident] = item(ident, "user", body, origin="native", media=resources, status="completed", turnId=turn_id, timestampMs=ts)
             nonlocal user_ordinal
             if not prefix:
                 user_ordinal += 1
@@ -405,26 +415,35 @@ class KimiWebSession(Session):
             if turn.get("kind") != "turn":
                 continue
             turn_id = prefix + turn["turnId"]
+            turn_ts = parse_ts_ms(turn.get("startedAt") or turn.get("createdAt") or turn.get("timestamp"))
             origin = turn.get("origin") or {}
             if origin.get("kind") == "user":
                 ident = prefix + (turn.get("triggerPromptId") or turn["turnId"] + ":input")
                 if turn.get("prompt") or turn.get("attachmentIds") or any(p.get("type") == "image" for p in prompts.get(ident.removeprefix(prefix) if prefix else ident, [])):
-                    user(ident, turn.get("prompt", ""), turn.get("attachmentIds"), turn_id)
+                    user(ident, turn.get("prompt", ""), turn.get("attachmentIds"), turn_id, turn_ts)
             for step in turn.get("steps", []):
+                step_ts = parse_ts_ms(step.get("startedAt") or step.get("createdAt") or step.get("timestamp")) or turn_ts
                 for frame in step["frames"]:
                     ident = prefix + frame["frameId"]
                     kind = frame["kind"]
                     state = frame_status(frame.get("state") if kind == "tool" else step.get("state", turn["state"]))
+                    f_start = parse_ts_ms(frame.get("startedAt") or frame.get("createdAt") or frame.get("timestamp")) or step_ts
+                    f_end = parse_ts_ms(frame.get("endedAt") or frame.get("completedAt"))
+                    if not f_end and f_start:
+                        dur = frame.get("durationMs")
+                        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+                            f_end = f_start + int(dur)
+                    done_ms = f_end if state != "running" else 0
                     if kind == "text":
                         if frame["role"] == "user":
                             if (frame.get("origin") or {}).get("kind", "user") in ("user", "skill_activation"):
                                 ids = frame.get("promptIds") or []
-                                user(prefix + (ids[0] if ids else frame["frameId"]), frame["text"], frame.get("attachmentIds"), turn_id)
+                                user(prefix + (ids[0] if ids else frame["frameId"]), frame["text"], frame.get("attachmentIds"), turn_id, f_start)
                         else:
-                            rows[ident] = item(ident, "assistant", frame["text"], status=state, turnId=turn_id)
+                            rows[ident] = item(ident, "assistant", frame["text"], status=state, turnId=turn_id, timestampMs=f_start or f_end)
                     elif kind == "thinking":
                         rows[ident] = item(ident, "tool", frame["text"], kind="reasoning",
-                            status=state, turnId=turn_id)
+                            status=state, turnId=turn_id, timestampMs=f_start, completedAtMs=done_ms)
                     elif kind == "tool":
                         tname = frame.get("name", "")
                         raw_input = frame.get("input")
@@ -432,8 +451,8 @@ class KimiWebSession(Session):
                         disp = frame.get("display")
                         out_text = display_content(frame.get("output"))
                         row_kind = "tool"
-                        if not prefix and tname == "TodoList" and state != "failed":
-                            ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input)
+                        if not prefix and tname == "TodoList" and state == "completed":
+                            ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input if raw_input is not None else frame.get("inputText"))
                             if ok_todo:
                                 row_kind = "task_plan"
                                 if not is_read:
@@ -456,7 +475,7 @@ class KimiWebSession(Session):
                             toolName=tname, toolKind=_web_tool_kind(tname, disp),
                             input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else frame.get("inputText", ""),
                             detail=frame.get("error") or out_text,
-                            status=state, turnId=turn_id)
+                            status=state, turnId=turn_id, timestampMs=f_start, completedAtMs=done_ms)
                         if not prefix:
                             tc_id = frame.get("toolCallId") or ""
                             if tc_id:
@@ -499,13 +518,17 @@ class KimiWebSession(Session):
 
     @staticmethod
     def _item_state(it, turn_state):
-        if it.get("status") == "running":
+        if it.get("status") in ("running", "pending", "in_progress"):
             return "running"
-        outcome = it.get("outcome")
+        outcome = it.get("outcome") or it.get("status")
+        if outcome in ("completed", "done", "succeeded"):
+            return "completed"
         if outcome == "failed":
             return "failed"
-        if outcome == "interrupted":
+        if outcome in ("interrupted", "cancelled", "canceled", "aborted"):
             return "cancelled"
+        if it.get("type") == "tool_call":
+            return turn_state if turn_state in ("cancelled", "failed") else "unknown"
         return turn_state if turn_state != "running" else "completed"
 
     def project_turns(self, snapshot, prefix=""):
@@ -517,9 +540,17 @@ class KimiWebSession(Session):
         for turn in snapshot.get("turns", []):
             turn_id = prefix + turn["turn_id"]
             turn_state = self._turn_state(turn)
+            turn_start = parse_ts_ms(turn.get("started_at") or turn.get("created_at"))
             for it in turn.get("items", []):
                 itype = it.get("type")
                 state = self._item_state(it, turn_state)
+                it_start = parse_ts_ms(it.get("started_at") or it.get("created_at")) or turn_start
+                it_end = parse_ts_ms(it.get("ended_at"))
+                if not it_end and it_start:
+                    dur = it.get("duration_ms")
+                    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+                        it_end = it_start + int(dur)
+                done_ms = it_end if state != "running" else 0
                 if itype == "user_message":
                     origin_kind = (it.get("origin") or {}).get("kind", "user")
                     if origin_kind not in ("user", "skill", "plugin_command", "skill_activation"):
@@ -530,16 +561,16 @@ class KimiWebSession(Session):
                     for att in it.get("attachments") or []:
                         resources.extend(self._resolve_turn_attachment(att))
                     rows[ident] = item(ident, "user", it.get("text", ""), origin="native",
-                        media=resources, status="completed", turnId=turn_id)
+                        media=resources, status="completed", turnId=turn_id, timestampMs=it_start)
                     if not prefix:
                         user_ordinal += 1
                 elif itype == "assistant_message":
                     ident = prefix + it["item_id"]
-                    rows[ident] = item(ident, "assistant", it.get("text", ""), status=state, turnId=turn_id)
+                    rows[ident] = item(ident, "assistant", it.get("text", ""), status=state, turnId=turn_id, timestampMs=it_start or it_end)
                 elif itype == "reasoning":
                     ident = prefix + it["item_id"]
                     rows[ident] = item(ident, "tool", it.get("text", ""), kind="reasoning",
-                        status=state, turnId=turn_id)
+                        status=state, turnId=turn_id, timestampMs=it_start, completedAtMs=done_ms)
                 elif itype == "tool_call":
                     ident = prefix + it["item_id"]
                     tname = it.get("name", "")
@@ -548,8 +579,8 @@ class KimiWebSession(Session):
                     disp = it.get("display")
                     out_text = display_content(it.get("output"))
                     row_kind = "tool"
-                    if not prefix and tname == "TodoList" and state != "failed":
-                        ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input)
+                    if not prefix and tname == "TodoList" and state == "completed":
+                        ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input if raw_input is not None else it.get("input_text"))
                         if ok_todo:
                             row_kind = "task_plan"
                             if not is_read:
@@ -572,7 +603,7 @@ class KimiWebSession(Session):
                         toolName=tname, toolKind=_web_tool_kind(tname, disp),
                         input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else it.get("input_text", ""),
                         detail=it.get("error") or out_text,
-                        status=state, turnId=turn_id)
+                        status=state, turnId=turn_id, timestampMs=it_start, completedAtMs=done_ms)
                     if not prefix:
                         tool_frames[it["item_id"]] = {"itemId": ident, "turnId": turn_id, "input": inp}
                         out_meta = _parse_agent_output(out_text) if tname in ("Agent", "Task", "AgentSwarm") and out_text else {}
@@ -761,6 +792,11 @@ class KimiWebSession(Session):
                 running = bool(record.get("activity") == "turn" or ws_agent.get("compacting"))
             else:
                 running = bool(record.get("main_turn_active", record.get("busy")) or ws_agent.get("status") == "running" or ws_agent.get("compacting"))
+            clear_transient_error = (
+                self.delivery_storage_error is None
+                and self.close_error is None
+                and str(self.data.get("error") or "").strip().lower() in ("timed out", "timeout", "read timed out")
+            )
             self.update(title=record.get("title", ""), model=active_model,
                 effort=settings.get("thinking") or "", permission=settings.get("permission_mode", "manual"),
                 planModeSupported=True, planMode=bool(settings.get("plan_mode", False)),
@@ -778,7 +814,8 @@ class KimiWebSession(Session):
                 queue=[{"id": p["prompt_id"], "text": display_content(p["content"]),
                     "clientUserMessageId": p["prompt_id"], "status": tr("待发", "Queued"),
                     "canRemove": True, "canSteer": True, "canEdit": False} for p in native_queue.get("queued", [])],
-                metrics=metrics)
+                metrics=metrics,
+                **({"error": None} if clear_transient_error else {}))
             return {}
 
     def project_requests(self, snapshot):
@@ -853,6 +890,8 @@ class KimiWebSession(Session):
             raise
         if result.get("prompt_id") != ident or result.get("user_message_id") != ident:
             raise ConnectionError(tr("Kimi Web 返回的提交身份不一致，结果待确认", "Kimi Web returned a different submission identity; result unconfirmed"))
+        if self.delivery_storage_error is None and self.close_error is None and self.data.get("error"):
+            self.update(error=None)
         self.refresh_wake.set()
         return True
 

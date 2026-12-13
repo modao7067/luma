@@ -1502,6 +1502,47 @@ def _price_record(
         "categoryCostUsd": {"input": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0},
     }
 
+_USAGE_TOKEN_FIELDS = ("uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens")
+
+
+def _valid_scan_entry(key: str, entry: Any) -> bool:
+    if not key or not isinstance(entry, dict) or not isinstance(entry.get("records"), list):
+        return False
+    if "fp_sig" in entry:
+        if not isinstance(entry["fp_sig"], str) or not entry["fp_sig"]:
+            return False
+    else:
+        if type(entry.get("size")) is not int or type(entry.get("mtime_ns")) is not int:
+            return False
+        if "state" in entry and not isinstance(entry["state"], dict):
+            return False
+        if "offset" in entry and (type(entry["offset"]) is not int or not 0 <= entry["offset"] <= entry["size"]):
+            return False
+    unified = key.startswith("grok_unified::")
+    for rec in entry["records"]:
+        if not isinstance(rec, dict) or type(rec.get("timestampMs")) is not int or rec["timestampMs"] < 0:
+            return False
+        for field in _USAGE_TOKEN_FIELDS:
+            if type(rec.get(field)) is not int or rec[field] < 0:
+                return False
+        cli = rec.get("cli")
+        if unified:
+            if not isinstance(rec.get("sid"), str) or not rec["sid"]:
+                return False
+        else:
+            if not isinstance(cli, str) or not cli:
+                return False
+            if not isinstance(rec.get("model"), str) or not rec["model"]:
+                return False
+            if cli == "Codex" and (type(rec.get("_lineOffset")) is not int or rec["_lineOffset"] < 0):
+                return False
+        dedup = rec.get("dedupKey")
+        if unified or dedup is not None or cli not in ("Claude Code", "Codex", "Antigravity"):
+            if not isinstance(dedup, str) or not dedup:
+                return False
+    return True
+
+
 def _load_scan_cache() -> dict[str, Any]:
     path = _cache_dir() / "usage-scan-cache-v1.json"
     if not path.is_file():
@@ -1509,6 +1550,7 @@ def _load_scan_cache() -> dict[str, Any]:
     try:
         data = json.loads(path.read_text("utf-8"))
         if isinstance(data, dict) and data.get("version") == CACHE_VERSION and isinstance(data.get("files"), dict):
+            data["files"] = {key: entry for key, entry in data["files"].items() if _valid_scan_entry(key, entry)}
             return data
     except Exception:
         pass
@@ -2594,11 +2636,11 @@ def _scan_grok(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[
                     cache_files[cache_key] = _build_cache_entry(file_records, fp_sig=fp_sig)
 
             for rec in file_records:
+                sid_part = rec["dedupKey"].split(":", 2)[1] if ":" in rec["dedupKey"] else ""
+                if sid_part:
+                    covered_sids.add(sid_part)
                 if rec["timestampMs"] >= cutoff_ms:
                     deduped[rec["dedupKey"]] = rec
-                    sid_part = rec["dedupKey"].split(":", 2)[1] if ":" in rec["dedupKey"] else ""
-                    if sid_part:
-                        covered_sids.add(sid_part)
 
         update_files: list[str] = []
         for path in sessions_dir.rglob("updates.jsonl"):
@@ -3864,7 +3906,6 @@ def _db_blob(value: Any) -> bytes:
 
 _AGY_UNKNOWN = "antigravity-unknown"
 _AGY_PLACEHOLDER_MODELS = frozenset({"", "unknown", _AGY_UNKNOWN, "orchestrator", "gemini-flash"})
-_AGY_TOKEN_FIELDS = ("uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens")
 _AGY_ORCHESTRATOR_SHORT_MODELS = {
     "neon": "gemini-4-neon",
     "carbon": "gemini-4-carbon",
@@ -4184,7 +4225,7 @@ def _agy_merge_candidates(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
             acc["uiLabel"] = cand["uiLabel"]
         if cand["anchor"] > acc["anchor"]:
             acc["timestampMs"], acc["anchor"] = cand["timestampMs"], cand["anchor"]
-        for field in _AGY_TOKEN_FIELDS:
+        for field in _USAGE_TOKEN_FIELDS:
             acc[field] = max(acc[field], cand[field])
 
     out = []
@@ -4194,7 +4235,7 @@ def _agy_merge_candidates(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "model": acc["model"],
             "uiLabel": acc["uiLabel"],
             "timestampMs": acc["timestampMs"],
-            **{field: acc[field] for field in _AGY_TOKEN_FIELDS},
+            **{field: acc[field] for field in _USAGE_TOKEN_FIELDS},
             "reportedCostUsd": None,
         })
     return out
@@ -4445,6 +4486,7 @@ def _compute_activity_summary(tz_archive: dict[str, dict[str, Any]], today_start
     return {
         "days": heat_days,
         "activeDays": active_days,
+        "activeMonths": len({day[:7] for day in active_dates}),
         "currentStreak": current_streak,
         "longestStreak": longest_streak,
         "peakDayDate": peak_day_date,
@@ -4708,13 +4750,59 @@ def _migrate_archived_agy_aliases(by_tz_all: dict[str, Any]) -> None:
                     day_models[new_key] = old_entry
 
 
+ALL_TIME_BAR_LIMIT = 60
+
+
+def _all_time_buckets(first: dt.date, today: dt.date) -> tuple[str, int, list[dict[str, Any]]]:
+    span = (today - first).days + 1
+    start = min(first, today - dt.timedelta(days=13))
+    unit = "day"
+    for step in (1, 2, 3, 4, 5, 7, 10, 14, 21):
+        if span <= ALL_TIME_BAR_LIMIT * step:
+            starts = [start + dt.timedelta(days=i) for i in range(0, max(14, span), step)]
+            break
+    else:
+        unit = "month"
+        lo = first.year * 12 + first.month - 1
+        hi = today.year * 12 + today.month - 1
+        years = today.year - first.year + 1
+        for step in (1, 2, 3, 6, 12, 12 * math.ceil(years / (ALL_TIME_BAR_LIMIT - 1))):
+            if hi // step - lo // step < ALL_TIME_BAR_LIMIT:
+                break
+        starts = [first] + [
+            dt.date(m // 12, m % 12 + 1, 1)
+            for m in range((lo // step + 1) * step, hi + 1, step)
+        ]
+
+    buckets = []
+    for i, date in enumerate(starts):
+        end = starts[i + 1] - dt.timedelta(days=1) if i + 1 < len(starts) else today
+        anchor = end if i == len(starts) - 1 else date
+        if unit == "month":
+            label = anchor.strftime("%Y" if step >= 12 else "%Y-%m")
+        else:
+            label = anchor.strftime("%m-%d" if start.year == today.year else "%y-%m-%d")
+        buckets.append({
+            "date": date.isoformat(),
+            "endDate": end.isoformat(),
+            "label": label,
+            "totalTokens": 0,
+            "costUsd": 0.0,
+            "byCli": {},
+        })
+    return unit, step, buckets
+
+
 def collect_summary(
     days: int = 30,
     tz_name: str = "UTC",
     refresh: bool = False,
     period: str | None = None,
     sync_pricing: bool = True,
+    *,
+    rebuild: bool = False,
 ) -> dict[str, Any]:
+    refresh = refresh or rebuild
     now_dt = dt.datetime.now(dt.timezone.utc)
     now_ms = int(now_dt.timestamp() * 1000)
 
@@ -4831,7 +4919,7 @@ def collect_summary(
             prev_cache = _load_scan_cache()
             if isinstance(prev_cache.get("files"), dict):
                 prev_cache_files = prev_cache["files"]
-        scan_cache = {"version": CACHE_VERSION, "files": {}} if (refresh or scanner_changed) else _load_scan_cache()
+        scan_cache = {"version": CACHE_VERSION, "files": {}} if (rebuild or scanner_changed) else _load_scan_cache()
         cache_files = scan_cache.setdefault("files", {})
         home = Path.home()
 
@@ -5060,8 +5148,9 @@ def collect_summary(
                         arch_day[m_key] = live_entry
 
         prune_before_key = (today_start - dt.timedelta(days=400)).strftime("%Y-%m-%d")
-        for dk in [k for k in tz_archive.keys() if k < prune_before_key]:
-            tz_archive.pop(dk, None)
+        by_tz_all[resolved_tz_key] = {k: v for k, v in tz_archive.items() if k >= prune_before_key}
+        if effective_period != "all":
+            tz_archive = by_tz_all[resolved_tz_key]
         if resolved_tz_key not in seeded_tzs:
             seeded_tzs.append(resolved_tz_key)
         if pricing_digest:
@@ -5087,6 +5176,7 @@ def collect_summary(
     buckets: list[dict[str, Any]] = []
     bucket_index: dict[str, dict[str, Any]] = {}
     bucket_granularity = "hour" if hourly else "day"
+    bucket_size = 1
 
     hourly_start_epoch_sec = int(hourly_start_utc.timestamp()) if hourly_start_utc is not None else 0
     if hourly and hourly_start_utc is not None:
@@ -5108,43 +5198,11 @@ def collect_summary(
             earliest_date = dt.date.fromisoformat(earliest_key)
         except ValueError:
             earliest_date = today_start.date()
-        span_days = max(1, (today_start.date() - earliest_date).days + 1)
-        effective_days = span_days
-        if span_days <= 60:
-            chart_days = max(14, span_days)
-            c_start = today_start - dt.timedelta(days=chart_days - 1)
-            for i in range(chart_days):
-                b_dt = c_start + dt.timedelta(days=i)
-                key = b_dt.strftime("%Y-%m-%d")
-                entry = {
-                    "date": key,
-                    "label": b_dt.strftime("%m-%d"),
-                    "totalTokens": 0,
-                    "costUsd": 0.0,
-                    "byCli": {},
-                }
-                buckets.append(entry)
-                bucket_index[key] = entry
-        else:
-            bucket_granularity = "month"
-            cur_y, cur_m = earliest_date.year, earliest_date.month
-            end_y, end_m = today_start.year, today_start.month
-            while (cur_y, cur_m) <= (end_y, end_m):
-                key = f"{cur_y:04d}-{cur_m:02d}"
-                entry = {
-                    "date": key,
-                    "label": f"{cur_y % 100:02d}-{cur_m:02d}",
-                    "totalTokens": 0,
-                    "costUsd": 0.0,
-                    "byCli": {},
-                }
-                buckets.append(entry)
-                bucket_index[key] = entry
-                if cur_m == 12:
-                    cur_y += 1
-                    cur_m = 1
-                else:
-                    cur_m += 1
+        effective_days = (today_start.date() - earliest_date).days + 1
+        bucket_granularity, bucket_size, buckets = _all_time_buckets(earliest_date, today_start.date())
+        starts = [b["date"] for b in buckets]
+        for key in active_arch_keys:
+            bucket_index[key] = buckets[bisect.bisect_right(starts, key) - 1]
     else:
         for i in range(effective_days):
             b_dt = start_dt + dt.timedelta(days=i)
@@ -5370,8 +5428,7 @@ def collect_summary(
         for dk, m_map in sorted(tz_archive.items()):
             if (min_day_key and dk < min_day_key) or dk > max_day_key or not isinstance(m_map, dict):
                 continue
-            b_key = dk[:7] if bucket_granularity == "month" else dk
-            bucket = bucket_index.get(b_key)
+            bucket = bucket_index.get(dk)
             for entry in m_map.values():
                 if not isinstance(entry, dict):
                     continue
@@ -5423,6 +5480,7 @@ def collect_summary(
         "period": effective_period,
         "days": effective_days,
         "granularity": bucket_granularity,
+        "bucketSize": bucket_size,
         "totals": totals,
         "buckets": buckets,
         "byProvider": sorted_providers,
@@ -7643,11 +7701,15 @@ def _parse_days_or_period_arg(raw_arg: str | None) -> tuple[int, str | None]:
 
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "summary"
-    if cmd == "summary":
-        days, period = _parse_days_or_period_arg(argv[2] if len(argv) > 2 else None)
-        tz_name = argv[3] if len(argv) > 3 else "UTC"
+    if cmd in ("summary", "all"):
+        args = [arg for arg in argv[2:] if arg not in ("--refresh", "--rebuild")]
+        days, period = _parse_days_or_period_arg(args[0] if args else None)
+        tz_name = args[1] if len(args) > 1 else "UTC"
         refresh = "--refresh" in argv
-        res = collect_summary(days=days, tz_name=tz_name, refresh=refresh, period=period)
+        rebuild = "--rebuild" in argv
+        res = collect_summary(days=days, tz_name=tz_name, refresh=refresh, period=period, rebuild=rebuild)
+        if cmd == "all":
+            res = {"summary": res, "limits": collect_limits(fresh=refresh or rebuild)}
         sys.stdout.write(json.dumps(res, ensure_ascii=False))
         return 0
     if cmd == "limits":
@@ -7658,16 +7720,6 @@ def main(argv: list[str]) -> int:
     if cmd == "codex-session":
         rollout_path = argv[2] if len(argv) > 2 else None
         sys.stdout.write(json.dumps(collect_codex_session_pricing(rollout_path), ensure_ascii=False))
-        return 0
-    if cmd == "all":
-        days, period = _parse_days_or_period_arg(argv[2] if len(argv) > 2 else None)
-        tz_name = argv[3] if len(argv) > 3 else "UTC"
-        refresh = "--refresh" in argv
-        res = {
-            "summary": collect_summary(days=days, tz_name=tz_name, refresh=refresh, period=period),
-            "limits": collect_limits(fresh=refresh),
-        }
-        sys.stdout.write(json.dumps(res, ensure_ascii=False))
         return 0
     sys.stderr.write(f"Unknown command: {cmd}\n")
     return 1

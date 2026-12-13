@@ -10,9 +10,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import io.github.modao7067.luma.gui.session.SessionController
 import io.github.modao7067.luma.gui.ui.CockpitScreen
 import io.github.modao7067.luma.gui.ui.LocalAgentBrowser
 
@@ -27,16 +30,10 @@ class MainActivity : ComponentActivity() {
         window.isStatusBarContrastEnforced = false
         window.isNavigationBarContrastEnforced = false
         setContent {
-            val state by sessions.state.collectAsState()
             val app = application as LumaApplication
             CompositionLocalProvider(LocalAgentBrowser provides app.browser) {
                 LumaTheme {
-                    CockpitScreen(
-                        state,
-                        sessions,
-                        currentSessionId = { sessions.state.value.selected?.summary?.id },
-                        currentBlankKey = { sessions.state.value.blank.key },
-                    )
+                    MainCockpitHost(sessions)
                 }
             }
         }
@@ -65,4 +62,17 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         intent.getStringExtra("sessionId")?.let(sessions::openSession)
     }
+}
+
+@Composable
+private fun MainCockpitHost(sessions: SessionController) {
+    val state by sessions.state.collectAsState()
+    val currentSessionId = remember(sessions) { { sessions.state.value.selected?.summary?.id } }
+    val currentBlankKey = remember(sessions) { { sessions.state.value.blank.key } }
+    CockpitScreen(
+        state,
+        sessions,
+        currentSessionId = currentSessionId,
+        currentBlankKey = currentBlankKey,
+    )
 }

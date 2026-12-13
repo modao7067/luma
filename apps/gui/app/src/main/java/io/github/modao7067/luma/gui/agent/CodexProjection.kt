@@ -19,6 +19,7 @@ object CodexProjection {
         val fileChanges = if (type == "fileChange") item.optJSONArray("changes")?.objects().orEmpty() else emptyList()
         val previousCommand = previous?.takeIf { it.id == id && it.kind == "commandExecution" && type == "commandExecution" }
         val command = if (type == "commandExecution") item.stringOrNull("command") ?: previousCommand?.input.orEmpty() else ""
+        val commandExitCode = if (type == "commandExecution") item.opt("exitCode")?.toString()?.toIntOrNull() else null
         val projected = when (type) {
             "userMessage" -> {
                 val inputs = item.optJSONArray("content") ?: JSONArray()
@@ -64,7 +65,7 @@ object CodexProjection {
             "inProgress", "running" -> "running"
             "failed", "declined" -> "failed"
             "interrupted", "cancelled" -> "cancelled"
-            "completed" -> if (type == "commandExecution" && !item.isNull("exitCode") && item.optInt("exitCode") != 0) "failed" else "succeeded"
+            "completed" -> if (commandExitCode != null && commandExitCode != 0) "failed" else "succeeded"
             else -> "unknown"
         }
         val input = when (type) {
@@ -85,7 +86,8 @@ object CodexProjection {
         return projected.copy(kind = type, input = input, outcome = outcome, toolName = toolName, media = MediaProjection.codex(item),
             commandActions = commandActions,
             commandCwd = if (type == "commandExecution") item.stringOrNull("cwd") ?: previousCommand?.commandCwd.orEmpty() else "",
-            fileEdits = fileChanges.mapNotNull(::fileEdit))
+            fileEdits = fileChanges.mapNotNull(::fileEdit),
+            commandExitCode = commandExitCode)
     }
 
     private fun fileEdit(change: JSONObject): ConversationFileEdit? {

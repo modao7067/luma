@@ -211,21 +211,49 @@ class SessionMediaResolverTest {
         }
     }
 
+    @Test fun thumbnailReentryReusesDecodedFrameUntilRefresh() = runBlocking {
+        val provider = provider()
+        var nowMs = 1_000_000_000L
+        val resolver = SessionMediaResolver(app, AgentRuntime(app)) { nowMs }
+        val image = MediaResource("content://media-fixture/reentry", sessionId = "s1")
+        val cache = BoundedMediaFrameCache()
+        var decodes = 0
+        suspend fun enter(refresh: Boolean = false): MediaFrame {
+            nowMs += 2_000L
+            val media = resolver.resolve("root", image, forceRefresh = refresh)
+            val key = MediaFrameKey("root", "s1", "", image.source, 256, 0)
+            return cache.getOrDecode(key, media) {
+                decodes++
+                MediaFrame(requireNotNull(android.graphics.BitmapFactory.decodeFile(Uri.parse(media.uri).path)))
+            }.also { assertSame(it, cache.preview(key)) }
+        }
+        val first = enter()
+        repeat(5) { enter() }
+        assertEquals(1, provider.opened)
+        assertEquals(1, decodes)
+        val refreshed = enter(refresh = true)
+        assertNotSame(first, refreshed)
+        assertSame(refreshed, enter())
+        nowMs += SessionMediaResolver.SOFT_TTL_MS
+        assertNotSame(refreshed, enter())
+        assertEquals(3, decodes)
+    }
+
     @Test fun boundedMediaFrameCacheEvictsByBytesWithoutRecyclingBitmaps() {
         val b1 = android.graphics.Bitmap.createBitmap(100, 100, android.graphics.Bitmap.Config.ARGB_8888)
         val b2 = android.graphics.Bitmap.createBitmap(100, 100, android.graphics.Bitmap.Config.ARGB_8888)
         val b3 = android.graphics.Bitmap.createBitmap(100, 100, android.graphics.Bitmap.Config.ARGB_8888)
         val singleBytes = b1.allocationByteCount
         val cache = BoundedMediaFrameCache(thumbnailBudgetBytes = singleBytes * 2, fullscreenBudgetBytes = singleBytes * 2)
-        val k1 = MediaFrameKey("o", "s", "/w", "1.png", "v1", 256, 0)
-        val k2 = MediaFrameKey("o", "s", "/w", "2.png", "v1", 256, 0)
-        val k3 = MediaFrameKey("o", "s", "/w", "3.png", "v1", 256, 0)
-        cache.put(k1, MediaFrame(b1))
-        cache.put(k2, MediaFrame(b2))
-        cache.put(k3, MediaFrame(b3))
-        assertNull(cache.get(k1))
-        assertNotNull(cache.get(k2))
-        assertNotNull(cache.get(k3))
+        val k1 = MediaFrameKey("o", "s", "/w", "1.png", 256, 0)
+        val k2 = MediaFrameKey("o", "s", "/w", "2.png", 256, 0)
+        val k3 = MediaFrameKey("o", "s", "/w", "3.png", 256, 0)
+        cache.put(k1, "v1", MediaFrame(b1))
+        cache.put(k2, "v1", MediaFrame(b2))
+        cache.put(k3, "v1", MediaFrame(b3))
+        assertNull(cache.preview(k1))
+        assertNotNull(cache.preview(k2))
+        assertNotNull(cache.preview(k3))
         assertFalse("Evicted bitmap must never be recycled", b1.isRecycled)
     }
 

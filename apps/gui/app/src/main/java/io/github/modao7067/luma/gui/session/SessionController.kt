@@ -10,6 +10,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
 import io.github.modao7067.luma.gui.GuiProduct
 import io.github.modao7067.luma.gui.agent.*
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
@@ -37,6 +38,20 @@ class SessionController(private val context: Context) : CockpitActions {
     private val optionalBrowser get() = (context.applicationContext as? io.github.modao7067.luma.gui.LumaApplication)?.browser
     private var inventoryGeneration = 0
     private val sessions = linkedMapOf<String, Live>()
+    private val dirtySessionIds = LinkedHashSet<String>()
+    private var allSessionsDirty = true
+    private var sessionsListDirty = true
+    private var blankDirty = true
+    private var cachedSessionsList: List<SessionSummary> = emptyList()
+    private var cachedSessionsEnv: String = ""
+    private var cachedTotalSessionCount: Int = -1
+    private var cachedBlankView: BlankSessionView? = null
+    private var persistWriteSeq: Long = 0L
+    private var inPublishBatch: Boolean = false
+    private val settledCommandStates = setOf("accepted", "ready", "rejected")
+    private val errorOrRejectedStates = setOf("error", "rejected")
+    private val completedSubAgentStates = setOf("succeeded", "completed", "failed", "cancelled", "closed", "aborted")
+    private val activeToolStatuses = setOf("running", "in_progress", "pending")
     private val mutableState = MutableStateFlow(CockpitState())
     val state: StateFlow<CockpitState> = mutableState
     private var selected: String? = null
@@ -133,6 +148,19 @@ class SessionController(private val context: Context) : CockpitActions {
     private class CachedItemsMap : MutableMap<String, ConversationItem> {
         private val backing = LinkedHashMap<String, ConversationItem>()
         private var cachedList: List<ConversationItem>? = emptyList()
+        private var asyncQuestionCount: Int = 0
+        private var asyncQuestionCountDirty: Boolean = false
+        fun hasAnyAsyncQuestions(): Boolean {
+            if (asyncQuestionCountDirty) {
+                var count = 0
+                for (v in backing.values) {
+                    if (v.asyncQuestions.isNotEmpty()) count++
+                }
+                asyncQuestionCount = count
+                asyncQuestionCountDirty = false
+            }
+            return asyncQuestionCount > 0
+        }
         fun snapshot(): List<ConversationItem> = cachedList ?: backing.values.toList().also { cachedList = it }
         override val size: Int get() = backing.size
         override fun containsKey(key: String) = backing.containsKey(key)
@@ -140,26 +168,47 @@ class SessionController(private val context: Context) : CockpitActions {
         override fun get(key: String) = backing[key]
         override fun isEmpty() = backing.isEmpty()
         override val entries: MutableSet<MutableMap.MutableEntry<String, ConversationItem>>
-            get() { cachedList = null; return backing.entries }
+            get() { cachedList = null; asyncQuestionCountDirty = true; return backing.entries }
         override val keys: MutableSet<String>
-            get() { cachedList = null; return backing.keys }
+            get() { cachedList = null; asyncQuestionCountDirty = true; return backing.keys }
         override val values: MutableCollection<ConversationItem>
             get() = backing.values
-        override fun clear() { if (backing.isNotEmpty()) { backing.clear(); cachedList = emptyList() } }
+        override fun clear() {
+            if (backing.isNotEmpty()) {
+                backing.clear()
+                cachedList = emptyList()
+                asyncQuestionCount = 0
+                asyncQuestionCountDirty = false
+            }
+        }
         override fun put(key: String, value: ConversationItem): ConversationItem? {
             val prev = backing[key]
             if (prev != null && prev == value) return prev
             cachedList = null
+            if (!asyncQuestionCountDirty) {
+                if (prev != null && prev.asyncQuestions.isNotEmpty()) asyncQuestionCount--
+                if (value.asyncQuestions.isNotEmpty()) asyncQuestionCount++
+            }
             return backing.put(key, value)
         }
         override fun putAll(from: Map<out String, ConversationItem>) {
             if (from.isEmpty()) return
             cachedList = null
-            backing.putAll(from)
+            for ((k, v) in from) {
+                if (!asyncQuestionCountDirty) {
+                    val prev = backing[k]
+                    if (prev != null && prev.asyncQuestions.isNotEmpty()) asyncQuestionCount--
+                    if (v.asyncQuestions.isNotEmpty()) asyncQuestionCount++
+                }
+                backing[k] = v
+            }
         }
         override fun remove(key: String): ConversationItem? {
             val removed = backing.remove(key)
-            if (removed != null) cachedList = null
+            if (removed != null) {
+                cachedList = null
+                if (!asyncQuestionCountDirty && removed.asyncQuestions.isNotEmpty()) asyncQuestionCount--
+            }
             return removed
         }
         fun replaceKeyInPlace(oldKey: String, newKey: String, value: ConversationItem) {
@@ -169,21 +218,50 @@ class SessionController(private val context: Context) : CockpitActions {
             }
             cachedList = null
             val rebuilt = LinkedHashMap<String, ConversationItem>(backing.size)
+            var count = 0
             for ((k, v) in backing) {
                 when (k) {
-                    oldKey -> if (!backing.containsKey(newKey)) rebuilt[newKey] = value
-                    newKey -> rebuilt[newKey] = value
-                    else -> rebuilt[k] = v
+                    oldKey -> if (!backing.containsKey(newKey)) {
+                        rebuilt[newKey] = value
+                        if (value.asyncQuestions.isNotEmpty()) count++
+                    }
+                    newKey -> {
+                        rebuilt[newKey] = value
+                        if (value.asyncQuestions.isNotEmpty()) count++
+                    }
+                    else -> {
+                        rebuilt[k] = v
+                        if (v.asyncQuestions.isNotEmpty()) count++
+                    }
                 }
             }
             backing.clear()
             backing.putAll(rebuilt)
+            asyncQuestionCount = count
+            asyncQuestionCountDirty = false
         }
     }
+    private data class DurationSignature(
+        val connected: Boolean,
+        val loading: Boolean,
+        val hydrating: Boolean,
+        val activeTurnId: String?,
+        val subAgents: List<SubAgentState>,
+        val messageCount: Int,
+        val lastId: String?,
+        val lastRole: String?,
+        val lastKind: String?,
+        val lastTurnId: String?,
+        val lastOutcome: String?,
+        val lastStatus: String?,
+        val lastDelivery: String?,
+        val prefixSignature: Int,
+    )
     private class Live(val record: SessionRecord) {
         val activity = SessionActivityState(record)
         val durationTracker = io.github.modao7067.luma.gui.ui.SessionProcessDurationTracker()
         val notificationTracker = SessionNotificationTracker()
+        val submissionMutex = Mutex()
         var userStoppedTurn = false
         var wasViewingInForeground = false
         var foregroundViewedEpoch = 0
@@ -193,6 +271,13 @@ class SessionController(private val context: Context) : CockpitActions {
             uncertainSubmission = record.submissionId != null,
             processDurations = if (record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(record.processDurations),
         )
+        var lastPublishedView: SessionView? = null
+        var lastPublishedRunning: Boolean = false
+        var blockedWriteSeq: Long = 0L
+        var cachedDurationsSnapshot: Map<String, Long> =
+            if (record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(record.processDurations)
+        var lastDurationSignature: DurationSignature? = null
+        var lastDurationMessagesRef: List<ConversationItem>? = null
         val items = CachedItemsMap()
         val nativeToClientId = HashMap<String, String>()
         val admitting = mutableSetOf<String>()
@@ -311,14 +396,21 @@ class SessionController(private val context: Context) : CockpitActions {
         ) {
             return s.cachedScopedMessages
         }
-        var changed = false
-        val scoped = ArrayList<ConversationItem>(messages.size)
-        for (item in messages) {
+        var scoped: ArrayList<ConversationItem>? = null
+        for (i in messages.indices) {
+            val item = messages[i]
             val mapped = scopeMedia(s, item)
-            if (mapped !== item) changed = true
-            scoped.add(mapped)
+            if (mapped !== item) {
+                if (scoped == null) {
+                    scoped = ArrayList<ConversationItem>(messages.size)
+                    for (j in 0 until i) scoped.add(messages[j])
+                }
+                scoped.add(mapped)
+            } else if (scoped != null) {
+                scoped.add(item)
+            }
         }
-        val result = if (changed) scoped else messages
+        val result = scoped ?: messages
         s.rawScopedSource = messages
         s.rawScopedSessionId = s.record.id
         s.rawScopedCwd = s.record.cwd
@@ -375,35 +467,70 @@ class SessionController(private val context: Context) : CockpitActions {
         val (owner, captured) = withContext(Dispatchers.Main.immediate) { mediaOwner(resource) }
         return runtime.saveMedia(owner?.record?.environment ?: environment, dereferenceMedia(owner, captured))
     }
+    private fun markSessionDirty(id: String) {
+        dirtySessionIds.add(id)
+    }
+    private fun markStorageBlocked(s: Live): Long {
+        s.dispatchStorageBlocked = true
+        val seq = ++persistWriteSeq
+        s.blockedWriteSeq = seq
+        markSessionDirty(s.record.id)
+        return seq
+    }
+    private fun onPersistCommitted(writeSeq: Long): Boolean {
+        var changed = false
+        for (s in sessions.values) {
+            var sessionChanged = false
+            if (s.dispatchStorageBlocked && writeSeq > s.blockedWriteSeq) {
+                s.dispatchStorageBlocked = false
+                sessionChanged = true
+            }
+            for (sub in s.record.submissions) {
+                if (!sub.durablePersisted && sub.unsavedBlockedSeq > 0L && writeSeq > sub.unsavedBlockedSeq &&
+                    sub.state in setOf("local", "accepted", "rejected", "cancelled", "queued", "unknown")
+                ) {
+                    sub.durablePersisted = true
+                    sub.unsavedBlockedSeq = 0L
+                    sessionChanged = true
+                }
+            }
+            if (sessionChanged) {
+                markSessionDirty(s.record.id)
+                changed = true
+            }
+        }
+        return changed
+    }
     private fun persist() {
         check(storeError == null) { storeError!! }
         store.navigation.selectedId = selected
+        val writeSeq = ++persistWriteSeq
         store.save(sessions.values.map { it.record }) {
             scope.launch {
-                var cleared = false
-                sessions.values.forEach {
-                    if (it.dispatchStorageBlocked) {
-                        it.dispatchStorageBlocked = false
-                        cleared = true
-                    }
-                }
-                if (cleared) publish()
+                if (onPersistCommitted(writeSeq)) publishDirty()
             }
         }
     }
     private fun persistDurable() {
         check(storeError == null) { storeError!! }
         store.navigation.selectedId = selected
+        val writeSeq = ++persistWriteSeq
         store.saveDurable(sessions.values.map { it.record })
-        sessions.values.forEach { it.dispatchStorageBlocked = false }
+        if (onPersistCommitted(writeSeq) && !inPublishBatch) {
+            scope.launch { if (dirtySessionIds.isNotEmpty()) publishDirty() }
+        }
     }
     private suspend fun persistDurableAsync() {
         check(storeError == null) { storeError!! }
         store.navigation.selectedId = selected
+        val writeSeq = ++persistWriteSeq
         store.saveDurableAsync(sessions.values.map { it.record }, ioDispatcher)
-        sessions.values.forEach { it.dispatchStorageBlocked = false }
+        if (onPersistCommitted(writeSeq) && !inPublishBatch) {
+            scope.launch { if (dirtySessionIds.isNotEmpty()) publishDirty() }
+        }
     }
     private fun inCliMaintenance(s: Live): Boolean = cliMaintenanceJob?.isActive == true && s.record.cli in CliCatalog.bridged
+    private fun isRunning(v: SessionView): Boolean = v.connected && !v.loading && v.activeTurnId != null
     private fun canDispatchLocal(s: Live) = !s.releasing && s.observing && s.view.connected && !s.view.loading && !s.view.configuring && !s.dispatchStorageBlocked &&
         (s.record.cli !in CliCatalog.bridged || s.nativeCli?.canDispatchLocal == true)
     private fun cliServiceUpdateImpact(s: Live): String {
@@ -413,17 +540,146 @@ class SessionController(private val context: Context) : CockpitActions {
             it.view.connected && !it.view.loading && it.view.activeTurnId != null }.map { it.record.cli }
         return tr("更新目标：${s.record.environment} · $task。\n", "Update target: ${s.record.environment} · $task.\n") + NativeCliStatePolicy.serviceUpdateImpact(clis, running)
     }
+    private fun computeDurationSignature(
+        connected: Boolean,
+        loading: Boolean,
+        hydrating: Boolean,
+        activeTurnId: String?,
+        messages: List<ConversationItem>,
+        subAgents: List<SubAgentState>,
+    ): DurationSignature {
+        var hash = 1
+        val prefixEnd = (messages.size - 1).coerceAtLeast(0)
+        for (i in 0 until prefixEnd) {
+            val m = messages[i]
+            hash = 31 * hash + m.id.hashCode()
+            hash = 31 * hash + m.role.hashCode()
+            hash = 31 * hash + m.kind.hashCode()
+            hash = 31 * hash + m.turnId.hashCode()
+            hash = 31 * hash + m.outcome.hashCode()
+            hash = 31 * hash + m.status.hashCode()
+            hash = 31 * hash + m.delivery.hashCode()
+            if (m.kind == "task_plan") {
+                hash = 31 * hash + m.text.hashCode()
+                hash = 31 * hash + m.detail.hashCode()
+            }
+        }
+        val last = messages.lastOrNull()
+        return DurationSignature(
+            connected = connected,
+            loading = loading,
+            hydrating = hydrating,
+            activeTurnId = activeTurnId,
+            subAgents = subAgents,
+            messageCount = messages.size,
+            lastId = last?.id,
+            lastRole = last?.role,
+            lastKind = last?.kind,
+            lastTurnId = last?.turnId,
+            lastOutcome = last?.outcome,
+            lastStatus = last?.status,
+            lastDelivery = last?.delivery,
+            prefixSignature = hash,
+        )
+    }
+    private fun needsLifecycleAttention(s: Live): Boolean {
+        if (s.firstSendPending) return true
+        if (s.record.submissions.isNotEmpty() && !s.dispatchStorageBlocked) {
+            if (s.record.draft.isEmpty() && s.record.images.isEmpty() && s.record.skills.isEmpty() &&
+                s.record.submissions.any { it.durablePersisted && HostQueueTakeback.ready(it) && it.takebackDraftRevision == s.record.draftRevision }
+            ) return true
+            if (canDispatchLocal(s) && s.connectJob?.isActive != true && !s.dispatchingLocal &&
+                s.record.submissions.any(SubmissionLedger::isLocal)
+            ) return true
+        }
+        if (!s.view.connected || !s.observing) {
+            if (backgrounded && s.reconnectJob != null && !hasPendingWork(s)) return true
+            if ((!backgrounded || hasPendingWork(s)) &&
+                !s.releasing && s.observing && !s.view.loading && s.record.threadId != null &&
+                s.nativeCli?.retryable != false && s.reconnectJob?.isActive != true &&
+                s.connectJob?.isActive != true && s.openCode?.recovering != true
+            ) return true
+        } else if (!s.view.loading && s.reconnectDelay != 1000L) {
+            return true
+        }
+        if (s.record.queueDismissals.isNotEmpty() && s.observing && s.view.connected && !s.view.loading &&
+            !s.dispatchStorageBlocked && !s.dismissing && s.connectJob?.isActive != true &&
+            s.record.queueDismissals.any { it.state == "waiting" && dismissalCandidate(s, it) != null }
+        ) return true
+        if (commands.entries.isNotEmpty() && commands.entries.values.any {
+                it.sessionId == s.record.id && it.state !in settledCommandStates
+            }
+        ) return true
+        if (optionalBrowser?.isAgentOperating(s.record.id) == true) return true
+        return false
+    }
     private fun publish() {
+        allSessionsDirty = true
+        sessionsListDirty = true
+        blankDirty = true
+        publishBatch()
+    }
+    private fun publish(dirtySessionId: String) {
+        dirtySessionIds.add(dirtySessionId)
+        publishBatch()
+    }
+    private fun publishDirty() {
+        publishBatch()
+    }
+    private fun publishBlank() {
+        blankDirty = true
+        publishBatch()
+    }
+    private fun publishBatch() {
+        inPublishBatch = true
+        try {
+            publishBatchInner()
+        } finally {
+            inPublishBatch = false
+            if (dirtySessionIds.isNotEmpty()) {
+                scope.launch { if (dirtySessionIds.isNotEmpty()) publishDirty() }
+            }
+        }
+    }
+    private fun publishBatchInner() {
+        val fullPass = allSessionsDirty
+        val batchIds: LinkedHashSet<String>
+        if (fullPass) {
+            allSessionsDirty = false
+            dirtySessionIds.clear()
+            batchIds = LinkedHashSet(sessions.keys)
+        } else {
+            batchIds = LinkedHashSet(dirtySessionIds)
+            dirtySessionIds.clear()
+            for (s in sessions.values) {
+                val id = s.record.id
+                val viewingInForeground = foreground && selected == id && childObservation?.parentId != id
+                if (id !in batchIds && (s.view !== s.lastPublishedView || viewingInForeground != s.wasViewingInForeground || needsLifecycleAttention(s))) {
+                    batchIds.add(id)
+                }
+                if (viewingInForeground && id !in batchIds) {
+                    s.foregroundViewedEpoch++
+                }
+            }
+        }
         var consumptionChanged = false
         var observationChanged = false
         var activityChanged = false
         var durationsChanged = false
-        sessions.values.forEach { s ->
-            val returned = s.record.submissions.firstOrNull { HostQueueTakeback.ready(it) && it.takebackDraftRevision == s.record.draftRevision }
+        var summaryChanged = false
+        val processed = HashSet<String>(batchIds.size * 2)
+        val queue = ArrayDeque<String>(batchIds)
+        while (queue.isNotEmpty()) {
+            val id = queue.removeFirst()
+            if (!processed.add(id)) continue
+            val s = sessions[id] ?: continue
+            val prevProjected = s.lastPublishedView
+            val wasRunning = s.lastPublishedRunning
+            val returned = s.record.submissions.firstOrNull { it.durablePersisted && HostQueueTakeback.ready(it) && it.takebackDraftRevision == s.record.draftRevision }
             if (returned != null && !s.dispatchStorageBlocked && !s.firstSendPending && !s.view.attachments.any { it.busy } &&
                 s.record.draft.isEmpty() && s.record.images.isEmpty() && s.record.skills.isEmpty()) {
                 try { SubmissionLedger.restoreLocalToComposer(s.record, returned.id, ::persistDurable) }
-                catch (failure: SubmissionPersistenceFailure) { s.dispatchStorageBlocked = true; s.view = s.view.copy(error = tr("取回内容已保留，但无法保存到输入框；请稍后点击编辑", "Taken-back content is preserved, but could not be saved to composer; tap Edit shortly")) }
+                catch (failure: SubmissionPersistenceFailure) { markStorageBlocked(s); s.view = s.view.copy(error = tr("取回内容已保留，但无法保存到输入框；请稍后点击编辑", "Taken-back content is preserved, but could not be saved to composer; tap Edit shortly")) }
             }
             val consumedBefore = s.record.submissions.count { it.nativeConsumed }
             if (s.firstSendPending && !s.view.loading && !s.view.connected && s.view.error != null) s.firstSendPending = false
@@ -444,7 +700,7 @@ class SessionController(private val context: Context) : CockpitActions {
                     catch (e: Exception) { s.view = s.view.copy(error = e.message ?: tr("首次发送失败，输入已保留", "Initial send failed; input preserved")) }
                     finally {
                         if (s.firstSendJob === currentCoroutineContext()[Job]) { s.firstSendScheduled = false; s.firstSendJob = null }
-                        publish()
+                        publish(s.record.id)
                     }
                 }
             }
@@ -456,11 +712,11 @@ class SessionController(private val context: Context) : CockpitActions {
                     s.dispatchJob = scope.launch {
                         yield()
                         try {
-                            for (id in s.record.submissions.filter(SubmissionLedger::isLocal).map { it.id }) {
+                            for (subId in s.record.submissions.filter(SubmissionLedger::isLocal).map { it.id }) {
                                 if (s.generation != epoch || !canDispatchLocal(s)) break
-                                val message = SubmissionLedger.find(s.record, id)?.takeIf(SubmissionLedger::isLocal) ?: continue
+                                val message = SubmissionLedger.find(s.record, subId)?.takeIf(SubmissionLedger::isLocal) ?: continue
                                 if (message.settings.any { (key, value) -> settings(s)[key] != value }) {
-                                    SubmissionLedger.rejectLocal(s.record, id, ::persistDurable)
+                                    SubmissionLedger.rejectLocal(s.record, subId, ::persistDurable)
                                     if (s.generation == epoch) s.view = s.view.copy(error = tr("待发消息的会话设置已改变", "Session settings changed for queued message")); continue
                                 }
                                 val input = ManagedSubmission(message.id, message.text, message.images, message.skills, true)
@@ -473,8 +729,8 @@ class SessionController(private val context: Context) : CockpitActions {
                                 } catch (e: CancellationException) { throw e }
                                 catch (e: SubmissionPersistenceFailure) { throw e }
                                 catch (e: Exception) {
-                                    if (SubmissionLedger.find(s.record, id)?.let(SubmissionLedger::isLocal) == true) {
-                                        SubmissionLedger.rejectLocal(s.record, id, ::persistDurable)
+                                    if (SubmissionLedger.find(s.record, subId)?.let(SubmissionLedger::isLocal) == true) {
+                                        SubmissionLedger.rejectLocal(s.record, subId, ::persistDurable)
                                     }
                                     if (s.generation == epoch) s.view = s.view.copy(error = e.message)
                                 }
@@ -482,7 +738,7 @@ class SessionController(private val context: Context) : CockpitActions {
                         } catch (e: CancellationException) { throw e }
                         catch (e: SubmissionPersistenceFailure) {
                             if (s.generation == epoch) {
-                                s.dispatchStorageBlocked = true
+                                markStorageBlocked(s)
                                 s.view = s.view.copy(error = e.message ?: tr("待发未能保存，消息仍保留", "Failed to save queue state; message preserved"))
                             }
                         } catch (e: Exception) {
@@ -491,7 +747,7 @@ class SessionController(private val context: Context) : CockpitActions {
                             }
                         } finally {
                             if (s.dispatchJob === currentCoroutineContext()[Job]) { s.dispatchingLocal = false; s.dispatchJob = null }
-                            publish()
+                            publish(s.record.id)
                         }
                     }
                 }
@@ -510,7 +766,7 @@ class SessionController(private val context: Context) : CockpitActions {
                     finally {
                         if (s.connectJob === currentCoroutineContext()[Job]) s.connectJob = null
                         if (s.reconnectJob === currentCoroutineContext()[Job]) s.reconnectJob = null
-                        publish()
+                        publish(s.record.id)
                     }
                 }
             } else {
@@ -557,46 +813,160 @@ class SessionController(private val context: Context) : CockpitActions {
                 SessionNotificationDecision.None -> if (enteredForegroundView) notificationSink.cancel(s.record.id)
             }
             diagnostics.observe(s.record.id, s.view.error, s.record.submissions, s.record.queueDismissals)
-            if (s.dormant) {
+            val nextCandidate: SessionView = if (s.dormant) {
+                s.lastDurationSignature = null
+                s.lastDurationMessagesRef = null
                 s.durationTracker.reconcile(s.record.processDurations, false, false, false, null, emptyList(), emptyList())
-                val durationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
-                s.view = s.view.copy(
-                    summary = Live.summary(s.record).copy(status = tr("休眠", "Dormant")),
+                if (s.cachedDurationsSnapshot != s.record.processDurations) {
+                    s.cachedDurationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
+                }
+                val candidateSummary = Live.summary(s.record).copy(status = tr("休眠", "Dormant"))
+                val stableSummary = if (prevProjected != null && candidateSummary == prevProjected.summary) prevProjected.summary else candidateSummary
+                val finalDurations = s.cachedDurationsSnapshot
+                s.view.copy(
+                    summary = stableSummary,
                     draft = s.record.draft,
-                    processDurations = if (s.view.processDurations == durationsSnapshot) s.view.processDurations else durationsSnapshot,
+                    processDurations = if (s.view.processDurations === finalDurations) s.view.processDurations else finalDurations,
                 )
             } else {
-                val projectedView = SubmissionLedger.project(s.record, s.view.copy(preparingFirstSend = s.firstSendPending,
-                    cliServiceUpdateImpact = if (s.view.cliServiceUpdateRequired || s.view.cliServiceUpdateAvailable) cliServiceUpdateImpact(s) else "",
-                    summary = Live.summary(s.record).copy(
+                val candidateSummary = Live.summary(s.record).copy(
                     modelLabel = s.models.find { it.id == s.record.model }?.label.orEmpty(),
                     hasUnreadDot = s.record.unread || effectiveRequests.isNotEmpty(),
                     status = when {
-                    (if (s.record.cli != "Codex") s.view.requests.isNotEmpty() else s.requests.isNotEmpty()) -> tr("等待处理", "Action required")
-                    s.view.activeTurnId != null -> if (s.view.connected) tr("执行中", "Running") else tr("执行状态待同步", "Run state syncing")
-                    s.view.connected && codexRequests.isNotEmpty() -> tr("待回答", "Awaiting reply")
-                    s.view.connected -> tr("空闲", "Idle")
-                    s.dormant -> tr("休眠", "Dormant")
-                    else -> tr("未连接", "Disconnected")
-                }), effort = s.record.effort,
-                    messages = effectiveMessages,
-                    subAgents = if (s.record.cli != "Codex") s.view.subAgents else s.subAgents.values(), requests = effectiveRequests,
-                    taskPlan = if (s.record.cli != "Codex") s.view.taskPlan else s.taskPlan,
-                    skills = s.record.skills.toList(),
-                    queueRecovery = s.record.queueTransfer?.let { raw -> val t = JSONObject(raw); QueueRecovery(CodexProjection.inputText(t.getJSONArray("input")), t.getString("phase")) },
-                    attachments = s.record.images.map { Attachment(it.id, it.uri, it.name) } + s.view.attachments.filter { it.busy }), s.deliveryItems).let { view -> view.copy(messages = scopeSessionMessages(s, view.messages)) }
-                if (s.durationTracker.reconcile(
-                        s.record.processDurations,
-                        projectedView.connected,
-                        projectedView.loading,
-                        s.hydrating,
-                        projectedView.activeTurnId,
-                        projectedView.messages,
-                        projectedView.subAgents,
+                        (if (s.record.cli != "Codex") s.view.requests.isNotEmpty() else s.requests.isNotEmpty()) -> tr("等待处理", "Action required")
+                        s.view.activeTurnId != null -> if (s.view.connected) tr("执行中", "Running") else tr("执行状态待同步", "Run state syncing")
+                        s.view.connected && codexRequests.isNotEmpty() -> tr("待回答", "Awaiting reply")
+                        s.view.connected -> tr("空闲", "Idle")
+                        s.dormant -> tr("休眠", "Dormant")
+                        else -> tr("未连接", "Disconnected")
+                    },
+                )
+                val stableSummary = if (prevProjected != null && candidateSummary == prevProjected.summary) prevProjected.summary else candidateSummary
+                val stableSkills = if (s.record.skills.isEmpty()) {
+                    if (prevProjected != null && prevProjected.skills.isEmpty()) prevProjected.skills else emptyList()
+                } else {
+                    val copy = s.record.skills.toList()
+                    if (prevProjected != null && copy == prevProjected.skills) prevProjected.skills else copy
+                }
+                val hasBusyAttachment = s.view.attachments.any { it.busy }
+                val stableAttachments = if (s.record.images.isEmpty() && !hasBusyAttachment) {
+                    if (prevProjected != null && prevProjected.attachments.isEmpty()) prevProjected.attachments else emptyList()
+                } else {
+                    val busy = if (hasBusyAttachment) s.view.attachments.filter { it.busy } else emptyList()
+                    val copy = if (s.record.images.isEmpty()) busy else s.record.images.map { Attachment(it.id, it.uri, it.name) } + busy
+                    if (prevProjected != null && copy == prevProjected.attachments) prevProjected.attachments else copy
+                }
+                val rawSubAgents = if (s.record.cli != "Codex") s.view.subAgents else s.subAgents.values()
+                val stableSubAgents = if (prevProjected != null && rawSubAgents == prevProjected.subAgents) prevProjected.subAgents else rawSubAgents
+                val stableRequests = if (prevProjected != null && effectiveRequests == prevProjected.requests) prevProjected.requests else effectiveRequests
+                val rawTaskPlan = if (s.record.cli != "Codex") s.view.taskPlan else s.taskPlan
+                val rawQueueRecovery = s.record.queueTransfer?.let { raw ->
+                    val t = JSONObject(raw)
+                    QueueRecovery(CodexProjection.inputText(t.getJSONArray("input")), t.getString("phase"))
+                }
+                val stableQueueRecovery = if (prevProjected != null && rawQueueRecovery == prevProjected.queueRecovery) prevProjected.queueRecovery else rawQueueRecovery
+                val impact = if (s.view.cliServiceUpdateRequired || s.view.cliServiceUpdateAvailable) cliServiceUpdateImpact(s) else ""
+                val base = if (
+                    s.view.preparingFirstSend == s.firstSendPending &&
+                    s.view.cliServiceUpdateImpact == impact &&
+                    s.view.summary === stableSummary &&
+                    s.view.effort == s.record.effort &&
+                    s.view.messages === effectiveMessages &&
+                    s.view.subAgents === stableSubAgents &&
+                    s.view.requests === stableRequests &&
+                    s.view.taskPlan == rawTaskPlan &&
+                    s.view.skills === stableSkills &&
+                    s.view.queueRecovery === stableQueueRecovery &&
+                    s.view.attachments === stableAttachments
+                ) {
+                    s.view
+                } else {
+                    s.view.copy(
+                        preparingFirstSend = s.firstSendPending,
+                        cliServiceUpdateImpact = impact,
+                        summary = stableSummary,
+                        effort = s.record.effort,
+                        messages = effectiveMessages,
+                        subAgents = stableSubAgents,
+                        requests = stableRequests,
+                        taskPlan = rawTaskPlan,
+                        skills = stableSkills,
+                        queueRecovery = stableQueueRecovery,
+                        attachments = stableAttachments,
                     )
-                ) durationsChanged = true
-                val durationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
-                s.view = if (projectedView.processDurations == durationsSnapshot) projectedView else projectedView.copy(processDurations = durationsSnapshot)
+                }
+                val rawProjected = SubmissionLedger.project(s.record, base, s.deliveryItems)
+                val stableQueue = if (prevProjected != null && rawProjected.queue == prevProjected.queue) prevProjected.queue else rawProjected.queue
+                val queuedProjected = if (stableQueue === rawProjected.queue) rawProjected else rawProjected.copy(queue = stableQueue)
+                val scopedMessages = scopeSessionMessages(s, queuedProjected.messages)
+                val withScoped = if (scopedMessages === queuedProjected.messages) queuedProjected else queuedProjected.copy(messages = scopedMessages)
+                val prevSig = s.lastDurationSignature
+                val canFastSkipDuration = !fullPass &&
+                    prevSig != null &&
+                    s.lastDurationMessagesRef === withScoped.messages &&
+                    prevSig.connected == withScoped.connected &&
+                    prevSig.loading == withScoped.loading &&
+                    prevSig.hydrating == s.hydrating &&
+                    prevSig.activeTurnId == withScoped.activeTurnId &&
+                    prevSig.subAgents == withScoped.subAgents
+                if (!canFastSkipDuration) {
+                    val durationSig = computeDurationSignature(
+                        withScoped.connected,
+                        withScoped.loading,
+                        s.hydrating,
+                        withScoped.activeTurnId,
+                        withScoped.messages,
+                        withScoped.subAgents,
+                    )
+                    val skipForAssistantDelta = !fullPass &&
+                        prevSig == durationSig &&
+                        durationSig.lastRole == "assistant" &&
+                        durationSig.lastKind != "task_plan"
+                    if (!skipForAssistantDelta) {
+                        if (s.durationTracker.reconcile(
+                                s.record.processDurations,
+                                withScoped.connected,
+                                withScoped.loading,
+                                s.hydrating,
+                                withScoped.activeTurnId,
+                                withScoped.messages,
+                                withScoped.subAgents,
+                            )
+                        ) {
+                            durationsChanged = true
+                            s.cachedDurationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
+                        } else if (fullPass && s.cachedDurationsSnapshot != s.record.processDurations) {
+                            s.cachedDurationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
+                        }
+                        s.lastDurationSignature = durationSig
+                    }
+                    s.lastDurationMessagesRef = withScoped.messages
+                }
+                val finalDurations = s.cachedDurationsSnapshot
+                if (withScoped.processDurations === finalDurations) withScoped else withScoped.copy(processDurations = finalDurations)
+            }
+            val finalView = if (prevProjected != null && nextCandidate == prevProjected) prevProjected else nextCandidate
+            if (prevProjected == null || finalView.summary != prevProjected.summary) {
+                summaryChanged = true
+            }
+            s.view = finalView
+            s.lastPublishedView = finalView
+            val nowRunning = isRunning(finalView)
+            s.lastPublishedRunning = nowRunning
+            if (wasRunning != nowRunning && s.record.cli in CliCatalog.bridged) {
+                val task = NativeCliRuntimePolicy.task(s.record.cli)
+                for (peer in sessions.values) {
+                    val peerId = peer.record.id
+                    if (peerId != id &&
+                        peer.record.environment == s.record.environment &&
+                        peer.record.cli in CliCatalog.bridged &&
+                        NativeCliRuntimePolicy.task(peer.record.cli) == task &&
+                        (peer.view.cliServiceUpdateRequired || peer.view.cliServiceUpdateAvailable) &&
+                        peerId !in processed
+                    ) {
+                        queue.addLast(peerId)
+                    }
+                }
             }
             val observation = SessionIdlePolicy.observationIntent(s.record, s.view, when {
                 s.record.cli == "Codex" -> s.idleConfirmed
@@ -609,6 +979,16 @@ class SessionController(private val context: Context) : CockpitActions {
             }
             scheduleIdleRelease(s)
             consumptionChanged = consumptionChanged || s.record.submissions.count { it.nativeConsumed } != consumedBefore
+            if (dirtySessionIds.isNotEmpty()) {
+                val iter = dirtySessionIds.iterator()
+                while (iter.hasNext()) {
+                    val pendingId = iter.next()
+                    if (pendingId !in processed) {
+                        iter.remove()
+                        queue.addLast(pendingId)
+                    }
+                }
+            }
         }
         if (consumptionChanged || observationChanged || activityChanged || durationsChanged) try { persist() } catch (failure: Exception) {
             current()?.let { it.view = it.view.copy(error = tr("无法保存会话同步状态：${failure.message}", "Failed to save session sync state: ${failure.message}")) }
@@ -632,12 +1012,50 @@ class SessionController(private val context: Context) : CockpitActions {
         } else if (!foreground) {
             syncRootBackgroundWatcher(forceSpawn = false)
         }
-        mutableState.value = mutableState.value.copy(sessions = sortSessionsByActivity(sessions.values.filter { it.record.environment == environment }.map { it.view.summary }),
-            subAgentDetail = projectSubAgentDetail(),
-            selected = sessions[selected]?.view, models = sessions[selected]?.models.orEmpty(),
-            blank = BlankSessionView(blank.key, blank.cli, blank.cwd, blank.text,
-                blank.images.map { Attachment(it.id, it.uri, it.name) } + blankImports, blank.skills.toList()),
-            error = storeError ?: mutableState.value.error)
+        val nextSessions = if (fullPass || sessionsListDirty || summaryChanged || cachedSessionsEnv != environment || cachedTotalSessionCount != sessions.size) {
+            val candidate = sortSessionsByActivity(sessions.values.filter { it.record.environment == environment }.map { it.view.summary })
+            sessionsListDirty = false
+            cachedSessionsEnv = environment
+            cachedTotalSessionCount = sessions.size
+            if (candidate == cachedSessionsList) cachedSessionsList else candidate.also { cachedSessionsList = it }
+        } else {
+            cachedSessionsList
+        }
+        val nextBlank = if (fullPass || blankDirty || cachedBlankView == null) {
+            val candidate = BlankSessionView(
+                blank.key,
+                blank.cli,
+                blank.cwd,
+                blank.text,
+                blank.images.map { Attachment(it.id, it.uri, it.name) } + blankImports,
+                blank.skills.toList(),
+            )
+            blankDirty = false
+            if (candidate == cachedBlankView) cachedBlankView!! else candidate.also { cachedBlankView = it }
+        } else {
+            cachedBlankView!!
+        }
+        val curState = mutableState.value
+        val nextSubAgent = projectSubAgentDetail()
+        val nextSelected = sessions[selected]?.view
+        val nextModels = sessions[selected]?.models.orEmpty()
+        val nextError = storeError ?: curState.error
+        if (nextSessions !== curState.sessions ||
+            nextSubAgent !== curState.subAgentDetail ||
+            nextSelected !== curState.selected ||
+            nextModels !== curState.models ||
+            nextBlank !== curState.blank ||
+            nextError != curState.error
+        ) {
+            mutableState.value = curState.copy(
+                sessions = nextSessions,
+                subAgentDetail = nextSubAgent,
+                selected = nextSelected,
+                models = nextModels,
+                blank = nextBlank,
+                error = nextError,
+            )
+        }
     }
     private fun readForegroundTerminalSnapshot(): ForegroundTerminalSnapshot? {
         val file = java.io.File(java.io.File(context.filesDir, "runtime"), "foreground-terminal.json")
@@ -695,8 +1113,8 @@ class SessionController(private val context: Context) : CockpitActions {
             s.firstSendPending ||
             s.dispatchingLocal ||
             SubmissionLedger.pending(s.record) ||
-            s.view.subAgents.any { it.status !in setOf("succeeded", "completed", "failed", "cancelled", "closed", "aborted") } ||
-            s.view.messages.any { it.kind == "tool" && it.status in setOf("running", "in_progress", "pending") }
+            s.view.subAgents.any { it.status !in completedSubAgentStates } ||
+            s.view.messages.any { it.kind == "tool" && it.status in activeToolStatuses }
 
     private fun canReleaseIdle(
         s: Live,
@@ -760,7 +1178,7 @@ class SessionController(private val context: Context) : CockpitActions {
             finally {
                 s.releasing = false
                 if (s.idleJob === currentCoroutineContext()[Job]) s.idleJob = null
-                publish()
+                publish(s.record.id)
             }
         }
     }
@@ -850,7 +1268,11 @@ class SessionController(private val context: Context) : CockpitActions {
         s.models = emptyList(); s.queueRaw = emptyList(); s.tokens = emptyList(); s.limits = emptyList(); s.rolloutPath = null; s.taskPlan = null
         s.settingsWaiter?.cancel(); s.settingsWaiter = null; s.settingsExpected = null
         s.idleJob = null
+        s.lastDurationSignature = null
+        s.lastDurationMessagesRef = null
+        s.cachedDurationsSnapshot = if (s.record.processDurations.isEmpty()) emptyMap() else LinkedHashMap(s.record.processDurations)
         s.view = SessionView(Live.summary(s.record), connection = tr("休眠", "Dormant"), draft = s.record.draft, effort = s.record.effort)
+        markSessionDirty(s.record.id)
         if (wasOpenCode) syncOpenCodeDaemonIdleTimer()
         if (wasManagedCodex) syncCodexDaemonIdleTimer()
     }
@@ -860,13 +1282,22 @@ class SessionController(private val context: Context) : CockpitActions {
         catch (failure: Exception) { s.view = s.view.copy(error = tr("无法保存发送状态，输入已保留：${failure.message}", "Failed to save send state (input preserved): ${failure.message}")) }
     }
     private fun current() = sessions[selected]
-    private fun asyncQuestions(s: Live) = CodexAsyncQuestions.pending(
-        s.items.values,
-        s.queueRaw.map { CodexProjection.inputText(it.optJSONArray("input") ?: JSONArray()) },
-        s.record.submissions.map { CodexAsyncQuestions.Submission(it.text, it.state) },
-        s.record.dismissedAsyncQuestionItems,
-    )
-    private fun codexRequests(s: Live) = s.requests.values.map { it.view() } + asyncQuestions(s)
+    private fun asyncQuestions(s: Live): List<UserRequest> {
+        if (!s.items.hasAnyAsyncQuestions()) return emptyList()
+        return CodexAsyncQuestions.pending(
+            s.items.values,
+            s.queueRaw.map { CodexProjection.inputText(it.optJSONArray("input") ?: JSONArray()) },
+            s.record.submissions.map { CodexAsyncQuestions.Submission(it.text, it.state) },
+            s.record.dismissedAsyncQuestionItems,
+        )
+    }
+    private fun codexRequests(s: Live): List<UserRequest> {
+        if (s.requests.isEmpty() && !s.items.hasAnyAsyncQuestions()) return emptyList()
+        val async = asyncQuestions(s)
+        if (s.requests.isEmpty()) return async
+        val direct = s.requests.values.map { it.view() }
+        return if (async.isEmpty()) direct else direct + async
+    }
     private fun launch(s: Live? = current(), block: suspend () -> Unit): Job {
         val epoch = s?.generation
         return scope.launch {
@@ -877,7 +1308,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 if (s != null) { if (s.generation == epoch) s.view = s.view.copy(error = message, sending = false, loading = false) }
                 else mutableState.value = mutableState.value.copy(error = message, creating = false)
             }
-            finally { publish() }
+            finally { if (s != null) publish(s.record.id) else publishBlank() }
         }
     }
 
@@ -919,7 +1350,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 }
             } finally {
                 if (s.connectJob === currentCoroutineContext()[Job]) s.connectJob = null
-                publish()
+                publish(s.record.id)
             }
         }
         s.connectJob = job; job.start()
@@ -1011,7 +1442,7 @@ class SessionController(private val context: Context) : CockpitActions {
                     s.view = s.view.copy(error = tr("无法保存命令状态：${e.message}", "Failed to save command state: ${e.message}"))
                 }
                 if ((!s.view.connected && !s.view.loading && !s.observing) || (s.releasing && !inCliMaintenance(s))) startObservation(s)
-                publish()
+                publish(s.record.id)
                 commandInfo(entry)
             }
             "status" -> if (request.has("requestId")) {
@@ -1056,10 +1487,14 @@ class SessionController(private val context: Context) : CockpitActions {
         request.optString("title").takeIf { it.isNotBlank() }?.let { SessionTitlePolicy.rename(record, it) }
         val s = Live(record); sessions[id] = s
         try { persist() } catch (e: Exception) { sessions.remove(id); throw e }
-        publish(); return s
+        sessionsListDirty = true
+        publish(id); return s
     }
     private fun settleCommands(s: Live) {
-        for (entry in commands.entries.values.filter { it.sessionId == s.record.id && it.state !in setOf("accepted", "ready", "rejected") }) {
+        if (commands.entries.isEmpty()) return
+        val pending = commands.entries.values.filter { it.sessionId == s.record.id && it.state !in settledCommandStates }
+        if (pending.isEmpty()) return
+        for (entry in pending) {
             val result = if (entry.submissionId != null) when {
                 s.record.deliveryResults.containsKey(entry.submissionId) -> when (s.record.deliveryResults[entry.submissionId]) { "" -> "accepted"; "rejected" -> "rejected"; else -> "unknown" }
                 SubmissionLedger.find(s.record, entry.submissionId) != null -> when (SubmissionLedger.find(s.record, entry.submissionId)!!.state) {
@@ -1073,7 +1508,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 s.view.error != null -> "error"
                 else -> entry.state
             }
-            try { commands.updateAsync(entry, result, if (result in setOf("error", "rejected")) s.view.error else null) }
+            try { commands.updateAsync(entry, result, if (result in errorOrRejectedStates) s.view.error else null) }
             catch (e: Exception) { s.view = s.view.copy(error = tr("无法保存命令状态：${e.message}", "Failed to save command state: ${e.message}")) }
         }
     }
@@ -1127,6 +1562,8 @@ class SessionController(private val context: Context) : CockpitActions {
         s.openCode?.close(); s.openCode = null
         s.nativeCli?.close(); s.nativeCli = null
         sessions.remove(s.record.id)
+        dirtySessionIds.remove(s.record.id)
+        sessionsListDirty = true
         if (destroyBackend && cli in CliCatalog.bridged) {
             scope.launch(Dispatchers.IO) {
                 runtime.destroyBridgedSessionIfRunning(cli, env, sessionId, knownEndpoint, deleteState = true)
@@ -1147,7 +1584,7 @@ class SessionController(private val context: Context) : CockpitActions {
         } catch (failure: Exception) {
             store.navigation.selectedId = previousSelection
             previous.view = previous.view.copy(error = tr("无法清理空会话，原会话已保留：${CodexCapabilities.redact(failure.message ?: "保存失败")}", "Failed to clean up empty session (preserved): ${CodexCapabilities.redact(failure.message ?: "save failed")}"))
-            publish()
+            publish(previous.record.id)
             return false
         }
         disposeSession(previous, destroyBackend = true)
@@ -1167,11 +1604,14 @@ class SessionController(private val context: Context) : CockpitActions {
         val r = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), cli, title, environment, cwd, model, threadId, initialPermission = initialPermission)
         r.lastActiveAt = activityClock.next()
         if (!prunePreviousIfEmpty(r.id)) return
+        val prevSelected = selected
         val s = Live(r); sessions[r.id] = s; selected = r.id
+        prevSelected?.let(::markSessionDirty)
+        sessionsListDirty = true
         previewCoordinator.resetStackOnly()
         mutableState.value = mutableState.value.copy(error = null, filePreview = null, browserOpen = false)
         preferences.edit().putString("session", r.id).apply()
-        startObservation(s, beforeConnect = ::persist); publish()
+        startObservation(s, beforeConnect = ::persist); publish(r.id)
     }
     override fun openSession(id: String) {
         val s = sessions[id]?.takeIf { it.record.environment == environment } ?: return
@@ -1179,7 +1619,10 @@ class SessionController(private val context: Context) : CockpitActions {
         clearSubAgentObservation()
         fileGeneration++; previewCoordinator.resetStackOnly(); inventoryGeneration++
         mutableState.value = mutableState.value.copy(fileBrowser = null, filePreview = null, inventory = null, plugins = PluginCatalog(), browserOpen = false)
-        selected = id; preferences.edit().putString("session", id).apply(); saveNavigation(); publish()
+        val prevSelected = selected
+        selected = id
+        prevSelected?.let(::markSessionDirty)
+        preferences.edit().putString("session", id).apply(); saveNavigation(); publish(id)
         if (!inCliMaintenance(s) && (s.releasing || (!s.view.connected && !s.view.loading && s.openCode?.recovering != true))) startObservation(s)
     }
     override fun openSubAgent(parentSessionId: String, agentId: String) {
@@ -1195,9 +1638,13 @@ class SessionController(private val context: Context) : CockpitActions {
             parent.generation,
             SubAgentDetailView(parentSessionId, agent, loading = !parent.view.connected || parent.view.loading || parent.hydrating),
         )
-        publish()
+        publish(parentSessionId)
     }
-    override fun closeSubAgent() { clearSubAgentObservation(); publish() }
+    override fun closeSubAgent() {
+        val parentId = childObservation?.parentId
+        clearSubAgentObservation()
+        if (parentId != null) publish(parentId) else publishDirty()
+    }
     private fun clearSubAgentObservation() {
         val previous = childObservation; childObservation = null
         previous?.let { sessions[it.parentId]?.openCode?.closeSubAgentRead(it.childId) }
@@ -1256,13 +1703,13 @@ class SessionController(private val context: Context) : CockpitActions {
                         }
                         if (!foreground || !ownsChildObservation(observation, parent)) return@launch
                         observation.detail = detail.copy(loading = false)
-                        publish()
+                        publish(parent.record.id)
                     } catch (failure: CancellationException) { throw failure }
                     catch (failure: Exception) {
                         if (ownsChildObservation(observation, parent)) {
                             observation.detail = observation.detail.copy(loading = false)
                             parent.view = parent.view.copy(error = tr("子代理读取失败：${CodexCapabilities.redact(failure.message ?: "未知错误")}", "Failed to load sub-agent: ${CodexCapabilities.redact(failure.message ?: "unknown error")}"))
-                            publish()
+                            publish(parent.record.id)
                         }
                         return@launch
                     }
@@ -1336,10 +1783,10 @@ class SessionController(private val context: Context) : CockpitActions {
         return sessions.values.mapNotNull { s ->
             if (s.record.environment != expectedEnv) return@mapNotNull null
             val activeSubAgent = s.view.subAgents.any {
-                it.status !in setOf("succeeded", "completed", "failed", "cancelled", "closed", "aborted")
+                it.status !in completedSubAgentStates
             }
             val activeTool = s.view.messages.any {
-                it.kind == "tool" && it.status in setOf("running", "in_progress", "pending")
+                it.kind == "tool" && it.status in activeToolStatuses
             }
             val awaitingOnlyApproval = s.view.requests.isNotEmpty() &&
                 !activeSubAgent &&
@@ -1475,9 +1922,9 @@ class SessionController(private val context: Context) : CockpitActions {
     }
     override fun showSessions() {
         val previous = current()
-        previous?.record?.let { blank.cli = it.cli; blank.cwd = it.cwd }
+        previous?.record?.let { blank.cli = it.cli; blank.cwd = it.cwd; blankDirty = true }
         if (!prunePreviousIfEmpty(null)) return
-        enterBlank(previousSession = previous); saveNavigation(); publish()
+        enterBlank(previousSession = previous); saveNavigation(); publishBlank()
     }
     private fun rememberNativePermission(record: SessionRecord, permission: String) {
         if (record.cli != "Antigravity" || record.nativeProtocol != "antigravity-agy-acp") return
@@ -1513,7 +1960,11 @@ class SessionController(private val context: Context) : CockpitActions {
 
     private fun enterBlank(previousSession: Live? = current()) {
         val agySkipPermissions = rememberedAntigravitySkipPermissions(previousSession)
-        selected = null; blank.key = UUID.randomUUID().toString()
+        val prevSelected = selected
+        selected = null
+        prevSelected?.let(::markSessionDirty)
+        blank.key = UUID.randomUUID().toString()
+        blankDirty = true
         fileGeneration++; previewCoordinator.resetStackOnly(); inventoryGeneration++
         mutableState.value = mutableState.value.copy(fileBrowser = null, filePreview = null, inventory = null, plugins = PluginCatalog(), browserOpen = false)
         if (foreground && blank.cli == "Antigravity") {
@@ -1537,7 +1988,7 @@ class SessionController(private val context: Context) : CockpitActions {
         val target = current()?.takeIf { it.view.cliServiceUpdateRequired || it.view.cliServiceUpdateAvailable } ?: return
         if (cliMaintenanceJob?.isActive == true) return
         try { persist() } catch (failure: Exception) {
-            target.view = target.view.copy(error = tr("无法保存会话，CLI 服务未停止：${failure.message}", "Failed to save session; CLI service was not stopped: ${failure.message}")); publish(); return
+            target.view = target.view.copy(error = tr("无法保存会话，CLI 服务未停止：${failure.message}", "Failed to save session; CLI service was not stopped: ${failure.message}")); publish(target.record.id); return
         }
         val task = NativeCliRuntimePolicy.task(target.record.cli)
         val affected = sessions.values.filter { it.record.environment == target.record.environment && it.record.cli in CliCatalog.bridged && NativeCliRuntimePolicy.task(it.record.cli) == task }
@@ -1602,16 +2053,19 @@ class SessionController(private val context: Context) : CockpitActions {
             connection = tr("连接运行环境…", "Connecting to runtime…"),
             error = null,
         )
-        publish()
+        publish(s.record.id)
         if (s.record.cli in CliCatalog.bridged) {
             val cachedModels = s.models.takeIf { s.nativeCli?.catalogIdentity == NativeCliCatalogIdentity.of(s.record) }.orEmpty()
             s.nativeCli?.close()
             val adapter = NativeCliSession(s.record, runtime, ::persist,
                 bindBrowser = { browser.bind(s.record.id, it) },
-                changed = { view, models -> if (s.observing && s.generation == epoch) { s.nativeCli?.endpoint?.let { s.endpoint = it }; s.view = view; s.models = models; publish() } },
+                changed = { view, models -> if (s.observing && s.generation == epoch) { s.nativeCli?.endpoint?.let { s.endpoint = it }; s.view = view; s.models = models; publish(s.record.id) } },
                 initialModels = cachedModels, resetCatalogOnSnapshot = recoverExternal,
                 persistCheckpoint = ::persistDurable,
-                onPermissionConfigured = { permission -> rememberNativePermission(s.record, permission) }).also { s.nativeCli = it }
+                onPermissionConfigured = { permission -> rememberNativePermission(s.record, permission) },
+                persistCheckpointAsync = ::persistDurableAsync,
+                onPersistenceBlocked = { markStorageBlocked(s) },
+                submissionMutex = s.submissionMutex).also { s.nativeCli = it }
             adapter.connect()
             currentCoroutineContext().ensureActive()
             if (!s.observing || s.generation != epoch) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
@@ -1627,9 +2081,12 @@ class SessionController(private val context: Context) : CockpitActions {
             s.openCode?.close()
             val adapter = OpenCodeSession(s.record, runtime, ::persist,
                 bindBrowser = { browser.bind(s.record.id, it) },
-                changed = { view, models -> if (s.observing && s.generation == epoch) { s.openCode?.endpoint?.let { s.endpoint = it; lastOpenCodeEndpoint = it }; s.view = view; s.models = models; publish() } },
+                changed = { view, models -> if (s.observing && s.generation == epoch) { s.openCode?.endpoint?.let { s.endpoint = it; lastOpenCodeEndpoint = it }; s.view = view; s.models = models; publish(s.record.id) } },
                 childChanged = { id -> childObservation?.takeIf { it.parentId == s.record.id && it.childId == id }?.signals?.trySend(Unit) },
-                persistCheckpoint = ::persistDurable).also { s.openCode = it }
+                persistCheckpoint = ::persistDurable,
+                persistCheckpointAsync = ::persistDurableAsync,
+                onPersistenceBlocked = { markStorageBlocked(s) },
+                submissionMutex = s.submissionMutex).also { s.openCode = it }
             adapter.connect()
             currentCoroutineContext().ensureActive()
             if (!s.observing || s.generation != epoch) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
@@ -1662,7 +2119,7 @@ class SessionController(private val context: Context) : CockpitActions {
             onDisconnect = { failure -> scope.launch { if (s.observing && s.generation == epoch && s.rpc === rpc) {
                 s.deltaPublishJob?.cancel(); s.deltaPublishJob = null
                 s.view = s.view.copy(connected = false, connection = tr("连接中断 · 任务状态待同步", "Disconnected · Task state syncing"), loading = false, sending = false, error = failure.message)
-                s.requests.clear(); publish()
+                s.requests.clear(); publish(s.record.id)
             } } })
         s.rpc = rpc; s.hydrating = true
         var succeeded = false
@@ -1766,7 +2223,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 s.hydrationBoundary.clear()
                 reconcileCodexUnconfirmedIdle(s)
             }
-            publish()
+            publish(s.record.id)
         }
     }
 
@@ -1890,7 +2347,7 @@ class SessionController(private val context: Context) : CockpitActions {
             cursor = if (nextCursor != null && seenCursors.add(nextCursor)) nextCursor else null
         } while (cursor != null)
         applyQueue(s, queue)
-        publish()
+        publish(s.record.id)
     }
     private suspend fun reconcileCodexSubmission(s: Live, id: String, rpc: CodexRpc, epoch: Int) {
         var cursor: String? = null
@@ -1902,7 +2359,7 @@ class SessionController(private val context: Context) : CockpitActions {
             val row = page.optJSONArray("data")?.objects()?.firstOrNull { value -> value.optJSONObject("item")?.let {
                 it.optString("type") == "userMessage" && (CodexProjection.clientMessageId(it) ?: s.nativeToClientId[it.optString("id")] ?: it.optString("id")) == id
             } == true }
-            if (row != null) { putItem(s, row.getJSONObject("item"), completed = !row.isNull("completedAtMs"), turnId = row.optString("turnId")); publish(); return }
+            if (row != null) { putItem(s, row.getJSONObject("item"), completed = !row.isNull("completedAtMs"), turnId = row.optString("turnId")); publish(s.record.id); return }
             val nextCursor = page.stringOrNull("nextCursor")
             cursor = if (nextCursor != null && seenCursors.add(nextCursor)) nextCursor else null
         } while (cursor != null)
@@ -1985,15 +2442,15 @@ class SessionController(private val context: Context) : CockpitActions {
         if (!isDelta) {
             s.deltaPublishJob?.cancel()
             s.deltaPublishJob = null
-            s.lastCodexPublishNs = System.nanoTime()
-            publish()
+            s.lastCodexPublishNs = 0L
+            publish(s.record.id)
             return
         }
         val now = System.nanoTime()
         val elapsedMs = if (s.lastCodexPublishNs == 0L) Long.MAX_VALUE else (now - s.lastCodexPublishNs) / 1_000_000L
         if (elapsedMs >= 40L && s.deltaPublishJob?.isActive != true) {
             s.lastCodexPublishNs = now
-            publish()
+            publish(s.record.id)
         } else if (s.deltaPublishJob?.isActive != true) {
             val epoch = s.generation
             val waitMs = (40L - elapsedMs).coerceIn(1L, 40L)
@@ -2001,7 +2458,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 delay(waitMs)
                 s.deltaPublishJob = null
                 s.lastCodexPublishNs = System.nanoTime()
-                if (sessions[s.record.id] === s && s.observing && s.generation == epoch) publish()
+                if (sessions[s.record.id] === s && s.observing && s.generation == epoch) publish(s.record.id)
             }
         }
     }
@@ -2202,13 +2659,13 @@ class SessionController(private val context: Context) : CockpitActions {
                         if (!s.subAgents.metadata(thread)) {
                             s.requests.entries.removeAll { it.value.threadId == agent.id }
                         }
-                        publish()
+                        publish(s.record.id)
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: RpcRejected) {  }
                 catch (e: Exception) {
                     if (s.generation == epoch && rpc.connected) {
-                        s.view = s.view.copy(error = tr("子代理名称读取失败，请重连同步：${e.message}", "Failed to read sub-agent name; reconnect to sync: ${e.message}")); publish()
+                        s.view = s.view.copy(error = tr("子代理名称读取失败，请重连同步：${e.message}", "Failed to read sub-agent name; reconnect to sync: ${e.message}")); publish(s.record.id)
                     }
                 }
             }
@@ -2224,18 +2681,26 @@ class SessionController(private val context: Context) : CockpitActions {
     override fun draft(text: String) {
         val s = current()
         if (s?.firstSendPending == true) return
-        if (s == null) blank.text = text else {
+        if (s == null) {
+            blank.text = text
+            blankDirty = true
+        } else {
             if (s.record.draft != text) s.record.draftRevision++
             s.record.draft = text
         }
         saveJob?.cancel(); saveJob = scope.launch {
             delay(250)
             try { persist() } catch (e: Exception) {
-                if (s != null) s.view = s.view.copy(error = e.message) else mutableState.value = mutableState.value.copy(error = e.message)
-                publish()
+                if (s != null) {
+                    s.view = s.view.copy(error = e.message)
+                    publish(s.record.id)
+                } else {
+                    mutableState.value = mutableState.value.copy(error = e.message)
+                    publishBlank()
+                }
             }
         }
-        publish()
+        if (s != null) publish(s.record.id) else publishBlank()
     }
     fun appendDraft(sessionId: String, text: String) {
         val s = sessions[sessionId]?.takeIf { it.record.environment == environment } ?: return
@@ -2247,16 +2712,16 @@ class SessionController(private val context: Context) : CockpitActions {
             delay(250)
             try { persist() } catch (e: Exception) {
                 s.view = s.view.copy(error = e.message)
-                publish()
+                publish(s.record.id)
             }
         }
-        publish()
+        publish(s.record.id)
     }
     override fun addImage(uri: String) {
         val s = current()
         if (s == null) {
             val id = UUID.randomUUID().toString(); val key = blank.key
-            blankImports += Attachment(id, uri, tr("导入图片…", "Importing image…"), true); publish()
+            blankImports += Attachment(id, uri, tr("导入图片…", "Importing image…"), true); publishBlank()
             launch(null) {
                 try {
                     val path = runtime.importImage(environment, Uri.parse(uri))
@@ -2269,7 +2734,7 @@ class SessionController(private val context: Context) : CockpitActions {
         }
         if (s.firstSendPending) return
         val id = UUID.randomUUID().toString()
-        s.view = s.view.copy(attachments = s.view.attachments + Attachment(id, uri, tr("导入图片…", "Importing image…"), true)); publish()
+        s.view = s.view.copy(attachments = s.view.attachments + Attachment(id, uri, tr("导入图片…", "Importing image…"), true)); publish(s.record.id)
         launch(s) {
             try {
                 val path = runtime.importImage(s.record.environment, Uri.parse(uri))
@@ -2290,24 +2755,39 @@ class SessionController(private val context: Context) : CockpitActions {
         if (s.firstSendPending) return
         if (s.nativeCli?.retryable == false && !s.view.connected) {
             s.view = s.view.copy(error = s.view.error ?: tr("CLI 尚未就绪，请在原生 CLI 处理后重新连接；输入已保留", "CLI is not ready; resolve in native CLI and reconnect (input preserved)"))
-            publish(); return
+            publish(s.record.id); return
         }
         if (s.record.cli == "Grok Build" && s.record.threadId == null && !s.view.connected && !s.view.loading && s.view.error != null) {
             if (!s.view.error.orEmpty().let { it.contains("重新连接") || it.contains("reconnect", ignoreCase = true) }) s.view = s.view.copy(error = "${s.view.error}\n" + tr("请处理后重新连接；未发送的输入仍保留。", "Resolve the issue and reconnect; unsent input is preserved."))
-            publish(); return
+            publish(s.record.id); return
         }
         if (!s.view.connected || s.view.loading || s.releasing) {
             if (s.view.attachments.any { it.busy } || (s.record.draft.isBlank() && s.record.images.isEmpty() && s.record.skills.isEmpty())) return
             if (s.view.activeTurnId == null) s.userStoppedTurn = false
             val id = if (s.record.cli == "OpenCode") "msg_" + UUID.randomUUID().toString().replace("-", "") else UUID.randomUUID().toString()
-            try {
-                SubmissionLedger.checkpoint(s.record, id, ::persistDurable) {
-                    SubmissionLedger.begin(s.record, id, settings = settings(s), busy = true)
-                    SubmissionLedger.state(s.record, id, "local")
+            val capturedSettings = settings(s)
+            launch(s) {
+                SubmissionLedger.admitAsync<Unit>(
+                    record = s.record,
+                    id = id,
+                    mutex = s.submissionMutex,
+                    persistAsync = ::persistDurableAsync,
+                    initialBusy = true,
+                    initialDispatchNow = false,
+                    settings = capturedSettings,
+                    onOptimisticUpdated = {
+                        if (!s.view.loading && (!s.observing || (s.releasing && !inCliMaintenance(s)))) startObservation(s)
+                        publish(s.record.id)
+                    },
+                    onPersistenceFailed = { markStorageBlocked(s) },
+                    onQueuedLocal = { publish(s.record.id) },
+                    setSending = {},
+                    isRejected = { false },
+                ) {
+                    OptimisticSubmissionPlan(dispatchNow = false, busy = true)
                 }
-            } catch (e: SubmissionPersistenceFailure) { s.view = s.view.copy(error = e.message); publish(); return }
-            if (!s.view.loading && (!s.observing || (s.releasing && !inCliMaintenance(s)))) startObservation(s)
-            publish(); return
+            }
+            return
         }
         if (s.view.activeTurnId == null) s.userStoppedTurn = false
         if (s.record.cli in CliCatalog.bridged) { if (!s.view.attachments.any { it.busy }) s.nativeCli?.submit(steer); return }
@@ -2322,19 +2802,25 @@ class SessionController(private val context: Context) : CockpitActions {
         val record = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), blank.cli, "", environment, blank.cwd, "", null, initialPermission = initialPermission)
         record.lastActiveAt = activityClock.next()
         record.draft = blank.text; record.images.addAll(blank.images); record.skills.addAll(blank.skills)
+        val prevSelected = selected
         val s = Live(record).apply { firstSendPending = true }
         sessions[record.id] = s; selected = record.id
+        prevSelected?.let(::markSessionDirty)
+        sessionsListDirty = true
+        blankDirty = true
         previewCoordinator.resetStackOnly()
         mutableState.value = mutableState.value.copy(error = null, filePreview = null)
         blank.text = ""; blank.images.clear(); blank.skills.clear()
         try { persist() } catch (e: Exception) {
             sessions.remove(record.id); selected = null
+            sessionsListDirty = true
+            blankDirty = true
             store.navigation.selectedId = null
             blank.text = record.draft; blank.images.addAll(record.images); blank.skills.addAll(record.skills)
-            mutableState.value = mutableState.value.copy(error = tr("无法创建会话，输入已保留：${e.message}", "Failed to create session (input preserved): ${e.message}")); publish(); return
+            mutableState.value = mutableState.value.copy(error = tr("无法创建会话，输入已保留：${e.message}", "Failed to create session (input preserved): ${e.message}")); publishBlank(); return
         }
         preferences.edit().putString("session", record.id).apply()
-        startObservation(s); publish()
+        startObservation(s); publish(record.id)
     }
     private suspend fun submitCodex(s: Live, steer: Boolean, external: ManagedSubmission? = null) {
         check(s.view.connected && !s.view.configuring) { tr("会话尚未连接或正在更新设置", "Session is disconnected or updating settings") }
@@ -2343,26 +2829,31 @@ class SessionController(private val context: Context) : CockpitActions {
         val skills = external?.skills ?: s.record.skills.toList()
         check(text.isNotBlank() || images.isNotEmpty() || skills.isNotEmpty()) { tr("请输入消息或添加图片", "Enter a message or attach an image") }
         if (images.isNotEmpty()) check(s.models.firstOrNull { it.id == s.record.model }?.supportsImages == true) { tr("当前模型未声明图片能力，请选择支持图片的模型", "Current model does not support images; select an image-capable model") }
-        val turn = s.view.activeTurnId
-        val doSteer = turn != null && !s.queueNeedsExplicitStart
-        val resumeStoppedQueue = !doSteer && turn == null && s.queueNeedsExplicitStart
+        val initialTurn = s.view.activeTurnId
         val id = external?.id ?: UUID.randomUUID().toString()
         val input = if (CodexAsyncQuestions.replies(text).isNotEmpty()) JSONArray().put(obj("type" to "text", "text" to text))
             else CodexProjection.inputs(text, images, s.record.cwd)
         skills.forEach { input.put(obj("type" to "skill", "name" to it.name, "path" to it.path)) }
         val carrier = s.rpc!!; val epoch = s.generation; var reconcile = false
+        var dispatchTurn: String? = initialTurn
+        var dispatchResumeStoppedQueue = false
         try {
-            SubmissionLedger.admit(
+            SubmissionLedger.admitAsync(
                 record = s.record,
                 id = id,
-                persist = ::persistDurable,
+                mutex = s.submissionMutex,
+                persistAsync = ::persistDurableAsync,
                 input = external,
-                busy = turn != null,
+                initialBusy = initialTurn != null,
+                settings = settings(s),
+                onOptimisticUpdated = { publish(s.record.id) },
+                onPersistenceFailed = { markStorageBlocked(s) },
+                onQueuedLocal = { publish(s.record.id) },
                 setSending = { sending ->
                     if (sending) {
                         s.admitting.add(id)
                         s.view = s.view.copy(sending = true, awaitingHandshake = s.view.activeTurnId == null, error = null)
-                        publish()
+                        publish(s.record.id)
                     } else {
                         s.admitting.remove(id)
                         if (s.generation == epoch) s.view = s.view.copy(sending = false, awaitingHandshake = false)
@@ -2370,12 +2861,13 @@ class SessionController(private val context: Context) : CockpitActions {
                 },
                 isRejected = { it is RpcRejected },
                 rethrowAcceptedRejection = true,
+                releaseMutexBeforeReply = false,
                 onUnknown = { reconcile = true },
                 onResponse = { response ->
                     reconcile = true
                     clearSubmission(s, id)
-                    publish()
-                    val idleDirect = turn == null && !resumeStoppedQueue && !s.queueNeedsExplicitStart &&
+                    publish(s.record.id)
+                    val idleDirect = dispatchTurn == null && !dispatchResumeStoppedQueue && !s.queueNeedsExplicitStart &&
                         SubmissionLedger.find(s.record, id)?.queuePresentation == false
                     response.optJSONObject("queuedSubmission")?.let { queued ->
                         check(queued.stringOrNull("clientUserMessageId").let { it == null || it == id }) { tr("原生队列返回了不同提交身份", "Native queue returned a mismatched submission ID") }
@@ -2385,9 +2877,9 @@ class SessionController(private val context: Context) : CockpitActions {
                                 applyQueue(s, s.queueRaw.filterNot { it.optString("id") == queued.optString("id") } + queued)
                             }
                         }
-                        publish()
+                        publish(s.record.id)
                     }
-                    if (resumeStoppedQueue && s.queueNeedsExplicitStart && s.view.activeTurnId == null &&
+                    if (dispatchResumeStoppedQueue && s.queueNeedsExplicitStart && s.view.activeTurnId == null &&
                         SubmissionLedger.find(s.record, id)?.dismissed != true) {
                         val queuedId = response.optJSONObject("queuedSubmission")?.stringOrNull("id")
                             ?: error(tr("CLI 已受理消息，但未返回可启动的队列 ID；不会重新发送", "CLI accepted message without returning a startable queue ID; will not resend"))
@@ -2400,9 +2892,26 @@ class SessionController(private val context: Context) : CockpitActions {
                     }
                 },
             ) {
-                val params = obj("threadId" to s.record.threadId, "clientUserMessageId" to id, "input" to input)
-                if (doSteer) params.put("expectedTurnId", turn)
-                s.rpc!!.request(if (doSteer) "turn/steer" else "thread/queue/add", params)
+                val liveRpc = s.rpc
+                if (sessions[s.record.id] !== s || s.generation != epoch || !s.view.connected || s.view.configuring || liveRpc == null || liveRpc !== carrier || !liveRpc.connected) {
+                    OptimisticSubmissionPlan(dispatchNow = false, busy = true)
+                } else {
+                    val liveTurn = s.view.activeTurnId
+                    val doSteer = liveTurn != null && !s.queueNeedsExplicitStart
+                    val resumeStoppedQueue = !doSteer && liveTurn == null && s.queueNeedsExplicitStart
+                    dispatchTurn = liveTurn
+                    dispatchResumeStoppedQueue = resumeStoppedQueue
+                    OptimisticSubmissionPlan(
+                        dispatchNow = true,
+                        busy = liveTurn != null,
+                        send = {
+                            val params = obj("threadId" to s.record.threadId, "clientUserMessageId" to id, "input" to input)
+                            if (doSteer) params.put("expectedTurnId", liveTurn)
+                            liveRpc.request(if (doSteer) "turn/steer" else "thread/queue/add", params)
+                        },
+                        releaseMutexBeforeReply = doSteer,
+                    )
+                }
             }
         } finally {
             if (reconcile && currentCoroutineContext().isActive && s.observing && s.generation == epoch && s.rpc === carrier && carrier.connected) {
@@ -2436,7 +2945,7 @@ class SessionController(private val context: Context) : CockpitActions {
         if (s.view.stopping) return
         val epoch = s.generation
         s.userStoppedTurn = true
-        s.view = s.view.copy(stopping = true); publish()
+        s.view = s.view.copy(stopping = true); publish(s.record.id)
         launch(s) {
             try {
                 s.rpc!!.request("turn/interrupt", obj("threadId" to s.record.threadId, "turnId" to turn))
@@ -2452,7 +2961,7 @@ class SessionController(private val context: Context) : CockpitActions {
     private fun queueMutation(s: Live, block: suspend () -> Unit) {
         if (s.releasing || !s.view.connected || s.view.queueBusy || s.record.queueTransfer != null) return
         val epoch = s.generation
-        s.view = s.view.copy(queueBusy = true); publish()
+        s.view = s.view.copy(queueBusy = true); publish(s.record.id)
         launch(s) {
             try { block() }
             finally { s.view = clearQueueBusyIfSameGeneration(s.view, s.generation, epoch) }
@@ -2463,7 +2972,11 @@ class SessionController(private val context: Context) : CockpitActions {
         s.record.cli == "OpenCode" -> s.openCode?.nativeQueue.orEmpty()
         else -> s.queueRaw.map { QueueEntry(it.getString("id"), "", "", clientUserMessageId = it.stringOrNull("clientUserMessageId")) }
     })
-    private fun dismissalCandidate(s: Live, intent: StoredQueueDismissal) = nativeQueue(s).firstOrNull { it.canRemove && SubmissionLedger.matches(intent, it) }
+    private fun dismissalCandidate(s: Live, intent: StoredQueueDismissal): QueueEntry? {
+        val linkedSubmission = intent.clientUserMessageId?.let { SubmissionLedger.find(s.record, it) }
+        if (linkedSubmission != null && !linkedSubmission.durablePersisted) return null
+        return nativeQueue(s).firstOrNull { it.canRemove && SubmissionLedger.matches(intent, it) }
+    }
     private fun scheduleDismissals(s: Live) {
         if (!s.observing || !s.view.connected || s.view.loading || s.dispatchStorageBlocked || s.dismissing ||
             s.connectJob?.isActive == true || s.record.queueDismissals.none { it.state == "waiting" && dismissalCandidate(s, it) != null }) return
@@ -2503,31 +3016,48 @@ class SessionController(private val context: Context) : CockpitActions {
                     }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { s.dispatchStorageBlocked = true; s.view = s.view.copy(error = tr("无法保存删除状态，原生操作已暂停", "Failed to save removal state; native operation paused")) }
+            catch (e: Exception) { markStorageBlocked(s); s.view = s.view.copy(error = tr("无法保存删除状态，原生操作已暂停", "Failed to save removal state; native operation paused")) }
             finally {
                 if (s.dismissalJob === currentCoroutineContext()[Job]) { s.dismissalJob = null; s.dismissing = false }
-                publish()
+                publish(s.record.id)
             }
         }
     }
     private fun changeLocalQueue(s: Live, id: String, text: String? = null, cancel: Boolean = false): Boolean {
         val message = s.record.submissions.firstOrNull { "submission-${it.id}" == id } ?: return false
         try { SubmissionLedger.changeLocal(s.record, message.id, text, cancel, ::persistDurable) }
-        catch (e: SubmissionPersistenceFailure) { s.dispatchStorageBlocked = true; s.view = s.view.copy(error = e.message) }
+        catch (e: SubmissionPersistenceFailure) { markStorageBlocked(s); s.view = s.view.copy(error = e.message) }
         catch (e: Exception) { s.view = s.view.copy(error = e.message) }
-        publish(); return true
+        publish(s.record.id); return true
     }
     override fun removeQueued(id: String) {
         val s = current() ?: return
         val entry = s.view.queue.firstOrNull { it.id == id } ?: return
+        val unsavedClient = entry.clientUserMessageId ?: s.record.submissions.firstOrNull { "submission-${it.id}" == entry.id }?.id
+        if (unsavedClient != null) {
+            val sub = SubmissionLedger.find(s.record, unsavedClient)
+            if (sub != null && !sub.durablePersisted && !SubmissionLedger.isUnsavedBlocked(sub)) {
+                return
+            }
+            if (sub != null && SubmissionLedger.isUnsavedBlocked(sub)) {
+                try {
+                    SubmissionLedger.discardUnsaved(s.record, unsavedClient, ::persistDurable)
+                } catch (_: SubmissionPersistenceFailure) {
+                    markStorageBlocked(s)
+                    s.view = s.view.copy(error = tr("无法保存删除状态，待发仍保留", "Failed to save removal state; queued message kept"))
+                }
+                publish(s.record.id)
+                return
+            }
+        }
         try { SubmissionLedger.dismiss(s.record, entry, ::persistDurable) }
-        catch (e: SubmissionPersistenceFailure) { s.dispatchStorageBlocked = true; s.view = s.view.copy(error = tr("无法保存删除状态，待发仍保留", "Failed to save removal state; queued message kept")) }
-        publish()
+        catch (e: SubmissionPersistenceFailure) { markStorageBlocked(s); s.view = s.view.copy(error = tr("无法保存删除状态，待发仍保留", "Failed to save removal state; queued message kept")) }
+        publish(s.record.id)
     }
     override fun editQueued(id: String, text: String) {
         val s = current() ?: return
         if (changeLocalQueue(s, id, text)) return
-        if (s.record.cli != "Codex") { s.view = s.view.copy(error = tr("此 CLI 原生队列不支持编辑正文", "Editing native queue items is not supported by this CLI")); publish(); return }
+        if (s.record.cli != "Codex") { s.view = s.view.copy(error = tr("此 CLI 原生队列不支持编辑正文", "Editing native queue items is not supported by this CLI")); publish(s.record.id); return }
         queueMutation(s) {
             val raw = s.queueRaw.find { it.optString("id") == id } ?: error(tr("消息已离开队列", "Message is no longer in queue"))
             val input = QueueEdits.replaceText(raw.getJSONArray("input"), text, s.record.cwd)
@@ -2548,11 +3078,12 @@ class SessionController(private val context: Context) : CockpitActions {
                 check(!s.view.loading && !s.releasing) { tr("请先等待 CLI 观察同步后取回待发消息", "Wait for CLI sync before taking back queued message") }
                 val clientId = host.clientUserMessageId ?: error(tr("后台待发未提供精确身份，不能取回", "Backend queue item lacks exact identity and cannot be taken back"))
                 check(host.id == clientId) { tr("后台待发身份不一致，不能取回", "Backend queue identity mismatch; cannot take back") }
+                check(SubmissionLedger.find(s.record, clientId)?.durablePersisted == true) { tr("消息尚未完成保存，请稍候再取回", "Message is still saving; wait before taking back") }
                 val operation = HostQueueTakeback.begin(s.record, clientId, UUID.randomUUID().toString(), ::persistDurable)
                 val expected = HostQueueTakeback.payload(checkNotNull(SubmissionLedger.find(s.record, clientId)))
                 val adapter = s.nativeCli ?: error(tr("CLI 观察尚未就绪", "CLI observer is not ready yet"))
                 val epoch = s.generation
-                s.takingBack = true; s.view = s.view.copy(queueBusy = true, error = null); publish()
+                s.takingBack = true; s.view = s.view.copy(queueBusy = true, error = null); publish(s.record.id)
                 launch(s) {
                     try { adapter.takeBack(clientId, operation, expected) }
                     catch (cancelled: CancellationException) { throw cancelled }
@@ -2584,15 +3115,17 @@ class SessionController(private val context: Context) : CockpitActions {
             val message = entry.clientUserMessageId?.let { SubmissionLedger.find(s.record, it) }
                 ?: s.record.submissions.firstOrNull { "submission-${it.id}" == id }
                 ?: error(tr("原待发正文和附件不在本地索引中，无法无损恢复", "Queued text and attachments missing from local index; cannot restore losslessly"))
-            if (SubmissionLedger.isLocal(message) || HostQueueTakeback.ready(message))
+            if (SubmissionLedger.isUnsavedBlocked(message))
+                SubmissionLedger.restoreUnsavedToComposer(s.record, message.id, ::persistDurable)
+            else if (SubmissionLedger.isLocal(message) || (message.durablePersisted && HostQueueTakeback.ready(message)))
                 SubmissionLedger.restoreLocalToComposer(s.record, message.id, ::persistDurable)
             else SubmissionLedger.recoverStoredToComposer(s.record, message.id, entry, ::persistDurable)
             s.view = s.view.copy(error = null)
         } catch (e: SubmissionPersistenceFailure) {
-            s.dispatchStorageBlocked = true
+            markStorageBlocked(s)
             s.view = s.view.copy(error = tr("无法保存编辑状态，待发消息与当前输入均保留", "Failed to save edit state; both queued message and draft preserved"))
         } catch (e: Exception) { s.view = s.view.copy(error = e.message) }
-        publish()
+        publish(s.record.id)
     }
     override fun steerQueued(id: String) {
         val s = current() ?: return
@@ -2606,7 +3139,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 "clientId" to UUID.randomUUID().toString(), "phase" to "deleting")
             s.record.queueTransfer = transfer.toString()
             try { persistDurableAsync() } catch (e: Exception) { s.record.queueTransfer = null; throw e }
-            publish()
+            publish(s.record.id)
             try { s.rpc!!.request("thread/queue/delete", obj("threadId" to s.record.threadId, "queuedSubmissionId" to id)) }
             catch (e: RpcRejected) { s.record.queueTransfer = null; persistDurableAsync(); throw e }
             transfer.put("phase", "removed"); s.record.queueTransfer = transfer.toString(); persistDurableAsync()
@@ -2668,13 +3201,13 @@ class SessionController(private val context: Context) : CockpitActions {
             scope.launch {
                 try {
                     persistDurableAsync()
-                    publish()
+                    publish(s.record.id)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     if (sessions[s.record.id] === s && s.generation == epoch) {
                         s.view = s.view.copy(error = tr("无法保存发送状态，待发仍保留", "Failed to save send state; queued item preserved"))
-                        publish()
+                        publish(s.record.id)
                     }
                     return@launch
                 }
@@ -2720,10 +3253,10 @@ class SessionController(private val context: Context) : CockpitActions {
             if (params.has("planMode")) body.put("planMode", params.getBoolean("planMode"))
             s.nativeCli?.configure(body); return
         }
-        if (s.record.cli == "OpenCode") { s.view = s.view.copy(error = tr("OpenCode 未提供此设置选项", "Setting not supported by OpenCode")); publish(); return }
+        if (s.record.cli == "OpenCode") { s.view = s.view.copy(error = tr("OpenCode 未提供此设置选项", "Setting not supported by OpenCode")); publish(s.record.id); return }
         if (s.view.configuring) return
         val epoch = s.generation
-        s.view = s.view.copy(configuring = true); publish()
+        s.view = s.view.copy(configuring = true); publish(s.record.id)
         launch(s) {
             runGenerationScopedSettings(
                 setWaiter = { waiter, expected -> s.settingsWaiter = waiter; s.settingsExpected = expected },
@@ -2750,7 +3283,7 @@ class SessionController(private val context: Context) : CockpitActions {
         if (s.record.cli == "OpenCode") {
             if (SubmissionLedger.pending(s.record)) {
                 s.view = s.view.copy(error = tr("请在任务与队列结束后修改权限模式", "Wait for active turn and queue to finish before changing permission mode"))
-                publish()
+                publish(s.record.id)
                 return
             }
             s.openCode?.configurePermission(id)
@@ -2770,7 +3303,7 @@ class SessionController(private val context: Context) : CockpitActions {
             configureNative(obj("planMode" to enabled)) {}
             return
         }
-        if (s.record.cli == "OpenCode") { s.view = s.view.copy(error = tr("OpenCode 未提供此设置选项", "Setting not supported by OpenCode")); publish(); return }
+        if (s.record.cli == "OpenCode") { s.view = s.view.copy(error = tr("OpenCode 未提供此设置选项", "Setting not supported by OpenCode")); publish(s.record.id); return }
         val model = s.record.model.ifBlank { s.view.summary.model }
         val effort = s.record.effort.ifBlank { s.view.effort }
         configureNative(obj("collaborationMode" to codexCollaborationMode(if (enabled) "plan" else "default", model, effort))) { live ->
@@ -2920,23 +3453,23 @@ class SessionController(private val context: Context) : CockpitActions {
         if (request.answering || !s.view.connected) return
         launch(s) {
             val response = request.response(choice, answers)
-            request.answering = true; publish()
+            request.answering = true; publish(s.record.id)
             try {
                 s.rpc!!.respond(request.rawId, response)
             } catch (e: CancellationException) {
                 request.answering = false
-                publish()
+                publish(s.record.id)
                 throw e
             } catch (e: Exception) {
                 request.answering = false
-                publish()
+                publish(s.record.id)
                 throw e
             }
         }
     }
     override fun renameSession(id: String, title: String) {
         val s = sessions[id]?.takeIf { it.record.environment == environment } ?: return
-        try { renameLocal(s, title) } catch (e: Exception) { s.view = s.view.copy(error = e.message); publish() }
+        try { renameLocal(s, title) } catch (e: Exception) { s.view = s.view.copy(error = e.message); publish(s.record.id) }
     }
     private fun renameLocal(s: Live, title: String) {
         val trimmed = title.trim(); require(trimmed.isNotEmpty()) { tr("会话标题不能为空", "Session title cannot be empty") }
@@ -2946,7 +3479,7 @@ class SessionController(private val context: Context) : CockpitActions {
             s.record.manualTitle = previous; SessionTitlePolicy.refresh(s.record)
             throw e
         }
-        publish()
+        publish(s.record.id)
     }
     override fun archiveSession(id: String) {
         val s = sessions[id]?.takeIf { it.record.environment == environment } ?: return
@@ -2954,6 +3487,7 @@ class SessionController(private val context: Context) : CockpitActions {
         val previous = sessions.toMap(); val previousState = mutableState.value
         val previousKey = blank.key; val previousCli = blank.cli; val previousCwd = blank.cwd
         sessions.remove(id)
+        sessionsListDirty = true
         if (wasSelected) {
             blank.cli = s.record.cli; blank.cwd = s.record.cwd
             enterBlank(previousSession = s)
@@ -2961,15 +3495,17 @@ class SessionController(private val context: Context) : CockpitActions {
         try { persist() } catch (e: Exception) {
             sessions.clear(); sessions.putAll(previous)
             if (wasSelected) selected = id
+            sessionsListDirty = true
+            blankDirty = true
             store.navigation.selectedId = selected
             blank.key = previousKey; blank.cli = previousCli; blank.cwd = previousCwd
             mutableState.value = previousState.copy(error = tr("无法归档会话，原会话已保留：${e.message}", "Failed to archive session (preserved): ${e.message}"))
-            publish(); return
+            publish(id); return
         }
         disposeSession(s, destroyBackend = true)
         optionalBrowser?.closeOwned(id, s.record.threadId)
         if (wasSelected) preferences.edit().remove("session").apply()
-        publish()
+        publishDirty()
     }
     override fun openTui() {
         val s = current() ?: return
@@ -3101,7 +3637,14 @@ class SessionController(private val context: Context) : CockpitActions {
     }
     override fun retryPreview() = previewCoordinator.retryPreview()
     override fun closePreview() = previewCoordinator.closePreview()
-    override fun dismissError() { current()?.openCode?.dismissError(); current()?.nativeCli?.dismissError(); current()?.let { it.view = it.view.copy(error = null) }; mutableState.value = mutableState.value.copy(error = null); publish() }
+    override fun dismissError() {
+        val cur = current()
+        cur?.openCode?.dismissError()
+        cur?.nativeCli?.dismissError()
+        cur?.let { it.view = it.view.copy(error = null) }
+        mutableState.value = mutableState.value.copy(error = null)
+        if (cur != null) publish(cur.record.id) else publishDirty()
+    }
     fun saveDrafts() {
         saveJob?.cancel()
         try {
@@ -3253,7 +3796,8 @@ internal fun reconcileCodexIdleSubmissions(
     }
     var changed = false
     for (message in record.submissions) {
-        if (message.state in setOf("pending", "unknown") &&
+        if (message.durablePersisted &&
+            message.state in setOf("pending", "unknown") &&
             !message.queuePresentation &&
             !message.dismissed &&
             message.id !in admitting &&

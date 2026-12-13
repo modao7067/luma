@@ -70,7 +70,9 @@ class ProcessCategoryTest {
         assertEquals("shell", processInputCaption(named("").copy(toolKind = "execute"), "DeepSeek Harness"))
         assertEquals("Diff", processOutputCaption(native("fileChange")))
         assertEquals("Output", processOutputCaption(native("commandExecution")))
-        assertEquals("Error", processOutputCaption(native("commandExecution").copy(outcome = "failed")))
+        val failedCommand = native("commandExecution").copy(outcome = "failed")
+        assertEquals("Output", processOutputCaption(failedCommand))
+        assertEquals("output", processOutputLanguage(failedCommand))
     }
 
     @Test fun terminalInputsExtractOnlyPureCommandsAndExactShellWrappers() {
@@ -624,5 +626,14 @@ class ProcessCategoryTest {
             assertEquals(expected, processEntrySymbol(failed, failedCategory))
             assertNotEquals(MenuSymbol.WARNING, processEntrySymbol(failed, failedCategory))
         }
+    }
+
+    @Test fun reasoningRowsNeverUseToolErrorOutputStyling() {
+        val failedReasoning = native("reasoning").copy(outcome = "failed")
+        val failedTool = native("tool").copy(outcome = "failed")
+        val failedCommand = native("commandExecution").copy(outcome = "failed")
+        assertFalse(failedReasoning.hasToolErrorOutput)
+        assertTrue(failedTool.hasToolErrorOutput)
+        assertFalse(failedCommand.hasToolErrorOutput)
     }
 }

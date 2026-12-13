@@ -25,6 +25,7 @@ data class ConversationItem(
     val timestampMs: Long = 0L,
     val completedAtMs: Long = 0L,
     val fileEdits: List<ConversationFileEdit> = emptyList(),
+    val commandExitCode: Int? = null,
 )
 data class ConversationFileEdit(val path: String, val diff: String)
 data class CommandAction(val type: String, val command: String, val path: String = "", val name: String = "")

@@ -153,4 +153,129 @@ class DshPermissions(unittest.TestCase):
         self.assertIn('echo hi > /workspace/x',req['body'])
         self.assertIn('验证写权限升级',req['body'])
         self.assertIn('workspace-write',req['body'])
+    def test_v03_question_and_plan_review_structured_answers(self):
+        self.assertIsNotNone(DshSession.supported_acp_version.fullmatch('0.3.0-rc.1'))
+        self.assertIsNotNone(DshSession.supported_acp_version.fullmatch('0.3.2'))
+        s=session();calls=[]
+        s.call=lambda m,p:calls.append((m,p)) or {'ok':True}
+        s.event({'method':'luma/questions/request','params':{
+            'sessionId':'native','requestId':'q-v03-plan',
+            'questions':[{
+                'id':'plan-review','header':'Plan review','question':'Approve this plan and leave plan mode?',
+                'detail':'# Full Plan\n\n1. Ship',
+                'options':[{'label':'Approve'},{'label':'Keep planning'}],
+                'intent':{'kind':'plan-review','approve':'Approve'},
+            }],
+        }})
+        req=s.data['requests'][-1]
+        self.assertEqual(req['body'],'# Full Plan\n\n1. Ship')
+        self.assertEqual(req['questions'][0]['optionValues'],['Approve','Keep planning'])
+        for answers in ({}, {'plan-review': []}, {'plan-review': ['  ']}, {'plan-review':['Approve','Keep planning']}, {'0':['Approve']}):
+            with self.assertRaises(Rejected):
+                s.answer({'id':'q-v03-plan','choice':'allow','answers':answers})
+        self.assertFalse(calls)
+        self.assertIn('q-v03-plan',s.pending_requests)
+        s.answer({'id':'q-v03-plan','choice':'allow','answers':{'plan-review':['Approve']}})
+        self.assertEqual(calls[-1],('luma/questions/answer',{
+            'sessionId':'native','requestId':'q-v03-plan',
+            'answers':[{'id':'plan-review','selected':['Approve']}],
+        }))
+        s.event({'method':'luma/questions/request','params':{
+            'sessionId':'native','requestId':'q-v03-ask',
+            'questions':[{
+                'id':'q1','header':'Target','question':'Which target?',
+                'options':[{'label':'A'},{'label':'B'}],
+            }],
+        }})
+        s.answer({'id':'q-v03-ask','choice':'allow','answers':{'q1':['\x00raw:Custom target']}})
+        self.assertEqual(calls[-1],('luma/questions/answer',{
+            'sessionId':'native','requestId':'q-v03-ask',
+            'answers':[{'id':'q1','selected':[],'custom':'Custom target'}],
+        }))
+    def test_plan_feedback_matching_label_remains_custom(self):
+        s=session();calls=[]
+        s.call=lambda m,p:calls.append(p)
+        s.event({'method':'luma/questions/request','params':{
+            'sessionId':'native','requestId':'review','questions':[{
+                'id':'plan-review','question':'Approve?', 'options':[{'label':'Approve'}],
+                'intent':{'kind':'plan-review','approve':'Approve'},
+            }],
+        }})
+        s.answer({'id':'review','choice':'allow','answers':{'plan-review':['\x00raw:Approve']}})
+        self.assertEqual(calls[0]['answers'],[{'id':'plan-review','selected':[],'custom':'Approve'}])
+
+    def test_stream_uses_native_time_and_separates_adjacent_attempts(self):
+        s=session();s.chunk_kind=s.chunk_id=None
+        def frame(kind, **fields):
+            s.event({'method':'luma/stream/frame','params':{'sessionId':'native','frame':{'type':kind,**fields}}})
+        for n in range(2):
+            frame('start',attemptId=str(n))
+            for ts in (1700000000000,1700000002345):
+                frame('chunk',time=ts+n*5000,chunk={'type':'reasoning-delta','text':'x'})
+            frame('end')
+        rows=list(s.rows.values())
+        self.assertEqual(len(rows),2)
+        self.assertEqual(rows[0]['timestampMs'],1700000000000)
+        self.assertEqual(rows[0]['completedAtMs'],1700000002345)
+        self.assertEqual(rows[1]['timestampMs'],1700000005000)
+
+    def test_interleaved_stream_blocks_keep_native_bounds_and_final_text(self):
+        s=session()
+        s._handle_stream_frame({'frame':{'type':'start'}})
+        for ts,chunk in [
+            (1000,{'type':'block-start','index':4,'blockType':'reasoning'}),
+            (2000,{'type':'reasoning-delta','index':4,'text':'partial'}),
+            (3000,{'type':'text-delta','index':5,'text':'reply'}),
+            (3500,{'type':'block-end','index':4,'block':{'type':'reasoning','text':'final'}}),
+            (4000,{'type':'usage'}),
+        ]:
+            s._handle_stream_frame({'frame':{'type':'chunk','time':ts,'chunk':chunk}})
+        s._handle_stream_frame({'frame':{'type':'end'}})
+        thought,reply=s.rows.values()
+        self.assertEqual((thought['text'],thought['timestampMs'],thought['completedAtMs']),('final',1000,3500))
+        self.assertEqual((reply['text'],reply['timestampMs'],reply['status']),('reply',3000,'completed'))
+
+    def test_live_timestamps_on_acp_and_dsh_rows(self):
+        s=session();s.current_submission=None;s.chunk_kind=None;s.chunk_id=None;s.live_streamed=set()
+        s.event({'method':'luma/stream/frame','params':{'sessionId':'native','frame':{'type':'start','attemptId':'a1'}}})
+        s.event({'method':'luma/stream/frame','params':{'sessionId':'native','frame':{'type':'chunk','attemptId':'a1','chunk':{'type':'reasoning-delta','text':'plan'}}}})
+        s.event({'method':'luma/stream/frame','params':{'sessionId':'native','frame':{'type':'end','attemptId':'a1'}}})
+        s.event({'method':'session/update','params':{'sessionId':'native','update':{'sessionUpdate':'tool_call','toolCallId':'t1','title':'read','status':'in_progress'}}})
+        s.event({'method':'session/update','params':{'sessionId':'native','update':{'sessionUpdate':'tool_call_update','toolCallId':'t1','status':'completed','rawOutput':'ok'}}})
+        reasoning=next(r for r in s.rows.values() if r.get('kind')=='reasoning')
+        self.assertGreater(reasoning.get('timestampMs',0),0)
+        self.assertGreaterEqual(reasoning.get('completedAtMs',0),reasoning['timestampMs'])
+        tool=s.rows['tool-t1']
+        self.assertGreater(tool.get('timestampMs',0),0)
+        self.assertGreaterEqual(tool.get('completedAtMs',0),tool['timestampMs'])
+    def test_patch_boot_failure_falls_back_to_official_acp(self):
+        s=DshSession({'cli':'DeepSeek Harness','cwd':'/tmp'},lambda:None)
+        attempts=[]
+        closed=[]
+        class BrokenPeer:
+            diagnostic=bytearray(b'SyntaxError: unexpected export in dsh-acp\n')
+            def close(self): closed.append(True)
+        def fake_acp_connect(self_sess):
+            attempts.append(bool(getattr(self_sess,'_disable_patch',False)))
+            if len(attempts)==1:
+                self_sess._patch_attempted=True
+                self_sess.peer=BrokenPeer()
+                self_sess.initialize_info=None
+                raise ConnectionError('CLI process exited (1)')
+            self_sess.initialize_info={'protocolVersion':1,'agentCapabilities':{},'_meta':{}}
+            self_sess.update(nativeId='official-1',historyReady=True)
+        orig_connect=AcpSession.connect
+        orig_balance=DshSession._refresh_balances_async
+        AcpSession.connect=fake_acp_connect
+        DshSession._refresh_balances_async=lambda self_sess:None
+        try:
+            s.connect()
+        finally:
+            AcpSession.connect=orig_connect
+            DshSession._refresh_balances_async=orig_balance
+        self.assertEqual(attempts,[False,True])
+        self.assertEqual(closed,[True])
+        self.assertTrue(s.data['connected'])
+        self.assertIn('SyntaxError: unexpected export in dsh-acp',s.data['permissionNotice'])
+        self.assertIsNone(s.data['error'])
 if __name__=='__main__':unittest.main(verbosity=2)

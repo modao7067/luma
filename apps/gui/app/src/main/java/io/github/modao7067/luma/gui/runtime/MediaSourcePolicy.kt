@@ -11,8 +11,17 @@ internal object MediaSourcePolicy {
     const val MAX_BYTES = 64L * 1024 * 1024
     const val CACHE_BYTES = 192L * 1024 * 1024
     private val forbiddenPseudoRoots = setOf("/proc", "/sys", "/dev")
+    @android.annotation.SuppressLint("SdCardPath")
+    private val sharedStoragePrefixes = listOf("/storage/emulated/0", "/sdcard", "/storage/self/primary")
     internal fun isForbiddenGuestPath(normalizedPath: String): Boolean =
         forbiddenPseudoRoots.any { root -> normalizedPath == root || normalizedPath.startsWith("$root/") }
+    internal fun sharedStorageRelativePath(normalizedPath: String): String? {
+        for (prefix in sharedStoragePrefixes) {
+            if (normalizedPath == prefix) return ""
+            if (normalizedPath.startsWith("$prefix/")) return normalizedPath.removePrefix("$prefix/")
+        }
+        return null
+    }
 
     fun guestPath(source: String, cwd: String): String {
         require(source.isNotBlank() && '\u0000' !in source && '\u0000' !in cwd) { tr("无效文件引用", "Invalid file reference") }
@@ -43,7 +52,7 @@ internal object MediaSourcePolicy {
         !Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(source)) URI(cwd).resolve(source.replace(" ", "%20")).toASCIIString() else source
     fun name(source: String): String = if (source.startsWith("data:")) tr("附件", "attachment") else runCatching {
         val path = if (source.contains("://") || source.startsWith("file:") || source.startsWith("sandbox:")) URI(source.replace(" ", "%20")).path else source
-        path.substringAfterLast('/').ifBlank { tr("附件", "attachment") }
+        path.trimEnd('/').substringAfterLast('/').ifBlank { tr("附件", "attachment") }
     }.getOrDefault(tr("附件", "attachment"))
     fun mime(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
         "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "webp" -> "image/webp"; "gif" -> "image/gif"

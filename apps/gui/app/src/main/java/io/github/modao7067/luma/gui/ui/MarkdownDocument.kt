@@ -31,7 +31,67 @@ internal data class MarkdownAst(
     val mediaCount: Int = 0,
     val revealUnits: Int = 0,
     val nodeCount: Int = 1,
+) {
+    internal val contentHash: Int = run {
+        var h = kind.ordinal
+        h = 31 * h + literal.hashCode()
+        h = 31 * h + destination.hashCode()
+        h = 31 * h + title.hashCode()
+        h = 31 * h + number
+        h = 31 * h + info.hashCode()
+        h = 31 * h + if (header) 1231 else 1237
+        h = 31 * h + alignment.hashCode()
+        h = 31 * h + inlineUnits
+        h = 31 * h + mediaCount
+        h = 31 * h + revealUnits
+        h = 31 * h + nodeCount
+        h = 31 * h + children.size
+        for (i in children.indices) {
+            h = 31 * h + children[i].contentHash
+        }
+        h
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MarkdownAst) return false
+        if (contentHash != other.contentHash ||
+            kind != other.kind ||
+            revealUnits != other.revealUnits ||
+            nodeCount != other.nodeCount ||
+            inlineUnits != other.inlineUnits ||
+            mediaCount != other.mediaCount ||
+            number != other.number ||
+            header != other.header ||
+            children.size != other.children.size ||
+            literal.length != other.literal.length ||
+            destination.length != other.destination.length ||
+            literal != other.literal ||
+            destination != other.destination ||
+            title != other.title ||
+            info != other.info ||
+            alignment != other.alignment
+        ) {
+            return false
+        }
+        for (i in children.indices) {
+            if (children[i] != other.children[i]) return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int = contentHash
+}
+
+internal class MarkdownIncrementalCheckpoint(
+    val hasCr: Boolean,
+    val hasFootnotes: Boolean,
+    val hasRefDefOutsideFence: Boolean,
+    val hasNormalizedLineDelta: Boolean,
+    val allBlocksHaveSourceSpans: Boolean,
+    val safeLimitOffset: Int,
 )
+
 @Immutable
 internal data class MarkdownDocumentBlock(val offset: Int, val node: MarkdownAst)
 @Immutable
@@ -43,6 +103,46 @@ internal data class MarkdownDocument(
 ) {
     val revealUnits: Int = blocks.sumOf { it.node.revealUnits }
     val nodeCount: Int = blocks.sumOf { it.node.nodeCount }
+    internal var incrementalCheckpoint: MarkdownIncrementalCheckpoint? = null
+    private var cachedHash: Int = 0
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MarkdownDocument) return false
+        if (complete != other.complete ||
+            revealUnits != other.revealUnits ||
+            nodeCount != other.nodeCount ||
+            blocks.size != other.blocks.size ||
+            source.length != other.source.length ||
+            configuration != other.configuration
+        ) {
+            return false
+        }
+        val h1 = cachedHash
+        val h2 = other.cachedHash
+        if (h1 != 0 && h2 != 0 && h1 != h2) return false
+        if (source != other.source) return false
+        for (i in blocks.indices) {
+            if (blocks[i] != other.blocks[i]) return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int {
+        val existing = cachedHash
+        if (existing != 0) return existing
+        var h = source.hashCode()
+        h = 31 * h + blocks.size
+        for (i in blocks.indices) {
+            val block = blocks[i]
+            h = 31 * h + block.offset
+            h = 31 * h + block.node.contentHash
+        }
+        h = 31 * h + configuration.hashCode()
+        h = 31 * h + if (complete) 1231 else 1237
+        cachedHash = h
+        return h
+    }
 }
 internal data class MarkdownSourcePart(val source: String, val math: Boolean, val offset: Int)
 internal data class MarkdownFenceLine(val indent: Int, val char: Char, val length: Int, val info: String)
@@ -169,9 +269,29 @@ private fun widenMarkdownFenceLine(line: String, fence: MarkdownFenceLine, targe
 
 private val carouselSlideCommentRegex = Regex("<!--\\s*slide\\s*-->")
 
-private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
+private fun parseStrictCommonMarkFence(line: String): MarkdownFenceLine? {
+    var indent = 0
+    while (indent < line.length && line[indent] == ' ' && indent < 3) indent++
+    if (indent >= line.length) return null
+    val char = line[indent]
+    if (char != '`' && char != '~') return null
+    var length = 0
+    while (indent + length < line.length && line[indent + length] == char) length++
+    if (length < 3) return null
+    val info = line.substring(indent + length).trim()
+    if (char == '`' && info.contains('`')) return null
+    return MarkdownFenceLine(indent, char, length, info)
+}
+
+private data class NormalizedFenceLines(
+    val lines: List<String>,
+    val safeLimitLine: Int,
+    val hasLineDelta: Boolean,
+)
+
+private fun normalizeMarkdownFenceLines(lines: List<String>): NormalizedFenceLines {
     val n = lines.size
-    if (n < 2) return lines
+    if (n < 2) return NormalizedFenceLines(lines, n, false)
     val parsed = arrayOfNulls<MarkdownFenceLine>(n)
     val fenceIndices = IntArray(n)
     var fenceCount = 0
@@ -182,7 +302,7 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
             fenceIndices[fenceCount++] = idx
         }
     }
-    if (fenceCount < 2) return lines
+    if (fenceCount < 2) return NormalizedFenceLines(lines, n, false)
     val maxBareBacktickAfter = IntArray(n)
     val maxBareTildeAfter = IntArray(n)
     var maxBacktick = 0
@@ -201,6 +321,7 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
     val innerStepBudget = maxOf(n * 4, 4096)
     var totalInnerSteps = 0
     var fencePos = 0
+    var safeLimitLine = n
     while (fencePos < fenceCount) {
         val i = fenceIndices[fencePos]
         val outer = parsed[i]!!
@@ -213,6 +334,7 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
         var closeFencePos = -1
         var firstBareCloseIndex = -1
         var firstBareClosePos = -1
+        var hasIndentedBareInside = false
         var budgetExceeded = false
         var fk = fencePos + 1
         while (fk < fenceCount) {
@@ -222,6 +344,9 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
             }
             val j = fenceIndices[fk]
             val fence = parsed[j]!!
+            if (isMarkdownContainer && fence.info.isEmpty() && fence.indent > outer.indent) {
+                hasIndentedBareInside = true
+            }
             if (firstBareCloseIndex == -1 && fence.info.isEmpty() && fence.char == outer.char && fence.length >= outer.length) {
                 firstBareCloseIndex = j
                 firstBareClosePos = fk
@@ -249,8 +374,14 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
             }
             fk++
         }
-        if (budgetExceeded) break
+        if (budgetExceeded) {
+            safeLimitLine = minOf(safeLimitLine, i)
+            break
+        }
         if (isCarousel) {
+            if (closeIndex == -1 || parsed[closeIndex]!!.indent > outer.indent || hasIndentedBareInside) {
+                safeLimitLine = minOf(safeLimitLine, i)
+            }
             val mutable = result ?: lines.toMutableList().also { result = it }
             mutable[i] = ""
             val endExclusive = if (closeIndex != -1) closeIndex else n
@@ -271,6 +402,9 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
             }
             fencePos = if (closeFencePos != -1) closeFencePos + 1 else fenceCount
         } else if (closeIndex != -1 || isMarkdownContainer) {
+            if (closeIndex == -1 || (isMarkdownContainer && (parsed[closeIndex]!!.indent > outer.indent || hasIndentedBareInside))) {
+                safeLimitLine = minOf(safeLimitLine, i)
+            }
             if (maxInnerSameChar >= outer.length) {
                 val targetLength = maxInnerSameChar + 1
                 val mutable = result ?: lines.toMutableList().also { result = it }
@@ -282,10 +416,11 @@ private fun normalizeMarkdownFenceLines(lines: List<String>): List<String> {
             }
             fencePos = if (closeFencePos != -1) closeFencePos + 1 else fenceCount
         } else {
+            safeLimitLine = minOf(safeLimitLine, i)
             fencePos = if (firstBareClosePos != -1) firstBareClosePos + 1 else fenceCount
         }
     }
-    return result ?: lines
+    return NormalizedFenceLines(result ?: lines, safeLimitLine, result != null)
 }
 
 private data class FootnoteDefinitionDraft(
@@ -298,6 +433,9 @@ private data class FootnoteDefinitionDraft(
 private data class MarkdownSplitSource(
     val parts: List<MarkdownSourcePart>,
     val footnotes: LinkedHashMap<String, FootnoteDefinitionDraft>,
+    val hasRefDefOutsideFence: Boolean,
+    val safeLimitOffset: Int,
+    val hasNormalizedLineDelta: Boolean,
 )
 
 private val footnoteDefStartRegex = Regex("""^ {0,3}\[\^([^\s\[\]\n]+)\]:(?:[ \t]+(.*)|[ \t]*)$""")
@@ -341,18 +479,31 @@ private fun interruptsFootnoteParagraph(line: String): Boolean {
 internal fun markdownSourceParts(source: String): List<MarkdownSourcePart> =
     splitMarkdownSource(source, extractFootnotes = false).parts
 
-private fun splitMarkdownSource(source: String, extractFootnotes: Boolean): MarkdownSplitSource {
+private fun splitMarkdownSource(
+    source: String,
+    extractFootnotes: Boolean,
+    baseOffset: Int = 0,
+): MarkdownSplitSource {
     val rawLines = source.lines()
-    val lines = normalizeMarkdownFenceLines(rawLines)
+    val normalized = normalizeMarkdownFenceLines(rawLines)
+    val lines = normalized.lines
+    val fenceSafeLimitLine = normalized.safeLimitLine
     val result = mutableListOf<MarkdownSourcePart>()
     val footnotes = LinkedHashMap<String, FootnoteDefinitionDraft>()
     val text = StringBuilder(); val math = StringBuilder()
     var openFence: MarkdownFenceLine? = null; var mathClose: String? = null
-    var offset = 0; var textOffset = 0; var mathOffset = 0
+    var strictFence: MarkdownFenceLine? = null
+    var offset = baseOffset; var textOffset = baseOffset; var mathOffset = baseOffset
+    var openFenceStartOffset = Int.MAX_VALUE
+    var safeLimitOffset = Int.MAX_VALUE
+    var hasRefDefOutsideFence = false
     val mayContainFootnotes = extractFootnotes && source.contains("[^")
     fun flush() { if (text.isNotEmpty()) { result += MarkdownSourcePart(text.toString(), false, textOffset); text.clear() } }
     var index = 0
     while (index < lines.size) {
+        if (index == fenceSafeLimitLine) {
+            safeLimitOffset = minOf(safeLimitOffset, offset)
+        }
         val line = lines[index]
         val rawLength = rawLines[index].length
         val t = line.trim()
@@ -370,9 +521,22 @@ private fun splitMarkdownSource(source: String, extractFootnotes: Boolean): Mark
         if (fence != null) {
             if (openFence == null) {
                 openFence = fence
+                openFenceStartOffset = offset
             } else if (fence.info.isEmpty() && fence.char == openFence.char && fence.length >= openFence.length) {
                 openFence = null
+                openFenceStartOffset = Int.MAX_VALUE
             }
+        }
+        val strict = parseStrictCommonMarkFence(line)
+        if (strict != null) {
+            if (strictFence == null) {
+                strictFence = strict
+            } else if (strict.info.isEmpty() && strict.char == strictFence.char && strict.length >= strictFence.length) {
+                strictFence = null
+            }
+        }
+        if (strictFence == null && !hasRefDefOutsideFence && line.contains("]:")) {
+            hasRefDefOutsideFence = true
         }
         if (openFence == null && mayContainFootnotes) {
             val defMatch = footnoteDefStartRegex.matchEntire(line)
@@ -451,9 +615,16 @@ private fun splitMarkdownSource(source: String, extractFootnotes: Boolean): Mark
         offset += rawLength + 1
         index++
     }
-    if (mathClose != null) { if (text.isEmpty()) textOffset = mathOffset; text.append(if (mathClose == "$$") "$$" else "\\[").append(math) }
+    if (openFence != null) {
+        safeLimitOffset = minOf(safeLimitOffset, openFenceStartOffset)
+    }
+    if (mathClose != null) {
+        safeLimitOffset = minOf(safeLimitOffset, mathOffset)
+        if (text.isEmpty()) textOffset = mathOffset
+        text.append(if (mathClose == "$$") "$$" else "\\[").append(math)
+    }
     flush()
-    return MarkdownSplitSource(result.toList(), footnotes)
+    return MarkdownSplitSource(result.toList(), footnotes, hasRefDefOutsideFence, safeLimitOffset, normalized.hasLineDelta)
 }
 
 private fun Node.childNodes(): List<Node> = buildList { var node = firstChild; while (node != null) { add(node); node = node.next } }
@@ -675,41 +846,172 @@ internal class MarkdownDocumentParser {
     private val parseCount = java.util.concurrent.atomic.AtomicLong()
     private val parseNanosTotal = java.util.concurrent.atomic.AtomicLong()
     private val reusedBlockCount = java.util.concurrent.atomic.AtomicLong()
+    private val incrementalHitCount = java.util.concurrent.atomic.AtomicLong()
     val parses: Long get() = parseCount.get()
     val parseNanos: Long get() = parseNanosTotal.get()
     val reusedBlocks: Long get() = reusedBlockCount.get()
+    val incrementalHits: Long get() = incrementalHitCount.get()
+
+    private class FragmentParseResult(
+        val blocks: List<MarkdownDocumentBlock>,
+        val allHaveSourceSpans: Boolean,
+    )
 
     private fun parseFragmentBlocks(
         parts: List<MarkdownSourcePart>,
         footnoteKeys: Set<String>,
         onParse: () -> Unit,
-    ): List<MarkdownDocumentBlock> = buildList {
-        parts.forEach { part ->
-            if (part.math) {
-                val node = MarkdownAst(MarkdownKind.MATH, literal = part.source, revealUnits = part.source.length.coerceAtLeast(1))
-                add(MarkdownDocumentBlock(part.offset, node))
-            } else {
-                onParse()
-                val document = parser.parse(part.source)
-                document.childNodes().forEachIndexed { index, raw ->
-                    val node = freezeMarkdownNode(raw, part.source, footnoteKeys)
-                    if (node.kind == MarkdownKind.CODE_BLOCK && node.literal.isBlank()) return@forEachIndexed
-                    val at = part.offset + (raw.sourceSpans.firstOrNull()?.inputIndex ?: index)
-                    add(MarkdownDocumentBlock(at, node))
+    ): FragmentParseResult {
+        var allHaveSourceSpans = true
+        val blocks = buildList {
+            parts.forEach { part ->
+                if (part.math) {
+                    val node = MarkdownAst(MarkdownKind.MATH, literal = part.source, revealUnits = part.source.length.coerceAtLeast(1))
+                    add(MarkdownDocumentBlock(part.offset, node))
+                } else {
+                    onParse()
+                    val document = parser.parse(part.source)
+                    document.childNodes().forEachIndexed { index, raw ->
+                        val node = freezeMarkdownNode(raw, part.source, footnoteKeys)
+                        if (node.kind == MarkdownKind.CODE_BLOCK && node.literal.isBlank()) return@forEachIndexed
+                        val firstSpan = raw.sourceSpans.firstOrNull()
+                        if (firstSpan == null) allHaveSourceSpans = false
+                        val at = part.offset + (firstSpan?.inputIndex ?: index)
+                        add(MarkdownDocumentBlock(at, node))
+                    }
                 }
             }
         }
+        return FragmentParseResult(blocks, allHaveSourceSpans)
+    }
+
+    private fun isSafeAnchorLineStart(source: String, offset: Int, prevLen: Int): Boolean {
+        if (offset < 2 || offset >= prevLen) return false
+        if (source[offset - 1] != '\n') return false
+        var prevLinePos = offset - 2
+        while (prevLinePos >= 0 && source[prevLinePos] != '\n') {
+            val c = source[prevLinePos]
+            if (c != ' ' && c != '\t') return false
+            prevLinePos--
+        }
+        val firstNewline = source.indexOf('\n', offset)
+        if (firstNewline < 0 || firstNewline >= prevLen) return false
+        val ch = source[offset]
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') return false
+        if (ch == '-' || ch == '+' || ch == '*' || ch == '>' || ch == '|' || ch == '<' || ch == '=' || ch == '[' || ch == '~' || ch == '`') return false
+        if (ch in '0'..'9') return false
+        return true
+    }
+
+    private fun hasCarriageReturnInRange(source: String, start: Int, end: Int): Boolean {
+        for (i in start until end) {
+            if (source[i] == '\r') return true
+        }
+        return false
+    }
+
+    private fun tryIncrementalParse(
+        source: String,
+        complete: Boolean,
+        previous: MarkdownDocument,
+        onParse: () -> Unit,
+    ): Pair<MarkdownDocument, Long>? {
+        val checkpoint = previous.incrementalCheckpoint ?: return null
+        if (checkpoint.hasCr || checkpoint.hasFootnotes || checkpoint.hasRefDefOutsideFence || checkpoint.hasNormalizedLineDelta || !checkpoint.allBlocksHaveSourceSpans) {
+            return null
+        }
+        val prevSource = previous.source
+        val prevLen = prevSource.length
+        if (source.length <= prevLen || prevLen == 0 || prevSource[prevLen - 1] == '\r') return null
+        if (!source.startsWith(prevSource)) return null
+        if (hasCarriageReturnInRange(source, prevLen, source.length)) return null
+
+        val prevBlocks = previous.blocks
+        if (prevBlocks.size < 3) return null
+        var anchorIdx = -1
+        for (k in prevBlocks.size - 2 downTo 1) {
+            val candidateOffset = prevBlocks[k].offset
+            if (candidateOffset > checkpoint.safeLimitOffset) continue
+            if (prevBlocks[k - 1].node.kind == MarkdownKind.HTML_BLOCK) continue
+            if (isSafeAnchorLineStart(source, candidateOffset, prevLen)) {
+                anchorIdx = k
+                break
+            }
+        }
+        if (anchorIdx < 1) return null
+
+        val anchorBlock = prevBlocks[anchorIdx]
+        val anchorOffset = anchorBlock.offset
+        val tail = source.substring(anchorOffset)
+        val tailSplit = splitMarkdownSource(tail, extractFootnotes = true, baseOffset = anchorOffset)
+        if (tailSplit.hasRefDefOutsideFence || tailSplit.hasNormalizedLineDelta || tailSplit.footnotes.isNotEmpty()) return null
+
+        val tailParsed = parseFragmentBlocks(tailSplit.parts, emptySet(), onParse)
+        if (!tailParsed.allHaveSourceSpans) return null
+        val tailBlocks = tailParsed.blocks
+        if (tailBlocks.isEmpty()) return null
+        if (tailBlocks[0].offset != anchorOffset || tailBlocks[0].node != anchorBlock.node) return null
+
+        val merged = ArrayList<MarkdownDocumentBlock>(anchorIdx + tailBlocks.size)
+        for (i in 0 until anchorIdx) {
+            merged.add(prevBlocks[i])
+        }
+        merged.add(anchorBlock)
+        var reused = (anchorIdx + 1).toLong()
+        for (i in 1 until tailBlocks.size) {
+            val candidate = tailBlocks[i]
+            var retained: MarkdownDocumentBlock? = null
+            for (pIdx in (anchorIdx + 1) until prevBlocks.size) {
+                val oldBlock = prevBlocks[pIdx]
+                if (oldBlock.offset == candidate.offset) {
+                    if (oldBlock.node == candidate.node) {
+                        retained = oldBlock
+                    }
+                    break
+                }
+            }
+            if (retained != null) {
+                reused++
+                merged.add(retained)
+            } else {
+                merged.add(candidate)
+            }
+        }
+        val doc = MarkdownDocument(source, merged, complete = complete)
+        doc.incrementalCheckpoint = MarkdownIncrementalCheckpoint(
+            hasCr = false,
+            hasFootnotes = false,
+            hasRefDefOutsideFence = false,
+            hasNormalizedLineDelta = false,
+            allBlocksHaveSourceSpans = true,
+            safeLimitOffset = tailSplit.safeLimitOffset,
+        )
+        return doc to reused
     }
 
     fun parse(source: String, complete: Boolean, previous: MarkdownDocument? = null): MarkdownDocument {
         val begin = System.nanoTime()
-        val old = previous?.takeIf { it.configuration == CONFIGURATION }?.blocks?.associateBy { it.offset }.orEmpty()
         var localParses = 0L
         var localReused = 0L
+        val validPrevious = previous?.takeIf { it.configuration == CONFIGURATION }
+        if (validPrevious != null) {
+            val incremental = tryIncrementalParse(source, complete, validPrevious) { localParses++ }
+            if (incremental != null) {
+                localReused = incremental.second
+                incrementalHitCount.incrementAndGet()
+                if (localParses > 0L) parseCount.addAndGet(localParses)
+                if (localReused > 0L) reusedBlockCount.addAndGet(localReused)
+                parseNanosTotal.addAndGet(System.nanoTime() - begin)
+                return incremental.first
+            }
+        }
+        val old = validPrevious?.blocks?.associateBy { it.offset }.orEmpty()
+        val hasCr = hasCarriageReturnInRange(source, 0, source.length)
         val split = splitMarkdownSource(source, extractFootnotes = true)
         val footnoteDefs = split.footnotes
         val footnoteKeys = footnoteDefs.keys
-        val rawBodyBlocks = parseFragmentBlocks(split.parts, footnoteKeys) { localParses++ }
+        val rawBodyParsed = parseFragmentBlocks(split.parts, footnoteKeys) { localParses++ }
+        val rawBodyBlocks = rawBodyParsed.blocks
 
         val finalRawBlocks = if (footnoteDefs.isEmpty()) {
             rawBodyBlocks
@@ -717,7 +1019,7 @@ internal class MarkdownDocumentParser {
             val parsedDefBodies = LinkedHashMap<String, List<MarkdownAst>>(footnoteDefs.size)
             for ((key, draft) in footnoteDefs) {
                 val defParts = splitMarkdownSource(draft.body, extractFootnotes = false).parts
-                parsedDefBodies[key] = parseFragmentBlocks(defParts, footnoteKeys) { localParses++ }.map { it.node }
+                parsedDefBodies[key] = parseFragmentBlocks(defParts, footnoteKeys) { localParses++ }.blocks.map { it.node }
             }
             val numberByKey = LinkedHashMap<String, Int>(footnoteDefs.size)
             val queue = ArrayDeque<String>()
@@ -764,19 +1066,32 @@ internal class MarkdownDocumentParser {
             stampedBody + MarkdownDocumentBlock(footnotesOffset, footnotesNode)
         }
 
-        val blocks = finalRawBlocks.map { block ->
-            val retained = old[block.offset]?.takeIf { it.node == block.node }
-            if (retained != null) {
-                localReused++
-                retained
-            } else {
-                block
+        val blocks = if (old.isEmpty()) {
+            finalRawBlocks
+        } else {
+            finalRawBlocks.map { block ->
+                val retained = old[block.offset]?.takeIf { it.node == block.node }
+                if (retained != null) {
+                    localReused++
+                    retained
+                } else {
+                    block
+                }
             }
         }
         if (localParses > 0L) parseCount.addAndGet(localParses)
         if (localReused > 0L) reusedBlockCount.addAndGet(localReused)
         parseNanosTotal.addAndGet(System.nanoTime() - begin)
-        return MarkdownDocument(source, blocks.toList(), complete = complete)
+        return MarkdownDocument(source, blocks.toList(), complete = complete).also { doc ->
+            doc.incrementalCheckpoint = MarkdownIncrementalCheckpoint(
+                hasCr = hasCr,
+                hasFootnotes = footnoteDefs.isNotEmpty(),
+                hasRefDefOutsideFence = split.hasRefDefOutsideFence,
+                hasNormalizedLineDelta = split.hasNormalizedLineDelta,
+                allBlocksHaveSourceSpans = rawBodyParsed.allHaveSourceSpans,
+                safeLimitOffset = split.safeLimitOffset,
+            )
+        }
     }
     companion object { const val CONFIGURATION = "commonmark-0.32.0:gfm-tables+strike2+footnotes:math-fences:v5" }
 }

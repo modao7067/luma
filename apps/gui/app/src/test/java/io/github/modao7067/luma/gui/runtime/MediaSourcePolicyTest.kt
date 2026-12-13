@@ -210,4 +210,36 @@ class MediaSourcePolicyTest {
         assertEquals(listOf("/sbin/su", "-c"), custom.take(2))
         assertTrue(custom[2].contains("'/data/user/0/pkg/files/root-chroot/enter.sh' 'codex' 'app-server' 'proxy' '--sock' '$socket'"))
     }
+
+    @Test fun sharedStoragePathsResolveEquivalentlyAcrossEnvironments() {
+        assertEquals("", MediaSourcePolicy.sharedStorageRelativePath("/storage/emulated/0"))
+        assertEquals("Download/a.png", MediaSourcePolicy.sharedStorageRelativePath("/storage/emulated/0/Download/a.png"))
+        assertEquals("Download/a.png", MediaSourcePolicy.sharedStorageRelativePath("/sdcard/Download/a.png"))
+        assertEquals("Download/a.png", MediaSourcePolicy.sharedStorageRelativePath("/storage/self/primary/Download/a.png"))
+        assertNull(MediaSourcePolicy.sharedStorageRelativePath("/storage/emulated/01/a.png"))
+        assertNull(MediaSourcePolicy.sharedStorageRelativePath("/sdcard2/a.png"))
+        assertNull(MediaSourcePolicy.sharedStorageRelativePath("/workspace/a.png"))
+
+        for (candidate in listOf("/storage/emulated/0/Download/a.png", "/sdcard/Download/a.png", "/storage/self/primary/Download/a.png")) {
+            val rootTarget = AgentRuntime.resolveSharedStorageTarget("root", candidate, usesRootExecution = true)
+            assertEquals("/proc/1/root/storage/emulated/0/Download/a.png", rootTarget?.guestPath)
+            assertEquals("/proc/1/root/storage/emulated/0", rootTarget?.allowedPrefix)
+
+            val builtinRootTarget = AgentRuntime.resolveSharedStorageTarget("noroot", candidate, usesRootExecution = true)
+            assertEquals("/storage/emulated/0/Download/a.png", builtinRootTarget?.guestPath)
+            assertNull(builtinRootTarget?.allowedPrefix)
+
+            val norootTarget = AgentRuntime.resolveSharedStorageTarget("noroot", candidate, usesRootExecution = false)
+            assertEquals("/sdcard/Download/a.png", norootTarget?.guestPath)
+            assertNull(norootTarget?.allowedPrefix)
+        }
+
+        val rootDir = AgentRuntime.resolveSharedStorageTarget("root", "/storage/emulated/0", usesRootExecution = true)
+        assertEquals("/proc/1/root/storage/emulated/0", rootDir?.guestPath)
+        assertEquals("/proc/1/root/storage/emulated/0", rootDir?.allowedPrefix)
+
+        val escaped = MediaSourcePolicy.guestPath("/storage/emulated/0/../../etc/passwd", "/workspace")
+        assertNull(AgentRuntime.resolveSharedStorageTarget("root", escaped, usesRootExecution = true))
+        assertNull(AgentRuntime.resolveSharedStorageTarget("noroot", escaped, usesRootExecution = false))
+    }
 }

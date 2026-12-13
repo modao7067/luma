@@ -118,4 +118,18 @@ class NativeCliStatePolicyTest {
             nowNs = 9_000L, burstDeadlineNs = 5_000L,
         ))
     }
+
+    @Test fun connectedHealthySessionSuppressesBareTransientTimeoutButKeepsRealAndDisconnectedErrors() {
+        for (raw in listOf("timed out", "Timed Out", "timeout", "Read timed out")) {
+            assertTrue(NativeCliStatePolicy.isTransientTimeoutError(raw))
+            val connected = JSONObject("""{"connected":true,"error":"$raw"}""")
+            assertNull(NativeCliStatePolicy.error(connected))
+            val disconnected = JSONObject("""{"connected":false,"error":"$raw"}""")
+            assertEquals(raw, NativeCliStatePolicy.error(disconnected))
+        }
+        val realConnected = JSONObject("""{"connected":true,"error":"Kimi Web rejected prompt"}""")
+        assertEquals("Kimi Web rejected prompt", NativeCliStatePolicy.error(realConnected))
+        val blocked = JSONObject("""{"connected":false,"error":"timed out","lifecycle":{"phase":"blocked","reason":"model"}}""")
+        assertTrue(NativeCliStatePolicy.error(blocked).orEmpty().startsWith("timed out\n"))
+    }
 }

@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -43,11 +44,18 @@ internal object PrismGlassDefaults {
     private const val captureFrostPx = 2f
     private const val maxCaptureDivisor = 8
     private const val captureSoftnessPx = 0.5f
+    private const val blurKernelSigmas = 4f
+    private const val blurKernelGuardTexels = 2f
 
-    fun captureScale(blurDp: Float, density: Float): Float {
-        val divisor = floor(blurDp * density / captureFrostPx).toInt().coerceIn(1, maxCaptureDivisor)
-        return 1f / divisor
-    }
+    fun captureDivisor(blurDp: Float, density: Float): Int =
+        floor(blurDp * density / captureFrostPx).toInt().coerceIn(1, maxCaptureDivisor)
+
+    fun captureScale(blurDp: Float, density: Float): Float =
+        1f / captureDivisor(blurDp, density)
+
+    fun regularDivisorFor(density: Float): Int = captureDivisor(regularBlurDp, density)
+
+    fun hazeDivisorFor(density: Float): Int = captureDivisor(hazeBlurDp, density)
 
     fun regularScaleFor(density: Float): Float = captureScale(regularBlurDp, density)
 
@@ -64,6 +72,40 @@ internal object PrismGlassDefaults {
 
     fun cascadeExtraSigma(targetSigmaPx: Float, existingSigmaPx: Float): Float =
         sqrt(max(0f, targetSigmaPx * targetSigmaPx - existingSigmaPx * existingSigmaPx))
+
+    fun bandGridStepPx(density: Float, includeHaze: Boolean): Int {
+        val regDiv = regularDivisorFor(density)
+        if (!includeHaze) return regDiv
+        val hzDiv = hazeDivisorFor(density)
+        var a = regDiv
+        var b = hzDiv
+        while (b != 0) {
+            val t = a % b
+            a = b
+            b = t
+        }
+        return (regDiv / a.coerceAtLeast(1)) * hzDiv
+    }
+
+    fun regularBlurPaddingPx(density: Float): Float {
+        val regScale = regularScaleFor(density)
+        val regSigma = effectiveCaptureSigma(regularBlurDp, density, regScale)
+        return ceil((blurKernelSigmas * regSigma + blurKernelGuardTexels) / regScale)
+    }
+
+    fun hazeBlurPaddingPx(density: Float): Float {
+        val regScale = regularScaleFor(density)
+        val hzScale = hazeScaleFor(density)
+        val regSigma = effectiveCaptureSigma(regularBlurDp, density, regScale)
+        val step = hzScale / regScale
+        val targetHazeSigma = effectiveCaptureSigma(hazeBlurDp, density, hzScale)
+        val existingHazeSigma = regularBlurDp * density * regScale * step
+        val extraHazeSigma = cascadeExtraSigma(targetHazeSigma, existingHazeSigma)
+        return ceil(
+            (blurKernelSigmas * regSigma + blurKernelGuardTexels) / regScale +
+                (blurKernelSigmas * extraHazeSigma + blurKernelGuardTexels) / hzScale,
+        )
+    }
 }
 
 internal fun prismDarkGlassTint(scheme: ColorScheme): Color =

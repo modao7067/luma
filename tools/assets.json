@@ -36,8 +36,8 @@
     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/acp.py": {
-    "bytes": 37040,
-    "sha256": "67b45475045327c10a2085c74647591ae3e5ce77db5398bcffc757799ae6ceca"
+    "bytes": 38659,
+    "sha256": "c31a3402e9c7d2887043349fa6de5be1f7227d3950b0943f958f126e02b9211d"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/agy_stream.py": {
     "bytes": 7259,
@@ -88,20 +88,20 @@
     "sha256": "ea1c49f7364abe1b7f20701440660b00158f2e993d570ddc66c7172e5906d2df"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh.py": {
-    "bytes": 40647,
-    "sha256": "8ec23d33889b7aac113b9be344d7a0bd776b2c478fe919b0e4041bc1a9d158f9"
+    "bytes": 46717,
+    "sha256": "d4be91c65761f3c029cd948e9d66f207208b47b5c6cb0987d03238ffac73e8c5"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh_acp.mjs": {
-    "bytes": 56519,
-    "sha256": "ee72be5bf9d0d18bce0b2337ed69cf146d98c2d83aedcc2019d1e53f5cb1b2a5"
+    "bytes": 67099,
+    "sha256": "462f1043344218eaba69c126828a3e54a0236ab9b1a7abec811f66843853b54e"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/external_browser.py": {
     "bytes": 4142,
     "sha256": "67cd01303a7845376c46c13d27a5f8e174e5d811ab6a7681d33b5c33ccd2ef2f"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/global_usage.py": {
-    "bytes": 313264,
-    "sha256": "fecab67c93bfb00d9548ee4be3e9e3a4ad097d480ba834b7aec3a7f872f52fa9"
+    "bytes": 315514,
+    "sha256": "bed1091e4543b1380ce420db7b63b1f48f60dd30544bbcfa4ce000667177c5ff"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/grok.py": {
     "bytes": 86998,
@@ -116,8 +116,8 @@
     "sha256": "8bc2a2f341116709a304f2f2f879cc645e061ba610159453baea315a57a9cd2a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web.py": {
-    "bytes": 52638,
-    "sha256": "5d23f39261b78987c3cd1514e1a590e4fab07bee6017d6c732a3bc83a7437bc6"
+    "bytes": 55595,
+    "sha256": "050f8f59766a690ee282688de755f438218e310b998032db3c4d326d43560680"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web_transport.py": {
     "bytes": 26366,

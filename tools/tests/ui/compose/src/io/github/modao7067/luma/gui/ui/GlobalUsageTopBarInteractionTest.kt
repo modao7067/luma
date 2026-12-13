@@ -6,6 +6,7 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -85,6 +86,25 @@ class GlobalUsageTopBarInteractionTest {
             ),
         ),
     )
+
+    @Test fun allTimeShowsIntervalAndTappedRange() {
+        val summary = allTimeUsageFixture()
+        rule.setContent {
+            LumaTheme(seedArgb = 0xFF6750A4.toInt(), darkTheme = false) {
+                CompositionLocalProvider(LocalInspectionMode provides true) {
+                    GlobalUsageScreen(
+                        environment = "root", onDismiss = {}, suppliedSummary = summary, suppliedLimits = sampleLimits,
+                    )
+                }
+            }
+        }
+        rule.onNodeWithTag("usage-window-all").performClick()
+        rule.onNodeWithText("累计总览 · 每 2 天").assertIsDisplayed()
+        rule.onNodeWithTag("usage-stacked-bars").performTouchInput { click(center) }
+        rule.onNodeWithText("2026-11-14 – 11-15").assertIsDisplayed()
+        rule.onNodeWithText("返回总览").performClick()
+        rule.onNodeWithText("累计总览 · 每 2 天").assertIsDisplayed()
+    }
 
     @Test fun topBarIntegratesSegmentedSwitcherAndTabsSwitchPages() {
         var dismissed = 0

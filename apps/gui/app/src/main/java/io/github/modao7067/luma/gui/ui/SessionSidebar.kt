@@ -75,9 +75,12 @@ internal fun SessionSidebar(
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val inspection = LocalInspectionMode.current
-    val liveNowMs by produceState(initialValue = nowMs ?: System.currentTimeMillis(), nowMs, inspection) {
+    val drawerOpen = LocalDrawerOpen.current
+    val liveNowMsState = produceState(initialValue = nowMs ?: System.currentTimeMillis(), nowMs, inspection, drawerOpen) {
         if (nowMs != null || inspection) {
             value = nowMs ?: System.currentTimeMillis()
+        } else if (!drawerOpen) {
+            value = System.currentTimeMillis()
         } else {
             while (true) {
                 val cur = System.currentTimeMillis()
@@ -94,7 +97,6 @@ internal fun SessionSidebar(
         CliCatalog.sortedIds.forEach { cli -> put(cli, preferences?.getBoolean("sidebar-expanded:$cli", false) ?: (cli in initiallyExpandedClis)) }
     } }
     val showAllByCli = remember { mutableStateMapOf<String, Boolean>() }
-    val drawerOpen = LocalDrawerOpen.current
     var wasDrawerOpen by remember { mutableStateOf(drawerOpen) }
     LaunchedEffect(drawerOpen) {
         if (wasDrawerOpen && !drawerOpen) {
@@ -104,6 +106,34 @@ internal fun SessionSidebar(
     }
     val frozenIdsByCli = remember { HashMap<String, List<String>>() }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
+    val handleRename = remember(onRenameRequested) {
+        { target: SessionSummary ->
+            if (onRenameRequested != null) onRenameRequested(target) else renaming = target
+        }
+    }
+    val visibleClis = remember(enabledClis) { CliCatalog.sortedIds.filter { it in enabledClis } }
+    val groupedByCli = remember(sessions, visibleClis, freezeOrder) {
+        val byCli = sessions.groupBy { it.cli }
+        val result = LinkedHashMap<String, List<SessionSummary>>(visibleClis.size)
+        visibleClis.forEach { cli ->
+            val rawChildren = byCli[cli].orEmpty()
+            val children = if (!freezeOrder) {
+                sortSessionsByActivity(rawChildren).also { sorted -> frozenIdsByCli[cli] = sorted.map { it.id } }
+            } else {
+                val existingOrder = frozenIdsByCli[cli]
+                if (existingOrder == null) {
+                    sortSessionsByActivity(rawChildren).also { sorted -> frozenIdsByCli[cli] = sorted.map { it.id } }
+                } else {
+                    val byId = rawChildren.associateBy { it.id }
+                    val known = existingOrder.toHashSet()
+                    val added = sortSessionsByActivity(rawChildren.filter { it.id !in known })
+                    (added + existingOrder.mapNotNull { byId[it] }).also { merged -> frozenIdsByCli[cli] = merged.map { it.id } }
+                }
+            }
+            result[cli] = children
+        }
+        result
+    }
     val listState = rememberLazyListState()
     val systemInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
     val bottomNavPadding = systemInsets.asPaddingValues().calculateBottomPadding()
@@ -162,21 +192,8 @@ internal fun SessionSidebar(
                     }
                 },
         ) {
-            CliCatalog.sortedIds.filter { it in enabledClis }.forEach { cli ->
-                val rawChildren = sessions.filter { it.cli == cli }
-                val children = if (!freezeOrder) {
-                    sortSessionsByActivity(rawChildren).also { sorted -> frozenIdsByCli[cli] = sorted.map { it.id } }
-                } else {
-                    val existingOrder = frozenIdsByCli[cli]
-                    if (existingOrder == null) {
-                        sortSessionsByActivity(rawChildren).also { sorted -> frozenIdsByCli[cli] = sorted.map { it.id } }
-                    } else {
-                        val byId = rawChildren.associateBy { it.id }
-                        val known = existingOrder.toHashSet()
-                        val added = sortSessionsByActivity(rawChildren.filter { it.id !in known })
-                        (added + existingOrder.mapNotNull { byId[it] }).also { merged -> frozenIdsByCli[cli] = merged.map { it.id } }
-                    }
-                }
+            visibleClis.forEach { cli ->
+                val children = groupedByCli[cli].orEmpty()
                 val hasSelected = children.any { it.id == selected }
                 val expanded = expansion[cli] == true
                 val expansionKey = "sidebar-expanded:$cli"
@@ -282,12 +299,10 @@ internal fun SessionSidebar(
                             SidebarSessionRow(
                                 session = session,
                                 active = selected == session.id,
-                                liveNowMs = liveNowMs,
+                                liveNowMsState = liveNowMsState,
                                 onOpen = onOpen,
                                 onArchive = onArchive,
-                                onRenameRequested = { target ->
-                                    if (onRenameRequested != null) onRenameRequested(target) else renaming = target
-                                },
+                                onRenameRequested = handleRename,
                             )
                         }
                     }
@@ -298,12 +313,10 @@ internal fun SessionSidebar(
                             SidebarSessionRow(
                                 session = session,
                                 active = selected == session.id,
-                                liveNowMs = liveNowMs,
+                                liveNowMsState = liveNowMsState,
                                 onOpen = onOpen,
                                 onArchive = onArchive,
-                                onRenameRequested = { target ->
-                                    if (onRenameRequested != null) onRenameRequested(target) else renaming = target
-                                },
+                                onRenameRequested = handleRename,
                             )
                         }
                     }
@@ -539,7 +552,7 @@ private fun SidebarChildReveal(expanded: Boolean, modifier: Modifier = Modifier,
 private fun SidebarSessionRow(
     session: SessionSummary,
     active: Boolean,
-    liveNowMs: Long,
+    liveNowMsState: State<Long>,
     onOpen: (String) -> Unit,
     onArchive: (String) -> Unit,
     onRenameRequested: (SessionSummary) -> Unit,
@@ -572,7 +585,7 @@ private fun SidebarSessionRow(
                         if (session.hasUnreadDot) stateDescription = tr("未读", "Unread")
                     },
             ) {
-                SidebarSessionRowContent(session, active = active, nowMs = liveNowMs)
+                SidebarSessionRowContent(session, active = active, nowMsState = liveNowMsState)
             }
             OriginMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
                 ActionMenuItem(
@@ -600,7 +613,7 @@ private fun SidebarSessionRow(
 }
 
 @Composable
-private fun SidebarSessionRowContent(session: SessionSummary, active: Boolean, nowMs: Long) {
+private fun SidebarSessionRowContent(session: SessionSummary, active: Boolean, nowMsState: State<Long>) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
@@ -617,7 +630,7 @@ private fun SidebarSessionRowContent(session: SessionSummary, active: Boolean, n
                 ),
                 color = if (active) colors.onSecondaryContainer else colors.onSurface,
             )
-            val detail = formatSessionActivityTime(session.lastActiveAt, nowMs)
+            val detail = formatSessionActivityTime(session.lastActiveAt, nowMsState.value)
             if (detail.isNotBlank()) {
                 Text(
                     detail,

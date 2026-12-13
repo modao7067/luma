@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -24,6 +25,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.*
 
 @RunWith(RobolectricTestRunner::class)
@@ -242,6 +244,49 @@ class MediaViewerInteractionTest {
         rule.onNodeWithTag("browser-floating-preview").assertIsDisplayed()
     }
 
+    @Test fun scrollingBackToImageReusesTheSameThumbnail() {
+        val file = java.io.File(RuntimeEnvironment.getApplication().cacheDir, "scroll.svg")
+        file.writeText("""<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="red"/></svg>""")
+        val resource = MediaResource("scroll.svg", mimeType = "image/svg+xml")
+        val actions = object : CockpitActions by previewActions {
+            override suspend fun resolveMedia(resource: MediaResource): ResolvedMedia {
+                calls += resource
+                return ResolvedMedia(android.net.Uri.fromFile(file).toString(), resource.mimeType, sizeBytes = file.length())
+            }
+        }
+        val key = MediaFrameKey("${actions.environment}:A", "A", "/workspace", resource.source, 256, 0)
+        MediaFrameCache.clear()
+        try {
+            rule.setContent {
+                MaterialTheme {
+                    MediaViewerHost("A", actions, MediaContext("A", "/workspace")) {
+                        LazyColumn(Modifier.height(240.dp).testTag("conversation")) {
+                            item { MessageMedia(listOf(resource), user = true) }
+                            items(20) { Text("Row $it", Modifier.height(80.dp)) }
+                        }
+                    }
+                }
+            }
+            rule.waitUntil(5_000) { MediaFrameCache.preview(key) != null }
+            val first = requireNotNull(MediaFrameCache.preview(key))
+            val card = rule.onNodeWithTag("media-card:scroll.svg")
+            card.assertIsDisplayed()
+            val list = rule.onNodeWithTag("conversation")
+            list.performScrollToIndex(18)
+            card.assertDoesNotExist()
+            val before = calls.size
+            assertTrue(file.setLastModified(file.lastModified() + 2_000))
+            list.performScrollToIndex(0)
+            card.assertIsDisplayed()
+            rule.runOnIdle {
+                assertTrue(calls.size > before)
+                assertSame(first, MediaFrameCache.preview(key))
+            }
+        } finally {
+            MediaFrameCache.clear()
+        }
+    }
+
     @Test fun failedMessageImagesCollapseCleanlyWhileComposerThumbnailAndPlaceholderStayIntact() {
         val good = MediaResource("good.png", "good.png", "image/png")
         val bad = MediaResource("bad.png", "bad.png", "image/png")
@@ -253,11 +298,10 @@ class MediaViewerInteractionTest {
             sessionId = "A",
             cwd = "/workspace/A",
             source = good.source,
-            resolvedFileStamp = "file:///tmp/good.png|10|1",
             maxDimension = 256,
             page = 0,
         )
-        MediaFrameCache.put(cacheKey, MediaFrame(bitmap))
+        MediaFrameCache.put(cacheKey, "file:///tmp/good.png", MediaFrame(bitmap))
         try {
             rule.setContent {
                 MaterialTheme {
@@ -280,7 +324,9 @@ class MediaViewerInteractionTest {
                 }
             }
             rule.waitForIdle()
-            rule.onAllNodesWithTag("media-card:bad.png").assertCountEquals(1)
+            rule.onAllNodesWithTag("media-card:bad.png").assertCountEquals(2)
+            rule.onNodeWithTag("media-card:bad.png:retry").assertIsDisplayed()
+            rule.onNodeWithText("无法加载 · 不可读").assertIsDisplayed()
             rule.onNodeWithTag("media-card:codex-file:file-1").assertDoesNotExist()
             rule.onAllNodesWithText("无法预览").assertCountEquals(1)
             rule.onNodeWithTag("media-card:good.png").assertIsDisplayed()

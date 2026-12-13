@@ -104,6 +104,23 @@ private fun ContentBlocksFixture(dark: Boolean) = LumaTheme(seedArgb = 0xFF6750A
 @Preview(name = "Content blocks · dark", widthDp = 393, heightDp = 1100)
 @Composable internal fun ContentBlocksDarkPreview() = ContentBlocksFixture(true)
 
+@Preview(name = "Codex command exit · dark", widthDp = 393, heightDp = 330)
+@Composable internal fun CodexCommandExitPreview() = LumaTheme(seedArgb = 0xFF6750A4.toInt(), darkTheme = true) {
+    SessionTypography { ConversationTypography {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            val command = "ls src; command -v optional-tool"
+            val item = ConversationItem(
+                "command-exit", "tool", text = command, input = command, kind = "commandExecution",
+                detail = "Main.kt\nSession.kt\nTheme.kt", outcome = "failed", commandExitCode = 1,
+            )
+            Box(Modifier.padding(16.dp)) {
+                ProcessGroup(listOf(item), cli = "Codex", initiallyExpanded = true, initiallyOpenItem = item.id,
+                    previewDetailFraction = 1f, previewGroupFraction = 1f)
+            }
+        }
+    } }
+}
+
 @Composable
 private fun SupportingContentBlocksFixture(dark: Boolean) = LumaTheme(seedArgb = 0xFF6750A4.toInt(), darkTheme = dark) {
     SessionTypography { ConversationTypography {

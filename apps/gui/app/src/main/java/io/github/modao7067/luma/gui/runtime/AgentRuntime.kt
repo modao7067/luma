@@ -439,27 +439,36 @@ class AgentRuntime(context: Context) {
             local.inputStream().use { MediaByteReader.copy(it, destination, limit) }
             return
         }
-        resolveManagedRootProtectedTarget(app.filesDir, environment, path, usesRootExecution(environment))?.let { target ->
+        val usesRoot = usesRootExecution(environment)
+        resolveManagedRootProtectedTarget(app.filesDir, environment, path, usesRoot)?.let { target ->
             io.github.modao7067.luma.root.GuiRuntimeBridge.copyFile(app, target.guestPath, destination, limit, target.allowedPrefix)
             return
         }
         val normalized = File(path).toPath().normalize().toString()
+        resolveSharedStorageTarget(environment, normalized, usesRoot)?.let { target ->
+            if (usesRoot) io.github.modao7067.luma.root.GuiRuntimeBridge.copyFile(app, target.guestPath, destination, limit, target.allowedPrefix)
+            else NoRootRuntime.copyFile(app, target.guestPath, destination, limit)
+            return
+        }
         if (MediaSourcePolicy.isForbiddenGuestPath(normalized)) throw IOException(tr("不允许读取系统伪文件系统路径", "Reading system pseudo-filesystem paths is not allowed"))
-        if (usesRootExecution(environment)) io.github.modao7067.luma.root.GuiRuntimeBridge.copyFile(app, normalized, destination, limit)
+        if (usesRoot) io.github.modao7067.luma.root.GuiRuntimeBridge.copyFile(app, normalized, destination, limit)
         else NoRootRuntime.copyFile(app, normalized, destination, limit)
     }
     suspend fun mediaMetadata(environment: String, source: String, cwd: String): Pair<Long, String> = withContext(Dispatchers.IO) {
         val imported = importedImageFile(environment, source)
         if (imported != null) return@withContext imported.length() to MediaSourcePolicy.mime(imported.name)
-        val protectedTarget = resolveManagedRootProtectedTarget(app.filesDir, environment, source, usesRootExecution(environment))
-        val path = protectedTarget?.guestPath ?: MediaSourcePolicy.guestPath(source, cwd)
+        val usesRoot = usesRootExecution(environment)
+        val protectedTarget = resolveManagedRootProtectedTarget(app.filesDir, environment, source, usesRoot)
+        val target = protectedTarget ?: MediaSourcePolicy.guestPath(source, cwd).let { guest ->
+            resolveSharedStorageTarget(environment, guest, usesRoot) ?: ManagedProtectedTarget(guest, null)
+        }
         val command = buildList {
             add("/usr/bin/python3")
             add("-I")
             add("-c")
             add(RuntimeScripts.mediaMetadata)
-            add(path)
-            protectedTarget?.allowedPrefix?.let(::add)
+            add(target.guestPath)
+            target.allowedPrefix?.let(::add)
         }
         val result = JSONObject(execute(environment, command))
         result.getLong("size") to result.optString("mime")
@@ -487,7 +496,8 @@ class AgentRuntime(context: Context) {
         resource.copy(sizeBytes = size, mimeType = resource.mimeType.takeUnless { it.isBlank() || it.endsWith("/*") } ?: mime)
     }
     private val mediaResolver by lazy { SessionMediaResolver(app, this) }
-    suspend fun resolveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, forceRefresh: Boolean = false) = mediaResolver.resolve(environment, resource, forceRefresh)
+    suspend fun resolveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, forceRefresh: Boolean = false) =
+        withContext(Dispatchers.IO) { mediaResolver.resolve(environment, resource, forceRefresh) }
     internal suspend fun readBoundedTextPreview(
         environment: String,
         resource: io.github.modao7067.luma.gui.session.MediaResource,
@@ -509,16 +519,23 @@ class AgentRuntime(context: Context) {
         validateEnvironment(environment)
         validatePath(path)
         val safeMaxBytes = maxBytes.coerceIn(1, MAX_GUEST_TEXT_PREVIEW_BYTES)
+        val sharedTarget = if (allowedPrefix == null) {
+            resolveSharedStorageTarget(environment, File(path).toPath().normalize().toString(), usesRootExecution(environment))
+        } else {
+            null
+        }
+        val effectivePath = sharedTarget?.guestPath ?: path
+        val effectiveAllowedPrefix = allowedPrefix ?: sharedTarget?.allowedPrefix
         val command = buildList {
             add("/usr/bin/python3")
             add("-I")
             add("-c")
             add(boundedTextPreviewScript)
-            add(path)
+            add(effectivePath)
             add(safeMaxBytes.toString())
             add((focusLine ?: 0).coerceAtLeast(0).toString())
             add((focusEndLine ?: 0).coerceAtLeast(0).toString())
-            allowedPrefix?.let(::add)
+            effectiveAllowedPrefix?.let(::add)
         }
         val payload = JSONObject(execute(environment, command))
         parseGuestBoundedTextPreview(payload, fallbackName, fallbackMime)
@@ -550,18 +567,29 @@ class AgentRuntime(context: Context) {
                 }
         }
         val normalized = File(path).toPath().normalize().toString()
-        val skillsRootAllowed = if (environment == "root") {
+        val usesRoot = usesRootExecution(environment)
+        val sharedTarget = resolveSharedStorageTarget(environment, normalized, usesRoot)
+        val skillsRootAllowed = if (sharedTarget == null && environment == "root") {
             val skillsPrefix = hostPath(File(app.filesDir, "${io.github.modao7067.luma.gui.GuiProduct.agentRuntimePath("root")}/skills"))
             if (normalized == skillsPrefix || normalized.startsWith("$skillsPrefix/")) skillsPrefix else null
         } else null
-        if (skillsRootAllowed == null && MediaSourcePolicy.isForbiddenGuestPath(normalized)) throw IOException(tr("不允许访问系统伪文件系统路径", "Accessing system pseudo-filesystem paths is not allowed"))
+        val targetPath = sharedTarget?.guestPath ?: normalized
+        val allowedPrefix = sharedTarget?.allowedPrefix ?: skillsRootAllowed
+        if (allowedPrefix == null && MediaSourcePolicy.isForbiddenGuestPath(targetPath)) throw IOException(tr("不允许访问系统伪文件系统路径", "Accessing system pseudo-filesystem paths is not allowed"))
         val listCmd = buildList {
-            add("/usr/bin/python3"); add("-I"); add("-c"); add(RuntimeScripts.listFiles); add(normalized)
-            skillsRootAllowed?.let(::add)
+            add("/usr/bin/python3"); add("-I"); add("-c"); add(RuntimeScripts.listFiles); add(targetPath)
+            allowedPrefix?.let(::add)
         }
         val entries = JSONArray(execute(environment, listCmd))
+        val logicalBase = normalized.trimEnd('/')
         List(entries.length()) { index -> entries.getJSONObject(index).let {
-            RuntimeFile(it.getString("name"), it.getString("path"), it.getBoolean("directory"),
+            val name = it.getString("name")
+            val entryPath = if (sharedTarget != null) {
+                if (logicalBase.isEmpty()) "/$name" else "$logicalBase/$name"
+            } else {
+                it.getString("path")
+            }
+            RuntimeFile(name, entryPath, it.getBoolean("directory"),
                 if (it.isNull("size")) null else it.optLong("size"), if (it.isNull("mtime")) null else it.optLong("mtime"))
         } }
     }
@@ -592,7 +620,8 @@ class AgentRuntime(context: Context) {
                 throw IOException(tr("该文件不是 UTF-8 文本，请在终端使用原生文件预览", "Not a UTF-8 text file; preview it in the terminal"))
             }
         }
-        resolveManagedRootProtectedTarget(app.filesDir, environment, path, usesRootExecution(environment))?.let { target ->
+        val usesRoot = usesRootExecution(environment)
+        resolveManagedRootProtectedTarget(app.filesDir, environment, path, usesRoot)?.let { target ->
             val command = buildList {
                 add("/usr/bin/python3")
                 add("-I")
@@ -604,8 +633,19 @@ class AgentRuntime(context: Context) {
             return@withContext execute(environment, command)
         }
         val normalized = File(path).toPath().normalize().toString()
-        if (MediaSourcePolicy.isForbiddenGuestPath(normalized)) throw IOException(tr("不允许读取系统伪文件系统路径", "Reading system pseudo-filesystem paths is not allowed"))
-        execute(environment, listOf("/usr/bin/python3", "-I", "-c", RuntimeScripts.readFile, normalized))
+        val sharedTarget = resolveSharedStorageTarget(environment, normalized, usesRoot)
+        val targetPath = sharedTarget?.guestPath ?: normalized
+        val allowedPrefix = sharedTarget?.allowedPrefix
+        if (allowedPrefix == null && MediaSourcePolicy.isForbiddenGuestPath(targetPath)) throw IOException(tr("不允许读取系统伪文件系统路径", "Reading system pseudo-filesystem paths is not allowed"))
+        val command = buildList {
+            add("/usr/bin/python3")
+            add("-I")
+            add("-c")
+            add(RuntimeScripts.readFile)
+            add(targetPath)
+            allowedPrefix?.let(::add)
+        }
+        execute(environment, command)
     }
 
     suspend fun readCodexRolloutTokenUsage(environment: String, path: String): JSONObject? = withContext(Dispatchers.IO) {
@@ -1461,6 +1501,26 @@ finally:
                 return ManagedProtectedTarget("/opt/luma/agent/${entry.subPath}/$rel", null)
             }
             return null
+        }
+        internal const val HOST_SHARED_STORAGE_PREFIX = "/proc/1/root/storage/emulated/0"
+        @android.annotation.SuppressLint("SdCardPath")
+        internal fun resolveSharedStorageTarget(
+            environment: String,
+            normalizedPath: String,
+            usesRootExecution: Boolean = environment == "root",
+        ): ManagedProtectedTarget? {
+            if (environment != "root" && environment != "noroot") return null
+            val rel = MediaSourcePolicy.sharedStorageRelativePath(normalizedPath) ?: return null
+            val targetPath = when {
+                environment == "root" ->
+                    if (rel.isEmpty()) HOST_SHARED_STORAGE_PREFIX else "$HOST_SHARED_STORAGE_PREFIX/$rel"
+                usesRootExecution ->
+                    if (rel.isEmpty()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
+                else ->
+                    if (rel.isEmpty()) "/sdcard" else "/sdcard/$rel"
+            }
+            val allowedPrefix = if (environment == "root") HOST_SHARED_STORAGE_PREFIX else null
+            return ManagedProtectedTarget(targetPath, allowedPrefix)
         }
         internal fun resolveManagedRootProtectedPath(
             filesDir: File,

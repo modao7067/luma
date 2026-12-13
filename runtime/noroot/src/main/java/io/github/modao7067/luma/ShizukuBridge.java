@@ -859,6 +859,10 @@ public final class ShizukuBridge {
             if (cwd.equals("/sdcard") || cwd.startsWith("/sdcard/")) {
                 return cwd;
             }
+            if (cwd.equals("/storage/emulated/0") || cwd.startsWith("/storage/emulated/0/")
+                    || cwd.equals("/storage/self/primary") || cwd.startsWith("/storage/self/primary/")) {
+                return cwd;
+            }
             return "/sdcard";
         }
 

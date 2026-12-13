@@ -23,7 +23,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
+import java.lang.ref.WeakReference
 import java.util.Arrays
+import java.util.LinkedHashMap
 import java.util.TreeSet
 import kotlin.math.abs
 import kotlin.math.max
@@ -148,6 +150,67 @@ internal fun prepareTypesetInput(
         baselineShift = baseStyle.baselineShift,
     )
 
+    val linkAnnotations = annotated.getLinkAnnotations(0, text.length)
+    if (annotated.spanStyles.isEmpty() && linkAnnotations.isEmpty() && inlineFormulas.isEmpty()) {
+        val family = baseSpan.fontFamily ?: baseStyle.fontFamily
+        val weight = baseSpan.fontWeight ?: baseStyle.fontWeight ?: FontWeight.Normal
+        val fontStyle = baseSpan.fontStyle ?: baseStyle.fontStyle ?: FontStyle.Normal
+        val synthesis = baseSpan.fontSynthesis ?: baseStyle.fontSynthesis ?: FontSynthesis.All
+        val typeface = styleCache?.resolveTypeface(fontFamilyResolver, family, weight, fontStyle, synthesis)
+            ?: runCatching {
+                fontFamilyResolver.resolve(family, weight, fontStyle, synthesis).value as? Typeface
+            }.getOrNull() ?: Typeface.DEFAULT
+        val sizePx = resolveTypesetTextSizePx(baseSizePx, baseSpan.fontSize, density)
+        val letterSp = resolveTypesetLetterSpacingEm(baseSpan.letterSpacing, sizePx, density)
+        val fg = if (baseSpan.color != Color.Unspecified) baseSpan.color else baseColor
+        val bg = if (baseSpan.background != Color.Unspecified && baseSpan.background != Color.Transparent) {
+            baseSpan.background.toArgb()
+        } else {
+            0
+        }
+        val dec = baseSpan.textDecoration
+        val isCode = (codeFontFamily != null && family == codeFontFamily) || family == FontFamily.Monospace
+        val resolvedBase = TypesetResolvedStyle(
+            typeface = typeface,
+            textSizePx = sizePx,
+            letterSpacingEm = letterSp,
+            colorArgb = fg.toArgb(),
+            backgroundArgb = bg,
+            underline = dec != null && TextDecoration.Underline in dec,
+            lineThrough = dec != null && TextDecoration.LineThrough in dec,
+            fontFeatureSettings = baseSpan.fontFeatureSettings,
+            isCode = isCode,
+            baselineShiftMultiplier = baseSpan.baselineShift?.multiplier ?: 0f,
+        )
+        val runs = if (text.isEmpty()) {
+            emptyList()
+        } else {
+            listOf(TypesetRunInput(0, text.length, 0, if (isCode) TypesetSpanKind.CODE else TypesetSpanKind.NORMAL))
+        }
+        val fm = styleCache?.get(resolvedBase)?.fontMetrics ?: buildTextPaint(resolvedBase).fontMetrics
+        val naturalAscent = -fm.ascent
+        val naturalDescent = fm.descent
+        val naturalHeight = (naturalAscent + naturalDescent).coerceAtLeast(baseSizePx)
+        val requestedLineHeight = when {
+            baseStyle.lineHeight.isSpecified && baseStyle.lineHeight.isEm -> baseSizePx * baseStyle.lineHeight.value
+            baseStyle.lineHeight.isSpecified -> with(density) { baseStyle.lineHeight.toPx() }
+            else -> naturalHeight * 1.25f
+        }.coerceAtLeast(naturalHeight)
+        val extraLeading = (requestedLineHeight - naturalHeight).coerceAtLeast(0f)
+        val baselineOffset = extraLeading * 0.45f + naturalAscent
+        return TypesetPreparedInput(
+            text = text,
+            runs = runs,
+            styles = listOf(resolvedBase),
+            baseLineMetrics = TypesetLineMetrics(
+                lineHeight = requestedLineHeight,
+                baselineOffset = baselineOffset,
+                ascent = baselineOffset,
+                descent = requestedLineHeight - baselineOffset,
+            ),
+        )
+    }
+
     val boundaries = HashSet<Int>(annotated.spanStyles.size * 2 + 8)
     boundaries.add(0)
     boundaries.add(text.length)
@@ -162,7 +225,7 @@ internal fun prepareTypesetInput(
             boundaries.add(e)
         }
     }
-    annotated.getLinkAnnotations(0, text.length).forEach { r ->
+    linkAnnotations.forEach { r ->
         val linkSpan = r.item.styles?.style ?: return@forEach
         val s = r.start.coerceIn(0, text.length)
         val e = r.end.coerceIn(s, text.length)
@@ -399,12 +462,37 @@ internal fun buildTextPaint(style: TypesetResolvedStyle): TextPaint = TextPaint(
     fontFeatureSettings = resolveTypesetFontFeatureSettings(style.fontFeatureSettings, style.isCode)
 }
 
+private val threadLocalTypesetStyleCache = object : ThreadLocal<TypesetStyleMeasurementCache>() {
+    override fun initialValue(): TypesetStyleMeasurementCache = TypesetStyleMeasurementCache()
+}
+
+internal fun sharedTypesetStyleMeasurementCache(): TypesetStyleMeasurementCache =
+    threadLocalTypesetStyleCache.get()!!
+
+internal fun clearTypesetMeasurementCache() {
+    threadLocalTypesetStyleCache.get()?.clear()
+    synchronized(punctuationTrimCache) { punctuationTrimCache.evictAll() }
+}
+
+private fun isBmpCjkUnifiedIdeograph(ch: Char): Boolean {
+    val c = ch.code
+    return c in 0x4E00..0x9FFF || c in 0x3400..0x4DBF || c in 0xF900..0xFAFF
+}
+
 internal class TypesetStyleMeasurementCache {
     private data class TypefaceKey(
         val family: FontFamily?,
         val weight: FontWeight,
         val style: FontStyle,
         val synthesis: FontSynthesis,
+    )
+
+    private data class MetricStyleKey(
+        val typeface: Typeface,
+        val textSizeBits: Int,
+        val letterSpacingBits: Int,
+        val fontFeatureSettings: String?,
+        val isCode: Boolean,
     )
 
     internal class Entry(val paint: TextPaint) {
@@ -415,12 +503,56 @@ internal class TypesetStyleMeasurementCache {
         var hanSingleShapedWidth: Float = -1f
         var hanPairShapedWidth: Float = -1f
         var hanPairMeasureWidth: Float = -1f
-        val singleCharWidths = HashMap<Char, Float>(64)
-        val sliceWidths = HashMap<String, Float>(128)
+        var batchWidthsSupported: Int = -1
+        private val asciiWidths = FloatArray(128) { -1f }
+        private val singleCharWidths = LinkedHashMap<Char, Float>(128, 0.75f, true)
+        val sliceWidths = LinkedHashMap<String, Float>(128, 0.75f, true)
+
+        fun getSingleCharWidth(ch: Char): Float {
+            val code = ch.code
+            if (code < 128) return asciiWidths[code]
+            return singleCharWidths[ch] ?: -1f
+        }
+
+        fun putSingleCharWidth(ch: Char, width: Float) {
+            val code = ch.code
+            if (code < 128) {
+                asciiWidths[code] = width
+                return
+            }
+            singleCharWidths[ch] = width
+            if (singleCharWidths.size > MAX_SINGLE_CHAR_ENTRIES) {
+                val it = singleCharWidths.entries.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+
+        fun getSliceWidth(key: String): Float? = sliceWidths[key]
+
+        fun putSliceWidth(key: String, width: Float) {
+            sliceWidths[key] = width
+            if (sliceWidths.size > MAX_SLICE_ENTRIES) {
+                val it = sliceWidths.entries.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
     }
 
-    private val entries = HashMap<TypesetResolvedStyle, Entry>(8)
-    private val typefaces = HashMap<TypefaceKey, Typeface>(8)
+    private val entries = LinkedHashMap<MetricStyleKey, Entry>(16, 0.75f, true)
+    private val typefaces = LinkedHashMap<TypefaceKey, Typeface>(16, 0.75f, true)
+    private var cachedResolverRef: WeakReference<FontFamily.Resolver>? = null
+
+    fun clear() {
+        entries.clear()
+        typefaces.clear()
+        cachedResolverRef = null
+    }
 
     fun resolveTypeface(
         resolver: FontFamily.Resolver,
@@ -429,27 +561,51 @@ internal class TypesetStyleMeasurementCache {
         style: FontStyle,
         synthesis: FontSynthesis,
     ): Typeface {
+        if (cachedResolverRef?.get() !== resolver) {
+            typefaces.clear()
+            cachedResolverRef = WeakReference(resolver)
+        }
         val key = TypefaceKey(family, weight, style, synthesis)
         typefaces[key]?.let { return it }
-        if (typefaces.size >= MAX_STYLE_ENTRIES) {
-            typefaces.clear()
-        }
         val resolved = runCatching {
             resolver.resolve(family, weight, style, synthesis).value as? Typeface
         }.getOrNull() ?: Typeface.DEFAULT
         typefaces[key] = resolved
+        if (typefaces.size > MAX_TYPEFACE_ENTRIES) {
+            val it = typefaces.entries.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
         return resolved
     }
 
     fun get(style: TypesetResolvedStyle): Entry {
-        if (entries.size >= MAX_STYLE_ENTRIES && style !in entries) {
-            entries.clear()
+        val key = MetricStyleKey(
+            typeface = style.typeface,
+            textSizeBits = style.textSizePx.toBits(),
+            letterSpacingBits = style.letterSpacingEm.toBits(),
+            fontFeatureSettings = resolveTypesetFontFeatureSettings(style.fontFeatureSettings, style.isCode),
+            isCode = style.isCode,
+        )
+        entries[key]?.let { return it }
+        val created = Entry(buildTextPaint(style))
+        entries[key] = created
+        if (entries.size > MAX_STYLE_ENTRIES) {
+            val it = entries.entries.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            }
         }
-        return entries.getOrPut(style) { Entry(buildTextPaint(style)) }
+        return created
     }
 
     companion object {
         private const val MAX_STYLE_ENTRIES = 32
+        private const val MAX_TYPEFACE_ENTRIES = 64
+        internal const val MAX_SINGLE_CHAR_ENTRIES = 4096
         internal const val MAX_SLICE_ENTRIES = 512
         internal const val MAX_CACHED_SLICE_LEN = 48
     }
@@ -491,6 +647,10 @@ internal class AndroidTypesetMeasurer(
     private var boundStyles: List<TypesetResolvedStyle> = emptyList()
     private var boundEntries: Array<TypesetStyleMeasurementCache.Entry> = emptyArray()
     private var scratchChars = CharArray(64)
+    private var scratchBatchChars = CharArray(BATCH_PREWARM_CAP)
+    private var scratchBatchWidths = FloatArray(BATCH_PREWARM_CAP)
+    private var scratchSeenSlots = IntArray(BATCH_SEEN_SIZE)
+    private var scratchSeenTouched = IntArray(BATCH_PREWARM_CAP)
 
     init {
         initialPrepared?.let(::bind)
@@ -505,6 +665,71 @@ internal class AndroidTypesetMeasurer(
 
     override fun baseLineMetrics(): TypesetLineMetrics = requireNotNull(prepared).baseLineMetrics
 
+    override fun prewarmSingleCharWidths(text: String, start: Int, end: Int, styleId: Int) {
+        if (end - start < 4 || boundEntries.isEmpty()) return
+        val safeId = styleId.coerceIn(0, boundEntries.lastIndex)
+        val entry = boundEntries[safeId]
+        val paint = entry.paint
+        if (paint.letterSpacing != 0f) return
+        if (entry.batchWidthsSupported < 0) {
+            val em = measureEmWidth(safeId)
+            val probe = scratchBatchWidths
+            val count = runCatching { paint.getTextWidths("汉", 0, 1, probe) }.getOrDefault(0)
+            entry.batchWidthsSupported = if (count == 1 && probe[0] > 0f && probe[0].isFinite() && abs(probe[0] - em) <= 0.05f) 1 else 0
+        }
+        if (entry.batchWidthsSupported != 1) return
+
+        val seenMask = BATCH_SEEN_SIZE - 1
+        var missCount = 0
+        fun flushBatch() {
+            if (missCount > 0) {
+                val measuredCount = runCatching {
+                    paint.getTextWidths(scratchBatchChars, 0, missCount, scratchBatchWidths)
+                }.getOrDefault(0)
+                if (measuredCount == missCount) {
+                    for (k in 0 until missCount) {
+                        val w = scratchBatchWidths[k]
+                        if (w > 0f && w.isFinite()) {
+                            entry.putSingleCharWidth(scratchBatchChars[k], w)
+                        }
+                    }
+                }
+                for (k in 0 until missCount) {
+                    scratchSeenSlots[scratchSeenTouched[k]] = 0
+                }
+                missCount = 0
+            }
+        }
+
+        for (i in start until end) {
+            val ch = text[i]
+            if (!isBmpCjkUnifiedIdeograph(ch)) continue
+            if (entry.getSingleCharWidth(ch) >= 0f) continue
+            val code = ch.code
+            var slot = (code * 2654435761L).toInt() and seenMask
+            var alreadyQueued = false
+            while (true) {
+                val existing = scratchSeenSlots[slot]
+                if (existing == 0) {
+                    scratchSeenSlots[slot] = code
+                    scratchSeenTouched[missCount] = slot
+                    scratchBatchChars[missCount] = ch
+                    missCount++
+                    break
+                }
+                if (existing == code) {
+                    alreadyQueued = true
+                    break
+                }
+                slot = (slot + 1) and seenMask
+            }
+            if (!alreadyQueued && missCount == BATCH_PREWARM_CAP) {
+                flushBatch()
+            }
+        }
+        flushBatch()
+    }
+
     override fun measureWidth(text: String, start: Int, end: Int, styleId: Int): Float {
         if (end <= start) return 0f
         val safeId = styleId.coerceIn(0, boundEntries.lastIndex)
@@ -513,25 +738,29 @@ internal class AndroidTypesetMeasurer(
         val len = end - start
         if (len == 1) {
             val ch = text[start]
-            return entry.singleCharWidths.getOrPut(ch) {
-                if (TypesetEngine.isCjkPunctuation(ch)) {
-                    measureCjkPunctuationWidth(entry, safeId, ch, text, start, end)
-                } else {
-                    measureSlice(paint, text, start, end)
-                }
+            val cached = entry.getSingleCharWidth(ch)
+            if (cached >= 0f) return cached
+            val measured = if (TypesetEngine.isCjkPunctuation(ch)) {
+                measureCjkPunctuationWidth(entry, safeId, ch, text, start, end)
+            } else {
+                measureSlice(paint, text, start, end)
             }
+            entry.putSingleCharWidth(ch, measured)
+            return measured
         }
         if (len <= TypesetStyleMeasurementCache.MAX_CACHED_SLICE_LEN) {
             val key = text.substring(start, end)
-            entry.sliceWidths[key]?.let { return it }
+            entry.getSliceWidth(key)?.let { return it }
             val measured = measureSlice(paint, text, start, end)
-            if (entry.sliceWidths.size >= TypesetStyleMeasurementCache.MAX_SLICE_ENTRIES) {
-                entry.sliceWidths.clear()
-            }
-            entry.sliceWidths[key] = measured
+            entry.putSliceWidth(key, measured)
             return measured
         }
         return measureSlice(paint, text, start, end)
+    }
+
+    companion object {
+        private const val BATCH_PREWARM_CAP = 256
+        private const val BATCH_SEEN_SIZE = 512
     }
 
     override fun measureCharAdvances(text: String, start: Int, end: Int, styleId: Int, outAdvances: FloatArray) {

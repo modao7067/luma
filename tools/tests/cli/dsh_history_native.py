@@ -34,6 +34,7 @@ def wait():
     assert not s.data['running'],s.snapshot()
 def close():
     s.call('session/close',{'sessionId':s.data['nativeId']});s.peer.proc.stdin.close();s.peer.proc.wait(timeout=20);s.peer.reader_thread.join(timeout=2)
+    manager.close()
 try:
     s=manager.connect(params);native=s.data['nativeId'];report['nativeId']=native;report['handshake']=s.initialize_info
     assert s.initialize_info['_meta']['lumaHistory']=={'protocol':1,'available':True}
@@ -46,6 +47,9 @@ try:
     assert restored['nativeId']==native and restored['effort']=='off';assert len(Model.requests)==calls;assert not restored['error'] and restored['historyReady'],restored
     assert restored['receipts']==before['receipts'];assert {r['id'] for r in restored['messages'] if r['role']=='user'}=={'read-ok','read-missing'}
     assert sum(r['role']=='user' for r in restored['messages'])==2;assert any(r['role']=='reasoning' and r['text']=='OWNED_NATIVE_REASONING' for r in restored['messages'])
+    def reasoning_times(snapshot):
+        return [(r['timestampMs'],r['completedAtMs']) for r in snapshot['messages'] if r['role']=='reasoning']
+    assert reasoning_times(before)==reasoning_times(restored),(reasoning_times(before),reasoning_times(restored))
     tools=[r for r in restored['messages'] if r['role']=='tool'];assert len(tools)==2;assert {r['status'] for r in tools}=={'completed','failed'};assert any('OWNED_NATIVE_FILE_CONTENT' in r.get('outcome','') for r in tools)
     ids=[r['id'] for r in restored['messages']];assert len(ids)==len(set(ids));assert all('eventSeq' in r for r in restored['messages'])
     again=s.call('luma/history/read',{'sessionId':native});assert again['sessionId']==native;assert len(Model.requests)==calls

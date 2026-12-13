@@ -52,8 +52,29 @@ class CodexContractTest {
         assertEquals("Streamed summary", completedEmptySummary.detail)
     }
     @Test fun commandExitFailureHasExplicitOutcomeAndInput() {
-        val item = CodexProjection.item(obj("id" to "bad", "type" to "commandExecution", "status" to "completed", "command" to "false", "exitCode" to 1, "aggregatedOutput" to "failed"))
-        assertEquals("commandExecution", item.kind); assertEquals("false", item.input); assertEquals("failed", item.outcome)
+        val item = CodexProjection.item(obj("id" to "bad", "type" to "commandExecution", "status" to "completed",
+            "command" to "ls; command -v optional-tool", "exitCode" to 1, "aggregatedOutput" to "README.md\n"))
+        assertEquals("commandExecution", item.kind)
+        assertEquals("ls; command -v optional-tool", item.input)
+        assertEquals("README.md\n", item.detail)
+        assertEquals("failed", item.outcome)
+        assertEquals(1, item.commandExitCode)
+    }
+    @Test fun commandExitCodeDistinguishesZeroFromUnavailable() {
+        val raw = obj("id" to "cmd", "type" to "commandExecution", "status" to "completed", "exitCode" to 0)
+        val success = CodexProjection.item(raw)
+        assertEquals("succeeded", success.outcome)
+        assertEquals(0, success.commandExitCode)
+
+        raw.put("status", "failed").put("exitCode", JSONObject.NULL)
+        val failure = CodexProjection.item(raw, success)
+        assertEquals("failed", failure.outcome)
+        assertNull(failure.commandExitCode)
+
+        raw.put("status", "interrupted").remove("exitCode")
+        val interrupted = CodexProjection.item(raw)
+        assertEquals("cancelled", interrupted.outcome)
+        assertNull(interrupted.commandExitCode)
     }
     @Test fun mcpToolNameProjectsInHistoryAndSurvivesStatusUpdates() {
         val item = CodexProjection.item(obj("id" to "mcp", "type" to "mcpToolCall", "server" to "native-server", "tool" to "native/custom_tool", "status" to "inProgress"))

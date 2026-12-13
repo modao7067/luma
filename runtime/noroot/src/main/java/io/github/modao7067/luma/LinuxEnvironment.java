@@ -173,7 +173,10 @@ final class LinuxEnvironment {
         Collections.addAll(args,"-b",workspace(c).getAbsolutePath()+":/workspace","-b",temp.getAbsolutePath()+":/dev/shm");
         File runtime=new File(c.getFilesDir(),"runtime");
         if(runtime.isDirectory())Collections.addAll(args,"-b",runtime.getAbsolutePath()+":/opt/luma");
-        if(storageAvailable())Collections.addAll(args,"-b",sharedStorage().getAbsolutePath()+":/sdcard");
+        if(storageAvailable()){
+            Collections.addAll(args,"-b",sharedStorage().getAbsolutePath()+":/sdcard");
+            Collections.addAll(args,"-b",sharedStorage().getAbsolutePath()+":/storage/emulated/0");
+        }
         Map<String,String> guestEnv=new LinkedHashMap<>();
         guestEnv.put("HOME","/root");
         guestEnv.put("USER","root");

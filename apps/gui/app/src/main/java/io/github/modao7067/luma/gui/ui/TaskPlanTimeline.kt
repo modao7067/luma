@@ -190,9 +190,13 @@ internal fun TaskPlanTree(
     val haptic = LocalHapticFeedback.current
     val onManualLayoutToggle = LocalManualLayoutToggle.current
     var manualExpanded by rememberSaveable(identity, plan.turnOrdinal, plan.source) { mutableStateOf<Boolean?>(null) }
+    var lastRunning by rememberSaveable(identity, plan.turnOrdinal, plan.source) { mutableStateOf(running) }
     var showAll by rememberSaveable(identity, plan.turnOrdinal, plan.source) { mutableStateOf(false) }
     LaunchedEffect(running) {
-        manualExpanded = null
+        if (running != lastRunning) {
+            lastRunning = running
+            manualExpanded = null
+        }
     }
     val expanded = manualExpanded ?: running
     val hasInProgress = plan.entries.any { it.status == TaskPlanEntryStatus.InProgress }

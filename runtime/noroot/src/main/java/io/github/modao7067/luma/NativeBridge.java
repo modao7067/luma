@@ -265,6 +265,12 @@ final class NativeBridge implements AutoCloseable {
         else if(path.equals("/sdcard") || path.startsWith("/sdcard/")){
             if(!LinuxEnvironment.storageAvailable())throw new IOException(com.termux.terminal.LumaLang.tr("未授权共享存储","Shared storage permission not granted"));
             base=LinuxEnvironment.sharedStorage();relative=path.substring(7);
+        }else if(path.equals("/storage/emulated/0") || path.startsWith("/storage/emulated/0/")){
+            if(!LinuxEnvironment.storageAvailable())throw new IOException(com.termux.terminal.LumaLang.tr("未授权共享存储","Shared storage permission not granted"));
+            base=LinuxEnvironment.sharedStorage();relative=path.substring(19);
+        }else if(path.equals("/storage/self/primary") || path.startsWith("/storage/self/primary/")){
+            if(!LinuxEnvironment.storageAvailable())throw new IOException(com.termux.terminal.LumaLang.tr("未授权共享存储","Shared storage permission not granted"));
+            base=LinuxEnvironment.sharedStorage();relative=path.substring(21);
         }else{base=LinuxEnvironment.root(context);relative=path.substring(1);}
         while(relative.startsWith("/"))relative=relative.substring(1);
         File file=new File(base,relative).getCanonicalFile();String boundary=base.getCanonicalPath();
@@ -273,6 +279,7 @@ final class NativeBridge implements AutoCloseable {
     }
     static String mapGuestArgument(Context context,String arg)throws IOException {
         if(arg.startsWith("/workspace/") || arg.equals("/workspace") || arg.startsWith("/sdcard/") || arg.equals("/sdcard") || arg.startsWith("/root/") || arg.startsWith("/tmp/"))return mapGuestPath(context,arg).getPath();
+        if(arg.startsWith("/storage/emulated/0/") || arg.equals("/storage/emulated/0") || arg.startsWith("/storage/self/primary/") || arg.equals("/storage/self/primary"))return mapGuestPath(context,arg).getPath();
         int equal=arg.indexOf('=');if(arg.startsWith("--") && equal>0)return arg.substring(0,equal+1)+mapGuestArgument(context,arg.substring(equal+1));
         return arg;
     }

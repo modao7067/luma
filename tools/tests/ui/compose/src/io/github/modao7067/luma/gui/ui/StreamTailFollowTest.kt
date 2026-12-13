@@ -194,6 +194,82 @@ class StreamTailFollowTest {
             tailBounds.bottom <= listBounds.bottom)
     }
 
+    @Test fun postBottomStreamingFollowsConsecutiveAppendsWithTailSentinel() {
+        val history = (1..24).map { i ->
+            ConversationItem("h-$i", if (i % 2 == 1) "user" else "assistant", "历史消息 $i：用于占满历史滚动空间")
+        }
+        var view by mutableStateOf(
+            SessionView(
+                summary = SessionSummary("sentinel-stream-session", "测试会话", "noroot", "/workspace", cli = "Codex"),
+                connected = true,
+                loading = false,
+                messages = history,
+            ),
+        )
+        rule.setContent {
+            MaterialTheme {
+                SessionDetail(CockpitState(selected = view), view, previewActions, onPickImages = {})
+            }
+        }
+        rule.waitForIdle()
+
+        fun awaitTailNode(target: String): androidx.compose.ui.geometry.Rect {
+            rule.waitUntil(3_000L) {
+                rule.onAllNodesWithText(target, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            rule.waitForIdle()
+            return rule.onNodeWithText(target, substring = true).fetchSemanticsNode().boundsInRoot
+        }
+
+        val initialBody = (1..32).joinToString("\n\n") { "初始长段 $it：用于撑满当前视口并耗尽底部留白空间。" }
+        rule.runOnIdle {
+            view = view.copy(
+                activeTurnId = "turn-stream",
+                messages = history + listOf(
+                    ConversationItem("u-stream", "user", "开始长流式输出"),
+                    ConversationItem("a-stream", "assistant", initialBody),
+                ),
+            )
+        }
+        rule.waitForIdle()
+        val listBounds = rule.onNodeWithTag("conversation-list").fetchSemanticsNode().boundsInRoot
+        val initialTail = awaitTailNode("初始长段 32：")
+        assertTrue("Initial overflow must scroll tail into view: tail=$initialTail list=$listBounds",
+            initialTail.bottom <= listBounds.bottom)
+
+        var currentBody = initialBody
+        for (step in 1..6) {
+            val marker = "触底后追加第 $step 轮连续流式段落，验证尾哨兵存在时持续追尾。"
+            currentBody = "$currentBody\n\n$marker\n\n第 $step 轮补充正文行 A\n\n第 $step 轮补充正文行 B"
+            rule.runOnIdle {
+                view = view.copy(
+                    messages = history + listOf(
+                        ConversationItem("u-stream", "user", "开始长流式输出"),
+                        ConversationItem("a-stream", "assistant", currentBody),
+                    ),
+                )
+            }
+            val tailBounds = awaitTailNode("第 $step 轮补充正文行 B")
+            assertTrue("Append step $step must follow tail into view: tail=$tailBounds list=$listBounds",
+                tailBounds.bottom <= listBounds.bottom)
+        }
+
+        val followUpMarker = "追加新回复行后的连续追尾标记"
+        rule.runOnIdle {
+            view = view.copy(
+                messages = history + listOf(
+                    ConversationItem("u-stream", "user", "开始长流式输出"),
+                    ConversationItem("a-stream", "assistant", currentBody),
+                    ConversationItem("t-next", "tool", text = "检查结果", kind = "commandExecution", input = "echo ok", detail = "ok", outcome = "succeeded"),
+                    ConversationItem("a-next", "assistant", "$followUpMarker\n\n收尾段落一\n\n收尾段落二"),
+                ),
+            )
+        }
+        val nextTail = awaitTailNode("收尾段落二")
+        assertTrue("Appended new assistant row must follow tail into view: tail=$nextTail list=$listBounds",
+            nextTail.bottom <= listBounds.bottom)
+    }
+
     @Test fun userRowSentDuringReconnectStillAnchorsWhileHydratedHistoryDoesNot() {
         val history = (1..24).map { i ->
             ConversationItem("h-$i", if (i % 2 == 1) "user" else "assistant", "历史消息 $i：用于占满历史滚动空间")

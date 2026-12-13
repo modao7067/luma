@@ -125,6 +125,39 @@ internal fun resolveCanonicalRowKeys(
     return resolved
 }
 
+private class ObservedProcessRowState(
+    val row: ConversationRow,
+    val turnOpen: Boolean,
+    val active: Boolean,
+)
+
+private class ConversationRowAnchoringMemo {
+    val canonicalRowIds = HashMap<String, String>()
+    val prevRows = ArrayList<ConversationRow>()
+    val settledRowIds = HashSet<String>()
+    val pendingArrivalRowIds = HashSet<String>()
+    val rowHeights = HashMap<String, Int>()
+    val measuredRowHeights = HashMap<String, Int>()
+    val processExpansions = HashMap<String, ProcessGroupExpansionState>()
+    val observedProcessRows = HashMap<String, ObservedProcessRowState>()
+    var initialized = false
+    var lastLoading = false
+    var resolvedKeys: Map<String, String> = emptyMap()
+    var anchoring: ConversationRowAnchoring? = null
+}
+
+private fun sameRowKeyTopology(a: List<ConversationRow>, b: List<ConversationRow>): Boolean {
+    if (a.size != b.size) return false
+    for (i in a.indices) {
+        val ra = a[i]
+        val rb = b[i]
+        if (ra === rb) continue
+        if (ra.id != rb.id || ra.process != rb.process) return false
+        if (!ra.process && ra.entries.firstOrNull()?.role != rb.entries.firstOrNull()?.role) return false
+    }
+    return true
+}
+
 @Composable
 internal fun rememberConversationRowAnchoring(
     identity: String,
@@ -133,79 +166,12 @@ internal fun rememberConversationRowAnchoring(
     heightKeyPrefix: String = "",
     openProcessRowId: String? = null,
 ): ConversationRowAnchoring {
-    val canonicalRowIds = remember(identity) { HashMap<String, String>() }
-    val prevRows = remember(identity) { mutableListOf<ConversationRow>() }
-    val settledRowIds = remember(identity) {
-        HashSet<String>().apply {
-            rows.forEach {
-                if (!(rows.size == 1 && isLivePendingUserRow(it))) {
-                    add(it.id)
-                }
-            }
-        }
-    }
-    val pendingArrivalRowIds = remember(identity) { HashSet<String>() }
-    val rowHeights = remember(identity) { HashMap<String, Int>() }
-    val measuredRowHeights = remember(identity) { HashMap<String, Int>() }
-    val processExpansions = remember(identity) { HashMap<String, ProcessGroupExpansionState>() }
-    val resolvedKeys = resolveCanonicalRowKeys(
-        rows = rows,
-        prevRows = prevRows,
-        canonicalRowIds = canonicalRowIds,
-        settledRowIds = settledRowIds,
-        rowHeights = rowHeights,
-        measuredRowHeights = measuredRowHeights,
-        heightKeyPrefix = heightKeyPrefix,
-    )
-    val currentResolvedKeys = rows.mapTo(HashSet(rows.size * 2)) { resolvedKeys[it.id] ?: it.id }
-    pendingArrivalRowIds.retainAll(currentResolvedKeys)
-    if (loading || (settledRowIds.isEmpty() && rows.size > 1)) {
+    val memo = remember(identity) { ConversationRowAnchoringMemo() }
+    if (!memo.initialized) {
+        memo.initialized = true
         rows.forEach {
-            if (!isLivePendingUserRow(it)) {
-                val rk = resolvedKeys[it.id] ?: it.id
-                settledRowIds.add(it.id)
-                settledRowIds.add(rk)
-                pendingArrivalRowIds.remove(rk)
-            }
-        }
-    }
-    val latestUserRowKey = rows.lastOrNull { !it.process && it.entries.firstOrNull()?.role == "user" }
-        ?.let { resolvedKeys[it.id] ?: it.id }
-    val arrivingRowIds = HashSet<String>(pendingArrivalRowIds.size + 4).apply {
-        addAll(pendingArrivalRowIds)
-        rows.forEach { row ->
-            val rk = resolvedKeys[row.id] ?: row.id
-            if (rk !in settledRowIds) add(rk)
-        }
-    }
-    SideEffect {
-        rows.forEach { row ->
-            val rk = resolvedKeys[row.id] ?: row.id
-            val isLatestArrivingUser = !row.process &&
-                row.entries.firstOrNull()?.role == "user" &&
-                rk == latestUserRowKey &&
-                rk !in settledRowIds
-            settledRowIds.add(row.id)
-            settledRowIds.add(rk)
-            if (isLatestArrivingUser) {
-                pendingArrivalRowIds.clear()
-                pendingArrivalRowIds.add(rk)
-            }
-        }
-        if (latestUserRowKey != null) {
-            pendingArrivalRowIds.retainAll(setOf(latestUserRowKey))
-        } else {
-            pendingArrivalRowIds.clear()
-        }
-        prevRows.clear()
-        prevRows.addAll(rows)
-    }
-    if (!loading) {
-        rows.forEach { row ->
-            if (row.process) {
-                val rowKey = resolvedKeys[row.id] ?: row.id
-                val entries = processGroupEntries(row)
-                ProcessDurationStore.observe("$identity:$rowKey", processGroupHasActive(entries, turnOpen = row.id == openProcessRowId))
+            if (!(rows.size == 1 && isLivePendingUserRow(it))) {
+                memo.settledRowIds.add(it.id)
             }
         }
     }
@@ -216,7 +182,112 @@ internal fun rememberConversationRowAnchoring(
         ready = !loading,
         followTailGrowth = true,
     )
-    return ConversationRowAnchoring(list, tailFollow, resolvedKeys, arrivingRowIds, rowHeights, measuredRowHeights, pendingArrivalRowIds, processExpansions)
+    val canReuseTopology = !loading &&
+        !memo.lastLoading &&
+        memo.pendingArrivalRowIds.isEmpty() &&
+        memo.anchoring != null &&
+        memo.anchoring!!.arrivingRowIds.isEmpty() &&
+        memo.anchoring!!.list === list &&
+        memo.anchoring!!.tailFollow === tailFollow &&
+        memo.prevRows.isNotEmpty() &&
+        memo.resolvedKeys.size == rows.size &&
+        sameRowKeyTopology(memo.prevRows, rows)
+    val resolvedKeys: Map<String, String>
+    val result: ConversationRowAnchoring
+    if (canReuseTopology) {
+        resolvedKeys = memo.resolvedKeys
+        result = memo.anchoring!!
+        SideEffect {
+            for (i in rows.indices) {
+                if (memo.prevRows[i] !== rows[i]) {
+                    memo.prevRows[i] = rows[i]
+                }
+            }
+        }
+    } else {
+        resolvedKeys = resolveCanonicalRowKeys(
+            rows = rows,
+            prevRows = memo.prevRows,
+            canonicalRowIds = memo.canonicalRowIds,
+            settledRowIds = memo.settledRowIds,
+            rowHeights = memo.rowHeights,
+            measuredRowHeights = memo.measuredRowHeights,
+            heightKeyPrefix = heightKeyPrefix,
+        )
+        val currentResolvedKeys = rows.mapTo(HashSet(rows.size * 2)) { resolvedKeys[it.id] ?: it.id }
+        memo.pendingArrivalRowIds.retainAll(currentResolvedKeys)
+        memo.observedProcessRows.keys.retainAll(currentResolvedKeys)
+        if (loading || (memo.settledRowIds.isEmpty() && rows.size > 1)) {
+            rows.forEach {
+                if (!isLivePendingUserRow(it)) {
+                    val rk = resolvedKeys[it.id] ?: it.id
+                    memo.settledRowIds.add(it.id)
+                    memo.settledRowIds.add(rk)
+                    memo.pendingArrivalRowIds.remove(rk)
+                }
+            }
+        }
+        val latestUserRowKey = rows.lastOrNull { !it.process && it.entries.firstOrNull()?.role == "user" }
+            ?.let { resolvedKeys[it.id] ?: it.id }
+        val arrivingRowIds = HashSet<String>(memo.pendingArrivalRowIds.size + 4).apply {
+            addAll(memo.pendingArrivalRowIds)
+            rows.forEach { row ->
+                val rk = resolvedKeys[row.id] ?: row.id
+                if (rk !in memo.settledRowIds) add(rk)
+            }
+        }
+        SideEffect {
+            rows.forEach { row ->
+                val rk = resolvedKeys[row.id] ?: row.id
+                val isLatestArrivingUser = !row.process &&
+                    row.entries.firstOrNull()?.role == "user" &&
+                    rk == latestUserRowKey &&
+                    rk !in memo.settledRowIds
+                memo.settledRowIds.add(row.id)
+                memo.settledRowIds.add(rk)
+                if (isLatestArrivingUser) {
+                    memo.pendingArrivalRowIds.clear()
+                    memo.pendingArrivalRowIds.add(rk)
+                }
+            }
+            if (latestUserRowKey != null) {
+                memo.pendingArrivalRowIds.retainAll(setOf(latestUserRowKey))
+            } else {
+                memo.pendingArrivalRowIds.clear()
+            }
+            memo.prevRows.clear()
+            memo.prevRows.addAll(rows)
+            memo.lastLoading = loading
+        }
+        memo.resolvedKeys = resolvedKeys
+        result = ConversationRowAnchoring(
+            list = list,
+            tailFollow = tailFollow,
+            canonicalRowIds = resolvedKeys,
+            arrivingRowIds = arrivingRowIds,
+            rowHeights = memo.rowHeights,
+            measuredRowHeights = memo.measuredRowHeights,
+            pendingArrivalRowIds = memo.pendingArrivalRowIds,
+            processExpansions = memo.processExpansions,
+        )
+        memo.anchoring = result
+    }
+    if (!loading) {
+        rows.forEach { row ->
+            if (row.process) {
+                val rowKey = resolvedKeys[row.id] ?: row.id
+                val turnOpen = row.id == openProcessRowId
+                val prevObserved = memo.observedProcessRows[rowKey]
+                if (prevObserved == null || prevObserved.row !== row || prevObserved.turnOpen != turnOpen || prevObserved.active) {
+                    val entries = processGroupEntries(row)
+                    val active = processGroupHasActive(entries, turnOpen = turnOpen)
+                    ProcessDurationStore.observe("$identity:$rowKey", active)
+                    memo.observedProcessRows[rowKey] = ObservedProcessRowState(row, turnOpen, active)
+                }
+            }
+        }
+    }
+    return result
 }
 
 @Composable
@@ -297,6 +368,10 @@ internal class ObservableReaderSet<T>(
             revision++
         }
     }
+
+    fun invalidate() {
+        revision++
+    }
 }
 
 internal class ConversationViewportAnchorHost(
@@ -376,7 +451,7 @@ internal class ConversationTailFollow(
 ) {
     val overscrollState = OverScrollState()
     internal var readingSpaceBottomPx = 0
-    internal var readingSpaceActive = false
+    internal var readingSpaceActive by mutableStateOf(false)
     internal var collapseHoldPx by mutableIntStateOf(0)
     internal var heldTotalPx = 0
     internal var anyRevealAnimating by mutableStateOf(false)
@@ -571,6 +646,7 @@ private data class TailFollowSnapshot(
     val atBottom: Boolean,
     val following: Boolean,
     val holdingCollapse: Boolean,
+    val anchoring: Boolean,
     val readingSpaceActive: Boolean,
 )
 
@@ -774,11 +850,16 @@ internal fun rememberConversationTailFollow(
                     atBottom = !list.canScrollForward && (tailDist == null || tailDist == 0),
                     following = navigation.followingTail,
                     holdingCollapse = navigation.anyRevealAnimating || navigation.collapseSettling || navigation.collapseHoldPx > 0,
+                    anchoring = navigation.anchoringInProgress,
                     readingSpaceActive = navigation.readingSpaceActive,
                 )
             }.collect { snap ->
                 val itemAdded = snap.totalItems > prevTotalItems && prevTotalItems > 0
-                val tailGrew = snap.lastKey != prevLastKey || snap.lastSize > prevLastSize
+                val prevContentBottom = prevLastOffset + prevLastSize
+                val currContentBottom = snap.lastOffset + snap.lastSize
+                val tailGrew = snap.lastKey != prevLastKey ||
+                    snap.lastSize > prevLastSize ||
+                    (snap.lastKey == prevLastKey && !snap.scrolling && currContentBottom > prevContentBottom)
                 val paddingGrew = snap.afterContentPadding > prevAfterContentPadding && imeBottomPx <= 0
                 val readingSpaceExhausted = prevReadingSpaceActive && !snap.readingSpaceActive
                 prevTotalItems = snap.totalItems
@@ -796,7 +877,13 @@ internal fun rememberConversationTailFollow(
                     }
                     return@collect
                 }
-                if (navigation.anchoringInProgress || snap.readingSpaceActive || System.nanoTime() < navigation.suppressFollowUntilNanos) {
+                if (snap.anchoring) {
+                    if (snap.following && !snap.readingSpaceActive && (itemAdded || tailGrew || paddingGrew || readingSpaceExhausted)) {
+                        deferredTailFollow = true
+                    }
+                    return@collect
+                }
+                if (snap.readingSpaceActive || System.nanoTime() < navigation.suppressFollowUntilNanos) {
                     return@collect
                 }
                 if (snap.atBottom && !snap.scrolling) {
@@ -805,7 +892,7 @@ internal fun rememberConversationTailFollow(
                 if (!snap.following || snap.scrolling || snap.totalItems <= 0) return@collect
                 val shouldCatchUp = deferredTailFollow
                 deferredTailFollow = false
-                if ((itemAdded || shouldCatchUp) && snap.lastVisibleIndex in 0 until (snap.totalItems - 1)) {
+                if ((itemAdded || tailGrew || readingSpaceExhausted || shouldCatchUp) && snap.lastVisibleIndex < snap.totalItems - 1) {
                     list.scrollToItem(snap.totalItems - 1)
                     conversationTailDistance(list, navigation.readingSpaceBottomPx)?.takeIf { it > 0 }?.let { list.scrollBy(it.toFloat()) }
                 } else if ((tailGrew || paddingGrew || readingSpaceExhausted || shouldCatchUp) && snap.tailDistance != null && snap.tailDistance > 0) {

@@ -46,9 +46,109 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import io.github.modao7067.luma.gui.session.Attachment
 import io.github.modao7067.luma.gui.session.CockpitActions
 import io.github.modao7067.luma.gui.session.CockpitState
+import io.github.modao7067.luma.gui.session.DraftSkill
+import io.github.modao7067.luma.gui.session.ModelOption
+import io.github.modao7067.luma.gui.session.QueueEntry
+import io.github.modao7067.luma.gui.session.RequestChoice
+import io.github.modao7067.luma.gui.session.SessionSummary
 import io.github.modao7067.luma.gui.session.SessionView
+
+internal data class CompactComposerState(
+    val sessionId: String,
+    val cli: String,
+    val cwd: String,
+    val model: String,
+    val modelLabel: String,
+    val models: List<ModelOption>,
+    val draft: String,
+    val attachments: List<Attachment>,
+    val skills: List<DraftSkill>,
+    val supportsImagesCapability: Boolean,
+    val supportsCompact: Boolean,
+    val supportsStop: Boolean,
+    val preparingFirstSend: Boolean,
+    val awaitingHandshake: Boolean,
+    val configuring: Boolean,
+    val sending: Boolean,
+    val stopping: Boolean,
+    val connected: Boolean,
+    val uncertainSubmission: Boolean,
+    val hasActiveTurn: Boolean,
+    val hasQueue: Boolean,
+    val effort: String,
+    val speed: String,
+    val permission: String,
+    val permissions: List<RequestChoice>,
+    val planModeSupported: Boolean,
+    val planMode: Boolean,
+    val skipPermissionsActive: Boolean,
+    val capabilityNotice: String?,
+    val previewExpanded: Boolean = false,
+    val previewMenu: Boolean = false,
+    val previewPlugins: Boolean = false,
+    val previewMotionFraction: Float? = null,
+    val previewMenuAnchor: ComposerMenuAnchor? = null,
+    val canStartSession: Boolean = false,
+    val hasTakePhoto: Boolean = false,
+    val takePhotoEnabled: Boolean = true,
+    val suppressIme: Boolean = false,
+)
+
+internal fun compactComposerState(
+    state: CockpitState,
+    view: SessionView,
+    previewExpanded: Boolean = false,
+    previewMenu: Boolean = false,
+    previewPlugins: Boolean = false,
+    previewMotionFraction: Float? = null,
+    previewMenuAnchor: ComposerMenuAnchor? = null,
+    canStartSession: Boolean = false,
+    hasTakePhoto: Boolean = false,
+    takePhotoEnabled: Boolean = true,
+    suppressIme: Boolean = false,
+): CompactComposerState = CompactComposerState(
+    sessionId = view.summary.id,
+    cli = view.summary.cli,
+    cwd = view.summary.cwd,
+    model = view.summary.model,
+    modelLabel = view.summary.modelLabel,
+    models = state.models,
+    draft = view.draft,
+    attachments = view.attachments,
+    skills = view.skills,
+    supportsImagesCapability = view.capabilities.images,
+    supportsCompact = view.capabilities.compact,
+    supportsStop = view.capabilities.stop,
+    preparingFirstSend = view.preparingFirstSend,
+    awaitingHandshake = view.awaitingHandshake,
+    configuring = view.configuring,
+    sending = view.sending,
+    stopping = view.stopping,
+    connected = view.connected,
+    uncertainSubmission = view.uncertainSubmission,
+    hasActiveTurn = view.activeTurnId != null,
+    hasQueue = view.queue.isNotEmpty(),
+    effort = view.effort,
+    speed = view.speed,
+    permission = view.permission,
+    permissions = view.permissions,
+    planModeSupported = view.planModeSupported,
+    planMode = view.planMode,
+    skipPermissionsActive = view.skipPermissionsActive,
+    capabilityNotice = view.capabilityNotice,
+    previewExpanded = previewExpanded,
+    previewMenu = previewMenu,
+    previewPlugins = previewPlugins,
+    previewMotionFraction = previewMotionFraction,
+    previewMenuAnchor = previewMenuAnchor,
+    canStartSession = canStartSession,
+    hasTakePhoto = hasTakePhoto,
+    takePhotoEnabled = takePhotoEnabled,
+    suppressIme = suppressIme,
+)
 
 @Composable
 internal fun CompactComposer(
@@ -69,24 +169,92 @@ internal fun CompactComposer(
     onComposerSettledChanged: ((Boolean) -> Unit)? = null,
     onCollapseRequested: (() -> Unit)? = null,
 ) {
+    val composer = compactComposerState(
+        state = state,
+        view = view,
+        previewExpanded = previewExpanded,
+        previewMenu = previewMenu,
+        previewPlugins = previewPlugins,
+        previewMotionFraction = previewMotionFraction,
+        previewMenuAnchor = previewMenuAnchor,
+        canStartSession = canStartSession,
+        hasTakePhoto = onTakePhoto != null,
+        takePhotoEnabled = takePhotoEnabled,
+        suppressIme = suppressIme,
+    )
+    CompactComposer(
+        composer = composer,
+        actions = actions,
+        onPickImages = onPickImages,
+        onModels = onModels,
+        onTakePhoto = onTakePhoto,
+        onComposerSettledChanged = onComposerSettledChanged,
+        onCollapseRequested = onCollapseRequested,
+    )
+}
+
+@Composable
+internal fun CompactComposer(
+    composer: CompactComposerState,
+    actions: CockpitActions,
+    onPickImages: () -> Unit,
+    onModels: () -> Unit,
+    onTakePhoto: (() -> Unit)? = null,
+    onComposerSettledChanged: ((Boolean) -> Unit)? = null,
+    onCollapseRequested: (() -> Unit)? = null,
+) {
+    val normalized = if (composer.hasTakePhoto == (onTakePhoto != null)) composer else composer.copy(hasTakePhoto = onTakePhoto != null)
+    val cached = remember { arrayOfNulls<CompactComposerState>(1) }
+    val stableComposer = cached[0]?.takeIf { it == normalized } ?: normalized.also { cached[0] = it }
+    val latestPickImages = rememberUpdatedState(onPickImages)
+    val latestModels = rememberUpdatedState(onModels)
+    val latestTakePhoto = rememberUpdatedState(onTakePhoto)
+    val latestSettled = rememberUpdatedState(onComposerSettledChanged)
+    val latestCollapse = rememberUpdatedState(onCollapseRequested)
+    val stablePickImages = remember { { latestPickImages.value() } }
+    val stableModels = remember { { latestModels.value() } }
+    val stableTakePhoto = remember { { latestTakePhoto.value?.invoke(); Unit } }
+    val stableSettled = remember { { settled: Boolean -> latestSettled.value?.invoke(settled); Unit } }
+    val stableCollapse = remember { { latestCollapse.value?.invoke(); Unit } }
+    CompactComposerContent(
+        composer = stableComposer,
+        actions = actions,
+        onPickImages = stablePickImages,
+        onModels = stableModels,
+        onTakePhoto = stableTakePhoto,
+        onComposerSettledChanged = stableSettled,
+        onCollapseRequested = stableCollapse,
+    )
+}
+
+@Composable
+private fun CompactComposerContent(
+    composer: CompactComposerState,
+    actions: CockpitActions,
+    onPickImages: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onModels: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onComposerSettledChanged: (Boolean) -> Unit,
+    onCollapseRequested: () -> Unit,
+) {
     val sessionInteractive = LocalSessionInteractive.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val imeVisible = !suppressIme && WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var editing by remember(view.summary.id) { mutableStateOf(ComposerFocusState()) }
-    var menus by remember(view.summary.id) { mutableStateOf(ComposerMenuState(previewMenuAnchor ?: ComposerMenuAnchor.Plus.takeIf { previewMenu })) }
+    val imeVisible = !composer.suppressIme && WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var editing by remember(composer.sessionId) { mutableStateOf(ComposerFocusState()) }
+    var menus by remember(composer.sessionId) { mutableStateOf(ComposerMenuState(composer.previewMenuAnchor ?: ComposerMenuAnchor.Plus.takeIf { composer.previewMenu })) }
     val plusAnchor = rememberMorphAnchor()
     val modelAnchor = rememberMorphAnchor()
     val permissionAnchor = rememberMorphAnchor()
     val plusMenu = sessionInteractive && menus.active == ComposerMenuAnchor.Plus
     val permissions = sessionInteractive && menus.active == ComposerMenuAnchor.Permission
     val models = sessionInteractive && menus.active == ComposerMenuAnchor.Model
-    var pluginExpanded by remember(view.summary.id) { mutableStateOf(previewPlugins) }
-    var pasteNotice by remember(view.summary.id) { mutableStateOf<String?>(null) }
+    var pluginExpanded by remember(composer.sessionId) { mutableStateOf(composer.previewPlugins) }
+    var pasteNotice by remember(composer.sessionId) { mutableStateOf<String?>(null) }
     SideEffect {
         if (!plusMenu && pluginExpanded) pluginExpanded = false
-        if ((!sessionInteractive || view.preparingFirstSend) && menus.active != null) {
+        if ((!sessionInteractive || composer.preparingFirstSend) && menus.active != null) {
             menus = ComposerMenuState()
             pluginExpanded = false
         }
@@ -96,30 +264,30 @@ internal fun CompactComposer(
         editing = editing.onIme(imeVisible)
     }
     val presentation = liveEditing.presentation(
-        view.draft,
-        (view.attachments.isNotEmpty() || view.skills.isNotEmpty()),
+        composer.draft,
+        (composer.attachments.isNotEmpty() || composer.skills.isNotEmpty()),
     )
-    val expanded = previewExpanded || presentation.expanded
-    var backProgress by remember(view.summary.id) { mutableFloatStateOf(0f) }
+    val expanded = composer.previewExpanded || presentation.expanded
+    var backProgress by remember(composer.sessionId) { mutableFloatStateOf(0f) }
     val animatedFractionState = animateFloatAsState(if (expanded) 1f else 0f, animationSpec = spatialSpring(), label = "composer-capsule-expansion")
     val currentFraction: () -> Float = {
-        ((previewMotionFraction ?: animatedFractionState.value) * (1f - backProgress)).coerceIn(0f, 1f)
+        ((composer.previewMotionFraction ?: animatedFractionState.value) * (1f - backProgress)).coerceIn(0f, 1f)
     }
-    val settledNow = remember(expanded, previewMotionFraction) {
+    val settledNow = remember(expanded, composer.previewMotionFraction) {
         derivedStateOf { !expanded && currentFraction() <= 0.02f }
     }.value
     SideEffect {
-        onComposerSettledChanged?.invoke(settledNow)
+        onComposerSettledChanged(settledNow)
     }
     fun collapse(notifySend: Boolean = false) {
         if (notifySend && (imeVisible || expanded || currentFraction() > 0.02f)) {
-            onCollapseRequested?.invoke()
+            onCollapseRequested()
         }
         focusManager.clearFocus()
         keyboard?.hide()
         editing = liveEditing.collapse().copy(focused = false)
     }
-    val toolsInteractive by remember(expanded, previewMotionFraction) {
+    val toolsInteractive by remember(expanded, composer.previewMotionFraction) {
         derivedStateOf { composerToolsInteractive(expanded, currentFraction()) }
     }
     PredictiveBackHandler(enabled = sessionInteractive && liveEditing.capturesBack && !plusMenu && !permissions && !models) { progress ->
@@ -134,25 +302,29 @@ internal fun CompactComposer(
             throw cancelled
         }
     }
-    val imagesSupported = view.capabilities.images && state.models.find { it.id == view.summary.model }?.supportsImages != false
-    val hasInput = view.draft.isNotBlank() || view.attachments.isNotEmpty() || view.skills.isNotEmpty()
-    val handshakeLocked = view.preparingFirstSend || (view.awaitingHandshake && view.activeTurnId == null)
+    val selectedModelSupportsImages = remember(composer.models, composer.model) {
+        composer.models.find { it.id == composer.model }?.supportsImages != false
+    }
+    val imagesSupported = composer.supportsImagesCapability && selectedModelSupportsImages
+    val hasBusyAttachment = remember(composer.attachments) { composer.attachments.any { it.busy } }
+    val hasInput = composer.draft.isNotBlank() || composer.attachments.isNotEmpty() || composer.skills.isNotEmpty()
+    val handshakeLocked = composer.preparingFirstSend || (composer.awaitingHandshake && !composer.hasActiveTurn)
     val inputBusy = handshakeLocked
     val canSend = composerCanSend(
         true,
-        view.configuring,
+        composer.configuring,
         inputBusy,
         false,
         hasInput,
-        view.attachments.any { it.busy },
+        hasBusyAttachment,
         imagesSupported,
-        view.attachments.isNotEmpty(),
+        composer.attachments.isNotEmpty(),
     )
-    val primaryWaiting = handshakeLocked || (view.sending && !hasInput && view.activeTurnId == null)
-    val primaryAction = composerPrimaryAction(view.activeTurnId != null, hasInput, primaryWaiting)
+    val primaryWaiting = handshakeLocked || (composer.sending && !hasInput && !composer.hasActiveTurn)
+    val primaryAction = composerPrimaryAction(composer.hasActiveTurn, hasInput, primaryWaiting)
     val editorLineHeight = bodyLineHeight()
     val editorMaxHeight = editorLineHeight * 7 + 1.dp
-    val editor = remember(view.summary.id) { ComposerEditorState(presentation.draft) }
+    val editor = remember(composer.sessionId) { ComposerEditorState(presentation.draft) }
     editor.sync(presentation.draft)
     editor.onTextChange = actions::draft
     val canEdit by rememberUpdatedState(sessionInteractive && !inputBusy)
@@ -160,7 +332,7 @@ internal fun CompactComposer(
     DisposableEffect(target) { onDispose { target.alive = false } }
     Column(Modifier.fillMaxWidth()) {
         AnimatedVisibility(
-            visible = view.attachments.isNotEmpty(),
+            visible = composer.attachments.isNotEmpty(),
             enter = collapsibleEnter(),
             exit = collapsibleExit(),
         ) {
@@ -171,7 +343,7 @@ internal fun CompactComposer(
                     .padding(start = 14.dp, end = 14.dp, top = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                view.attachments.forEach { attachment ->
+                composer.attachments.forEach { attachment ->
                     key(attachment.id) {
                         Box(Modifier.padding(top = 4.dp, end = 4.dp)) {
                             ImageThumbnail(attachment.uri, attachment.name, busy = attachment.busy, blockHorizontalSwipe = false)
@@ -203,7 +375,7 @@ internal fun CompactComposer(
             }
         }
         AnimatedVisibility(
-            visible = view.skills.isNotEmpty(),
+            visible = composer.skills.isNotEmpty(),
             enter = collapsibleEnter(),
             exit = collapsibleExit(),
         ) {
@@ -214,10 +386,10 @@ internal fun CompactComposer(
                     .padding(start = 14.dp, end = 14.dp, top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                view.skills.forEach { skill ->
+                composer.skills.forEach { skill ->
                     key(skill.id) {
                         val skillHaptic = LocalHapticFeedback.current
-                        val skillEnabled = !inputBusy && !view.uncertainSubmission
+                        val skillEnabled = !inputBusy && !composer.uncertainSubmission
                         InputChip(
                             selected = true,
                             onClick = {
@@ -316,10 +488,10 @@ internal fun CompactComposer(
                         preferAbove = true,
                     ) {
                         Column {
-                            onTakePhoto?.let { takePhoto ->
+                            if (composer.hasTakePhoto) {
                                 ActionMenuItem(tr("拍照", "Camera"), MenuSymbol.CAMERA, iconContainer = true,
-                                    enabled = imagesSupported && !inputBusy && takePhotoEnabled,
-                                    onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); takePhoto() })
+                                    enabled = imagesSupported && !inputBusy && composer.takePhotoEnabled,
+                                    onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); onTakePhoto() })
                             }
                             ActionMenuItem(
                                 tr("照片", "Photos"),
@@ -332,28 +504,28 @@ internal fun CompactComposer(
                                 tr("引用文件", "Reference files"),
                                 MenuSymbol.FILE,
                                 iconContainer = true,
-                                enabled = !canStartSession && !view.preparingFirstSend,
-                                onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); actions.pickFiles(view.summary.cwd) },
+                                enabled = !composer.canStartSession && !composer.preparingFirstSend,
+                                onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); actions.pickFiles(composer.cwd) },
                             )
                             HorizontalDivider(
                                 Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                             )
-                            val idle = !view.sending && !view.uncertainSubmission && view.connected && view.activeTurnId == null && view.queue.isEmpty()
+                            val idle = !composer.sending && !composer.uncertainSubmission && composer.connected && !composer.hasActiveTurn && !composer.hasQueue
                             ActionMenuItem(
                                 tr("压缩上下文", "Compact context"),
                                 MenuSymbol.COMPRESS,
                                 iconContainer = true,
-                                enabled = idle && view.capabilities.compact,
+                                enabled = idle && composer.supportsCompact,
                                 onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); actions.command("compact") },
                             )
-                            if (view.activeTurnId != null) {
+                            if (composer.hasActiveTurn) {
                                 ActionMenuItem(
                                     tr("停止任务", "Stop task"),
                                     MenuSymbol.STOP,
                                     iconContainer = true,
                                     destructive = true,
-                                    enabled = view.connected && view.capabilities.stop && !view.stopping,
+                                    enabled = composer.connected && composer.supportsStop && !composer.stopping,
                                     onClick = { menus = menus.dismiss(ComposerMenuAnchor.Plus); actions.stop() },
                                 )
                             }
@@ -362,7 +534,7 @@ internal fun CompactComposer(
                 }
                 Box(Modifier.layoutId("primary"), contentAlignment = Alignment.Center) {
                     val stopping = primaryAction == ComposerPrimaryAction.STOP
-                    val primaryEnabled = !inputBusy && (if (stopping) view.connected && view.capabilities.stop && !view.stopping else canSend)
+                    val primaryEnabled = !inputBusy && (if (stopping) composer.connected && composer.supportsStop && !composer.stopping else canSend)
                     CompositionLocalProvider(LocalRippleConfiguration provides null) {
                     val sendHaptic = LocalHapticFeedback.current
                     FilledIconButton(
@@ -382,19 +554,19 @@ internal fun CompactComposer(
                             .blockHorizontalPageSwipe(enabled = primaryEnabled)
                             .focusProperties { canFocus = false }
                             .semantics {
-                                contentDescription = if (view.preparingFirstSend) {
+                                contentDescription = if (composer.preparingFirstSend) {
                                     tr("正在创建会话", "Creating session…")
                                 } else if (primaryWaiting) {
                                     tr("等待送达确认", "Awaiting delivery receipt")
                                 } else if (stopping) {
-                                    if (view.stopping) tr("停止请求中", "Stopping…") else tr("停止任务", "Stop task")
+                                    if (composer.stopping) tr("停止请求中", "Stopping…") else tr("停止任务", "Stop task")
                                 } else {
                                     tr("发送", "Send")
                                 }
                             },
                     ) {
-                        Box(Modifier.glyphPulse(Triple(stopping, primaryWaiting, view.stopping)), contentAlignment = Alignment.Center) {
-                            if (primaryWaiting || (stopping && view.stopping)) {
+                        Box(Modifier.glyphPulse(Triple(stopping, primaryWaiting, composer.stopping)), contentAlignment = Alignment.Center) {
+                            if (primaryWaiting || (stopping && composer.stopping)) {
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             } else {
                                 ComposerGlyph(if (stopping) "stop" else "send")
@@ -410,28 +582,54 @@ internal fun CompactComposer(
                             .graphicsLayer { alpha = composerTextWidthFraction(currentFraction()) }
                             .then(if (!toolsInteractive) Modifier.clearAndSetSemantics {} else Modifier),
                     ) {
-                        val modelEnabled = toolsInteractive && view.connected && !view.preparingFirstSend
+                        val modelEnabled = toolsInteractive && composer.connected && !composer.preparingFirstSend
                         ComposerAnchorButton(
                             anchor = modelAnchor,
                             enabled = modelEnabled,
                             containerColor = if (modelEnabled) MaterialTheme.colorScheme.surfaceContainerHighest
-                                else MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = if (view.connected) 1f else 0.6f),
+                                else MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = if (composer.connected) 1f else 0.6f),
                             contentColor = if (modelEnabled) MaterialTheme.colorScheme.onSurface
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = if (view.connected) 1f else 0.38f),
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = if (composer.connected) 1f else 0.38f),
                             onOpen = { menus = menus.toggle(ComposerMenuAnchor.Model) },
                             modifier = Modifier
                                 .height(34.dp)
                                 .defaultMinSize(minWidth = ButtonDefaults.MinWidth),
                         ) {
                             Text(
-                                view.summary.modelLabel.ifBlank { view.summary.model }.ifBlank { tr("默认模型", "Default model") },
+                                composer.modelLabel.ifBlank { composer.model }.ifBlank { tr("默认模型", "Default model") },
                                 Modifier.padding(horizontal = 12.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                             )
                         }
-                        ModelMenu(models, { menus = menus.dismiss(ComposerMenuAnchor.Model) }, state, view, actions, preferAbove = true, anchor = modelAnchor)
+                        val menuState = remember(composer.models) { CockpitState(models = composer.models) }
+                        val menuView = remember(
+                            composer.sessionId,
+                            composer.cli,
+                            composer.model,
+                            composer.effort,
+                            composer.speed,
+                            composer.connected,
+                            composer.sending,
+                            composer.uncertainSubmission,
+                            composer.configuring,
+                            composer.hasActiveTurn,
+                            composer.hasQueue,
+                        ) {
+                            SessionView(
+                                summary = SessionSummary(composer.sessionId, "", "", "", model = composer.model, cli = composer.cli),
+                                connected = composer.connected,
+                                activeTurnId = if (composer.hasActiveTurn) "active" else null,
+                                queue = if (composer.hasQueue) listOf(QueueEntry("", "", "")) else emptyList(),
+                                effort = composer.effort,
+                                sending = composer.sending,
+                                uncertainSubmission = composer.uncertainSubmission,
+                                speed = composer.speed,
+                                configuring = composer.configuring,
+                            )
+                        }
+                        ModelMenu(models, { menus = menus.dismiss(ComposerMenuAnchor.Model) }, menuState, menuView, actions, preferAbove = true, anchor = modelAnchor)
                     }
                     Box(
                         Modifier
@@ -440,19 +638,28 @@ internal fun CompactComposer(
                             .then(if (!toolsInteractive) Modifier.clearAndSetSemantics {} else Modifier),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val permissionButton = composerPermissionButtonState(
-                            view.summary.cli,
-                            view.permission,
-                            view.permissions,
-                            view.planModeSupported,
-                            view.planMode,
-                            view.skipPermissionsActive,
-                        )
+                        val permissionButton = remember(
+                            composer.cli,
+                            composer.permission,
+                            composer.permissions,
+                            composer.planModeSupported,
+                            composer.planMode,
+                            composer.skipPermissionsActive,
+                        ) {
+                            composerPermissionButtonState(
+                                composer.cli,
+                                composer.permission,
+                                composer.permissions,
+                                composer.planModeSupported,
+                                composer.planMode,
+                                composer.skipPermissionsActive,
+                            )
+                        }
                         val buttonContainerColor = if (permissionButton.planHighlight) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest
                         val buttonContentColor = if (permissionButton.planHighlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                         ComposerAnchorButton(
                             anchor = permissionAnchor,
-                            enabled = toolsInteractive && !view.preparingFirstSend,
+                            enabled = toolsInteractive && !composer.preparingFirstSend,
                             containerColor = buttonContainerColor,
                             contentColor = buttonContentColor,
                             onOpen = { menus = menus.toggle(ComposerMenuAnchor.Permission) },
@@ -465,18 +672,18 @@ internal fun CompactComposer(
                             }
                         }
                         MorphMenu(permissions, { menus = menus.dismiss(ComposerMenuAnchor.Permission) }, permissionAnchor, width = 300.dp, placement = MorphPlacement.Start, preferAbove = true) {
-                            val canConfigure = !view.sending && !view.uncertainSubmission && !view.configuring && view.connected && view.activeTurnId == null && view.queue.isEmpty()
+                            val canConfigure = !composer.sending && !composer.uncertainSubmission && !composer.configuring && composer.connected && !composer.hasActiveTurn && !composer.hasQueue
                             val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            if (view.planModeSupported) {
+                            if (composer.planModeSupported) {
                                 ActionMenuItem(
                                     "Plan",
                                     MenuSymbol.PLAN,
-                                    selected = view.planMode,
+                                    selected = composer.planMode,
                                     iconContainer = true,
                                     enabled = canConfigure,
-                                    onClick = { menus = menus.dismiss(ComposerMenuAnchor.Permission); actions.configurePlanMode(!view.planMode) },
+                                    onClick = { menus = menus.dismiss(ComposerMenuAnchor.Permission); actions.configurePlanMode(!composer.planMode) },
                                 )
-                                if (view.permissions.isNotEmpty()) {
+                                if (composer.permissions.isNotEmpty()) {
                                     HorizontalDivider(
                                         Modifier.padding(horizontal = 16.dp, vertical = 5.dp).testTag("permission-plan-divider"),
                                         thickness = 0.5.dp,
@@ -484,14 +691,14 @@ internal fun CompactComposer(
                                     )
                                 }
                             }
-                            if (view.permissions.isEmpty()) {
+                            if (composer.permissions.isEmpty()) {
                                 Text(
-                                    view.capabilityNotice ?: tr("CLI 未提供可选权限", "No selectable permission modes from CLI"),
+                                    composer.capabilityNotice ?: tr("CLI 未提供可选权限", "No selectable permission modes from CLI"),
                                     Modifier.padding(16.dp),
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
-                            val permissionGroups = permissionMenuGroups(view.summary.cli, view.permissions, view.planModeSupported)
+                            val permissionGroups = permissionMenuGroups(composer.cli, composer.permissions, composer.planModeSupported)
                             permissionGroups.forEachIndexed { groupIndex, group ->
                                 if (groupIndex > 0) {
                                     HorizontalDivider(
@@ -504,8 +711,8 @@ internal fun CompactComposer(
                                     Text(group.first().configName, Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
                                 }
                                 group.forEach { option ->
-                                    val permission = permissionPresentation(option.id, option.label, view.summary.cli, option)
-                                    val isSelected = isPermissionSelected(option, view.permission)
+                                    val permission = permissionPresentation(option.id, option.label, composer.cli, option)
+                                    val isSelected = isPermissionSelected(option, composer.permission)
                                     ActionMenuItem(
                                         permission.title,
                                         permission.icon,
@@ -515,7 +722,7 @@ internal fun CompactComposer(
                                         enabled = canConfigure,
                                         onClick = {
                                             menus = menus.dismiss(ComposerMenuAnchor.Permission)
-                                            if (!(isSelected && !view.planModeSupported && isPlanPermissionOption(view.summary.cli, option))) {
+                                            if (!(isSelected && !composer.planModeSupported && isPlanPermissionOption(composer.cli, option))) {
                                                 if (option.configId.isBlank()) actions.configurePermission(option.id)
                                                 else actions.configurePermissionGroup(option.configId, option.id)
                                             }
@@ -604,6 +811,9 @@ internal fun ComposerGlyph(kind: String) {
         "copy", "check" -> 16.dp
         else -> 20.dp
     }
+    val cachedPath = remember(kind) {
+        if (kind == "back" || kind == "copy" || kind == "check" || kind == "shield") androidx.compose.ui.graphics.Path() else null
+    }
     Canvas(Modifier.size(sizeDp)) {
         val stroke = (if (kind == "close" || kind == "copy" || kind == "check") 1.6.dp else 1.9.dp).toPx()
         fun line(a: Offset, b: Offset) = drawLine(color, a, b, stroke, StrokeCap.Round)
@@ -619,7 +829,8 @@ internal fun ComposerGlyph(kind: String) {
                 line(Offset(size.width - inset, inset), Offset(inset, size.height - inset))
             }
             "back" -> {
-                val path = androidx.compose.ui.graphics.Path().apply {
+                val path = cachedPath!!.apply {
+                    rewind()
                     moveTo(12.5.dp.toPx(), 4.5.dp.toPx())
                     lineTo(6.5.dp.toPx(), size.height / 2f)
                     lineTo(12.5.dp.toPx(), size.height - 4.5.dp.toPx())
@@ -632,7 +843,8 @@ internal fun ComposerGlyph(kind: String) {
                 val d = r * 2f
                 val b0 = 1.5.dp.toPx()
                 val b1 = 10.5.dp.toPx()
-                val backSheet = androidx.compose.ui.graphics.Path().apply {
+                val backSheet = cachedPath!!.apply {
+                    rewind()
                     arcTo(Rect(b0, b1 - d, b0 + d, b1), 90f, 90f, true)
                     arcTo(Rect(b0, b0, b0 + d, b0 + d), 180f, 90f, false)
                     arcTo(Rect(b1 - d, b0, b1, b0 + d), 270f, 90f, false)
@@ -647,7 +859,8 @@ internal fun ComposerGlyph(kind: String) {
                 )
             }
             "check" -> {
-                val path = androidx.compose.ui.graphics.Path().apply {
+                val path = cachedPath!!.apply {
+                    rewind()
                     moveTo(2.8.dp.toPx(), 8.4.dp.toPx())
                     lineTo(6.6.dp.toPx(), 12.2.dp.toPx())
                     lineTo(13.4.dp.toPx(), 4.2.dp.toPx())
@@ -661,7 +874,8 @@ internal fun ComposerGlyph(kind: String) {
                 line(Offset(size.width - 4.5.dp.toPx(), size.height - 8.5.dp.toPx()), Offset(cx, size.height - 3.5.dp.toPx()))
             }
             "shield" -> {
-                val path = androidx.compose.ui.graphics.Path().apply {
+                val path = cachedPath!!.apply {
+                    rewind()
                     moveTo(size.width / 2f, 1.5.dp.toPx())
                     lineTo(size.width - 3.dp.toPx(), 5.dp.toPx())
                     lineTo(size.width - 4.dp.toPx(), size.height * 0.62f)

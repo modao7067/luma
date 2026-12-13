@@ -56,11 +56,18 @@ object NativeCliStatePolicy {
             (if (s.has("effort") && !s.isNull("effort")) s.getString("effort") else effort)
     }
 
+    fun isTransientTimeoutError(message: String?): Boolean {
+        val normalized = message?.trim()?.lowercase() ?: return false
+        return normalized == "timed out" || normalized == "timeout" || normalized == "read timed out"
+    }
+
     fun error(s: JSONObject): String? {
         val lifecycle = s.optJSONObject("lifecycle")
         val message = s.stringOrNull("error") ?: s.optJSONObject("errorInfo")?.stringOrNull("message")
             ?: lifecycle?.stringOrNull("message") ?: return null
-        if (lifecycle?.optString("phase") != "blocked") return message
+        if (lifecycle?.optString("phase") != "blocked") {
+            return if (ready(s) && isTransientTimeoutError(message)) null else message
+        }
         val recovery = when (lifecycle.optString("reason")) {
             "authentication" -> tr("请在原生 CLI 完成登录后重新连接；未发送的输入仍保留。", "Sign in via native CLI and reconnect; unsent input is preserved.")
             "model" -> tr("请在原生 CLI 核对账户与可用模型后重新连接；不会自动重发。", "Verify account and available models in native CLI, then reconnect; inputs will not auto-resend.")

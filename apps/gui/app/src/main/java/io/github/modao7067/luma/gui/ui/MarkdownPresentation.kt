@@ -5,7 +5,35 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 
-internal data class MarkdownPresentation(val document: MarkdownDocument, val visibleUnits: Int)
+@Stable
+internal class MarkdownPresentation(
+    val document: MarkdownDocument,
+    private val fixedVisibleUnits: Int = Int.MAX_VALUE,
+    private val visibleUnitsState: IntState? = null,
+) {
+    val visibleUnits: Int
+        get() = visibleUnitsState?.intValue?.coerceAtMost(document.revealUnits) ?: fixedVisibleUnits
+
+    internal val isAnimated: Boolean
+        get() = visibleUnitsState != null
+
+    internal fun readVisibleUnits(): Int = visibleUnits
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MarkdownPresentation) return false
+        return document == other.document &&
+            fixedVisibleUnits == other.fixedVisibleUnits &&
+            visibleUnitsState === other.visibleUnitsState
+    }
+
+    override fun hashCode(): Int {
+        var result = document.hashCode()
+        result = 31 * result + fixedVisibleUnits
+        result = 31 * result + System.identityHashCode(visibleUnitsState)
+        return result
+    }
+}
 
 private const val REVEAL_IDLE_RESET_NANOS = 100_000_000L
 
@@ -49,7 +77,7 @@ internal fun rememberMarkdownPresentation(
         }
     val targetUnits = document.revealUnits
     val initiallyComplete = remember(identity) { complete && !animateArrival }
-    var cursor by remember(identity) { mutableIntStateOf(if (animate && animateArrival && source.length <= 240) 0 else targetUnits) }
+    val cursorState = remember(identity) { mutableIntStateOf(if (animate && animateArrival && source.length <= 240) 0 else targetUnits) }
     val shouldAnimate = animate && !initiallyComplete
     val revealTarget = remember(session) { mutableIntStateOf(targetUnits) }
     SideEffect {
@@ -62,15 +90,15 @@ internal fun rememberMarkdownPresentation(
             var lastFrameNanos = 0L
             var carry = 0f
             snapshotFlow { revealTarget.intValue }.collect { goal ->
-                if (cursor > goal) {
-                    cursor = goal
+                if (cursorState.intValue > goal) {
+                    cursorState.intValue = goal
                     carry = 0f
                 }
-                if (cursor >= goal) {
+                if (cursorState.intValue >= goal) {
                     carry = 0f
                     return@collect
                 }
-                while (cursor < revealTarget.intValue) {
+                while (cursorState.intValue < revealTarget.intValue) {
                     val dtSeconds = withFrameNanos { frameNanos ->
                         val rawDt = if (lastFrameNanos == 0L) Long.MAX_VALUE else frameNanos - lastFrameNanos
                         val dt = if (rawDt > REVEAL_IDLE_RESET_NANOS || rawDt <= 0L) {
@@ -82,23 +110,29 @@ internal fun rememberMarkdownPresentation(
                         dt / 1_000_000_000f
                     }
                     val currentGoal = revealTarget.intValue
-                    if (cursor > currentGoal) {
-                        cursor = currentGoal
+                    if (cursorState.intValue > currentGoal) {
+                        cursorState.intValue = currentGoal
                         carry = 0f
                         break
                     }
-                    val remaining = currentGoal - cursor
+                    val remaining = currentGoal - cursorState.intValue
                     if (remaining <= 0) break
                     carry += (45f + remaining / 0.28f) * dtSeconds
                     val step = carry.toInt()
                     if (step > 0) {
                         carry -= step
-                        cursor = (cursor + step).coerceAtMost(currentGoal)
+                        cursorState.intValue = (cursorState.intValue + step).coerceAtMost(currentGoal)
                     }
                 }
                 carry = 0f
             }
         }
     }
-    return MarkdownPresentation(document, if (!shouldAnimate) Int.MAX_VALUE else cursor.coerceAtMost(targetUnits))
+    return remember(document, shouldAnimate, cursorState) {
+        if (!shouldAnimate) {
+            MarkdownPresentation(document, Int.MAX_VALUE)
+        } else {
+            MarkdownPresentation(document, Int.MAX_VALUE, cursorState)
+        }
+    }
 }

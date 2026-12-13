@@ -472,6 +472,7 @@ internal fun typesetCacheSizeChars(): Int = synchronized(typesetLayoutCache) { t
 
 internal fun clearTypesetCache() {
     synchronized(typesetLayoutCache) { typesetLayoutCache.evictAll() }
+    clearTypesetMeasurementCache()
 }
 
 private const val INLINE_ANNOTATION_TAG = "androidx.compose.foundation.text.inlineContent"
@@ -629,7 +630,7 @@ internal fun TypesetText(
         (density.density * 100f).roundToInt() * 31 + (density.fontScale * 100f).roundToInt()
     }
     val reusableMeasurer = remember(styleSignature, densityKey, fontFamilyResolver) {
-        AndroidTypesetMeasurer()
+        AndroidTypesetMeasurer(styleCache = sharedTypesetStyleMeasurementCache())
     }
 
     val linkTapModifier = if (hasLinks) {

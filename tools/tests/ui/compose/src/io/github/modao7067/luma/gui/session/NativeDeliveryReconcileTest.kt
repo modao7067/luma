@@ -1,8 +1,13 @@
 package io.github.modao7067.luma.gui.session
 
 import android.app.Application
+import io.github.modao7067.luma.gui.agent.NativeCliClient
 import io.github.modao7067.luma.gui.agent.obj
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -59,5 +64,92 @@ class NativeDeliveryReconcileTest {
         assertFalse(host.record.submissions.single().nativeQueued)
         host.apply(2, obj("one" to obj("state" to "unknown")), obj("one" to "unknown"))
         assertEquals("pending", SubmissionLedger.messages(host.record, emptyList()).single().delivery)
+    }
+    @Test fun dismissedBridgeErrorStaysHiddenAcrossIdenticalSnapshotsAndTransientTimeoutIsSuppressedWhenConnected() {
+        val record = SessionRecord("local", "Title", "root", "/work", threadId = "native", cli = "Kimi Code")
+        var latestView: SessionView? = null
+        val adapter = NativeCliSession(record, AgentRuntime(RuntimeEnvironment.getApplication()), {}, { error("No browser bind") }, { v, _ -> latestView = v }, {})
+        val apply = adapter.javaClass.getDeclaredMethod("apply", JSONObject::class.java).apply { isAccessible = true }
+        try {
+            apply.invoke(adapter, obj("revision" to 1, "connected" to true, "nativeId" to "native", "model" to "kimi", "error" to "timed out"))
+            assertNull(latestView?.error)
+            apply.invoke(adapter, obj("revision" to 2, "connected" to true, "nativeId" to "native", "model" to "kimi", "error" to "Real bridge error"))
+            assertEquals("Real bridge error", latestView?.error)
+            adapter.dismissError()
+            assertNull(latestView?.error)
+            apply.invoke(adapter, obj("revision" to 3, "connected" to true, "nativeId" to "native", "model" to "kimi", "error" to "Real bridge error"))
+            assertNull(latestView?.error)
+            apply.invoke(adapter, obj("revision" to 4, "connected" to true, "nativeId" to "native", "model" to "kimi", "error" to "New distinct error"))
+            assertEquals("New distinct error", latestView?.error)
+        } finally {
+            adapter.close()
+        }
+    }
+    @Test fun refreshDashboardSwallowsTransientTimeoutWhenConnectedAndTriggersPullLatest() {
+        val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val closed = AtomicBoolean(false)
+        val refreshHits = AtomicInteger(0)
+        val pullHits = AtomicInteger(0)
+        val server = Thread {
+            while (!closed.get()) {
+                try {
+                    listener.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        val input = socket.getInputStream().bufferedReader()
+                        val first = input.readLine() ?: return@use
+                        var len = 0
+                        while (true) {
+                            val line = input.readLine()
+                            if (line.isNullOrEmpty()) break
+                            if (line.startsWith("Content-Length:", true)) len = line.substringAfter(':').trim().toInt()
+                        }
+                        if (len > 0) input.read(CharArray(len))
+                        val isRefresh = first.startsWith("POST") && first.contains("/refresh")
+                        val status = if (isRefresh) {
+                            refreshHits.incrementAndGet()
+                            "500 Internal Server Error"
+                        } else {
+                            pullHits.incrementAndGet()
+                            "200 OK"
+                        }
+                        val body = if (isRefresh) """{"message":"timed out","rejected":false}"""
+                        else """{"unchanged":true,"revision":1}"""
+                        val bytes = body.toByteArray()
+                        val out = socket.getOutputStream()
+                        out.write("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write(bytes)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    if (closed.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val record = SessionRecord("local-refresh", "Title", "root", "/work", threadId = "native", cli = "Kimi Code")
+        var latestView: SessionView? = null
+        val adapter = NativeCliSession(record, AgentRuntime(RuntimeEnvironment.getApplication()), {}, { error("No browser bind") }, { v, _ -> latestView = v }, {})
+        val api = NativeCliClient("http://127.0.0.1:${listener.localPort}", "public-fixture")
+        try {
+            adapter.javaClass.getDeclaredField("api").apply { isAccessible = true }.set(adapter, api)
+            adapter.javaClass.getDeclaredMethod("apply", JSONObject::class.java).apply { isAccessible = true }.invoke(
+                adapter,
+                obj("revision" to 1, "connected" to true, "nativeId" to "native", "model" to "kimi"),
+            )
+            adapter.refreshDashboard()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while ((refreshHits.get() == 0 || pullHits.get() == 0) && System.nanoTime() < deadline) {
+                Thread.sleep(15)
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(20))
+            }
+            assertEquals(1, refreshHits.get())
+            assertTrue(pullHits.get() >= 1)
+            assertNull(latestView?.error)
+        } finally {
+            adapter.close()
+            api.close()
+            closed.set(true)
+            listener.close()
+            server.join(1500)
+        }
     }
 }

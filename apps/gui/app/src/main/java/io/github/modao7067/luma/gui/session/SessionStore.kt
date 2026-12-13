@@ -65,6 +65,10 @@ data class StoredSubmission(
     var livePendingObserved: Boolean = false,
     var baselineNativeUserIds: Set<String>? = null,
     var matchedNativeUserId: String? = null,
+    var durablePersisted: Boolean = true,
+    var unsavedBlockedSeq: Long = 0L,
+    var nativeDispatched: Boolean = false,
+    var localAttemptToken: Long = 0L,
 )
 data class StoredQueueDismissal(val id: String, val clientUserMessageId: String? = null,
     var nativeQueueId: String? = null, var hostOwned: Boolean = false, var state: String = "waiting")
@@ -154,7 +158,8 @@ internal fun decodeSessionIndex(root: JSONObject): List<SessionRecord> {
                         item.optBoolean("nativeQueued"), item.optJSONObject("settings")?.let { settings -> settings.keys().asSequence().associateWith { settings.getString(it) } }.orEmpty(),
                         item.optBoolean("queuePresentation"), item.optBoolean("nativeConsumed"), dismissed, item.stringOrNull("nativeQueueId"),
                         item.stringOrNull("takebackId"), item.optString("takebackState"), item.optLong("takebackDraftRevision"),
-                        item.optBoolean("restoredToComposer"))
+                        item.optBoolean("restoredToComposer"),
+                        nativeDispatched = item.optBoolean("nativeDispatched"))
                 }
                 SubmissionLedger.migrate(record)
                 SessionTitlePolicy.refresh(record)
@@ -191,6 +196,7 @@ internal fun encodeSessionIndex(records: Collection<SessionRecord>): JSONObject 
                 "queuePresentation" to m.queuePresentation, "nativeConsumed" to m.nativeConsumed, "dismissed" to m.dismissed, "nativeQueueId" to m.nativeQueueId,
                 "takebackId" to m.takebackId, "takebackState" to m.takebackState, "takebackDraftRevision" to m.takebackDraftRevision,
                 "restoredToComposer" to m.restoredToComposer,
+                "nativeDispatched" to m.nativeDispatched,
                 "images" to JSONArray(m.images.map { obj("id" to it.id, "uri" to it.uri, "path" to it.path, "name" to it.name) }),
                 "skills" to JSONArray(m.skills.map { obj("id" to it.id, "name" to it.name, "path" to it.path) })) }),
             "submissionImageData" to JSONArray(r.submissionImageData.map { obj("id" to it.id, "uri" to it.uri, "path" to it.path, "name" to it.name) }),
@@ -215,48 +221,57 @@ class SessionStore internal constructor(
         navigation = decodeNavigation(root.optJSONObject("navigation"))
         return records
     }
-    private fun verifyWritableTarget() {
-        val parent = baseFile.parentFile
-        if (baseFile.isDirectory || (parent != null && (parent.isFile || (!parent.exists() && !parent.mkdirs()) || !parent.canWrite()))) {
-            throw IOException(tr("会话存储路径不可写: ${baseFile.path}", "Session store path is not writable: ${baseFile.path}"))
-        }
-    }
+    private fun verifyWritableTarget() = verifyWritableTarget(baseFile)
     fun save(records: Collection<SessionRecord>, onCommitted: (() -> Unit)? = null) {
         verifyWritableTarget()
-        enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, onCommitted, trackForFlush = true)
+        enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, onCommitted, trackForFlush = true, snapshotSeq = nextSnapshotSeq())
     }
     fun saveDurable(records: Collection<SessionRecord>) {
         verifyWritableTarget()
-        val batch = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null, trackForFlush = false)
+        val batch = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null, trackForFlush = false, snapshotSeq = nextSnapshotSeq())
         awaitBatch(batch)
     }
     suspend fun saveDurableAsync(
         records: Collection<SessionRecord>,
         dispatcher: CoroutineDispatcher = Dispatchers.IO,
     ) {
-        verifyWritableTarget()
-        val batch = enqueueWrite(baseFile, records.map { it.snapshot() }, navigation.snapshot(), writer, null, trackForFlush = false)
-        withContext(dispatcher) { awaitBatch(batch) }
+        val recordsSnapshot = records.map { it.snapshot() }
+        val navigationSnapshot = navigation.snapshot()
+        val batch = enqueueWrite(baseFile, recordsSnapshot, navigationSnapshot, writer, null, trackForFlush = false, snapshotSeq = nextSnapshotSeq())
+        withContext(dispatcher) {
+            awaitBatch(batch)
+        }
     }
     fun flush() = drainWrites(baseFile.absolutePath, rethrowError = true)
     private class BatchState {
         var done = false
         var failure: Throwable? = null
+        val callbacks = mutableListOf<() -> Unit>()
     }
     private data class PendingWrite(
         val target: File,
         val records: List<SessionRecord>,
         val navigation: SessionNavigation,
         val writer: (File, ByteArray) -> Unit,
-        val callbacks: List<() -> Unit>,
         val batch: BatchState,
+        val snapshotSeq: Long,
     )
     private companion object {
         private val writeLock = Object()
+        private val snapshotSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
         private val pendingWrites = LinkedHashMap<String, PendingWrite>()
         private val activeByKey = HashMap<String, Int>()
+        private val latestEnqueuedSeqByKey = HashMap<String, Long>()
+        private val latestBatchByKey = HashMap<String, BatchState>()
         private val lastAsyncBatch = HashMap<String, BatchState>()
         private var workerStarted = false
+        private fun nextSnapshotSeq(): Long = snapshotSeqCounter.incrementAndGet()
+        private fun verifyWritableTarget(file: File) {
+            val parent = file.parentFile
+            if (file.isDirectory || (parent != null && (parent.isFile || (!parent.exists() && !parent.mkdirs()) || !parent.canWrite()))) {
+                throw IOException(tr("会话存储路径不可写: ${file.path}", "Session store path is not writable: ${file.path}"))
+            }
+        }
         private fun defaultWriteAtomic(target: File, bytes: ByteArray) {
             val atomic = AtomicFile(target)
             val output = atomic.startWrite()
@@ -289,9 +304,15 @@ class SessionStore internal constructor(
                     } catch (failure: Throwable) {
                         writeFailure = failure
                     } finally {
-                        synchronized(writeLock) {
+                        val callbacksToRun = synchronized(writeLock) {
                             next.batch.failure = writeFailure
                             next.batch.done = true
+                            val drained = if (writeFailure == null && next.batch.callbacks.isNotEmpty()) {
+                                next.batch.callbacks.toList().also { next.batch.callbacks.clear() }
+                            } else {
+                                next.batch.callbacks.clear()
+                                emptyList()
+                            }
                             if (writeFailure == null) {
                                 val tracked = lastAsyncBatch[key]
                                 if (tracked != null && tracked.done) {
@@ -301,10 +322,9 @@ class SessionStore internal constructor(
                             val rem = (activeByKey[key] ?: 1) - 1
                             if (rem <= 0) activeByKey.remove(key) else activeByKey[key] = rem
                             writeLock.notifyAll()
+                            drained
                         }
-                        if (writeFailure == null && next.callbacks.isNotEmpty()) {
-                            next.callbacks.forEach { callback -> runCatching { callback() } }
-                        }
+                        callbacksToRun.forEach { callback -> runCatching { callback() } }
                     }
                 }
             }, "LumaSessionStore").apply {
@@ -319,21 +339,45 @@ class SessionStore internal constructor(
             writer: (File, ByteArray) -> Unit,
             onCommitted: (() -> Unit)?,
             trackForFlush: Boolean,
-        ): BatchState = synchronized(writeLock) {
-            ensureWorkerLocked()
-            val key = target.absolutePath
-            val existing = pendingWrites[key]
-            val batch = existing?.batch ?: BatchState()
-            val merged = buildList {
-                existing?.callbacks?.let(::addAll)
-                if (onCommitted != null) add(onCommitted)
+            snapshotSeq: Long,
+        ): BatchState {
+            var invokeImmediately: (() -> Unit)? = null
+            val batch = synchronized(writeLock) {
+                ensureWorkerLocked()
+                val key = target.absolutePath
+                val latestSeq = latestEnqueuedSeqByKey[key] ?: 0L
+                val existing = pendingWrites[key]
+                if (snapshotSeq < latestSeq) {
+                    val latestBatch = existing?.batch ?: latestBatchByKey[key]
+                    if (latestBatch != null) {
+                        if (onCommitted != null) {
+                            if (!latestBatch.done) {
+                                latestBatch.callbacks.add(onCommitted)
+                            } else if (latestBatch.failure == null) {
+                                invokeImmediately = onCommitted
+                            }
+                        }
+                        if (trackForFlush && !latestBatch.done) {
+                            lastAsyncBatch[key] = latestBatch
+                        }
+                        return@synchronized latestBatch
+                    }
+                }
+                val targetBatch = existing?.batch ?: BatchState()
+                if (onCommitted != null) {
+                    targetBatch.callbacks.add(onCommitted)
+                }
+                latestEnqueuedSeqByKey[key] = snapshotSeq
+                latestBatchByKey[key] = targetBatch
+                pendingWrites[key] = PendingWrite(target, records, navigation, writer, targetBatch, snapshotSeq)
+                if (trackForFlush) {
+                    lastAsyncBatch[key] = targetBatch
+                }
+                writeLock.notifyAll()
+                targetBatch
             }
-            pendingWrites[key] = PendingWrite(target, records, navigation, writer, merged, batch)
-            if (trackForFlush) {
-                lastAsyncBatch[key] = batch
-            }
-            writeLock.notifyAll()
-            batch
+            invokeImmediately?.let { runCatching { it() } }
+            return batch
         }
         private fun awaitBatch(batch: BatchState) {
             synchronized(writeLock) {
@@ -355,6 +399,7 @@ class SessionStore internal constructor(
             }
         }
         private fun writeDisk(item: PendingWrite) {
+            verifyWritableTarget(item.target)
             val root = encodeSessionIndex(item.records)
             if (item.navigation.initialized) root.put("navigation", encodeNavigation(item.navigation))
             item.writer(item.target, root.toString().toByteArray(Charsets.UTF_8))

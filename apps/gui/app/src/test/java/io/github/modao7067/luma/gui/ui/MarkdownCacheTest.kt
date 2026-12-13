@@ -24,6 +24,11 @@ class MarkdownCacheTest {
         assertTrue(mediaIsDirectory(dir))
         assertEquals(MenuSymbol.FOLDER, mediaFileSymbol(dir))
         assertEquals("文件夹", mediaFormatLabel(dir))
+        val trailingSlashDir = io.github.modao7067.luma.gui.session.MediaResource("/project/assets/")
+        assertTrue(mediaIsDirectory(trailingSlashDir))
+        assertEquals(MenuSymbol.FOLDER, mediaFileSymbol(trailingSlashDir))
+        assertEquals("文件夹", mediaFormatLabel(trailingSlashDir))
+        assertFalse(mediaSourceNamesDirectory("https://example.test/assets/"))
     }
     @Test fun nestedFencedCodeBlocksInsideMarkdownFenceDoNotTruncateOrLeaveEmptyFence() {
         val source = buildString {

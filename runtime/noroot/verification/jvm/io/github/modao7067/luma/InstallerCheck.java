@@ -62,9 +62,12 @@ public class InstallerCheck {
         Environment.storage=scratch.resolve("phone-storage").toFile();Environment.storage.mkdirs();
         Environment.granted=false;TerminalSession privateOnly=LinuxEnvironment.session(context,null);
         String binding=Environment.storage.getAbsolutePath()+":/sdcard";
+        String emulatedBinding=Environment.storage.getAbsolutePath()+":/storage/emulated/0";
         check(!Arrays.asList(privateOnly.args).contains(binding),"shared storage bound without authorization");
+        check(!Arrays.asList(privateOnly.args).contains(emulatedBinding),"emulated storage bound without authorization");
         Environment.granted=true;TerminalSession shared=LinuxEnvironment.session(context,null);
         check(Arrays.asList(shared.args).contains(binding),"authorized shared storage not bound");
+        check(Arrays.asList(shared.args).contains(emulatedBinding),"authorized emulated storage not bound");
         check(Arrays.asList(shared.args).contains(LinuxEnvironment.workspace(context).getAbsolutePath()+":/workspace"),"private workspace not bound");
         check(shared.executable.startsWith("/readonly-apk/"),"helper executes from writable directory");
         check(Arrays.stream(shared.environment).anyMatch(x->x.startsWith("PROOT_LOADER=/readonly-apk/")),"loader is not from APK");

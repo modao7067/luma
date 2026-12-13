@@ -335,4 +335,45 @@ class TypesetMarkdownInteractionTest {
         assertTrue(codePieces.isNotEmpty())
         assertTrue("CODE pieces must stay unscaled (scaleX=1f) even on justified lines", codePieces.all { it.scaleX == 1f })
     }
+
+    @Test fun markdownTableResizesWhenParentWidthChanges() {
+        val source = "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        val doc = MarkdownDocumentParser().parse(source, complete = true)
+        var containerWidth by mutableStateOf(260.dp)
+        rule.setContent {
+            MaterialTheme {
+                ConversationTypography {
+                    Box(Modifier.width(containerWidth)) {
+                        NativeMarkdown(source, presentation = MarkdownPresentation(doc, Int.MAX_VALUE))
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        val initialNode = rule.onNodeWithText("A").fetchSemanticsNode()
+        val initialSurfaceWidth = generateSequence(initialNode) { it.parent }
+            .map { it.boundsInRoot.width }
+            .maxOrNull() ?: 0f
+        assertTrue("expected initial width near 260dp, got $initialSurfaceWidth", initialSurfaceWidth > 200f)
+
+        containerWidth = 380.dp
+        rule.waitForIdle()
+        val expandedNode = rule.onNodeWithText("A").fetchSemanticsNode()
+        val expandedMaxWidth = generateSequence(expandedNode) { it.parent }
+            .map { it.boundsInRoot.width }
+            .maxOrNull() ?: 0f
+        assertTrue("expected table width to grow: $initialSurfaceWidth -> $expandedMaxWidth", expandedMaxWidth > initialSurfaceWidth + 80f)
+
+        containerWidth = 220.dp
+        rule.waitForIdle()
+        val shrunkNode = rule.onNodeWithText("A").fetchSemanticsNode()
+        val shrunkMaxWidth = generateSequence(shrunkNode) { it.parent }
+            .map { it.boundsInRoot.width }
+            .maxOrNull() ?: 0f
+        assertTrue("expected table width to shrink: $expandedMaxWidth -> $shrunkMaxWidth", shrunkMaxWidth < initialSurfaceWidth - 20f)
+        val scrollRange = rule.onNode(hasScrollAction())
+            .fetchSemanticsNode()
+            .config[androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange]
+        assertEquals(0f, scrollRange.maxValue(), 0.5f)
+    }
 }

@@ -48,6 +48,7 @@ import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -61,6 +62,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
@@ -290,6 +292,296 @@ internal fun nativeProcessGroupDurationMs(
     return (endMs - startMs).coerceAtLeast(1L)
 }
 
+internal data class SessionRowProjectionResult(
+    val rows: List<ConversationRow>,
+    val openProcessRowId: String?,
+    val slotKeys: Map<String, String>,
+    val nativeProcessDurations: Map<String, Long>,
+    val topologyVersion: Int,
+)
+
+internal class SessionRowsIncrementalCache {
+    private var prevMessages: List<ConversationItem> = emptyList()
+    private var prevAgents: List<SubAgentState> = emptyList()
+    private var prevLoading: Boolean = false
+    private var prevActiveTurnId: String? = null
+    private var prevTaskPlan: TaskPlan? = null
+    private var prevResult: SessionRowProjectionResult? = null
+    private var topologyVersion: Int = 0
+    var cacheHits: Int = 0
+        private set
+    var fastPathHits: Int = 0
+        private set
+    var fullRecomputes: Int = 0
+        private set
+
+    fun update(
+        messages: List<ConversationItem>,
+        agents: List<SubAgentState>,
+        loading: Boolean,
+        activeTurnId: String?,
+        taskPlan: TaskPlan?,
+    ): SessionRowProjectionResult {
+        val cached = prevResult
+        if (cached != null &&
+            messages === prevMessages &&
+            agents === prevAgents &&
+            loading == prevLoading &&
+            activeTurnId == prevActiveTurnId &&
+            taskPlan === prevTaskPlan
+        ) {
+            cacheHits++
+            return cached
+        }
+        if (cached != null &&
+            messages.size == prevMessages.size &&
+            messages.isNotEmpty() &&
+            agents === prevAgents &&
+            loading == prevLoading &&
+            activeTurnId == prevActiveTurnId &&
+            taskPlan === prevTaskPlan
+        ) {
+            val lastIdx = messages.lastIndex
+            val prevLast = prevMessages[lastIdx]
+            val currLast = messages[lastIdx]
+            if (currLast.id == prevLast.id &&
+                currLast.role == prevLast.role &&
+                currLast.kind == prevLast.kind &&
+                currLast.turnId == prevLast.turnId &&
+                currLast.delivery == prevLast.delivery &&
+                currLast.role != "user" &&
+                currLast.kind != "task_plan" &&
+                prefixRefEqual(prevMessages, messages, lastIdx)
+            ) {
+                if (currLast === prevLast) {
+                    prevMessages = messages
+                    cacheHits++
+                    return cached
+                }
+                val prevRows = cached.rows
+                val prevTail = prevRows.lastOrNull()
+                if (currLast.role != "tool" &&
+                    prevTail != null &&
+                    !prevTail.process &&
+                    prevTail.entries.size == 1 &&
+                    prevTail.entries[0] === prevLast &&
+                    prevTail.agents.isEmpty() &&
+                    prevTail.taskPlan == null
+                ) {
+                    val nextRows = ArrayList<ConversationRow>(prevRows.size)
+                    for (i in 0 until prevRows.lastIndex) nextRows.add(prevRows[i])
+                    nextRows.add(ConversationRow(prevTail.id, listOf(currLast)))
+                    val nextDurations = if (currLast.timestampMs == prevLast.timestampMs) {
+                        cached.nativeProcessDurations
+                    } else {
+                        val predIdx = nextRows.lastIndex - 1
+                        if (predIdx >= 0 && nextRows[predIdx].process) {
+                            updateSingleProcessDuration(
+                                existing = cached.nativeProcessDurations,
+                                rows = nextRows,
+                                rowIndex = predIdx,
+                                openProcessRowId = cached.openProcessRowId,
+                            )
+                        } else {
+                            cached.nativeProcessDurations
+                        }
+                    }
+                    val next = SessionRowProjectionResult(
+                        rows = nextRows,
+                        openProcessRowId = cached.openProcessRowId,
+                        slotKeys = cached.slotKeys,
+                        nativeProcessDurations = nextDurations,
+                        topologyVersion = topologyVersion,
+                    )
+                    store(messages, agents, loading, activeTurnId, taskPlan, next)
+                    fastPathHits++
+                    return next
+                }
+                if (currLast.role == "tool" &&
+                    prevTail != null &&
+                    prevTail.process &&
+                    prevTail.entries.isNotEmpty() &&
+                    prevTail.entries[prevTail.entries.lastIndex] === prevLast
+                ) {
+                    val nextEntries = ArrayList<ConversationItem>(prevTail.entries.size)
+                    for (i in 0 until prevTail.entries.lastIndex) nextEntries.add(prevTail.entries[i])
+                    nextEntries.add(currLast)
+                    val nextTail = prevTail.copy(entries = nextEntries)
+                    val nextRows = ArrayList<ConversationRow>(prevRows.size)
+                    for (i in 0 until prevRows.lastIndex) nextRows.add(prevRows[i])
+                    nextRows.add(nextTail)
+                    val nextDurations = updateSingleProcessDuration(
+                        existing = cached.nativeProcessDurations,
+                        rows = nextRows,
+                        rowIndex = nextRows.lastIndex,
+                        openProcessRowId = cached.openProcessRowId,
+                    )
+                    val next = SessionRowProjectionResult(
+                        rows = nextRows,
+                        openProcessRowId = cached.openProcessRowId,
+                        slotKeys = cached.slotKeys,
+                        nativeProcessDurations = nextDurations,
+                        topologyVersion = topologyVersion,
+                    )
+                    store(messages, agents, loading, activeTurnId, taskPlan, next)
+                    fastPathHits++
+                    return next
+                }
+            }
+        }
+        fullRecomputes++
+        val (freshRows, openProcessRowId) = sessionConversationRows(messages, agents, loading, activeTurnId, taskPlan)
+        val reconciledRows = reconcileRowReferences(freshRows, cached?.rows)
+        val topologyChanged = cached == null || !rowTopologyEquals(cached.rows, reconciledRows)
+        if (topologyChanged) {
+            topologyVersion++
+        }
+        val slotKeys = if (topologyChanged) processGroupSlotKeys(reconciledRows) else cached!!.slotKeys
+        val computedDurations = computeNativeProcessDurations(reconciledRows, openProcessRowId)
+        val durations = if (cached != null && computedDurations == cached.nativeProcessDurations) {
+            cached.nativeProcessDurations
+        } else {
+            computedDurations
+        }
+        val next = SessionRowProjectionResult(
+            rows = reconciledRows,
+            openProcessRowId = openProcessRowId,
+            slotKeys = slotKeys,
+            nativeProcessDurations = durations,
+            topologyVersion = topologyVersion,
+        )
+        store(messages, agents, loading, activeTurnId, taskPlan, next)
+        return next
+    }
+
+    private fun store(
+        messages: List<ConversationItem>,
+        agents: List<SubAgentState>,
+        loading: Boolean,
+        activeTurnId: String?,
+        taskPlan: TaskPlan?,
+        result: SessionRowProjectionResult,
+    ) {
+        prevMessages = messages
+        prevAgents = agents
+        prevLoading = loading
+        prevActiveTurnId = activeTurnId
+        prevTaskPlan = taskPlan
+        prevResult = result
+    }
+
+    private fun prefixRefEqual(a: List<ConversationItem>, b: List<ConversationItem>, count: Int): Boolean {
+        for (i in 0 until count) {
+            if (a[i] !== b[i]) return false
+        }
+        return true
+    }
+
+    private fun listRefEqual(a: List<ConversationItem>, b: List<ConversationItem>): Boolean {
+        if (a === b) return true
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i] !== b[i]) return false
+        }
+        return true
+    }
+
+    private fun agentsRefEqual(a: List<SubAgentState>, b: List<SubAgentState>): Boolean {
+        if (a === b) return true
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i] !== b[i]) return false
+        }
+        return true
+    }
+
+    private fun reconcileRowReferences(
+        fresh: List<ConversationRow>,
+        previous: List<ConversationRow>?,
+    ): List<ConversationRow> {
+        if (previous.isNullOrEmpty() || fresh.isEmpty()) return fresh
+        val prevById = HashMap<String, ConversationRow>(previous.size * 2)
+        for (i in previous.indices) {
+            prevById.putIfAbsent(previous[i].id, previous[i])
+        }
+        var reusedAny = false
+        val out = ArrayList<ConversationRow>(fresh.size)
+        for (i in fresh.indices) {
+            val row = fresh[i]
+            val old = prevById[row.id]
+            val same = old != null && (
+                (old.taskPlan === row.taskPlan &&
+                    old.taskPlanRunning == row.taskPlanRunning &&
+                    listRefEqual(old.entries, row.entries) &&
+                    agentsRefEqual(old.agents, row.agents)) ||
+                    old == row
+                )
+            if (same) {
+                out.add(old!!)
+                reusedAny = true
+            } else {
+                out.add(row)
+            }
+        }
+        if (reusedAny && out.size == previous.size) {
+            var allSameRef = true
+            for (i in out.indices) {
+                if (out[i] !== previous[i]) {
+                    allSameRef = false
+                    break
+                }
+            }
+            if (allSameRef) return previous
+        }
+        return if (reusedAny) out else fresh
+    }
+
+    private fun rowTopologyEquals(a: List<ConversationRow>, b: List<ConversationRow>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            val ra = a[i]
+            val rb = b[i]
+            if (ra === rb) continue
+            if (ra.id != rb.id || ra.process != rb.process) return false
+            val ea = ra.entries.firstOrNull()
+            val eb = rb.entries.firstOrNull()
+            if (ea?.role != eb?.role || ea?.delivery != eb?.delivery) return false
+        }
+        return true
+    }
+
+    private fun computeNativeProcessDurations(
+        rows: List<ConversationRow>,
+        openProcessRowId: String?,
+    ): Map<String, Long> = buildMap {
+        rows.forEachIndexed { idx, row ->
+            if (row.process) {
+                nativeProcessGroupDurationMs(rows, idx, turnOpen = row.id == openProcessRowId)?.let { put(row.id, it) }
+            }
+        }
+    }
+
+    private fun updateSingleProcessDuration(
+        existing: Map<String, Long>,
+        rows: List<ConversationRow>,
+        rowIndex: Int,
+        openProcessRowId: String?,
+    ): Map<String, Long> {
+        val row = rows[rowIndex]
+        val computed = nativeProcessGroupDurationMs(rows, rowIndex, turnOpen = row.id == openProcessRowId)
+        val prev = existing[row.id]
+        if (computed == prev) return existing
+        val updated = LinkedHashMap<String, Long>(existing.size + 1)
+        updated.putAll(existing)
+        if (computed != null) {
+            updated[row.id] = computed
+        } else {
+            updated.remove(row.id)
+        }
+        return updated
+    }
+}
+
 internal data class ProcessPresentationRun(
     val entries: List<ConversationItem>,
     val retained: Boolean,
@@ -409,9 +701,17 @@ internal class ProcessGroupExpansionState(
 }
 
 private val nextStandaloneDurationId = AtomicLong(0L)
-private val StaticOneState: State<Float> = object : State<Float> { override val value: Float = 1f }
-private val StaticZeroState: State<Float> = object : State<Float> { override val value: Float = 0f }
 private val jsonScalarNumberRegex = Regex("""^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$""")
+private val LocalProcessHeaderMeasurer = compositionLocalOf<TextMeasurer?> { null }
+
+private class HeaderLayoutMemo {
+    var measuredTitle: String = ""
+    var maxWidthPx: Int = 0
+    var hasVisualOverflow: Boolean = false
+    var lineEndFits: Boolean = true
+    var notEllipsized: Boolean = true
+    var valid: Boolean = false
+}
 
 internal val ProcessFooterIconKey = SemanticsPropertyKey<MenuSymbol>("ProcessFooterIcon")
 internal val ProcessRowIconKey = SemanticsPropertyKey<MenuSymbol>("ProcessRowIcon")
@@ -595,6 +895,14 @@ internal fun ProcessFoldHeightContainer(
     }
 
     val turnReaders = LocalTurnLayoutReaders.current
+    val lastFoldState = remember { IntArray(1) { -1 } }
+    val foldStateBits = (if (showFullContent) 1 else 0) or (if (animating) 2 else 0)
+    if (turnReaders != null && lastFoldState[0] != foldStateBits) {
+        SideEffect {
+            lastFoldState[0] = foldStateBits
+            (turnReaders as? ObservableReaderSet<*>)?.invalidate()
+        }
+    }
     if (turnReaders != null) {
         DisposableEffect(turnReaders) {
             val reader: () -> Any? = { currentHeightPx }
@@ -787,25 +1095,31 @@ private fun ProcessSpringReveal(
     val parentSelectionEnabled = LocalCodeSelectionEnabled.current
     val parentViewportFrozen = LocalCodeViewportFrozen.current
     val parentInteractive = LocalSessionInteractive.current
+    val wasInitiallyCollapsed = remember { !expanded && (previewFraction ?: 0f) <= 0f }
     var retainedCollapsed by remember { mutableStateOf(collapsedContent) }
     if (collapsedContent != null) retainedCollapsed = collapsedContent
     var detailEverVisible by remember {
         mutableStateOf(expanded || (previewFraction ?: 0f) > 0f)
     }
     if (expanded) detailEverVisible = true
-    val animatedState = if (previewFraction == null && fractionProvider == null) {
-        animateFloatAsState(
-            targetValue = if (expanded) 1f else 0f,
-            animationSpec = revealSpring(),
-            label = "process-spring-reveal",
-        )
-    } else null
     if (!detailEverVisible && !expanded && collapsedContent == null && retainedCollapsed == null && previewFraction == null && fractionProvider == null) {
         return
     }
-    val currentFraction: () -> Float = remember(previewFraction, fractionProvider, animatedState) {
+    val revealAnim = if (previewFraction == null && fractionProvider == null) {
+        val anim = remember { Animatable(if (wasInitiallyCollapsed) 0f else 1f, Float.VectorConverter, PROCESS_REVEAL_EPSILON) }
+        LaunchedEffect(expanded) {
+            val target = if (expanded) 1f else 0f
+            if (abs(anim.value - target) > PROCESS_REVEAL_EPSILON) {
+                anim.animateTo(target, revealSpring())
+            } else if (anim.value != target) {
+                anim.snapTo(target)
+            }
+        }
+        anim
+    } else null
+    val currentFraction: () -> Float = remember(previewFraction, fractionProvider, revealAnim) {
         {
-            (previewFraction ?: fractionProvider?.invoke() ?: revealFraction(animatedState?.value ?: 0f)).coerceIn(0f, 1f)
+            (previewFraction ?: fractionProvider?.invoke() ?: revealFraction(revealAnim?.value ?: 0f)).coerceIn(0f, 1f)
         }
     }
     val excerptAnim = remember { Animatable(0f, Float.VectorConverter, 0.5f) }
@@ -844,6 +1158,14 @@ private fun ProcessSpringReveal(
         derivedStateOf { expanded && currentFraction() >= 0.99f }
     }
     val turnReaders = LocalTurnLayoutReaders.current
+    val lastLayoutState = remember { IntArray(1) { -1 } }
+    val layoutStateBits = (if (expanded) 1 else 0) or (if (hasCollapsedNow) 2 else 0) or (if (composeDetail) 4 else 0) or (if (excerptVisible) 8 else 0)
+    if (turnReaders != null && lastLayoutState[0] != layoutStateBits) {
+        SideEffect {
+            lastLayoutState[0] = layoutStateBits
+            (turnReaders as? ObservableReaderSet<*>)?.invalidate()
+        }
+    }
     if (turnReaders != null && (composeDetail || excerptVisible)) {
         DisposableEffect(turnReaders, currentFraction) {
             val reader: () -> Any? = { currentFraction() + excerptCurrentPx }
@@ -1038,17 +1360,12 @@ internal fun ProcessGroup(
         { (previewGroupFraction ?: revealFraction(animatedFractionState.value)).coerceIn(0f, 1f) }
     }
     val entryRenderKeys = remember(entries) { uniqueProcessRenderKeys(entries.map { it.id }) }
-    val entryRenderKeyByRef = remember(entries, entryRenderKeys) {
-        IdentityHashMap<ConversationItem, String>(entries.size).apply {
-            entries.forEachIndexed { idx, item -> put(item, entryRenderKeys[idx]) }
-        }
-    }
-    fun renderKeyOf(entry: ConversationItem): String = entryRenderKeyByRef[entry] ?: entry.id
     val settledEntryIds = remember { HashSet<String>().apply { addAll(entryRenderKeys) } }
-    val prevEntryIds = remember { mutableListOf<String>().apply { addAll(entryRenderKeys) } }
-    if (prevEntryIds.isNotEmpty()) {
-        val currentIds = entryRenderKeys.toSet()
-        val prevIdSet = prevEntryIds.toSet()
+    val prevEntryIds = remember { ArrayList<String>(entryRenderKeys.size).apply { addAll(entryRenderKeys) } }
+    val entryKeysChanged = prevEntryIds.isNotEmpty() && prevEntryIds != entryRenderKeys
+    if (entryKeysChanged) {
+        val currentIds = entryRenderKeys.toHashSet()
+        val prevIdSet = prevEntryIds.toHashSet()
         entries.forEachIndexed { idx, entry ->
             val oldId = prevEntryIds.getOrNull(idx)
             val currentKey = entryRenderKeys[idx]
@@ -1059,57 +1376,27 @@ internal fun ProcessGroup(
         }
     }
     SideEffect {
-        settledEntryIds.addAll(entryRenderKeys)
-        prevEntryIds.clear()
-        prevEntryIds.addAll(entryRenderKeys)
-    }
-    val arrivalStates = entries.indices.associate { idx ->
-        val renderKey = entryRenderKeys[idx]
-        key(renderKey) {
-            val initiallySettled = remember(renderKey) { renderKey in settledEntryIds }
-            if (initiallySettled) {
-                renderKey to StaticOneState
-            } else {
-                var introduced by rememberSaveable(renderKey) { mutableStateOf(false) }
-                val arrivalState = animateFloatAsState(
-                    targetValue = if (introduced) 1f else 0f,
-                    animationSpec = revealSpring(),
-                    label = "process-arrival-reveal",
-                )
-                LaunchedEffect(Unit) { introduced = true }
-                renderKey to arrivalState
-            }
+        if (entryKeysChanged || prevEntryIds.size != entryRenderKeys.size) {
+            settledEntryIds.addAll(entryRenderKeys)
+            prevEntryIds.clear()
+            prevEntryIds.addAll(entryRenderKeys)
         }
     }
-    val retentionStates = entries.indices.associate { idx ->
-        val entry = entries[idx]
-        val renderKey = entryRenderKeys[idx]
-        key(renderKey) {
-            val targetRetained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
-            var everDynamic by remember(renderKey) { mutableStateOf(targetRetained) }
-            if (targetRetained) everDynamic = true
-            if (!everDynamic) {
-                renderKey to StaticZeroState
-            } else {
-                val retainedState = animateFloatAsState(
-                    targetValue = if (targetRetained) 1f else 0f,
-                    animationSpec = revealSpring(),
-                    label = "process-completion-reveal",
-                )
-                renderKey to retainedState
-            }
-        }
+    val hasPinnedEntries by remember(entries, expansion) {
+        derivedStateOf { entries.any { expansion.isItemPinned(it.id) } }
     }
-    val hasPinnedEntries = entries.any { expansion.isItemPinned(it.id) }
     val planRetained = taskPlan != null && taskPlanRunning
-    val hasManualOpenEntry = entries.any { entry ->
-        val retained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
-        retained && (
-            expansion.isItemExpanded(entry.id) ||
-                (initiallyOpenItem == entry.id && (previewDetailFraction ?: 0f) > 0f)
-            )
+    val bandTargetVisible by remember(entries, expansion, expanded, initiallyOpenItem, previewDetailFraction) {
+        derivedStateOf {
+            expanded || entries.any { entry ->
+                val retained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
+                retained && (
+                    expansion.isItemExpanded(entry.id) ||
+                        (initiallyOpenItem == entry.id && (previewDetailFraction ?: 0f) > 0f)
+                    )
+            }
+        }
     }
-    val bandTargetVisible = expanded || hasManualOpenEntry
     val bandAlphaState = animateFloatAsState(
         targetValue = if (bandTargetVisible) 1f else 0f,
         animationSpec = revealSpring(),
@@ -1125,16 +1412,68 @@ internal fun ProcessGroup(
         }
     }
     val everVisibleHolder = remember { BooleanArray(1) }
-    if (
-        expanded ||
-        (previewGroupFraction ?: 0f) > 0f ||
-        hasPinnedEntries ||
-        entries.any { processEntryRetained(it) } ||
-        planRetained
+    if (!everVisibleHolder[0] && (
+            expanded ||
+                (previewGroupFraction ?: 0f) > 0f ||
+                hasPinnedEntries ||
+                entries.any { processEntryRetained(it) } ||
+                planRetained
+            )
     ) {
         everVisibleHolder[0] = true
     }
     val childrenEverVisible = everVisibleHolder[0]
+    val entryRenderKeyByRef = if (childrenEverVisible) {
+        remember(entries, entryRenderKeys) {
+            IdentityHashMap<ConversationItem, String>(entries.size).apply {
+                entries.forEachIndexed { idx, item -> put(item, entryRenderKeys[idx]) }
+            }
+        }
+    } else null
+    fun renderKeyOf(entry: ConversationItem): String = entryRenderKeyByRef?.get(entry) ?: entry.id
+    val arrivalStates: Map<String, State<Float>> = if (childrenEverVisible) {
+        var dynamicArrivals: HashMap<String, State<Float>>? = null
+        for (idx in entries.indices) {
+            val renderKey = entryRenderKeys[idx]
+            key(renderKey) {
+                val initiallySettled = remember(renderKey) { renderKey in settledEntryIds }
+                if (!initiallySettled) {
+                    var introduced by rememberSaveable(renderKey) { mutableStateOf(false) }
+                    val arrivalState = animateFloatAsState(
+                        targetValue = if (introduced) 1f else 0f,
+                        animationSpec = revealSpring(),
+                        label = "process-arrival-reveal",
+                    )
+                    LaunchedEffect(Unit) { introduced = true }
+                    val map = dynamicArrivals ?: HashMap<String, State<Float>>(4).also { dynamicArrivals = it }
+                    map[renderKey] = arrivalState
+                }
+            }
+        }
+        dynamicArrivals ?: emptyMap()
+    } else emptyMap()
+    val retentionStates: Map<String, State<Float>> = if (childrenEverVisible) {
+        var dynamicRetentions: HashMap<String, State<Float>>? = null
+        for (idx in entries.indices) {
+            val entry = entries[idx]
+            val renderKey = entryRenderKeys[idx]
+            key(renderKey) {
+                val targetRetained = processEntryRetained(entry) || expansion.isItemPinned(entry.id)
+                var everDynamic by remember(renderKey) { mutableStateOf(targetRetained) }
+                if (targetRetained) everDynamic = true
+                if (everDynamic) {
+                    val retainedState = animateFloatAsState(
+                        targetValue = if (targetRetained) 1f else 0f,
+                        animationSpec = revealSpring(),
+                        label = "process-completion-reveal",
+                    )
+                    val map = dynamicRetentions ?: HashMap<String, State<Float>>(4).also { dynamicRetentions = it }
+                    map[renderKey] = retainedState
+                }
+            }
+        }
+        dynamicRetentions ?: emptyMap()
+    } else emptyMap()
     val onManualLayoutToggle = LocalManualLayoutToggle.current
     val groupBody: @Composable () -> Unit = {
         Column(Modifier.fillMaxWidth()) {
@@ -1169,6 +1508,7 @@ internal fun ProcessGroup(
                 )
             }
             if (childrenEverVisible) {
+                val sharedHeaderMeasurer = rememberTextMeasurer(cacheSize = 64)
                 val allSlices = remember(entries, cli, initiallyOpenItem) {
                     groupProcessRunSlices(entries, cli, initiallyOpenItem)
                 }
@@ -1200,8 +1540,17 @@ internal fun ProcessGroup(
                         }
                     }
                 }
+                val groupTurnReaders = LocalTurnLayoutReaders.current
+                val lastDynamicRunsRef = remember { arrayOfNulls<Any>(1) }
+                if (groupTurnReaders != null && lastDynamicRunsRef[0] !== dynamicRuns) {
+                    SideEffect {
+                        lastDynamicRunsRef[0] = dynamicRuns
+                        (groupTurnReaders as? ObservableReaderSet<*>)?.invalidate()
+                    }
+                }
                 val cardColors = remember(colors) { processCardColors(colors) }
                 val bandStrokeDp = with(LocalDensity.current) { 1f.toDp() }
+                CompositionLocalProvider(LocalProcessHeaderMeasurer provides sharedHeaderMeasurer) {
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -1262,16 +1611,38 @@ internal fun ProcessGroup(
                         },
                 ) {
                     dynamicRuns.forEachIndexed { _, (runRetained, runSlices) ->
-                        val runEntries = remember(runSlices) { runSlices.flatMap { it.entriesList() } }
-                        val firstId = renderKeyOf(runEntries.first())
+                        val runRenderKeys = remember(runSlices, entryRenderKeyByRef) {
+                            buildList {
+                                runSlices.forEach { slice ->
+                                    slice.entriesList().forEach { entry ->
+                                        add(renderKeyOf(entry))
+                                    }
+                                }
+                            }
+                        }
+                        val firstId = runRenderKeys.first()
                         key(firstId) {
                             val runVisible = expanded || runRetained
-                            val runFractionProvider = remember(firstId, runEntries, runRetained, previewGroupFraction, entryRenderKeyByRef, groupFractionProvider) {
+                            val runFractionProvider = remember(firstId, runRenderKeys, runRetained, previewGroupFraction, groupFractionProvider) {
                                 {
                                     val gf = groupFractionProvider()
-                                    val maxRetention = runEntries.maxOfOrNull { revealFraction(latestRetentionStates[renderKeyOf(it)]?.value ?: 0f) } ?: 0f
+                                    val retMap = latestRetentionStates
+                                    val arrMap = latestArrivalStates
+                                    var maxRetention = 0f
+                                    var maxArrival = 0f
+                                    var anyArrival = false
+                                    for (i in runRenderKeys.indices) {
+                                        val rk = runRenderKeys[i]
+                                        val r = revealFraction(retMap[rk]?.value ?: 0f)
+                                        if (r > maxRetention) maxRetention = r
+                                        val a = revealFraction(arrMap[rk]?.value ?: 1f)
+                                        if (!anyArrival || a > maxArrival) {
+                                            maxArrival = a
+                                            anyArrival = true
+                                        }
+                                    }
                                     val rf = if (runRetained) 1f else maxOf(gf, maxRetention)
-                                    val af = runEntries.maxOfOrNull { revealFraction(latestArrivalStates[renderKeyOf(it)]?.value ?: 1f) } ?: 1f
+                                    val af = if (anyArrival) maxArrival else 1f
                                     (rf * af).coerceIn(0f, 1f)
                                 }
                             }
@@ -1279,7 +1650,7 @@ internal fun ProcessGroup(
                                 expanded = runVisible,
                                 previewFraction = previewGroupFraction?.let { runFractionProvider() },
                                 fractionProvider = if (previewGroupFraction == null) runFractionProvider else null,
-                                keepDetailComposed = true,
+                                keepDetailComposed = false,
                                 slide = false,
                                 suspendSelectionAndViewport = true,
                             ) {
@@ -1288,24 +1659,16 @@ internal fun ProcessGroup(
                                         when (slice) {
                                             is ProcessRunSlice.ReadBatch -> {
                                                 val batchId = "read-batch:${renderKeyOf(slice.entries.first())}"
-                                                val batchEntryIds = slice.entries.map { it.id }
-                                                val batchExpanded = expansion.isAnyExpanded(batchEntryIds)
-                                                val batchSelectedId = expansion.selectedBatchItem(batchEntryIds, initiallyOpenItem)
                                                 key(batchId) {
-                                                    Column(Modifier.padding(bottom = 2.dp)) {
-                                                        entryState.SaveableStateProvider(batchId) {
-                                                            ProcessReadBatchEntry(
-                                                                entries = slice.entries,
-                                                                cli = cli,
-                                                                expanded = batchExpanded,
-                                                                selectedId = batchSelectedId,
-                                                                onToggle = { expansion.toggleItems(batchEntryIds, anchorId = batchSelectedId) },
-                                                                onSelect = { expansion.selectBatchItem(batchEntryIds, it) },
-                                                                initiallyOpenItem = initiallyOpenItem,
-                                                                previewDetailFraction = previewDetailFraction,
-                                                            )
-                                                        }
-                                                    }
+                                                    ProcessReadBatchSliceSlot(
+                                                        entries = slice.entries,
+                                                        batchId = batchId,
+                                                        cli = cli,
+                                                        entryState = entryState,
+                                                        expansion = expansion,
+                                                        initiallyOpenItem = initiallyOpenItem,
+                                                        previewDetailFraction = previewDetailFraction,
+                                                    )
                                                 }
                                             }
                                             is ProcessRunSlice.EditGroup -> {
@@ -1328,24 +1691,17 @@ internal fun ProcessGroup(
                                                 val entry = slice.entry
                                                 val entryKey = renderKeyOf(entry)
                                                 key(entryKey) {
-                                                    val entryRetention = retentionStates[entryKey]
-                                                    val isRetiring by remember(entryKey, runRetained, entryRetention) {
-                                                        derivedStateOf {
-                                                            !runRetained && revealFraction(entryRetention?.value ?: 0f) > 0f
-                                                        }
-                                                    }
-                                                    Column(Modifier.padding(bottom = 2.dp)) {
-                                                        entryState.SaveableStateProvider(entryKey) {
-                                                            ProcessEntry(
-                                                                entry,
-                                                                cli = cli,
-                                                                retiring = isRetiring,
-                                                                expanded = expansion.isItemExpanded(entry.id),
-                                                                onToggle = { expansion.toggleItem(entry.id) },
-                                                                previewDetailFraction = previewDetailFraction.takeIf { initiallyOpenItem == entry.id },
-                                                            )
-                                                        }
-                                                    }
+                                                    ProcessSingleSliceSlot(
+                                                        entry = entry,
+                                                        entryKey = entryKey,
+                                                        cli = cli,
+                                                        entryState = entryState,
+                                                        expansion = expansion,
+                                                        runRetained = runRetained,
+                                                        entryRetention = retentionStates[entryKey],
+                                                        initiallyOpenItem = initiallyOpenItem,
+                                                        previewDetailFraction = previewDetailFraction,
+                                                    )
                                                 }
                                             }
                                         }
@@ -1363,23 +1719,30 @@ internal fun ProcessGroup(
                             expanded = planVisible,
                             previewFraction = previewGroupFraction?.let { planFractionProvider() },
                             fractionProvider = if (previewGroupFraction == null) planFractionProvider else null,
-                            keepDetailComposed = true,
+                            keepDetailComposed = false,
                             slide = false,
                             suspendSelectionAndViewport = false,
                         ) {
-                            Column(Modifier.fillMaxWidth()) {
-                                TaskPlanTree(
-                                    identity = taskPlanIdentity.ifEmpty { effectiveDurationKey },
-                                    plan = taskPlan,
-                                    running = taskPlanRunning,
-                                    indented = false,
-                                )
+                            entryState.SaveableStateProvider("task-plan:${taskPlan.turnOrdinal}:${taskPlan.source}") {
+                                Column(Modifier.fillMaxWidth()) {
+                                    TaskPlanTree(
+                                        identity = taskPlanIdentity.ifEmpty { effectiveDurationKey },
+                                        plan = taskPlan,
+                                        running = taskPlanRunning,
+                                        indented = false,
+                                    )
+                                }
                             }
                         }
                     }
                 }
+                }
             }
         }
+    }
+    val groupMedia = remember(entries) {
+        if (entries.none { it.media.isNotEmpty() || it.images.isNotEmpty() }) emptyList()
+        else entries.flatMap(::messageMedia).distinctBy { it.source }
     }
     Column(Modifier.fillMaxWidth()) {
         if (animateInitialArrival && previewGroupFraction == null) {
@@ -1393,7 +1756,85 @@ internal fun ProcessGroup(
         } else {
             groupBody()
         }
-        MessageMedia(entries.flatMap(::messageMedia).distinctBy { it.source })
+        if (groupMedia.isNotEmpty()) {
+            MessageMedia(groupMedia)
+        }
+    }
+}
+
+@Composable
+private fun ProcessReadBatchSliceSlot(
+    entries: List<ConversationItem>,
+    batchId: String,
+    cli: String,
+    entryState: SaveableStateHolder,
+    expansion: ProcessGroupExpansionState,
+    initiallyOpenItem: String?,
+    previewDetailFraction: Float?,
+) {
+    val batchEntryIds = remember(entries) { entries.map { it.id } }
+    val batchExpanded by remember(expansion, batchEntryIds) {
+        derivedStateOf { expansion.isAnyExpanded(batchEntryIds) }
+    }
+    val batchSelectedId by remember(expansion, batchEntryIds, initiallyOpenItem) {
+        derivedStateOf { expansion.selectedBatchItem(batchEntryIds, initiallyOpenItem) }
+    }
+    val onToggle = remember(expansion, batchEntryIds, batchSelectedId) {
+        { expansion.toggleItems(batchEntryIds, anchorId = batchSelectedId) }
+    }
+    val onSelect = remember(expansion, batchEntryIds) {
+        { id: String -> expansion.selectBatchItem(batchEntryIds, id) }
+    }
+    Column(Modifier.padding(bottom = 2.dp)) {
+        entryState.SaveableStateProvider(batchId) {
+            ProcessReadBatchEntry(
+                entries = entries,
+                cli = cli,
+                expanded = batchExpanded,
+                selectedId = batchSelectedId,
+                onToggle = onToggle,
+                onSelect = onSelect,
+                initiallyOpenItem = initiallyOpenItem,
+                previewDetailFraction = previewDetailFraction,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProcessSingleSliceSlot(
+    entry: ConversationItem,
+    entryKey: String,
+    cli: String,
+    entryState: SaveableStateHolder,
+    expansion: ProcessGroupExpansionState,
+    runRetained: Boolean,
+    entryRetention: State<Float>?,
+    initiallyOpenItem: String?,
+    previewDetailFraction: Float?,
+) {
+    val isRetiring by remember(entryKey, runRetained, entryRetention) {
+        derivedStateOf {
+            !runRetained && revealFraction(entryRetention?.value ?: 0f) > 0f
+        }
+    }
+    val itemExpanded by remember(expansion, entry.id) {
+        derivedStateOf { expansion.isItemExpanded(entry.id) }
+    }
+    val onToggle = remember(expansion, entry.id) {
+        { expansion.toggleItem(entry.id) }
+    }
+    Column(Modifier.padding(bottom = 2.dp)) {
+        entryState.SaveableStateProvider(entryKey) {
+            ProcessEntry(
+                entry,
+                cli = cli,
+                retiring = isRetiring,
+                expanded = itemExpanded,
+                onToggle = onToggle,
+                previewDetailFraction = previewDetailFraction.takeIf { initiallyOpenItem == entry.id },
+            )
+        }
     }
 }
 
@@ -1427,13 +1868,16 @@ private fun ProcessEntry(
     val reasoning = item.kind == "reasoning"
     val running = item.outcome == "running"
     val failed = item.outcome == "failed"
+    val commandFailureLabel = if (failed && item.kind == "commandExecution") {
+        item.commandExitCode?.takeIf { it != 0 }?.let { tr("退出码 $it", "Exit $it") } ?: tr("失败", "Failed")
+    } else null
     val colors = MaterialTheme.colorScheme
     val palette = remember(colors) { processRowPalette(colors) }
     val category = remember(item.kind, item.toolKind, item.toolName, item.commandActions, item.input, cli) {
         processCategory(item, cli)
     }
-    val labelColor = if (failed) palette.error else palette.emphasis
-    val contextColor = if (failed) palette.error.copy(alpha = 0.82f) else palette.text
+    val labelColor = if (item.hasToolErrorOutput) palette.error else palette.emphasis
+    val contextColor = if (item.hasToolErrorOutput) palette.error.copy(alpha = 0.82f) else palette.text
     val label = processEntryLabel(item, cli)
     val symbol = processEntrySymbol(item, category)
     val cleanTitle = remember(
@@ -1449,23 +1893,40 @@ private fun ProcessEntry(
     ) {
         processEntryContext(item, cli)
     }
-    var detailFits by remember(item.id, cleanTitle) { mutableStateOf(true) }
     val detailStyle = MaterialTheme.typography.bodyMedium
-    val detailMeasurer = rememberTextMeasurer(cacheSize = 32)
-    val naturalDetailWidthPx = remember(cleanTitle, detailStyle, detailMeasurer) {
-        if (cleanTitle.isBlank() || '\n' in cleanTitle || '\r' in cleanTitle) {
-            0
-        } else {
-            detailMeasurer.measure(
-                text = cleanTitle,
-                style = detailStyle,
-                softWrap = false,
-                maxLines = 1,
-            ).size.width
-        }
-    }
-    val effectiveHeaderDetail = cleanTitle.takeIf { detailFits && it.isNotBlank() && '\n' !in it && '\r' !in it }
     val canExpand = !(reasoning && item.detail.isBlank())
+    val needHeaderDedup = !reasoning && canExpand && (expanded || (previewDetailFraction ?: 0f) > 0f)
+    val latestNeedHeaderDedup by rememberUpdatedState(needHeaderDedup)
+    val headerMemo = remember(item.id) { HeaderLayoutMemo() }
+    var headerLayoutRevision by remember(item.id, cleanTitle) { mutableIntStateOf(0) }
+    val retainedHeaderDetail = remember(item.id, cleanTitle) { arrayOfNulls<String>(1) }
+    val effectiveHeaderDetail = if (needHeaderDedup) {
+        headerLayoutRevision
+        val detailMeasurer = LocalProcessHeaderMeasurer.current ?: rememberTextMeasurer(cacheSize = 32)
+        val naturalDetailWidthPx = remember(cleanTitle, detailStyle, detailMeasurer) {
+            if (cleanTitle.isBlank() || '\n' in cleanTitle || '\r' in cleanTitle) {
+                0
+            } else {
+                detailMeasurer.measure(
+                    text = cleanTitle,
+                    style = detailStyle,
+                    softWrap = false,
+                    maxLines = 1,
+                ).size.width
+            }
+        }
+        val detailFits = if (!headerMemo.valid || headerMemo.measuredTitle != cleanTitle) {
+            true
+        } else {
+            val widthFits = headerMemo.maxWidthPx !in 1 until Int.MAX_VALUE || naturalDetailWidthPx <= headerMemo.maxWidthPx
+            !headerMemo.hasVisualOverflow && headerMemo.notEllipsized && headerMemo.lineEndFits && widthFits
+        }
+        cleanTitle.takeIf { detailFits && it.isNotBlank() && '\n' !in it && '\r' !in it }.also {
+            retainedHeaderDetail[0] = it
+        }
+    } else {
+        retainedHeaderDetail[0]
+    }
     val onManualLayoutToggle = LocalManualLayoutToggle.current
     val anchorHost = LocalConversationViewportAnchor.current
     val headerCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
@@ -1479,7 +1940,7 @@ private fun ProcessEntry(
         Row(
             Modifier
                 .fillMaxWidth()
-                .onGloballyPositioned { headerCoords[0] = it }
+                .onPlaced { headerCoords[0] = it }
                 .clip(RoundedCornerShape(8.dp))
                 .let { mod ->
                     if (canExpand) {
@@ -1541,20 +2002,65 @@ private fun ProcessEntry(
                         overflow = TextOverflow.Ellipsis,
                         onTextLayout = { layout ->
                             val maxWidthPx = layout.layoutInput.constraints.maxWidth
-                            val widthFits = maxWidthPx !in 1 until Int.MAX_VALUE || naturalDetailWidthPx <= maxWidthPx
                             val lineEndFits = layout.lineCount > 0 && layout.getLineEnd(layout.lineCount - 1) >= cleanTitle.length
                             val notEllipsized = layout.lineCount == 0 || !layout.isLineEllipsized(0)
-                            detailFits = !layout.hasVisualOverflow && notEllipsized && lineEndFits && widthFits
+                            val overflow = layout.hasVisualOverflow
+                            val changed = !headerMemo.valid ||
+                                headerMemo.measuredTitle != cleanTitle ||
+                                headerMemo.maxWidthPx != maxWidthPx ||
+                                headerMemo.hasVisualOverflow != overflow ||
+                                headerMemo.lineEndFits != lineEndFits ||
+                                headerMemo.notEllipsized != notEllipsized
+                            if (changed) {
+                                headerMemo.measuredTitle = cleanTitle
+                                headerMemo.maxWidthPx = maxWidthPx
+                                headerMemo.hasVisualOverflow = overflow
+                                headerMemo.lineEndFits = lineEndFits
+                                headerMemo.notEllipsized = notEllipsized
+                                headerMemo.valid = true
+                                if (latestNeedHeaderDedup) {
+                                    headerLayoutRevision++
+                                }
+                            }
                         },
                     )
                 }
             }
+            if (commandFailureLabel != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    CompositionLocalProvider(LocalContentColor provides palette.error) {
+                        MenuIcon(MenuSymbol.WARNING, size = 14.dp)
+                    }
+                    Text(
+                        commandFailureLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.error,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
-        val displayDetail = remember(item.detail, reasoning) {
-            if (reasoning) item.detail else sanitizeProcessToolDetail(item.detail)
+        val detailNeededNow = running || retiring || expanded || previewDetailFraction != null
+        var detailEverNeeded by remember(item.id) { mutableStateOf(detailNeededNow) }
+        if (detailNeededNow) detailEverNeeded = true
+        val displayDetail = remember(item.detail, reasoning, detailEverNeeded) {
+            if (!detailEverNeeded) "" else if (reasoning) item.detail else sanitizeProcessToolDetail(item.detail)
         }
         val liveExcerptText = remember(displayDetail, running, retiring) {
             if ((running || retiring) && displayDetail.isNotBlank()) processLiveExcerpt(displayDetail, maxChars = 2400) else ""
+        }
+        val entryTurnReaders = LocalTurnLayoutReaders.current
+        val lastEntryLayoutKey = remember(item.id) { arrayOfNulls<Any>(2) }
+        val entryLayoutFlags = (if (expanded) 1 else 0) or (if (retiring) 2 else 0) or (if (running) 4 else 0)
+        if (entryTurnReaders != null && (lastEntryLayoutKey[0] != entryLayoutFlags || lastEntryLayoutKey[1] !== liveExcerptText)) {
+            SideEffect {
+                lastEntryLayoutKey[0] = entryLayoutFlags
+                lastEntryLayoutKey[1] = liveExcerptText
+                (entryTurnReaders as? ObservableReaderSet<*>)?.invalidate()
+            }
         }
         ProcessDetailReveal(
             expanded = canExpand && expanded,
@@ -1817,6 +2323,11 @@ internal fun FoldedProcessText(
     }
 }
 
+private val processScalarArgument = Regex("^(-?\\d+(\\.\\d+)?|true|false|null)$")
+
+internal fun isProcessScalarArgument(value: String): Boolean =
+    value.length <= 24 && processScalarArgument.matches(value.trim())
+
 @Composable
 private fun ProcessToolArgumentsList(
     entries: List<ProcessToolArgument>,
@@ -1829,10 +2340,6 @@ private fun ProcessToolArgumentsList(
     testTag: String? = null,
     inlineFolds: MutableList<ProcessInlineFoldEntry>? = null,
 ) {
-    val maxSingleKeyLen = remember(entries) {
-        entries.filterNot { it.multiline }.maxOfOrNull { it.key.length } ?: 6
-    }
-    val keyColWidth = (maxSingleKeyLen * 7 + 10).coerceIn(56, 108).dp
     val keyStyle = MaterialTheme.typography.bodySmall.copy(
         fontWeight = FontWeight.Medium,
         lineHeight = 19.sp,
@@ -1844,77 +2351,124 @@ private fun ProcessToolArgumentsList(
     )
     val dark = codePaletteDark(colors)
     val codePal = codePalette(dark)
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .let { if (testTag != null) it.testTag(testTag) else it }
-            .padding(vertical = 4.dp),
-    ) {
-        entries.forEach { arg ->
-            val argLanguage = remember(arg.key, arg.value, fileLanguageHint) {
-                detectProcessArgumentLanguage(arg.key, arg.value, fileLanguageHint)
-            }
-            if (!arg.multiline) {
-                val tokenIndex = rememberCodeTokenIndex(arg.value, argLanguage, streamingHint = false)
-                val annotatedValue = remember(arg.value, tokenIndex, dark) {
-                    if (tokenIndex != null) {
-                        tokenIndex.slice(arg.value, 0, arg.value.length, codePal)
-                    } else {
-                        AnnotatedString(arg.value)
-                    }
+    val density = LocalDensity.current
+    val keyMeasurer = rememberTextMeasurer(cacheSize = 16)
+    val singleEntries = remember(entries) { entries.filterNot { it.multiline } }
+    val scalarCard = remember(singleEntries) { singleEntries.isNotEmpty() && singleEntries.all { isProcessScalarArgument(it.value) } }
+    val keyWidths = remember(singleEntries, keyStyle, density) {
+        singleEntries.associate {
+            it.key to with(density) { keyMeasurer.measure(it.key, keyStyle, softWrap = false, maxLines = 1).size.width.toDp() }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val maxKeyWidth = maxOf(56.dp, (maxWidth - 34.dp) * 0.45f)
+        val keyColWidth = (keyWidths.values.filter { it <= maxKeyWidth + 0.5.dp }.maxOrNull() ?: 56.dp).coerceIn(56.dp, maxKeyWidth)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .let { if (testTag != null) it.testTag(testTag) else it }
+                .padding(vertical = 4.dp),
+        ) {
+            entries.forEach { arg ->
+                val argLanguage = remember(arg.key, arg.value, fileLanguageHint) {
+                    detectProcessArgumentLanguage(arg.key, arg.value, fileLanguageHint)
                 }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Text(
-                        arg.key,
-                        modifier = Modifier.width(keyColWidth),
-                        style = keyStyle,
-                        color = cardColors.mutedText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Box(Modifier.weight(1f)) {
-                        ConditionalLumaSelectionContainer {
-                            Text(
-                                text = annotatedValue,
-                                modifier = Modifier.fillMaxWidth(),
-                                fontFamily = codeStyle.fontFamily,
-                                style = codeStyle,
-                                color = cardColors.primaryText,
-                                softWrap = true,
-                            )
+                if (!arg.multiline) {
+                    val tokenIndex = rememberCodeTokenIndex(arg.value, argLanguage, streamingHint = false)
+                    val annotatedValue = remember(arg.value, tokenIndex, dark) {
+                        if (tokenIndex != null) {
+                            tokenIndex.slice(arg.value, 0, arg.value.length, codePal)
+                        } else {
+                            AnnotatedString(arg.value)
                         }
                     }
-                }
-            } else {
-                Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        arg.key,
-                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
-                        style = keyStyle,
-                        color = cardColors.mutedText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    FoldedProcessText(
-                        text = arg.value,
-                        foldKey = "$itemId:arg:${arg.key}",
-                        style = codeStyle,
-                        textColor = cardColors.primaryText,
-                        cardColors = cardColors,
-                        viewerTitle = "$viewerTitle · ${arg.key}",
-                        viewerSubtitle = arg.key,
-                        viewerLanguage = argLanguage,
-                        contentPadding = PaddingValues(start = 20.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
-                        colors = colors,
-                        highlightLanguage = argLanguage,
-                        inlineFolds = inlineFolds,
-                    )
+                    val scalar = scalarCard
+                    val stacked = !scalar && (keyWidths[arg.key] ?: 0.dp) > maxKeyWidth + 0.5.dp
+                    if (stacked) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text(
+                                arg.key,
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
+                                style = keyStyle,
+                                color = cardColors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            ConditionalLumaSelectionContainer {
+                                Text(
+                                    text = annotatedValue,
+                                    modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
+                                    fontFamily = codeStyle.fontFamily,
+                                    style = codeStyle,
+                                    color = cardColors.primaryText,
+                                    softWrap = true,
+                                )
+                            }
+                        }
+                    } else Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            arg.key,
+                            modifier = if (scalar) Modifier.weight(1f) else Modifier.width(keyColWidth),
+                            style = keyStyle,
+                            color = cardColors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (scalar) {
+                            ConditionalLumaSelectionContainer {
+                                Text(
+                                    text = annotatedValue,
+                                    fontFamily = codeStyle.fontFamily,
+                                    style = codeStyle,
+                                    color = cardColors.primaryText,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        } else Box(Modifier.weight(1f)) {
+                            ConditionalLumaSelectionContainer {
+                                Text(
+                                    text = annotatedValue,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    fontFamily = codeStyle.fontFamily,
+                                    style = codeStyle,
+                                    color = cardColors.primaryText,
+                                    softWrap = true,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(
+                            arg.key,
+                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
+                            style = keyStyle,
+                            color = cardColors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        FoldedProcessText(
+                            text = arg.value,
+                            foldKey = "$itemId:arg:${arg.key}",
+                            style = codeStyle,
+                            textColor = cardColors.primaryText,
+                            cardColors = cardColors,
+                            viewerTitle = "$viewerTitle · ${arg.key}",
+                            viewerSubtitle = arg.key,
+                            viewerLanguage = argLanguage,
+                            contentPadding = PaddingValues(start = 20.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
+                            colors = colors,
+                            highlightLanguage = argLanguage,
+                            inlineFolds = inlineFolds,
+                        )
+                    }
                 }
             }
         }
@@ -1932,6 +2486,7 @@ private fun ProcessToolDetailCard(
     onCollapse: (List<ProcessInlineFoldEntry>) -> Unit,
 ) {
     val failed = item.outcome == "failed"
+    val errorOutput = item.hasToolErrorOutput
     val cancelled = item.outcome == "cancelled"
     val hasOutput = displayDetail.isNotBlank()
     val viewableFile = remember(item, cli) { processItemViewableFile(item, cli) }
@@ -1940,10 +2495,14 @@ private fun ProcessToolDetailCard(
     val parsedInput = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli, normalizedHeader) {
         parseProcessToolInput(item, cli, headerDetail = normalizedHeader)
     }
-    val fallbackInput = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli) {
-        parseProcessToolInput(item, cli, headerDetail = null)
-    }
     val hasNonInputContent = hasOutput || running || showFileFooter || failed || cancelled
+    val needFallbackInput = parsedInput is ProcessToolInputBlock.Arguments &&
+        parsedInput.entries.isEmpty() &&
+        !hasNonInputContent &&
+        normalizedHeader != null
+    val fallbackInput = remember(item.input, item.kind, item.toolName, item.toolKind, item.commandActions, cli, needFallbackInput) {
+        if (needFallbackInput) parseProcessToolInput(item, cli, headerDetail = null) else null
+    }
     val effectiveInput = when (parsedInput) {
         null -> null
         is ProcessToolInputBlock.ShellCommand -> {
@@ -1981,7 +2540,7 @@ private fun ProcessToolDetailCard(
 
     val colors = MaterialTheme.colorScheme
     val cardColors = remember(colors) { processCardColors(colors) }
-    val outputBg = if (failed) cardColors.errorOutputSurface else cardColors.outputSurface
+    val outputBg = if (errorOutput) cardColors.errorOutputSurface else cardColors.outputSurface
     val termFont = terminalFont()
     val codeStyle = MaterialTheme.typography.bodySmall.copy(
         fontFamily = termFont,
@@ -2101,12 +2660,12 @@ private fun ProcessToolDetailCard(
                             text = displayDetail,
                             foldKey = "${item.id}:out",
                             style = codeStyle,
-                            textColor = if (failed) cardColors.errorText else cardColors.primaryText,
+                            textColor = if (errorOutput) cardColors.errorText else cardColors.primaryText,
                             cardColors = cardColors,
                             viewerTitle = entryLabel,
                             viewerSubtitle = normalizedHeader.orEmpty(),
                             viewerLanguage = outputLanguage,
-                            leadingIcon = if (failed) MenuSymbol.WARNING else null,
+                            leadingIcon = if (errorOutput) MenuSymbol.WARNING else null,
                             leadingIconTint = cardColors.errorText,
                             textTag = "process-tool-output",
                             colors = colors,
@@ -2123,7 +2682,7 @@ private fun ProcessToolDetailCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (failed) {
+                            if (errorOutput) {
                                 CompositionLocalProvider(LocalContentColor provides cardColors.errorText) {
                                     MenuIcon(MenuSymbol.WARNING, size = 14.dp)
                                 }
@@ -2131,13 +2690,13 @@ private fun ProcessToolDetailCard(
                             Text(
                                 text = when {
                                     running -> tr("等待工具输出…", "Waiting for tool output…")
-                                    failed -> tr("执行失败。", "Execution failed.")
+                                    errorOutput -> tr("执行失败。", "Execution failed.")
                                     cancelled -> tr("已取消。", "Cancelled.")
                                     else -> tr("工具未返回文本输出。", "Tool returned no text output.")
                                 },
                                 modifier = Modifier.testTag("process-tool-output"),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (failed) cardColors.errorText else cardColors.secondaryText,
+                                color = if (errorOutput) cardColors.errorText else cardColors.secondaryText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -2182,7 +2741,8 @@ internal sealed interface ProcessRunSlice {
         override fun entriesList(): List<ConversationItem> = entries
     }
     data class Single(val entry: ConversationItem) : ProcessRunSlice {
-        override fun entriesList(): List<ConversationItem> = listOf(entry)
+        private val singleEntryList = listOf(entry)
+        override fun entriesList(): List<ConversationItem> = singleEntryList
     }
 }
 
@@ -2302,7 +2862,7 @@ private fun ProcessReadBatchEntry(
         Row(
             Modifier
                 .fillMaxWidth()
-                .onGloballyPositioned { headerCoords[0] = it }
+                .onPlaced { headerCoords[0] = it }
                 .clip(RoundedCornerShape(8.dp))
                 .clickable {
                     onManualLayoutToggle?.invoke()
@@ -2949,7 +3509,7 @@ internal fun ProcessEditCardGroup(
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .onGloballyPositioned { headerCoords[0] = it }
+                                .onPlaced { headerCoords[0] = it }
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
                                     onManualLayoutToggle?.invoke()
@@ -3382,6 +3942,13 @@ private fun LiveExcerpt(
     var currentHeightPx by remember { mutableFloatStateOf(0f) }
     var avgLineHeightPx by remember { mutableFloatStateOf(36f) }
     val turnReaders = LocalTurnLayoutReaders.current
+    val lastExcerptText = remember { arrayOfNulls<String>(1) }
+    if (turnReaders != null && lastExcerptText[0] !== text) {
+        SideEffect {
+            lastExcerptText[0] = text
+            (turnReaders as? ObservableReaderSet<*>)?.invalidate()
+        }
+    }
     if (turnReaders != null) {
         DisposableEffect(turnReaders) {
             val reader: () -> Any? = { currentHeightPx + lagPx }

@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,11 +34,20 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateMeasurement
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -72,6 +82,131 @@ internal fun rememberProcessViewerActions(actions: CockpitActions): ProcessViewe
     }
 }
 
+private class TailSpaceInvalidator {
+    var invalidate: (() -> Unit)? = null
+
+    fun trigger() {
+        invalidate?.invoke()
+    }
+}
+
+private data class TailSpaceInvalidatorElement(
+    val holder: TailSpaceInvalidator,
+) : ModifierNodeElement<TailSpaceInvalidatorNode>() {
+    override fun create(): TailSpaceInvalidatorNode = TailSpaceInvalidatorNode(holder)
+
+    override fun update(node: TailSpaceInvalidatorNode) {
+        node.updateHolder(holder)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tailSpaceInvalidator"
+    }
+}
+
+private class TailSpaceInvalidatorNode(
+    var holder: TailSpaceInvalidator,
+) : Modifier.Node(), LayoutModifierNode {
+    private val invalidator: () -> Unit = {
+        if (isAttached) invalidateMeasurement()
+    }
+
+    override fun onAttach() {
+        holder.invalidate = invalidator
+    }
+
+    override fun onDetach() {
+        if (holder.invalidate === invalidator) {
+            holder.invalidate = null
+        }
+    }
+
+    fun updateHolder(next: TailSpaceInvalidator) {
+        if (holder !== next) {
+            if (holder.invalidate === invalidator) {
+                holder.invalidate = null
+            }
+            holder = next
+            if (isAttached) {
+                holder.invalidate = invalidator
+            }
+        }
+    }
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+}
+
+private class MeasuredHeightTracker(
+    private val map: HashMap<String, Int>,
+) {
+    var totalPx: Int = 0
+        private set
+    var activeTurnPx: Int = 0
+        private set
+    var measuredActiveTurnCount: Int = 0
+        private set
+
+    private var activeTurnKeys: Set<String> = emptySet()
+
+    fun sync(currentRowKeys: Set<String>, nextActiveTurnKeys: Set<String>): Boolean {
+        var changed = false
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in currentRowKeys) {
+                iter.remove()
+                changed = true
+            }
+        }
+        if (activeTurnKeys != nextActiveTurnKeys) {
+            activeTurnKeys = nextActiveTurnKeys
+            changed = true
+        }
+        var sum = 0
+        var activeSum = 0
+        var activeCount = 0
+        for ((k, h) in map) {
+            sum += h
+            if (k in activeTurnKeys) {
+                activeSum += h
+                activeCount++
+            }
+        }
+        if (sum != totalPx || activeSum != activeTurnPx || activeCount != measuredActiveTurnCount) {
+            totalPx = sum
+            activeTurnPx = activeSum
+            measuredActiveTurnCount = activeCount
+            changed = true
+        }
+        return changed
+    }
+
+    fun record(rowKey: String, heightPx: Int): Int? {
+        val prev = map.put(rowKey, heightPx)
+        val delta = heightPx - (prev ?: 0)
+        if (prev == null || delta != 0) {
+            totalPx += delta
+            if (rowKey in activeTurnKeys) {
+                activeTurnPx += delta
+                if (prev == null) {
+                    measuredActiveTurnCount++
+                }
+            }
+        }
+        return prev
+    }
+}
+
+private class OverlayCoordsHolder {
+    var root: LayoutCoordinates? = null
+    var lastOrigin: TransformOrigin? = null
+}
+
 @Composable
 internal fun SessionDetail(
     state: CockpitState,
@@ -88,19 +223,37 @@ internal fun SessionDetail(
     val selection = rememberUpdatedState(state.selected?.summary?.id)
     val selectionProvider = rememberUpdatedState(currentSessionId)
     val sessionId = view.summary.id
-    fun ownsSession(): Boolean {
-        val live = selectionProvider.value
-        return (if (live != null) live() else selection.value) == sessionId
+    val ownsSessionCheck: () -> Boolean = remember(sessionId, selection, selectionProvider) {
+        {
+            val live = selectionProvider.value
+            (if (live != null) live() else selection.value) == sessionId
+        }
     }
-    val ownsCurrentSession = ownsSession()
+    val ownsCurrentSession = ownsSessionCheck()
     val interactive = LocalSessionInteractive.current && ownsCurrentSession
-    val guardedActions = remember(sessionId, actions) {
-        CurrentSessionActions(actions) { ownsSession() }
+    val guardedActions = remember(sessionId, actions, ownsSessionCheck) {
+        CurrentSessionActions(actions, ownsSessionCheck)
     }
     val processViewerActions = rememberProcessViewerActions(guardedActions)
+    val latestPickImages by rememberUpdatedState(onPickImages)
+    val latestDrawer by rememberUpdatedState(onDrawer)
+    val latestNew by rememberUpdatedState(onNew)
+    val latestSettings by rememberUpdatedState(onSettings)
+    val latestUsage by rememberUpdatedState(onUsage)
+    val latestTakePhoto by rememberUpdatedState(onTakePhoto)
+    val stablePickImages = remember(sessionId, ownsSessionCheck) { { if (ownsSessionCheck()) latestPickImages() } }
+    val stableDrawer = remember(sessionId, ownsSessionCheck) { { if (ownsSessionCheck()) latestDrawer() } }
+    val stableNew = remember(sessionId, ownsSessionCheck) { { if (ownsSessionCheck()) latestNew() } }
+    val stableSettings = remember(sessionId, ownsSessionCheck) { { if (ownsSessionCheck()) latestSettings() } }
+    val stableUsage = remember(sessionId, ownsSessionCheck) { { if (ownsSessionCheck()) latestUsage() } }
+    val hasTakePhoto = onTakePhoto != null
+    val stableTakePhoto = remember(sessionId, ownsSessionCheck, hasTakePhoto) {
+        if (hasTakePhoto) ({ if (ownsSessionCheck()) latestTakePhoto?.invoke() }) else null
+    }
+    val mediaContext = remember(view.summary.id, view.summary.cwd) { MediaContext(view.summary.id, view.summary.cwd) }
     CompositionLocalProvider(
         LocalSessionInteractive provides interactive,
-        LocalMediaContext provides MediaContext(view.summary.id, view.summary.cwd),
+        LocalMediaContext provides mediaContext,
         LocalProcessViewerActions provides processViewerActions,
     ) {
         Box(Modifier.fillMaxSize().then(if (ownsCurrentSession) Modifier else Modifier
@@ -110,14 +263,19 @@ internal fun SessionDetail(
                     while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
                 }
             })) {
-            SessionDetailContent(state, view, guardedActions,
+            SessionDetailContent(
+                state = state,
+                view = view,
+                actions = guardedActions,
                 ownsSession = ownsCurrentSession,
-                onPickImages = { if (ownsSession()) onPickImages() },
-                onDrawer = { if (ownsSession()) onDrawer() },
-                onNew = { if (ownsSession()) onNew() },
-                onSettings = { if (ownsSession()) onSettings() },
-                onUsage = { if (ownsSession()) onUsage() },
-                onTakePhoto = onTakePhoto?.let { action -> { if (ownsSession()) action() } }, takePhotoEnabled = takePhotoEnabled)
+                onPickImages = stablePickImages,
+                onDrawer = stableDrawer,
+                onNew = stableNew,
+                onSettings = stableSettings,
+                onUsage = stableUsage,
+                onTakePhoto = stableTakePhoto,
+                takePhotoEnabled = takePhotoEnabled,
+            )
         }
     }
 }
@@ -258,44 +416,56 @@ private fun SessionDetailContent(
     val effectiveQueueCollapsing = queueCollapsing || queueCollapseStarting
     val activeWide = imeVisible || view.draft.isNotEmpty() || view.attachments.isNotEmpty() || view.skills.isNotEmpty() || gatedQueueView.queue.isNotEmpty()
     val composerWidthState = animateFloatAsState(if (activeWide) 1f else 0.88f, spatialSpring(), label = "composer-width")
-    val (allRows, openProcessRowId) = remember(view.messages, view.subAgents, view.activeTurnId, view.loading, view.taskPlan) {
-        sessionConversationRows(view.messages, view.subAgents, view.loading, view.activeTurnId, view.taskPlan)
-    }
-    val processSlotKeys = remember(allRows) { processGroupSlotKeys(allRows) }
-    val nativeProcessDurations = remember(allRows, openProcessRowId) {
-        buildMap<String, Long> {
-            allRows.forEachIndexed { idx, r ->
-                if (r.process) {
-                    nativeProcessGroupDurationMs(allRows, idx, turnOpen = r.id == openProcessRowId)?.let { put(r.id, it) }
-                }
-            }
+    val rowProjectionCache = remember(view.summary.id) { SessionRowsIncrementalCache() }
+    val rowProjection = rowProjectionCache.update(
+        messages = view.messages,
+        agents = view.subAgents,
+        loading = view.loading,
+        activeTurnId = view.activeTurnId,
+        taskPlan = view.taskPlan,
+    )
+    val allRows = rowProjection.rows
+    val openProcessRowId = rowProjection.openProcessRowId
+    val processSlotKeys = rowProjection.slotKeys
+    val nativeProcessDurations = rowProjection.nativeProcessDurations
+    val rowTopologyVersion = rowProjection.topologyVersion
+    val activeAssistantId = remember(view.summary.id, view.activeTurnId, rowTopologyVersion) {
+        if (view.activeTurnId == null) {
+            null
+        } else {
+            allRows.lastOrNull { !it.process && it.entries.firstOrNull()?.role == "assistant" }?.entries?.firstOrNull()?.id
         }
+    }
+    val allUserRowIds = remember(view.summary.id, rowTopologyVersion) {
+        allRows.filter { !it.process && it.entries.firstOrNull()?.role == "user" }.mapTo(HashSet()) { it.id }
     }
     val releasedUserRowIds = remember(view.summary.id) {
-        HashSet<String>().apply {
-            allRows.filter { !it.process && it.entries.firstOrNull()?.role == "user" }.forEach { add(it.id) }
-        }
+        HashSet<String>(allUserRowIds)
     }
-    val allLastUserPendingDelivery = allRows.lastOrNull { !it.process && it.entries.firstOrNull()?.role == "user" }
-        ?.entries?.firstOrNull()?.delivery?.isNotEmpty() == true
+    val allLastUserPendingDelivery = remember(view.summary.id, rowTopologyVersion) {
+        allRows.lastOrNull { !it.process && it.entries.firstOrNull()?.role == "user" }
+            ?.entries?.firstOrNull()?.delivery?.isNotEmpty() == true
+    }
     val allHistoryLoading = view.loading && !allLastUserPendingDelivery
     val readyToRevealTurn = allHistoryLoading || (bottomChromeSettled && !effectiveQueueCollapsing)
-    if (readyToRevealTurn) {
-        allRows.forEach { row ->
-            if (!row.process && row.entries.firstOrNull()?.role == "user") {
-                releasedUserRowIds.add(row.id)
-            }
+    remember(view.summary.id, rowTopologyVersion, readyToRevealTurn) {
+        releasedUserRowIds.retainAll(allUserRowIds)
+        if (readyToRevealTurn) {
+            releasedUserRowIds.addAll(allUserRowIds)
         }
+        true
     }
-    val gatedRowIndex = if (readyToRevealTurn) -1 else allRows.indexOfFirst { row ->
-        !row.process && row.entries.firstOrNull()?.role == "user" && row.id !in releasedUserRowIds
+    val gatedRowIndex = remember(view.summary.id, rowTopologyVersion, readyToRevealTurn) {
+        if (readyToRevealTurn) -1 else allRows.indexOfFirst { row ->
+            !row.process && row.entries.firstOrNull()?.role == "user" && row.id !in releasedUserRowIds
+        }
     }
     val rows = if (gatedRowIndex >= 0) allRows.subList(0, gatedRowIndex) else allRows
     if (!allHistoryLoading && (gatedRowIndex >= 0 || gatedQueueView.queue.size < view.queue.size) && !sendCollapseArmed) {
         sendCollapseArmed = true
         lockedBottomPadPx = maxOf(lockedBottomPadPx, lastLiveBottomPadPx)
     }
-    val lastUserRowIndex = remember(rows) {
+    val lastUserRowIndex = remember(view.summary.id, rowTopologyVersion, gatedRowIndex) {
         rows.indexOfLast { !it.process && it.entries.firstOrNull()?.role == "user" }
     }
     val lastUserRowPendingDelivery = lastUserRowIndex >= 0 &&
@@ -309,10 +479,6 @@ private fun SessionDetailContent(
     val measuredRowHeights = anchoring.measuredRowHeights
     val scope = rememberCoroutineScope()
     val rowTopSpacingPx = with(density) { 20.dp.roundToPx() }
-    val allUserRowIds = remember(allRows) {
-        allRows.filter { !it.process && it.entries.firstOrNull()?.role == "user" }.mapTo(HashSet()) { it.id }
-    }
-    releasedUserRowIds.retainAll(allUserRowIds)
     val lastUserRowKey = if (lastUserRowIndex >= 0) anchoring.key(rows[lastUserRowIndex].id) else null
     var savedAnchoredUserRowKey by rememberSaveable(view.summary.id) {
         mutableStateOf(if (rows.size == 1 && isLivePendingUserRow(rows.first())) null else lastUserRowKey)
@@ -328,10 +494,13 @@ private fun SessionDetailContent(
             }
         }
     }
-    val currentUserKeys = remember(allRows, anchoring) {
+    val currentUserKeys = remember(view.summary.id, rowTopologyVersion, anchoring) {
         allRows.filter { !it.process && it.entries.firstOrNull()?.role == "user" }.mapTo(HashSet()) { anchoring.key(it.id) }
     }
-    anchoredUserRowKeys.retainAll(currentUserKeys)
+    remember(view.summary.id, currentUserKeys) {
+        anchoredUserRowKeys.retainAll(currentUserKeys)
+        true
+    }
     if (historyLoading && lastUserRowKey != null) {
         anchoredUserRowKeys.add(lastUserRowKey)
         savedAnchoredUserRowKey = lastUserRowKey
@@ -387,6 +556,114 @@ private fun SessionDetailContent(
     val hasSubAgentCapsule = view.subAgents.isNotEmpty()
     val sheetBlocking = displaySheetRequest != null && liveSheetRequest != null
     val parentInteractive = isCurrentSession && !detailOpen && !state.browserOpen && !sheetBlocking
+    val headerError = view.error ?: state.error
+    val headerState = remember(
+        view.summary,
+        view.connection,
+        view.connected,
+        view.activeTurnId,
+        view.effort,
+        view.error,
+        view.canOpenTui,
+        view.metrics,
+        view.cliServiceUpdateRequired,
+        view.cliServiceUpdateAvailable,
+        view.cliServiceUpdateImpact,
+        headerError,
+    ) {
+        conversationHeaderState(
+            view = view,
+            hasError = !headerError.isNullOrBlank(),
+            errorText = headerError,
+            hasDismissError = true,
+        )
+    }
+    val hasTakePhoto = onTakePhoto != null
+    val suppressComposerIme = requestId != null
+    val hasQueueItems = view.queue.isNotEmpty()
+    val composerState = remember(
+        state.models,
+        view.summary,
+        view.connected,
+        view.activeTurnId,
+        view.stopping,
+        hasQueueItems,
+        view.draft,
+        view.attachments,
+        view.effort,
+        view.sending,
+        view.uncertainSubmission,
+        view.permissions,
+        view.permission,
+        view.speed,
+        view.planModeSupported,
+        view.planMode,
+        view.skipPermissionsActive,
+        view.configuring,
+        view.skills,
+        view.capabilityNotice,
+        view.capabilities,
+        view.preparingFirstSend,
+        view.awaitingHandshake,
+        hasTakePhoto,
+        takePhotoEnabled,
+        suppressComposerIme,
+    ) {
+        compactComposerState(
+            state = state,
+            view = view,
+            hasTakePhoto = hasTakePhoto,
+            takePhotoEnabled = takePhotoEnabled,
+            suppressIme = suppressComposerIme,
+        )
+    }
+    val queueView = remember(
+        gatedQueueView.summary.id,
+        gatedQueueView.queue,
+        gatedQueueView.queueRecovery,
+        gatedQueueView.queueBusy,
+        gatedQueueView.connected,
+        gatedQueueView.loading,
+        gatedQueueView.activeTurnId,
+    ) {
+        gatedQueueView.copy(
+            messages = emptyList(),
+            subAgents = emptyList(),
+            requests = emptyList(),
+            metrics = emptyList(),
+            processDurations = emptyMap(),
+            taskPlan = null,
+            error = null,
+        )
+    }
+    val onTerminal = remember(actions) { { actions.openShell(actions.environment, "/workspace") } }
+    val onDismissError = remember(actions) { actions::dismissError }
+    val onOpenBrowser = remember(actions) { actions::openBrowser }
+    val onQueueCollapsingChanged = remember(view.summary.id) { { collapsing: Boolean -> queueCollapsing = collapsing } }
+    val onComposerSettledChanged = remember(view.summary.id) { { settled: Boolean -> composerSettled = settled } }
+    val onComposerCollapseRequested = remember(view.summary.id) {
+        {
+            composerSettled = false
+            sendCollapseArmed = true
+            lockedBottomPadPx = maxOf(lockedBottomPadPx, lastLiveBottomPadPx)
+        }
+    }
+    val onComposerModels = remember { {} }
+    val onSelectSubAgent = remember(view.summary.id, actions) { { agent: SubAgentState -> openSubAgentDetail(agent.id) } }
+    val onCapsuleOriginChanged = remember(view.summary.id) { { origin: TransformOrigin -> capsuleOrigin = origin } }
+    val onJumpToTail = remember(scope, tailFollow, list) {
+        {
+            scope.launch { tailFollow.jumpToTail(list) }
+            Unit
+        }
+    }
+    val currentRequest = view.requests.firstOrNull()
+    val requestCount = view.requests.size
+    val tailAssistantSigState = rememberUpdatedState(
+        view.messages.lastOrNull()
+            ?.takeIf { it.role == "assistant" && it.text.isNotBlank() }
+            ?.let { "${it.id}:${it.text.length}" },
+    )
     Box(Modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalSessionInteractive provides parentInteractive) {
             Box(
@@ -407,20 +684,16 @@ private fun SessionDetailContent(
                     floatingBottomClearance = floatingConversationClearance(hasSubAgentCapsule),
                     topBar = {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            val headerError = view.error ?: state.error
                             ConversationHeader(
-                                view,
-                                actions,
-                                onDrawer,
-                                onNew,
-                                onTerminal = { actions.openShell(actions.environment, "/workspace") },
+                                header = headerState,
+                                actions = actions,
+                                onDrawer = onDrawer,
+                                onNew = onNew,
+                                onTerminal = onTerminal,
                                 onSettings = onSettings,
                                 onUsage = onUsage,
-                                hasError = !headerError.isNullOrBlank(),
-                                errorText = headerError,
-                                onDismissError = actions::dismissError,
+                                onDismissError = onDismissError,
                             )
-                            val currentRequest = view.requests.firstOrNull()
                             var retainedRequest by remember(view.summary.id) { mutableStateOf(currentRequest) }
                             SideEffect { if (currentRequest != null) retainedRequest = currentRequest }
                             AnimatedVisibility(
@@ -468,9 +741,9 @@ private fun SessionDetailContent(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
-                                                if (view.requests.size > 1) {
+                                                if (requestCount > 1) {
                                                     Text(
-                                                        tr("${view.requests.size} 项待处理", "${view.requests.size} pending"),
+                                                        tr("$requestCount 项待处理", "$requestCount pending"),
                                                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                                                         color = bannerPalette.textMuted,
                                                     )
@@ -519,29 +792,27 @@ private fun SessionDetailContent(
                             padding = padding,
                             subAgents = view.subAgents,
                             selectedAgentId = currentSubAgentDetail?.agent?.id,
-                            onSelectSubAgent = { agent -> openSubAgentDetail(agent.id) },
-                            onOriginChanged = { capsuleOrigin = it },
-                        ) {
-                            scope.launch { tailFollow.jumpToTail(list) }
-                        }
-                        val tailAssistantSig = view.messages.lastOrNull()
-                            ?.takeIf { it.role == "assistant" && it.text.isNotBlank() }
-                            ?.let { "${it.id}:${it.text.length}" }
-                        BrowserFloatingPreview(
+                            onSelectSubAgent = onSelectSubAgent,
+                            onOriginChanged = onCapsuleOriginChanged,
+                            onJump = onJumpToTail,
+                        )
+                        SessionBrowserPreviewOverlay(
                             sessionId = view.summary.id,
                             browserOpen = state.browserOpen,
                             padding = padding,
                             activeTurnId = view.activeTurnId,
-                            tailAssistantSignature = tailAssistantSig,
-                            onOpenBrowser = actions::openBrowser,
+                            tailAssistantSignatureState = tailAssistantSigState,
+                            onOpenBrowser = onOpenBrowser,
                         )
                     },
                     bottomBar = {
-                        val dynamicWidthModifier = Modifier.layout { measurable, constraints ->
-                            val fraction = composerWidthState.value.coerceIn(0.88f, 1f)
-                            val w = (constraints.maxWidth * fraction).roundToInt().coerceIn(constraints.minWidth, constraints.maxWidth)
-                            val placeable = measurable.measure(Constraints.fixedWidth(w).copy(minHeight = 0, maxHeight = constraints.maxHeight))
-                            layout(w, placeable.height) { placeable.placeRelative(0, 0) }
+                        val dynamicWidthModifier = remember(composerWidthState) {
+                            Modifier.layout { measurable, constraints ->
+                                val fraction = composerWidthState.value.coerceIn(0.88f, 1f)
+                                val w = (constraints.maxWidth * fraction).roundToInt().coerceIn(constraints.minWidth, constraints.maxWidth)
+                                val placeable = measurable.measure(Constraints.fixedWidth(w).copy(minHeight = 0, maxHeight = constraints.maxHeight))
+                                layout(w, placeable.height) { placeable.placeRelative(0, 0) }
+                            }
                         }
                         Column(
                             Modifier.fillMaxWidth(),
@@ -549,29 +820,22 @@ private fun SessionDetailContent(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             QueuedMessages(
-                                view = gatedQueueView,
+                                view = queueView,
                                 actions = actions,
                                 modifier = dynamicWidthModifier,
-                                onCollapsingChanged = { collapsing -> queueCollapsing = collapsing },
+                                onCollapsingChanged = onQueueCollapsingChanged,
                             )
                             ComposerGlass(
                                 dynamicWidthModifier,
                             ) {
                                 CompactComposer(
-                                    state = state,
-                                    view = view,
+                                    composer = composerState,
                                     actions = actions,
                                     onPickImages = onPickImages,
-                                    onModels = {},
+                                    onModels = onComposerModels,
                                     onTakePhoto = onTakePhoto,
-                                    takePhotoEnabled = takePhotoEnabled,
-                                    suppressIme = requestId != null,
-                                    onComposerSettledChanged = { settled -> composerSettled = settled },
-                                    onCollapseRequested = {
-                                        composerSettled = false
-                                        sendCollapseArmed = true
-                                        lockedBottomPadPx = maxOf(lockedBottomPadPx, lastLiveBottomPadPx)
-                                    },
+                                    onComposerSettledChanged = onComposerSettledChanged,
+                                    onCollapseRequested = onComposerCollapseRequested,
                                 )
                             }
                         }
@@ -580,7 +844,8 @@ private fun SessionDetailContent(
                     val isListScrolling = list.isScrollInProgress
                     var lazyViewportHeightPx by rememberSaveable(view.summary.id) { mutableIntStateOf(0) }
                     val turnLayoutReaders = remember(view.summary.id) { ObservableReaderSet<() -> Any?>() }
-                    val turnAnimatingReaders = remember(view.summary.id) { ObservableReaderSet<() -> Boolean>() }
+                    val rowAnimRegistry = remember(view.summary.id) { HashMap<String, ObservableReaderSet<() -> Boolean>>() }
+                    val rowAnimRegistryVersion = remember(view.summary.id) { mutableIntStateOf(0) }
                     val listWindowBoundsY = remember(view.summary.id) { FloatArray(2) }
                     val topPadPx = with(density) { padding.calculateTopPadding().roundToPx() }
                     val baseBottomPadPx = with(density) { padding.calculateBottomPadding().roundToPx() }
@@ -596,14 +861,43 @@ private fun SessionDetailContent(
                             topChromeGapPx = with(density) { FloatingChromeTopContentGap.roundToPx() },
                         )
                     }
-                    LaunchedEffect(tailFollow, turnAnimatingReaders) {
+                    fun isAnyVisibleRowAnimating(observeLayoutInfo: Boolean): Boolean {
+                        val visible = if (observeLayoutInfo) {
+                            list.layoutInfo.visibleItemsInfo
+                        } else {
+                            Snapshot.withoutReadObservation { list.layoutInfo.visibleItemsInfo }
+                        }
+                        if (visible.isEmpty()) {
+                            for (readers in rowAnimRegistry.values) {
+                                readers.revision
+                                if (readers.any { it.invoke() }) return true
+                            }
+                            return false
+                        }
+                        for (i in visible.indices) {
+                            val key = visible[i].key as? String ?: continue
+                            val readers = rowAnimRegistry[key] ?: continue
+                            readers.revision
+                            if (readers.any { it.invoke() }) return true
+                        }
+                        return false
+                    }
+                    LaunchedEffect(tailFollow, list, rowAnimRegistry) {
                         snapshotFlow {
-                            turnAnimatingReaders.revision
-                            turnAnimatingReaders.any { it.invoke() }
-                        }.collect { animating ->
-                            if (tailFollow.anyRevealAnimating != animating) {
+                            rowAnimRegistryVersion.intValue
+                            val animating = isAnyVisibleRowAnimating(observeLayoutInfo = true)
+                            animating to tailFollow.anyRevealAnimating
+                        }.collect { (animating, current) ->
+                            if (current != animating) {
                                 tailFollow.anyRevealAnimating = animating
                             }
+                        }
+                    }
+                    val lastRowsRef = remember(view.summary.id) { arrayOfNulls<Any>(1) }
+                    if (lastRowsRef[0] !== rows) {
+                        SideEffect {
+                            lastRowsRef[0] = rows
+                            turnLayoutReaders.invalidate()
                         }
                     }
                     val safeBottomDp = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
@@ -625,18 +919,55 @@ private fun SessionDetailContent(
                         steadyBottomPadPx
                     }
                     val usableViewportPx = (lazyViewportHeightPx - topPadPx - effectiveBottomPadPx).coerceAtLeast(0)
-                    val defaultUserHeightPx = with(density) { 64.dp.roundToPx() }
-                    val currentRowKeys = remember(rows, anchoring) {
-                        rows.mapTo(HashSet(rows.size * 2)) { anchoring.key(it.id) }
-                    }
-                    measuredRowHeights.keys.retainAll(currentRowKeys)
+                    val heightTracker = remember(view.summary.id, measuredRowHeights) { MeasuredHeightTracker(measuredRowHeights) }
                     val activeTurnSplitIndex = if (((readingAnchorRowKey != null && readingAnchorRowKey == lastUserRowKey) || willAnchorNewUserRow) && lastUserRowIndex in 0 until rows.size) {
                         lastUserRowIndex
                     } else {
                         -1
                     }
-                    val indexedRows = if (activeTurnSplitIndex >= 0) rows.subList(0, activeTurnSplitIndex) else rows
-                    val activeTurnRows = if (activeTurnSplitIndex >= 0) rows.subList(activeTurnSplitIndex, rows.size) else emptyList()
+                    val userTopAnchorOffsetPx = if (activeTurnSplitIndex > 0) rowTopSpacingPx else 0
+                    val tailSpaceInvalidator = remember(view.summary.id) { TailSpaceInvalidator() }
+                    val lastHeightSyncKey = remember(view.summary.id, measuredRowHeights) { arrayOfNulls<Any>(5) }
+                    val needsHeightSync = lastHeightSyncKey[0] != view.summary.id ||
+                        lastHeightSyncKey[1] != rowTopologyVersion ||
+                        lastHeightSyncKey[2] != gatedRowIndex ||
+                        lastHeightSyncKey[3] != activeTurnSplitIndex ||
+                        lastHeightSyncKey[4] !== anchoring
+                    if (needsHeightSync) {
+                        val currentRowKeys = rows.mapTo(HashSet(rows.size * 2)) { anchoring.key(it.id) }
+                        val activeTurnKeys = if (activeTurnSplitIndex >= 0) {
+                            HashSet<String>((rows.size - activeTurnSplitIndex) * 2).apply {
+                                for (i in activeTurnSplitIndex until rows.size) {
+                                    add(anchoring.key(rows[i].id))
+                                }
+                            }
+                        } else {
+                            emptySet()
+                        }
+                        SideEffect {
+                            lastHeightSyncKey[0] = view.summary.id
+                            lastHeightSyncKey[1] = rowTopologyVersion
+                            lastHeightSyncKey[2] = gatedRowIndex
+                            lastHeightSyncKey[3] = activeTurnSplitIndex
+                            lastHeightSyncKey[4] = anchoring
+                            if (heightTracker.sync(currentRowKeys, activeTurnKeys)) {
+                                tailSpaceInvalidator.trigger()
+                            }
+                        }
+                    }
+                    fun currentBaseReadingSpacePx(observeScroll: Boolean): Int {
+                        if (activeTurnSplitIndex < 0 || usableViewportPx <= 0) return 0
+                        val activeTurnRowCount = rows.size - activeTurnSplitIndex
+                        val activeTurnComplete = heightTracker.measuredActiveTurnCount >= activeTurnRowCount
+                        val firstVisible = if (observeScroll) {
+                            list.firstVisibleItemIndex
+                        } else {
+                            Snapshot.withoutReadObservation { list.firstVisibleItemIndex }
+                        }
+                        if (!activeTurnComplete && firstVisible > activeTurnSplitIndex) return 0
+                        val visibleTurnHeightPx = (heightTracker.activeTurnPx - userTopAnchorOffsetPx).coerceAtLeast(0)
+                        return (usableViewportPx - visibleTurnHeightPx).coerceAtLeast(0)
+                    }
                     if (rows.isEmpty()) {
                         tailFollow.readingSpaceBottomPx = 0
                         tailFollow.resetReadingSpace()
@@ -646,7 +977,6 @@ private fun SessionDetailContent(
                         LocalOverScrollState provides tailFollow.overscrollState,
                         LocalManualLayoutToggle provides tailFollow::notifyManualLayoutToggle,
                         LocalTurnLayoutReaders provides turnLayoutReaders,
-                        LocalTurnAnimatingReaders provides turnAnimatingReaders,
                         LocalConversationViewportAnchor provides viewportAnchorHost,
                     ) {
                         Box(
@@ -674,256 +1004,178 @@ private fun SessionDetailContent(
                                 verticalArrangement = Arrangement.Top,
                             ) {
                                 itemsIndexed(
-                                    indexedRows,
+                                    rows,
                                     key = { _, it -> anchoring.key(it.id) },
                                     contentType = { _, it -> if (it.process) "process" else it.entries.firstOrNull()?.role ?: "message" },
                                 ) { index, row ->
                                     val rowKey = anchoring.key(row.id)
+                                    val isLastRow = index == rows.lastIndex
                                     val topSpacing = if (index > 0) 20.dp else 0.dp
                                     val animateRowArrival = remember(rowKey) { rowKey in arrivingRowIds }
-                                    SideEffect { anchoring.markRowComposed(rowKey) }
-                                    val isTrailingStaticRow = activeTurnSplitIndex < 0 && index == indexedRows.lastIndex
-                                    Box(
-                                        Modifier.layout { measurable, constraints ->
-                                            val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                                            val prevMeasured = measuredRowHeights.put(rowKey, placeable.height)
-                                            if (prevMeasured == null && (tailFollow.anyRevealAnimating || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
-                                                tailFollow.heldTotalPx += placeable.height
-                                            }
-                                            val extraBottomPx = if (isTrailingStaticRow && usableViewportPx > 0) {
-                                                tailFollow.manualLayoutPulse.intValue
-                                                turnLayoutReaders.revision
-                                                turnAnimatingReaders.revision
-                                                turnLayoutReaders.forEach { it.invoke() }
-                                                val currentlyAnimating = turnAnimatingReaders.any { it.invoke() }
-                                                val wasAnimating = tailFollow.anyRevealAnimating
-                                                tailFollow.readingSpaceActive = false
-                                                val naturalTotalPx = measuredRowHeights.values.sum()
-                                                val holdPx = when {
-                                                    currentlyAnimating -> {
-                                                        if (tailFollow.heldTotalPx < naturalTotalPx) {
-                                                            tailFollow.heldTotalPx = naturalTotalPx
-                                                        }
-                                                        val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
-                                                        if (tailFollow.collapseHoldPx != computedHold) {
-                                                            tailFollow.collapseHoldPx = computedHold
-                                                        }
-                                                        computedHold
-                                                    }
-                                                    wasAnimating && tailFollow.heldTotalPx > naturalTotalPx -> {
-                                                        val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
-                                                        if (tailFollow.collapseHoldPx != computedHold) {
-                                                            tailFollow.collapseHoldPx = computedHold
-                                                        }
-                                                        computedHold
-                                                    }
-                                                    tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0 -> {
-                                                        val prevNatural = (tailFollow.heldTotalPx - tailFollow.collapseHoldPx).coerceAtLeast(0)
-                                                        val growth = (naturalTotalPx - prevNatural).coerceAtLeast(0)
-                                                        val adjustedHold = (tailFollow.collapseHoldPx - growth).coerceAtLeast(0)
-                                                        if (tailFollow.collapseHoldPx != adjustedHold) {
-                                                            tailFollow.collapseHoldPx = adjustedHold
-                                                        }
-                                                        tailFollow.heldTotalPx = naturalTotalPx + adjustedHold
-                                                        adjustedHold
-                                                    }
-                                                    else -> {
-                                                        tailFollow.heldTotalPx = naturalTotalPx
-                                                        0
-                                                    }
-                                                }
-                                                if (tailFollow.anyRevealAnimating != currentlyAnimating) {
-                                                    tailFollow.anyRevealAnimating = currentlyAnimating
-                                                }
-                                                maxOf(holdPx, sendCollapsePadDropPx)
-                                            } else if (isTrailingStaticRow) {
-                                                tailFollow.readingSpaceActive = false
-                                                sendCollapsePadDropPx
-                                            } else {
-                                                if (activeTurnSplitIndex < 0 && !tailFollow.anyRevealAnimating && !tailFollow.collapseSettling && tailFollow.collapseHoldPx == 0) {
-                                                    tailFollow.heldTotalPx = measuredRowHeights.values.sum()
-                                                }
-                                                0
-                                            }
-                                            if (isTrailingStaticRow) {
-                                                tailFollow.readingSpaceBottomPx = extraBottomPx
-                                            }
-                                            val totalHeight = (placeable.height + extraBottomPx).coerceIn(constraints.minHeight, constraints.maxHeight)
-                                            layout(placeable.width, totalHeight) {
-                                                placeable.placeRelative(0, 0)
-                                            }
-                                        },
-                                    ) {
-                                        if (row.process) {
-                                            val entries = remember(row.entries, row.agents) { processGroupEntries(row) }
-                                            ConversationProcessRowItem(
-                                                identity = view.summary.id,
-                                                rowKey = rowKey,
-                                                animateArrival = animateRowArrival,
-                                                topSpacing = topSpacing,
-                                                entries = entries,
-                                                cli = view.summary.cli,
-                                                durationMsOverride = processSlotKeys[row.id]?.let { view.processDurations[it] },
-                                                fallbackDurationMs = nativeProcessDurations[row.id],
-                                                turnOpen = row.id == openProcessRowId,
-                                                expansionState = anchoring.processExpansionState(rowKey),
-                                                taskPlan = row.taskPlan,
-                                                taskPlanRunning = row.taskPlanRunning,
-                                            )
-                                        } else {
-                                            val entry = row.entries.first()
-                                            val animateMessagePop = animateRowArrival && entry.role == "user"
-                                            val isAssistantComplete = view.activeTurnId == null || view.messages.lastOrNull { it.role == "assistant" }?.id != entry.id
-                                            SmoothTailGrowth(
-                                                rowId = rowKey,
-                                                knownHeights = rowHeights,
-                                                animateArrival = animateRowArrival && entry.role != "user",
-                                                animatePop = animateMessagePop,
-                                                topSpacing = topSpacing,
-                                            ) {
-                                                StreamingConversationRowMessage(
-                                                    identity = "${view.summary.id}:$rowKey",
-                                                    entry = entry,
-                                                    complete = isAssistantComplete,
-                                                    actions = actions,
-                                                    cli = view.summary.cli,
-                                                )
-                                            }
+                                    if (rowKey in arrivingRowIds) {
+                                        SideEffect { anchoring.markRowComposed(rowKey) }
+                                    }
+                                    val rowAnimReaders = remember(rowKey) { ObservableReaderSet<() -> Boolean>() }
+                                    DisposableEffect(rowAnimRegistry, rowKey, rowAnimReaders) {
+                                        rowAnimRegistry[rowKey] = rowAnimReaders
+                                        rowAnimRegistryVersion.intValue++
+                                        onDispose {
+                                            rowAnimRegistry.remove(rowKey)
+                                            rowAnimRegistryVersion.intValue++
                                         }
                                     }
-                                }
-                                if (activeTurnRows.isNotEmpty()) {
-                                    item(
-                                        key = lastUserRowKey!!,
-                                        contentType = "active-turn",
-                                    ) {
-                                        val userKey = lastUserRowKey
-                                        val userTopAnchorOffsetPx = if (activeTurnSplitIndex > 0) rowTopSpacingPx else 0
+                                    CompositionLocalProvider(LocalTurnAnimatingReaders provides rowAnimReaders) {
                                         Box(
-                                            Modifier.layout { measurable, constraints ->
-                                                val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                                                val prevMeasured = measuredRowHeights.put(userKey, placeable.height)
-                                                if (prevMeasured == null && (tailFollow.anyRevealAnimating || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
-                                                    tailFollow.heldTotalPx += placeable.height
-                                                }
-                                                val extraBottomPx = if (usableViewportPx > 0) {
-                                                    tailFollow.manualLayoutPulse.intValue
-                                                    turnLayoutReaders.revision
-                                                    turnAnimatingReaders.revision
-                                                    turnLayoutReaders.forEach { it.invoke() }
-                                                    val currentlyAnimating = turnAnimatingReaders.any { it.invoke() }
-                                                    val wasAnimating = tailFollow.anyRevealAnimating
-                                                    val visibleTurnHeightPx = (placeable.height - userTopAnchorOffsetPx).coerceAtLeast(0)
-                                                    val baseReadingSpacePx = (usableViewportPx - visibleTurnHeightPx).coerceAtLeast(0)
-                                                    tailFollow.readingSpaceActive = baseReadingSpacePx > 0
-                                                    val naturalTotalPx = measuredRowHeights.values.sum() + baseReadingSpacePx
-                                                    val scrolledPastTurnAnchor = list.firstVisibleItemIndex == activeTurnSplitIndex &&
-                                                        list.firstVisibleItemScrollOffset > userTopAnchorOffsetPx + 1
-                                                    val holdPx = when {
-                                                        baseReadingSpacePx > 0 && !scrolledPastTurnAnchor -> {
-                                                            tailFollow.heldTotalPx = naturalTotalPx
-                                                            if (tailFollow.collapseHoldPx != 0) {
-                                                                tailFollow.collapseHoldPx = 0
+                                            Modifier
+                                                .then(if (isLastRow) TailSpaceInvalidatorElement(tailSpaceInvalidator) else Modifier)
+                                                .layout { measurable, constraints ->
+                                                    val placeable = measurable.measure(constraints.copy(minHeight = 0))
+                                                    val prevTotalPx = heightTracker.totalPx
+                                                    val prevBaseSpace = currentBaseReadingSpacePx(observeScroll = false)
+                                                    val prevMeasured = heightTracker.record(rowKey, placeable.height)
+                                                    val nextBaseSpace = currentBaseReadingSpacePx(observeScroll = false)
+                                                    val heightChanged = prevMeasured == null || prevMeasured != placeable.height
+                                                    if (!isLastRow) {
+                                                        if (nextBaseSpace == 0 && tailFollow.readingSpaceActive) {
+                                                            tailFollow.readingSpaceActive = false
+                                                            if (tailFollow.collapseHoldPx == 0 && sendCollapsePadDropPx == 0) {
+                                                                tailFollow.readingSpaceBottomPx = 0
                                                             }
-                                                            0
                                                         }
-                                                        currentlyAnimating -> {
-                                                            if (tailFollow.heldTotalPx < naturalTotalPx) {
-                                                                tailFollow.heldTotalPx = naturalTotalPx
+                                                        val animatingNow = tailFollow.anyRevealAnimating || isAnyVisibleRowAnimating(observeLayoutInfo = false)
+                                                        if (animatingNow && tailFollow.heldTotalPx == 0 && prevMeasured != null) {
+                                                            tailFollow.heldTotalPx = prevTotalPx + prevBaseSpace
+                                                        }
+                                                        if (prevMeasured == null && (animatingNow || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
+                                                            val naturalDelta = (placeable.height + (nextBaseSpace - prevBaseSpace)).coerceAtLeast(0)
+                                                            tailFollow.heldTotalPx += naturalDelta
+                                                        } else if (!animatingNow && !tailFollow.collapseSettling && tailFollow.collapseHoldPx == 0) {
+                                                            tailFollow.heldTotalPx = heightTracker.totalPx + nextBaseSpace
+                                                        }
+                                                        if (heightChanged && (prevBaseSpace > 0 || nextBaseSpace > 0 || animatingNow || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
+                                                            tailSpaceInvalidator.trigger()
+                                                        }
+                                                        layout(placeable.width, placeable.height) {
+                                                            placeable.placeRelative(0, 0)
+                                                        }
+                                                    } else {
+                                                        val extraBottomPx = if (usableViewportPx > 0) {
+                                                            tailFollow.manualLayoutPulse.intValue
+                                                            turnLayoutReaders.revision
+                                                            rowAnimRegistryVersion.intValue
+                                                            turnLayoutReaders.forEach { it.invoke() }
+                                                            val currentlyAnimating = isAnyVisibleRowAnimating(observeLayoutInfo = false)
+                                                            val wasAnimating = tailFollow.anyRevealAnimating
+                                                            val baseReadingSpacePx = currentBaseReadingSpacePx(observeScroll = true)
+                                                            tailFollow.readingSpaceActive = baseReadingSpacePx > 0
+                                                            val naturalTotalPx = heightTracker.totalPx + baseReadingSpacePx
+                                                            if (prevMeasured == null && (currentlyAnimating || wasAnimating || tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0)) {
+                                                                val naturalDelta = (placeable.height + (nextBaseSpace - prevBaseSpace)).coerceAtLeast(0)
+                                                                tailFollow.heldTotalPx += naturalDelta
+                                                            } else if ((currentlyAnimating || wasAnimating) && tailFollow.heldTotalPx == 0 && prevMeasured != null) {
+                                                                tailFollow.heldTotalPx = prevTotalPx + prevBaseSpace
                                                             }
-                                                            val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
-                                                            if (tailFollow.collapseHoldPx != computedHold) {
-                                                                tailFollow.collapseHoldPx = computedHold
-                                                            }
-                                                            computedHold
-                                                        }
-                                                        wasAnimating && tailFollow.heldTotalPx > naturalTotalPx -> {
-                                                            val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
-                                                            if (tailFollow.collapseHoldPx != computedHold) {
-                                                                tailFollow.collapseHoldPx = computedHold
-                                                            }
-                                                            computedHold
-                                                        }
-                                                        tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0 -> {
-                                                            val prevNatural = (tailFollow.heldTotalPx - tailFollow.collapseHoldPx).coerceAtLeast(0)
-                                                            val growth = (naturalTotalPx - prevNatural).coerceAtLeast(0)
-                                                            val adjustedHold = (tailFollow.collapseHoldPx - growth).coerceAtLeast(0)
-                                                            if (tailFollow.collapseHoldPx != adjustedHold) {
-                                                                tailFollow.collapseHoldPx = adjustedHold
-                                                            }
-                                                            tailFollow.heldTotalPx = naturalTotalPx + adjustedHold
-                                                            adjustedHold
-                                                        }
-                                                        else -> {
-                                                            tailFollow.heldTotalPx = naturalTotalPx
-                                                            0
-                                                        }
-                                                    }
-                                                    if (tailFollow.anyRevealAnimating != currentlyAnimating) {
-                                                        tailFollow.anyRevealAnimating = currentlyAnimating
-                                                    }
-                                                    baseReadingSpacePx + maxOf(holdPx, sendCollapsePadDropPx)
-                                                } else {
-                                                    tailFollow.readingSpaceActive = false
-                                                    sendCollapsePadDropPx
-                                                }
-                                                tailFollow.readingSpaceBottomPx = extraBottomPx
-                                                val totalHeight = (placeable.height + extraBottomPx).coerceIn(constraints.minHeight, constraints.maxHeight)
-                                                layout(placeable.width, totalHeight) {
-                                                    placeable.placeRelative(0, 0)
-                                                }
-                                            },
-                                        ) {
-                                            Column(Modifier.fillMaxWidth()) {
-                                                activeTurnRows.forEachIndexed { turnOffset, row ->
-                                                    val rowKey = anchoring.key(row.id)
-                                                    val topSpacing = if (activeTurnSplitIndex + turnOffset > 0) 20.dp else 0.dp
-                                                    key(rowKey) {
-                                                        val animateRowArrival = remember(rowKey) { rowKey in arrivingRowIds }
-                                                        SideEffect { anchoring.markRowComposed(rowKey) }
-                                                        if (row.process) {
-                                                            val entries = remember(row.entries, row.agents) { processGroupEntries(row) }
-                                                            ConversationProcessRowItem(
-                                                                identity = view.summary.id,
-                                                                rowKey = rowKey,
-                                                                animateArrival = animateRowArrival,
-                                                                topSpacing = topSpacing,
-                                                                entries = entries,
-                                                                cli = view.summary.cli,
-                                                                durationMsOverride = processSlotKeys[row.id]?.let { view.processDurations[it] },
-                                                                fallbackDurationMs = nativeProcessDurations[row.id],
-                                                                turnOpen = row.id == openProcessRowId,
-                                                                expansionState = anchoring.processExpansionState(rowKey),
-                                                                taskPlan = row.taskPlan,
-                                                                taskPlanRunning = row.taskPlanRunning,
+                                                            val scrolledPastTurnAnchor = activeTurnSplitIndex >= 0 && (
+                                                                list.firstVisibleItemIndex > activeTurnSplitIndex ||
+                                                                    (list.firstVisibleItemIndex == activeTurnSplitIndex &&
+                                                                        list.firstVisibleItemScrollOffset > userTopAnchorOffsetPx + 1)
                                                             )
-                                                        } else {
-                                                            val entry = row.entries.first()
-                                                            val animateMessagePop = animateRowArrival && entry.role == "user"
-                                                            val isAssistantComplete = view.activeTurnId == null || view.messages.lastOrNull { it.role == "assistant" }?.id != entry.id
-                                                            SmoothTailGrowth(
-                                                                rowId = rowKey,
-                                                                knownHeights = rowHeights,
-                                                                animateArrival = animateRowArrival && entry.role != "user",
-                                                                animatePop = animateMessagePop,
-                                                                topSpacing = topSpacing,
-                                                            ) {
-                                                                StreamingConversationRowMessage(
-                                                                    identity = "${view.summary.id}:$rowKey",
-                                                                    entry = entry,
-                                                                    complete = isAssistantComplete,
-                                                                    actions = actions,
-                                                                    cli = view.summary.cli,
-                                                                )
+                                                            val holdPx = when {
+                                                                activeTurnSplitIndex >= 0 && baseReadingSpacePx > 0 && !scrolledPastTurnAnchor -> {
+                                                                    tailFollow.heldTotalPx = naturalTotalPx
+                                                                    if (tailFollow.collapseHoldPx != 0) {
+                                                                        tailFollow.collapseHoldPx = 0
+                                                                    }
+                                                                    0
+                                                                }
+                                                                currentlyAnimating -> {
+                                                                    if (tailFollow.heldTotalPx < naturalTotalPx) {
+                                                                        tailFollow.heldTotalPx = naturalTotalPx
+                                                                    }
+                                                                    val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
+                                                                    if (tailFollow.collapseHoldPx != computedHold) {
+                                                                        tailFollow.collapseHoldPx = computedHold
+                                                                    }
+                                                                    computedHold
+                                                                }
+                                                                wasAnimating && tailFollow.heldTotalPx > naturalTotalPx -> {
+                                                                    val computedHold = (tailFollow.heldTotalPx - naturalTotalPx).coerceAtLeast(0)
+                                                                    if (tailFollow.collapseHoldPx != computedHold) {
+                                                                        tailFollow.collapseHoldPx = computedHold
+                                                                    }
+                                                                    computedHold
+                                                                }
+                                                                tailFollow.collapseSettling || tailFollow.collapseHoldPx > 0 -> {
+                                                                    val prevNatural = (tailFollow.heldTotalPx - tailFollow.collapseHoldPx).coerceAtLeast(0)
+                                                                    val growth = (naturalTotalPx - prevNatural).coerceAtLeast(0)
+                                                                    val adjustedHold = (tailFollow.collapseHoldPx - growth).coerceAtLeast(0)
+                                                                    if (tailFollow.collapseHoldPx != adjustedHold) {
+                                                                        tailFollow.collapseHoldPx = adjustedHold
+                                                                    }
+                                                                    tailFollow.heldTotalPx = naturalTotalPx + adjustedHold
+                                                                    adjustedHold
+                                                                }
+                                                                else -> {
+                                                                    tailFollow.heldTotalPx = naturalTotalPx
+                                                                    0
+                                                                }
                                                             }
+                                                            if (tailFollow.anyRevealAnimating != currentlyAnimating) {
+                                                                tailFollow.anyRevealAnimating = currentlyAnimating
+                                                            }
+                                                            baseReadingSpacePx + maxOf(holdPx, sendCollapsePadDropPx)
+                                                        } else {
+                                                            tailFollow.readingSpaceActive = false
+                                                            sendCollapsePadDropPx
+                                                        }
+                                                        tailFollow.readingSpaceBottomPx = extraBottomPx
+                                                        val totalHeight = (placeable.height + extraBottomPx).coerceIn(constraints.minHeight, constraints.maxHeight)
+                                                        layout(placeable.width, totalHeight) {
+                                                            placeable.placeRelative(0, 0)
                                                         }
                                                     }
+                                                },
+                                        ) {
+                                            if (row.process) {
+                                                val entries = remember(row.entries, row.agents) { processGroupEntries(row) }
+                                                ConversationProcessRowItem(
+                                                    identity = view.summary.id,
+                                                    rowKey = rowKey,
+                                                    animateArrival = animateRowArrival,
+                                                    topSpacing = topSpacing,
+                                                    entries = entries,
+                                                    cli = view.summary.cli,
+                                                    durationMsOverride = processSlotKeys[row.id]?.let { view.processDurations[it] },
+                                                    fallbackDurationMs = nativeProcessDurations[row.id],
+                                                    turnOpen = row.id == openProcessRowId,
+                                                    expansionState = anchoring.processExpansionState(rowKey),
+                                                    taskPlan = row.taskPlan,
+                                                    taskPlanRunning = row.taskPlanRunning,
+                                                )
+                                            } else {
+                                                val entry = row.entries.first()
+                                                val animateMessagePop = animateRowArrival && entry.role == "user"
+                                                val isAssistantComplete = activeAssistantId != entry.id
+                                                SmoothTailGrowth(
+                                                    rowId = rowKey,
+                                                    knownHeights = rowHeights,
+                                                    animateArrival = animateRowArrival && entry.role != "user",
+                                                    animatePop = animateMessagePop,
+                                                    topSpacing = topSpacing,
+                                                ) {
+                                                    StreamingConversationRowMessage(
+                                                        identity = "${view.summary.id}:$rowKey",
+                                                        entry = entry,
+                                                        complete = isAssistantComplete,
+                                                        actions = actions,
+                                                        cli = view.summary.cli,
+                                                    )
                                                 }
                                             }
                                         }
                                     }
                                 }
-                        }
+                            }
                         }
                     }
                 }
@@ -1005,6 +1257,15 @@ internal fun StreamingConversationRowMessage(
         animate = true,
         animateArrival = false,
     ) else null
+    val turnReaders = LocalTurnLayoutReaders.current
+    val docRef = markdown?.document
+    val lastDocRef = remember(identity) { arrayOfNulls<Any>(1) }
+    if (turnReaders != null && lastDocRef[0] !== docRef) {
+        SideEffect {
+            lastDocRef[0] = docRef
+            (turnReaders as? ObservableReaderSet<*>)?.invalidate()
+        }
+    }
     ConversationMessage(entry, actions, cli, markdown)
 }
 
@@ -1023,7 +1284,9 @@ internal fun ConversationMessage(item: ConversationItem, actions: CockpitActions
                     fontFamily = terminalFont(),
                 )
             }
-            MessageMedia(messageMedia(item))
+            if (item.media.isNotEmpty() || item.images.isNotEmpty()) {
+                MessageMedia(remember(item.media, item.images) { messageMedia(item) })
+            }
             NativeMarkdown(item.text, actions::previewFile, markdown)
             if (item.detail.isNotBlank()) {
                 val detailHaptic = LocalHapticFeedback.current
@@ -1051,6 +1314,25 @@ internal fun ConversationMessage(item: ConversationItem, actions: CockpitActions
 }
 
 @Composable
+private fun BoxScope.SessionBrowserPreviewOverlay(
+    sessionId: String,
+    browserOpen: Boolean,
+    padding: PaddingValues,
+    activeTurnId: String?,
+    tailAssistantSignatureState: State<String?>,
+    onOpenBrowser: () -> Unit,
+) {
+    BrowserFloatingPreview(
+        sessionId = sessionId,
+        browserOpen = browserOpen,
+        padding = padding,
+        activeTurnId = activeTurnId,
+        tailAssistantSignature = tailAssistantSignatureState.value,
+        onOpenBrowser = onOpenBrowser,
+    )
+}
+
+@Composable
 internal fun BoxScope.ConversationScrollOverlay(
     visible: Boolean,
     padding: PaddingValues,
@@ -1070,15 +1352,7 @@ internal fun BoxScope.ConversationScrollOverlay(
     val runningCount = displayedAgents.count { it.status == "running" }
     var retainedCount by remember { mutableIntStateOf(runningCount.coerceAtLeast(1)) }
     if (runningCount > 0) retainedCount = runningCount
-    val numberStyle = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
     val density = LocalDensity.current
-    val numberMeasurer = rememberTextMeasurer(cacheSize = 4)
-    val numberWidth = remember(retainedCount, numberStyle, density) {
-        with(density) { numberMeasurer.measure(retainedCount.toString(), numberStyle).size.width.toDp() }
-    }
-    val animatedExtraWidth by androidx.compose.animation.core.animateDpAsState(
-        if (runningCount > 0) numberWidth + 10.dp else 0.dp, spatialDpSpring(), label = "subagent-running-width")
-    val extraWidth = previewRunningFraction?.let { (numberWidth + 10.dp) * it.coerceIn(0f, 1f) } ?: animatedExtraWidth
     var historyExpanded by rememberSaveable { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(previewSubAgentsMenu) }
     val menuActive = menuOpen && hasAgents && sessionInteractive
@@ -1087,13 +1361,28 @@ internal fun BoxScope.ConversationScrollOverlay(
             menuOpen = false
         }
     }
-    var overlayCoords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
-    var lastOrigin by remember { mutableStateOf<TransformOrigin?>(null) }
+    val overlayHolder = remember { OverlayCoordsHolder() }
+    val subAgentsProgressState = animateFloatAsState(
+        targetValue = if (hasAgents) 1f else 0f,
+        animationSpec = spatialSpring(),
+        label = "subagent-capsule-visibility",
+    )
+    val showSubAgents by remember(hasAgents) {
+        derivedStateOf { spatialContentVisible(hasAgents, subAgentsProgressState.value.coerceIn(0f, 1f)) }
+    }
+    val jumpProgressState = animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = spatialSpring(),
+        label = "jump-to-tail-visibility",
+    )
+    val showJump by remember(visible) {
+        derivedStateOf { spatialContentVisible(visible, jumpProgressState.value.coerceIn(0f, 1f)) }
+    }
     Box(
         Modifier
             .fillMaxSize()
-            .onGloballyPositioned { coordinates ->
-                if (overlayCoords !== coordinates) overlayCoords = coordinates
+            .onPlaced { coordinates ->
+                overlayHolder.root = coordinates
             },
     ) {
         Box(
@@ -1106,24 +1395,29 @@ internal fun BoxScope.ConversationScrollOverlay(
                     bottom = padding.calculateBottomPadding() + FloatingOverlayBottomGap,
                 ),
         ) {
-            val subAgentsProgressState = animateFloatAsState(
-                targetValue = if (hasAgents) 1f else 0f,
-                animationSpec = spatialSpring(),
-                label = "subagent-capsule-visibility",
-            )
-            val subAgentsProgress = subAgentsProgressState.value.coerceIn(0f, 1f)
-            if (spatialContentVisible(hasAgents, subAgentsProgress)) {
+            if (showSubAgents) {
+                val numberStyle = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                val numberMeasurer = rememberTextMeasurer(cacheSize = 4)
+                val numberWidth = remember(retainedCount, numberStyle, density) {
+                    with(density) { numberMeasurer.measure(retainedCount.toString(), numberStyle).size.width.toDp() }
+                }
+                val animatedExtraWidth by androidx.compose.animation.core.animateDpAsState(
+                    if (runningCount > 0) numberWidth + 10.dp else 0.dp,
+                    spatialDpSpring(),
+                    label = "subagent-running-width",
+                )
+                val extraWidth = previewRunningFraction?.let { (numberWidth + 10.dp) * it.coerceIn(0f, 1f) } ?: animatedExtraWidth
                 Box(
                     Modifier
                         .align(Alignment.CenterStart)
                         .graphicsLayer {
-                            val s = 0.82f + 0.18f * subAgentsProgress
+                            val s = 0.82f + 0.18f * subAgentsProgressState.value.coerceIn(0f, 1f)
                             scaleX = s
                             scaleY = s
                             clip = false
                         }
                         .onGloballyPositioned { coordinates ->
-                            val root = overlayCoords
+                            val root = overlayHolder.root
                             if (root != null && root.isAttached && coordinates.isAttached) {
                                 val overlaySize = root.size
                                 val sz = coordinates.size
@@ -1134,8 +1428,8 @@ internal fun BoxScope.ConversationScrollOverlay(
                                         (localCenter.x / overlaySize.width.toFloat()).coerceIn(0f, 1f),
                                         (localCenter.y / overlaySize.height.toFloat()).coerceIn(0f, 1f),
                                     )
-                                    if (lastOrigin != nextOrigin) {
-                                        lastOrigin = nextOrigin
+                                    if (overlayHolder.lastOrigin != nextOrigin) {
+                                        overlayHolder.lastOrigin = nextOrigin
                                         onOriginChanged(nextOrigin)
                                     }
                                 }
@@ -1198,19 +1492,13 @@ internal fun BoxScope.ConversationScrollOverlay(
                     }
                 }
             }
-            val jumpProgressState = animateFloatAsState(
-                targetValue = if (visible) 1f else 0f,
-                animationSpec = spatialSpring(),
-                label = "jump-to-tail-visibility",
-            )
-            val jumpProgress = jumpProgressState.value.coerceIn(0f, 1f)
-            if (spatialContentVisible(visible, jumpProgress)) {
+            if (showJump) {
                 val jumpElastic = rememberElasticPress()
                 LiquidGlass(
                     Modifier
                         .align(Alignment.CenterEnd)
                         .graphicsLayer {
-                            val s = 0.82f + 0.18f * jumpProgress
+                            val s = 0.82f + 0.18f * jumpProgressState.value.coerceIn(0f, 1f)
                             scaleX = s
                             scaleY = s
                             clip = false

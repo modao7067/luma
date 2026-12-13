@@ -1018,6 +1018,74 @@ sys.stdin.read()
                     ["Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (Orchestrator)"],
                 )
 
+    def test_all_time_bar_density_and_calendar_edges(self):
+        today = dt.date(2028, 3, 1)
+        for span, step, count in (
+            (1, 1, 14), (60, 1, 60), (61, 2, 31), (90, 2, 45), (91, 2, 46),
+            (120, 2, 60), (121, 3, 41), (180, 3, 60), (365, 7, 53),
+            (730, 14, 53), (1260, 21, 60),
+        ):
+            with self.subTest(span=span):
+                first = today - dt.timedelta(days=span - 1)
+                unit, size, bars = gu._all_time_buckets(first, today)
+                self.assertEqual((unit, size, len(bars)), ("day", step, count))
+                self.assertEqual(bars[0]["date"], (today - dt.timedelta(days=max(span, 14) - 1)).isoformat())
+                self.assertEqual(bars[-1]["endDate"], today.isoformat())
+                self.assertEqual(bars[-1]["label"], "03-01" if first.year == today.year else "28-03-01")
+        for years, step in ((4, 1), (6, 2), (10, 3), (20, 6), (40, 12), (80, 24)):
+            with self.subTest(years=years):
+                first = dt.date(today.year - years, 2, 18)
+                unit, size, bars = gu._all_time_buckets(first, today)
+                self.assertEqual((unit, size), ("month", step))
+                self.assertTrue(30 <= len(bars) <= 60)
+                self.assertEqual(bars[0]["date"], first.isoformat())
+                self.assertEqual(bars[-1]["endDate"], today.isoformat())
+                for left, right in zip(bars, bars[1:]):
+                    following = dt.date.fromisoformat(left["endDate"]) + dt.timedelta(days=1)
+                    self.assertEqual(following.isoformat(), right["date"])
+                    self.assertEqual(following.day, 1)
+                    self.assertEqual((following.month - 1) % min(step, 12), 0)
+
+    def test_all_time_groups_preserve_sums_gaps_and_older_available_logs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp}, clear=True):
+            home = Path(tmp)
+            proj = home / ".claude" / "projects" / "demo"
+            proj.mkdir(parents=True)
+            log = proj / "usage.jsonl"
+            today = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+            def row(age):
+                return json.dumps({
+                    "type": "assistant",
+                    "timestamp": (today - dt.timedelta(days=age)).isoformat(),
+                    "requestId": f"r{age}",
+                    "message": {"id": f"m{age}", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 1000}},
+                }) + "\n"
+
+            log.write_text("".join(row(age) for age in (90, 89, 88, 0)), "utf-8")
+            report = gu.collect_summary(period="all", tz_name="UTC", sync_pricing=False)
+            bars = report["buckets"]
+            self.assertEqual((report["days"], report["bucketSize"], len(bars)), (91, 2, 46))
+            self.assertEqual([b["totalTokens"] for b in bars], [2000, 1000] + [0] * 43 + [1000])
+            self.assertEqual(bars[-1]["date"], bars[-1]["endDate"])
+            self.assertEqual(report["activity"]["activeDays"], 4)
+            self.assertEqual(sum(b["totalTokens"] for b in bars), report["totals"]["totalTokens"])
+            self.assertAlmostEqual(sum(b["costUsd"] for b in bars), report["totals"]["costUsd"])
+            self.assertEqual(sum(c["totalTokens"] for c in bars[0]["byCli"].values()), 2000)
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(row(3650))
+            long = gu.collect_summary(period="all", tz_name="UTC", sync_pricing=False)
+            self.assertEqual((long["granularity"], long["bucketSize"]), ("month", 3))
+            self.assertEqual(long["days"], 3651)
+            months = {(today - dt.timedelta(days=age)).strftime("%Y-%m") for age in (0, 88, 89, 90, 3650)}
+            self.assertEqual(long["activity"]["activeMonths"], len(months))
+            self.assertEqual(long["totals"]["totalTokens"], 5000)
+            self.assertEqual(sum(b["totalTokens"] for b in long["buckets"]), 5000)
+            old_key = (today - dt.timedelta(days=3650)).date().isoformat()
+            self.assertNotIn(old_key, gu._load_daily_archive()["byTz"]["UTC"])
+            self.assertEqual(long["buckets"][0]["date"], old_key)
+            self.assertEqual(long["buckets"][0]["totalTokens"], 1000)
+
     def test_codex_rerouted_endpoint_and_daily_archive_retention(self):
         now_utc = dt.datetime.now(dt.timezone.utc)
         yesterday_utc = now_utc - dt.timedelta(days=1)
@@ -2014,6 +2082,86 @@ sys.stdin.read()
             self.assertEqual(gu._parse_retry_after_seconds({"Retry-After": "5"}, base_epoch), 30)
             self.assertEqual(gu._parse_retry_after_seconds({"Retry-After": "99999"}, base_epoch), 3600)
             self.assertEqual(gu._parse_retry_after_seconds({}, base_epoch), 300)
+
+    def _cached_rollout(self, home, name, tokens):
+        path = home / ".codex" / "sessions" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = {
+            "type": "event_msg", "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": tokens}}},
+        }
+        with path.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event) + "\n")
+        return path
+
+    def test_scan_cache_repairs_only_corrupt_source(self):
+        home = Path(self._cache_tmp.name)
+        bad = self._cached_rollout(home, "first.jsonl", 100)
+        self._cached_rollout(home, "second.jsonl", 200)
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+            self.assertEqual(gu.collect_summary(sync_pricing=False)["totals"]["totalTokens"], 300)
+            cache = gu._load_scan_cache()
+            record = cache["files"][str(bad)]["records"][0]
+            for damage in ({"corrupt": True}, dict(record, outputTokens=True), dict(record, cachedInputTokens=-1)):
+                with self.subTest(damage=damage), patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+                    cache["files"][str(bad)]["records"] = [damage]
+                    gu._save_scan_cache(cache)
+                    summary = gu.collect_summary(sync_pricing=False)
+                    self.assertEqual(parse.call_count, 1)
+                    self.assertEqual(summary["totals"]["totalTokens"], 300)
+                    self.assertEqual(gu._load_scan_cache()["files"][str(bad)]["records"], [record])
+            (home / "usage-scan-cache-v1.json").write_text("{broken", encoding="utf-8")
+            with patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+                gu.collect_summary(sync_pricing=False)
+                self.assertEqual(parse.call_count, 2)
+
+    def test_manual_refresh_resumes_appends_and_rebuild_rescans(self):
+        home = Path(self._cache_tmp.name)
+        self._cached_rollout(home, "run.jsonl", 100)
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+            cold = gu.collect_summary(period="all", refresh=True)
+            with patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+                warm = gu.collect_summary(period="all", refresh=True)
+                self.assertEqual(warm["totals"], cold["totals"])
+                parse.assert_not_called()
+                self._cached_rollout(home, "run.jsonl", 200)
+                updated = gu.collect_summary(period="all", refresh=True)
+                self.assertEqual(updated["totals"]["totalTokens"], 300)
+                self.assertEqual(parse.call_count, 1)
+                for command in ("summary", "all"):
+                    parse.reset_mock()
+                    with patch.object(gu, "collect_limits", return_value={}) as limits, patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+                        self.assertEqual(gu.main(["global-usage.py", command, "--rebuild", "all", "UTC"]), 0)
+                        result = json.loads(output.getvalue())
+                    self.assertEqual(parse.call_count, 2)
+                    if command == "all":
+                        limits.assert_called_once_with(fresh=True)
+                        result = result["summary"]
+                    self.assertEqual(result["totals"], updated["totals"])
+
+    def test_grok_cached_session_id_still_excludes_unified_fallback(self):
+        home = Path(self._cache_tmp.name)
+        grok = home / ".grok"
+        session = grok / "sessions" / "workspace" / "directory-alias"
+        session.mkdir(parents=True)
+        now = dt.datetime.now(dt.timezone.utc)
+        (session / "usage.json").write_text(json.dumps({
+            "sessionId": "canonical", "updatedAt": (now - dt.timedelta(days=3)).isoformat(),
+            "turns": [{"inputTokens": 100, "outputTokens": 20}],
+        }), encoding="utf-8")
+        (grok / "logs").mkdir()
+        (grok / "logs" / "unified.jsonl").write_text(json.dumps({
+            "msg": "shell.turn.inference_done", "sid": "canonical", "ts": now.isoformat(),
+            "ctx": {"prompt_tokens": 100, "completion_tokens": 20},
+        }) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"GROK_HOME": str(grok)}):
+            cache = {}
+            cutoff = int((now - dt.timedelta(days=1)).timestamp() * 1000)
+            self.assertEqual(gu._scan_grok(home, cache, cutoff), [])
+            gu._save_scan_cache({"version": gu.CACHE_VERSION, "files": cache})
+            warm = gu._load_scan_cache()["files"]
+            self.assertEqual(warm, cache)
+            self.assertEqual(gu._scan_grok(home, warm, cutoff), [])
 
     def test_scan_cache_prunes_dead_entries_and_preserves_history_above_per_source_cap(self):
         with tempfile.TemporaryDirectory() as tmp:

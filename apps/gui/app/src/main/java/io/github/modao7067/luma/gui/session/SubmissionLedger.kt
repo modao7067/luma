@@ -3,11 +3,29 @@ package io.github.modao7067.luma.gui.session
 import io.github.modao7067.luma.gui.i18n.tr
 
 import io.github.modao7067.luma.gui.agent.CodexAsyncQuestions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 
 internal class SubmissionPersistenceFailure(cause: Exception) : java.io.IOException(tr("无法保存发送状态，输入与待发已保留", "Failed to save send state; draft and queue preserved"), cause)
 
+internal data class OptimisticSubmissionPlan<T>(
+    val dispatchNow: Boolean,
+    val busy: Boolean = false,
+    val send: (suspend () -> T)? = null,
+    val releaseMutexBeforeReply: Boolean? = null,
+)
+
 internal object SubmissionLedger {
     const val confirmationWindowMs = 30_000L
+    private val attemptTokens = java.util.concurrent.atomic.AtomicLong(0L)
+    private fun nextAttemptToken(): Long = attemptTokens.incrementAndGet()
     fun migrate(record: SessionRecord) {
         val id = record.submissionId
         if (id != null && record.submissions.none { it.id == id }) {
@@ -40,7 +58,8 @@ internal object SubmissionLedger {
         syncLegacy(record)
     }
     fun find(record: SessionRecord, id: String) = record.submissions.find { it.id == id }
-    fun isLocal(message: StoredSubmission) = message.state == "local" && !message.dismissed && !message.nativeQueued && !message.nativeConsumed
+    fun isLocal(message: StoredSubmission) = message.durablePersisted && message.state == "local" && !message.dismissed && !message.nativeQueued && !message.nativeConsumed
+    fun isUnsavedBlocked(message: StoredSubmission) = !message.durablePersisted && message.state == "local" && message.unsavedBlockedSeq > 0L && !message.dismissed && !message.nativeConsumed
     fun checkpoint(record: SessionRecord, id: String, persist: () -> Unit, change: () -> Unit) {
         migrate(record)
         val index = record.submissions.indexOfFirst { it.id == id }
@@ -85,7 +104,7 @@ internal object SubmissionLedger {
     fun rejectLocal(record: SessionRecord, id: String, persist: () -> Unit) = localMutation(record, id, persist) { _, _ -> rejected(record, id) }
     fun restoreLocalToComposer(record: SessionRecord, id: String, persist: () -> Unit) {
         val message = find(record, id) ?: error(tr("消息已离开本地待发队列", "Message is no longer in local queue"))
-        check(isLocal(message) || HostQueueTakeback.ready(message)) { tr("消息已交给后台，不能再修改本地待发", "Message already handed to backend; cannot edit local queue item") }
+        check(message.durablePersisted && (isLocal(message) || HostQueueTakeback.ready(message))) { tr("消息已交给后台，不能再修改本地待发", "Message already handed to backend; cannot edit local queue item") }
         checkpoint(record, id, persist) {
             check(id !in record.receiptRecoveryRequired) { tr("此消息仍需核对原生送达状态，不能返回输入框重发", "Delivery status still needs verification; cannot restore to composer") }
             check(record.draft.isEmpty() && record.images.isEmpty() && record.skills.isEmpty()) {
@@ -98,18 +117,44 @@ internal object SubmissionLedger {
             if (message.takebackState == "ready") message.takebackState = "restored"
         }
     }
+    fun restoreUnsavedToComposer(record: SessionRecord, id: String, persist: () -> Unit) {
+        migrate(record)
+        val index = record.submissions.indexOfFirst { it.id == id }
+        val message = record.submissions.getOrNull(index) ?: error(tr("消息已离开本地待发队列", "Message is no longer in local queue"))
+        check(isUnsavedBlocked(message)) { tr("消息正在保存中，请稍候", "Message is still saving; please wait") }
+        check(record.draft.isEmpty() && record.images.isEmpty() && record.skills.isEmpty()) {
+            tr("输入框已有内容，请先处理当前输入，再编辑待发消息；两边内容均保留", "Composer already has text; handle current draft before editing queued message (both are kept)")
+        }
+        checkpoint(record, id, persist) {
+            record.draft = message.text
+            record.images.addAll(message.images)
+            record.skills.addAll(message.skills)
+            record.draftRevision++
+            record.submissions.removeAt(index)
+        }
+    }
+    fun discardUnsaved(record: SessionRecord, id: String, persist: () -> Unit): Boolean {
+        migrate(record)
+        val index = record.submissions.indexOfFirst { it.id == id }
+        val message = record.submissions.getOrNull(index) ?: return false
+        if (!isUnsavedBlocked(message)) return false
+        checkpoint(record, id, persist) {
+            record.submissions.removeAt(index)
+        }
+        return true
+    }
     fun bindQueue(record: SessionRecord, id: String, queueId: String) {
         find(record, id)?.let { it.nativeQueueId = queueId; it.nativeQueued = true }
     }
     fun queue(record: SessionRecord, entries: List<QueueEntry>) = entries.filterNot { entry ->
-        entry.hostOwned && entry.clientUserMessageId?.let { id -> find(record, id)?.takebackState in setOf("ready", "restored") } == true
+        entry.hostOwned && entry.clientUserMessageId?.let { id -> find(record, id)?.let { it.durablePersisted && it.takebackState in setOf("ready", "restored") } } == true
     }.map { entry ->
         val linked = if (entry.clientUserMessageId != null) entry else entry.copy(clientUserMessageId = record.submissions.firstOrNull { it.nativeQueueId == entry.id }?.id)
         val message = linked.clientUserMessageId?.let { find(record, it) }
         if (message != null && canRecoverStored(message) && (message.state in setOf("pending", "unknown") || !linked.canEdit))
             linked.copy(canEdit = true, localRecovery = true) else linked
     }
-    fun canRecoverStored(message: StoredSubmission) = !message.dismissed && message.state in setOf("pending", "unknown", "queued", "accepted")
+    fun canRecoverStored(message: StoredSubmission) = message.durablePersisted && !message.dismissed && message.state in setOf("pending", "unknown", "queued", "accepted")
 
     fun recoverStoredToComposer(record: SessionRecord, id: String, entry: QueueEntry, persist: () -> Unit) {
         val message = find(record, id) ?: error(tr("原待发正文和附件不在本地索引中，无法无损恢复", "Queued text and attachments are missing from local index; cannot restore losslessly"))
@@ -131,6 +176,8 @@ internal object SubmissionLedger {
         (dismissal.clientUserMessageId != null && dismissal.clientUserMessageId == entry.clientUserMessageId)
     fun dismiss(record: SessionRecord, entry: QueueEntry, persist: () -> Unit) {
         val client = entry.clientUserMessageId ?: record.submissions.firstOrNull { "submission-${it.id}" == entry.id }?.id
+        val precheck = client?.let { find(record, it) }
+        if (precheck != null && !precheck.durablePersisted && !isUnsavedBlocked(precheck)) return
         checkpoint(record, client ?: entry.id, persist) {
             val message = client?.let { find(record, it) }
             val local = message?.let(::isLocal) == true
@@ -206,7 +253,346 @@ internal object SubmissionLedger {
             setSending(false)
         }
     }
-    fun consumed(record: SessionRecord, id: String) { find(record, id)?.nativeConsumed = true }
+    internal fun hasExternalEvidence(message: StoredSubmission): Boolean =
+        message.dismissed ||
+            message.state in setOf("accepted", "rejected", "cancelled", "queued", "unknown") ||
+            message.nativeQueued ||
+            message.nativeConsumed ||
+            message.nativeDispatched ||
+            message.nativeQueueId != null ||
+            message.takebackState in setOf("ready", "restored")
+
+    private fun isOwnedByAttempt(message: StoredSubmission?, attemptToken: Long, expectedState: String): Boolean =
+        message != null &&
+            message.localAttemptToken == attemptToken &&
+            message.state == expectedState &&
+            !hasExternalEvidence(message)
+
+    internal fun blocksLaterLocalDispatch(prior: StoredSubmission): Boolean =
+        !prior.dismissed &&
+            !hasExternalEvidence(prior) &&
+            (isLocal(prior) || isUnsavedBlocked(prior) || !prior.durablePersisted)
+
+    suspend fun <T> admitAsync(
+        record: SessionRecord,
+        id: String,
+        mutex: Mutex,
+        persistAsync: suspend () -> Unit,
+        input: ManagedSubmission? = null,
+        initialBusy: Boolean,
+        initialDispatchNow: Boolean = true,
+        settings: Map<String, String> = emptyMap(),
+        onOptimisticUpdated: () -> Unit = {},
+        onPersistenceFailed: (SubmissionPersistenceFailure) -> Long = { 0L },
+        onQueuedLocal: () -> Unit = {},
+        setSending: (Boolean) -> Unit,
+        isRejected: (Exception) -> Boolean,
+        rethrowAcceptedRejection: Boolean = false,
+        unknownOnCancel: Boolean = true,
+        releaseMutexBeforeReply: Boolean = false,
+        onUnknown: (Exception) -> Unit = {},
+        onResponse: suspend (T) -> Unit = {},
+        prepareDispatch: () -> OptimisticSubmissionPlan<T>,
+    ) {
+        migrate(record)
+        val wasPrepared = input?.prepared == true
+        val attemptToken = nextAttemptToken()
+        val expectedInitialState = if (wasPrepared || initialDispatchNow) "pending" else "local"
+        if (wasPrepared) {
+            val existing = find(record, id) ?: return
+            if (!isLocal(existing) || hasExternalEvidence(existing)) return
+            existing.state = "pending"
+            existing.queuePresentation = true
+            existing.localAttemptToken = attemptToken
+            syncLegacy(record)
+        } else {
+            begin(record, id, externalText = input?.text, settings = settings)
+            val created = record.submissions.last()
+            val updated = if (input != null && (input.images.isNotEmpty() || input.skills.isNotEmpty())) {
+                created.copy(images = input.images, skills = input.skills)
+            } else created
+            updated.durablePersisted = false
+            updated.unsavedBlockedSeq = 0L
+            updated.localAttemptToken = attemptToken
+            updated.queuePresentation = updated.queuePresentation || initialBusy || !initialDispatchNow
+            if (!initialDispatchNow) updated.state = "local"
+            record.submissions[record.submissions.lastIndex] = updated
+            syncLegacy(record)
+        }
+        onOptimisticUpdated()
+
+        fun clearAttemptTokenIfOwned() {
+            find(record, id)?.let {
+                if (it.localAttemptToken == attemptToken) it.localAttemptToken = 0L
+            }
+        }
+
+        val callerContext = currentCoroutineContext()
+        try {
+            mutex.lock()
+        } catch (cancelled: CancellationException) {
+            val current = find(record, id)
+            if (isOwnedByAttempt(current, attemptToken, expectedInitialState)) {
+                val owned = current!!
+                owned.state = "local"
+                owned.queuePresentation = true
+                syncLegacy(record)
+                withContext(NonCancellable) {
+                    try {
+                        persistAsync()
+                        if (owned.localAttemptToken == attemptToken) {
+                            owned.durablePersisted = true
+                            owned.unsavedBlockedSeq = 0L
+                        }
+                    } catch (failure: Exception) {
+                        val wrapped = failure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(failure)
+                        val blockedSeq = onPersistenceFailed(wrapped)
+                        val afterFail = find(record, id)
+                        if (isOwnedByAttempt(afterFail, attemptToken, "local")) {
+                            owned.durablePersisted = false
+                            owned.unsavedBlockedSeq = blockedSeq
+                            syncLegacy(record)
+                        } else if (afterFail != null) {
+                            afterFail.durablePersisted = false
+                            afterFail.unsavedBlockedSeq = blockedSeq
+                        }
+                    }
+                }
+                clearAttemptTokenIfOwned()
+                onQueuedLocal()
+            } else {
+                clearAttemptTokenIfOwned()
+            }
+            throw cancelled
+        }
+
+        var locked = true
+        fun unlockIfHeld() {
+            if (locked) {
+                locked = false
+                mutex.unlock()
+            }
+        }
+        try {
+            val staged = find(record, id)
+            if (!isOwnedByAttempt(staged, attemptToken, expectedInitialState)) {
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                return
+            }
+            val ownedStaged = staged!!
+            if (wasPrepared) {
+                ownedStaged.durablePersisted = false
+                ownedStaged.unsavedBlockedSeq = 0L
+            }
+            try {
+                withContext(NonCancellable) { persistAsync() }
+            } catch (failure: Exception) {
+                val wrapped = failure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(failure)
+                val blockedSeq = onPersistenceFailed(wrapped)
+                val current = find(record, id)
+                if (current != null) {
+                    if (isOwnedByAttempt(current, attemptToken, expectedInitialState)) {
+                        current.state = "local"
+                        current.queuePresentation = true
+                        current.durablePersisted = wasPrepared
+                        current.unsavedBlockedSeq = if (wasPrepared) 0L else blockedSeq
+                        syncLegacy(record)
+                    } else {
+                        current.durablePersisted = false
+                        current.unsavedBlockedSeq = blockedSeq
+                    }
+                }
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                throw wrapped
+            }
+            val afterPersist = find(record, id)
+            if (afterPersist != null) {
+                afterPersist.durablePersisted = true
+                afterPersist.unsavedBlockedSeq = 0L
+            }
+            if (!isOwnedByAttempt(afterPersist, attemptToken, expectedInitialState)) {
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                return
+            }
+            if (!callerContext.isActive) {
+                val current = find(record, id)
+                if (isOwnedByAttempt(current, attemptToken, "pending")) {
+                    val owned = current!!
+                    owned.state = "local"
+                    owned.queuePresentation = true
+                    syncLegacy(record)
+                    withContext(NonCancellable) {
+                        try {
+                            persistAsync()
+                            if (owned.localAttemptToken == attemptToken) {
+                                owned.durablePersisted = true
+                                owned.unsavedBlockedSeq = 0L
+                            }
+                        } catch (failure: Exception) {
+                            val wrapped = failure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(failure)
+                            val blockedSeq = onPersistenceFailed(wrapped)
+                            val afterFail = find(record, id)
+                            if (isOwnedByAttempt(afterFail, attemptToken, "local")) {
+                                owned.durablePersisted = false
+                                owned.unsavedBlockedSeq = blockedSeq
+                                syncLegacy(record)
+                            } else if (afterFail != null) {
+                                afterFail.durablePersisted = false
+                                afterFail.unsavedBlockedSeq = blockedSeq
+                            }
+                        }
+                    }
+                    clearAttemptTokenIfOwned()
+                    onQueuedLocal()
+                } else {
+                    clearAttemptTokenIfOwned()
+                }
+                unlockIfHeld()
+                throw CancellationException()
+            }
+            if (!initialDispatchNow) {
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                onQueuedLocal()
+                return
+            }
+            val selfIndex = record.submissions.indexOfFirst { it.id == id }
+            val hasEarlierQueued = selfIndex > 0 && (0 until selfIndex).any { idx ->
+                blocksLaterLocalDispatch(record.submissions[idx])
+            }
+            val plan = if (hasEarlierQueued) {
+                OptimisticSubmissionPlan(dispatchNow = false, busy = true)
+            } else {
+                prepareDispatch()
+            }
+            val sendAction = plan.send
+            if (!plan.dispatchNow || sendAction == null) {
+                val current = find(record, id)
+                var persistFailure: SubmissionPersistenceFailure? = null
+                var transitionedToLocal = false
+                if (isOwnedByAttempt(current, attemptToken, "pending")) {
+                    val owned = current!!
+                    owned.state = "local"
+                    owned.queuePresentation = true
+                    transitionedToLocal = true
+                    syncLegacy(record)
+                    try {
+                        withContext(NonCancellable) { persistAsync() }
+                        if (owned.localAttemptToken == attemptToken) {
+                            owned.durablePersisted = true
+                            owned.unsavedBlockedSeq = 0L
+                        }
+                    } catch (failure: Exception) {
+                        val wrapped = failure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(failure)
+                        val blockedSeq = onPersistenceFailed(wrapped)
+                        val afterFail = find(record, id)
+                        if (isOwnedByAttempt(afterFail, attemptToken, "local")) {
+                            owned.durablePersisted = false
+                            owned.unsavedBlockedSeq = blockedSeq
+                            syncLegacy(record)
+                        } else if (afterFail != null) {
+                            afterFail.durablePersisted = false
+                            afterFail.unsavedBlockedSeq = blockedSeq
+                        }
+                        persistFailure = wrapped
+                    }
+                }
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                if (transitionedToLocal) onQueuedLocal()
+                if (persistFailure != null) throw persistFailure
+                return
+            }
+            val readyToSend = find(record, id)
+            if (!isOwnedByAttempt(readyToSend, attemptToken, "pending")) {
+                clearAttemptTokenIfOwned()
+                unlockIfHeld()
+                return
+            }
+            readyToSend!!.queuePresentation = readyToSend.queuePresentation || wasPrepared || plan.busy
+            clearAttemptTokenIfOwned()
+            setSending(true)
+            try {
+                val response = try {
+                    val releaseEarly = plan.releaseMutexBeforeReply ?: releaseMutexBeforeReply
+                    if (releaseEarly) {
+                        supervisorScope {
+                            val deferred = async(start = CoroutineStart.UNDISPATCHED) { sendAction() }
+                            unlockIfHeld()
+                            deferred.await()
+                        }
+                    } else {
+                        sendAction()
+                    }
+                } catch (cancelled: CancellationException) {
+                    if (unknownOnCancel && find(record, id)?.state == "pending") {
+                        state(record, id, "unknown")
+                        syncLegacy(record)
+                        withContext(NonCancellable) {
+                            try {
+                                persistAsync()
+                            } catch (persistFailure: Exception) {
+                                val wrapped = persistFailure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(persistFailure)
+                                onPersistenceFailed(wrapped)
+                            }
+                        }
+                    }
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (isRejected(failure)) {
+                        if (find(record, id)?.state != "accepted") {
+                            rejected(record, id)
+                            withContext(NonCancellable) {
+                                try {
+                                    persistAsync()
+                                } catch (persistFailure: Exception) {
+                                    val wrapped = persistFailure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(persistFailure)
+                                    onPersistenceFailed(wrapped)
+                                }
+                            }
+                            throw failure
+                        }
+                        if (rethrowAcceptedRejection) throw failure
+                        null
+                    } else {
+                        state(record, id, "unknown")
+                        syncLegacy(record)
+                        withContext(NonCancellable) {
+                            try {
+                                persistAsync()
+                            } catch (persistFailure: Exception) {
+                                val wrapped = persistFailure as? SubmissionPersistenceFailure ?: SubmissionPersistenceFailure(persistFailure)
+                                onPersistenceFailed(wrapped)
+                            }
+                        }
+                        onUnknown(failure)
+                        null
+                    }
+                }
+                if (response != null) onResponse(response)
+            } finally {
+                setSending(false)
+            }
+        } finally {
+            clearAttemptTokenIfOwned()
+            unlockIfHeld()
+        }
+    }
+    fun consumed(record: SessionRecord, id: String) {
+        find(record, id)?.let {
+            it.nativeConsumed = true
+            it.localAttemptToken = 0L
+        }
+    }
+    fun markNativeDispatched(record: SessionRecord, id: String) {
+        find(record, id)?.let {
+            it.nativeDispatched = true
+            it.localAttemptToken = 0L
+        }
+    }
     fun legacyAdmitted(record: SessionRecord, id: String) { find(record, id)?.queuePresentation = false }
     fun pending(record: SessionRecord): Boolean { migrate(record); return record.submissions.any { !it.dismissed && it.state in setOf("pending", "unknown", "local") } }
     fun uncertain(record: SessionRecord): Boolean { migrate(record); return record.submissions.any { it.state == "unknown" } }
@@ -218,6 +604,7 @@ internal object SubmissionLedger {
         if (message.dismissed && state == "local") return
         if (message.state in setOf("accepted", "rejected", "cancelled") && state != message.state) return
         message.state = state
+        message.localAttemptToken = 0L
         syncLegacy(record)
     }
     fun accepted(record: SessionRecord, titleEligible: Boolean = true, id: String? = record.submissionId) {
@@ -225,7 +612,7 @@ internal object SubmissionLedger {
         val message = id?.let { find(record, it) } ?: return
         if (titleEligible) SessionTitlePolicy.firstMessage(record, UserMessageContent(message.text,
             message.images.map { SessionTitlePolicy.attachment(tr("图片", "Image"), it.path, it.name) } + message.skills.map { SessionTitlePolicy.attachment("Skill", it.path, it.name) }))
-        message.state = "accepted"; record.deliveryResults[message.id] = ""
+        message.state = "accepted"; message.localAttemptToken = 0L; record.deliveryResults[message.id] = ""
         syncLegacy(record)
     }
     fun rejected(record: SessionRecord, id: String? = record.submissionId) {
@@ -239,7 +626,7 @@ internal object SubmissionLedger {
             record.skills.addAll(message.skills)
             message.restoredToComposer = true
         }
-        message.state = "rejected"; record.deliveryResults[message.id] = "rejected"
+        message.state = "rejected"; message.localAttemptToken = 0L; record.deliveryResults[message.id] = "rejected"
         syncLegacy(record)
     }
     fun recover(record: SessionRecord, id: String, persist: () -> Unit = {}) {
@@ -265,28 +652,62 @@ internal object SubmissionLedger {
     }
     fun discard(record: SessionRecord) = Unit
     fun project(record: SessionRecord, native: SessionView, outbox: MutableMap<String, ConversationItem> = linkedMapOf()): SessionView {
+        if (record.submissionId == null &&
+            record.submissions.isEmpty() &&
+            record.deliveryResults.isEmpty() &&
+            outbox.isEmpty() &&
+            record.queueDismissals.isEmpty() &&
+            native.queue.isEmpty()
+        ) {
+            val awaitingHandshake = native.sending && native.activeTurnId == null
+            if (native.draft == record.draft &&
+                !native.sending &&
+                native.awaitingHandshake == awaitingHandshake &&
+                !native.uncertainSubmission &&
+                native.submissionRecovery.isEmpty()
+            ) {
+                return native
+            }
+            return native.copy(
+                draft = record.draft,
+                sending = false,
+                awaitingHandshake = awaitingHandshake,
+                uncertainSubmission = false,
+                submissionRecovery = "",
+            )
+        }
         val queue = queue(record, native.queue.filterNot { it.localSubmission })
         val displayedIds = queue.flatMap { listOfNotNull(it.id, it.clientUserMessageId) }.toSet()
         val rows = messages(record, native.messages, outbox, queue.filterNot { it.hostOwned }.mapNotNull { it.clientUserMessageId }.toSet())
         val local = record.submissions.filter { !it.dismissed && !it.nativeConsumed && it.id !in displayedIds &&
-            ((it.takebackState in setOf("pending", "ready")) || ((it.queuePresentation || it.state == "local") && it.state !in setOf("rejected", "cancelled"))) }.map {
+            ((it.durablePersisted && it.takebackState in setOf("pending", "ready")) || ((it.queuePresentation || it.state == "local") && it.state !in setOf("rejected", "cancelled"))) }.map {
+            val unsavedBlocked = isUnsavedBlocked(it)
+            val saving = !it.durablePersisted && !unsavedBlocked
             QueueEntry("submission-${it.id}", display(record, it.text), when {
-                HostQueueTakeback.ready(it) -> tr("已取回 · 点击编辑", "Taken back · Tap to edit")
-                it.takebackState == "pending" -> tr("取回结果待核对", "Takeback awaiting check")
+                unsavedBlocked -> tr("未保存 · 等待重试", "Unsaved · Retry pending")
+                saving -> tr("保存中", "Saving")
+                it.durablePersisted && HostQueueTakeback.ready(it) -> tr("已取回 · 点击编辑", "Taken back · Tap to edit")
+                it.durablePersisted && it.takebackState == "pending" -> tr("取回结果待核对", "Takeback awaiting check")
                 it.state == "local" -> tr("本地待发", "Queued locally")
                 it.state == "accepted" -> tr("已接收 · 待同步", "Accepted · Syncing")
                 else -> tr("发送中", "Sending") },
-                canEdit = isLocal(it) || HostQueueTakeback.ready(it) || canRecoverStored(it), canSteer = false, canRemove = isLocal(it),
-                clientUserMessageId = it.id, localSubmission = true, canDismiss = true, localRecovery = canRecoverStored(it))
+                canEdit = isLocal(it) || (it.durablePersisted && HostQueueTakeback.ready(it)) || canRecoverStored(it) || unsavedBlocked,
+                canSteer = false,
+                canRemove = isLocal(it) || unsavedBlocked,
+                clientUserMessageId = it.id,
+                localSubmission = true,
+                canDismiss = !saving,
+                localRecovery = canRecoverStored(it))
         }
-        val filteredQueue = queue.filterNot { entry -> record.queueDismissals.any { matches(it, entry) } }.map { it.copy(canDismiss = true) } + local
+        val rawFilteredQueue = queue.filterNot { entry -> record.queueDismissals.any { matches(it, entry) } }.map { it.copy(canDismiss = true) } + local
+        val filteredQueue = if (rawFilteredQueue.isEmpty() && native.queue.isEmpty()) native.queue else rawFilteredQueue
         val awaitingHandshake = record.submissions.any {
             !it.dismissed && !it.queuePresentation && !it.nativeQueued && !it.nativeConsumed && it.state == "pending"
         } || (native.sending && native.activeTurnId == null && filteredQueue.isEmpty())
         val canRecoverUnknown = native.activeTurnId == null && !native.loading && !awaitingHandshake
         val recoverableUnknownIds = if (canRecoverUnknown) {
             record.submissions.filter {
-                !it.dismissed && !it.queuePresentation && !it.nativeConsumed && it.state == "unknown"
+                it.durablePersisted && !it.dismissed && !it.queuePresentation && !it.nativeConsumed && it.state == "unknown"
             }.mapTo(HashSet()) { it.id }
         } else emptySet()
         val finalRows = if (recoverableUnknownIds.isEmpty()) rows else rows.map { row ->

@@ -1,13 +1,17 @@
 import json
 import re
 import threading
+import time
 import uuid
-from .base import Session, item, text, image_blocks
+from .base import Session, item, text, image_blocks, parse_ts_ms
 from .i18n import tr
 from .transport import Rejected
 from .metrics import acp_usage
 from .media import display_content, display_object, display_tool_output, format_diff_block, is_json_fallback_output
 from .task_plan import build_task_plan, parse_acp_plan
+
+def _now_ms():
+    return int(time.time() * 1000)
 
 def _single_line_json_dict(value):
     if isinstance(value, dict):
@@ -94,12 +98,15 @@ class AcpSession(Session):
                 raise Rejected(tr("上次原生创建结果未知；请从 CLI 会话列表取得原 ID 后接入，不能自动再建", "Previous native session creation result is unknown; attach using the original ID from CLI session list instead of recreating"))
             self.config["creationUnknown"] = True; self.save()
             method = "session/new"
+        self._acp_restoring = bool(native)
         try:
             result = self.call(method, args)
+            self.finish_chunk()
         except Rejected:
             if not native: self.config["creationUnknown"] = False; self.save()
             raise
-        self.finish_chunk()
+        finally:
+            self._acp_restoring = False
         self.chunk_id = self.chunk_kind = None
         ident = result.get("sessionId", native)
         if not ident or (native and ident != native): raise Rejected(tr("ACP 返回了不同会话身份", "ACP returned a mismatched session identity"))
@@ -199,6 +206,16 @@ class AcpSession(Session):
         return (isinstance(other, dict) and other.get("type") == "string"
                 and other.get("title") == "Other" and not cls.form_option_pairs(other))
 
+    def _acp_time(self, params=None):
+        params = params or {}
+        meta = params.get("_meta")
+        if not isinstance(meta, dict): meta = {}
+        update = params.get("update") or {}
+        ts = parse_ts_ms(meta.get("agentTimestampMs") or update.get("timestampMs") or update.get("timestamp"))
+        if ts or meta.get("isReplay") or getattr(self, "_acp_restoring", False) or getattr(self, "replaying_history", False):
+            return ts
+        return _now_ms()
+
     def event(self, e):
         method, p = e.get("method"), e.get("params", {})
         native = self.data["nativeId"] or self.config.get("nativeId", "")
@@ -235,10 +252,11 @@ class AcpSession(Session):
             return
         if method == "session/update":
             u = p["update"]; kind = u.get("sessionUpdate")
+            ts = self._acp_time(p)
             if kind in ("agent_message_chunk", "agent_thought_chunk", "user_message_chunk"):
                 role = {"agent_message_chunk": "assistant", "agent_thought_chunk": "reasoning", "user_message_chunk": "user"}[kind]
                 if self.chunk_kind != kind:
-                    self.finish_chunk()
+                    self.finish_chunk(end_ms=ts)
                     bind_current = False
                     matched_echo = None
                     chunk_text = text(u.get("content")) if kind == "user_message_chunk" else ""
@@ -267,7 +285,8 @@ class AcpSession(Session):
                         self.chunk_kind = kind
                         if bind_current:
                             self.echoed_user_submission = True
-                            self.row(item(self.chunk_id, "user", "", origin="native"))
+                            prev_ts = self.rows.get(self.chunk_id, {}).get("timestampMs") or ts
+                            self.row(item(self.chunk_id, "user", "", origin="native", timestampMs=prev_ts))
                             self.consumed(self.current_submission)
                         elif matched_echo:
                             old_echo = self.rows.pop(self.chunk_id, None)
@@ -275,15 +294,16 @@ class AcpSession(Session):
                             self.row({**base_echo, "text": "", "status": "running", "origin": "native"})
                             self.receipt(matched_echo, "accepted")
                             self.consumed(matched_echo)
-                old = self.rows.get(self.chunk_id, item(self.chunk_id, role, kind="reasoning" if role == "reasoning" else ""))
-                self.row({**old, "text": old["text"] + text(u.get("content")), "media": old.get("media", []) + self.media(u.get("content")), "status": "running"})
+                old = self.rows.get(self.chunk_id) or item(self.chunk_id, role, kind="reasoning" if role == "reasoning" else "")
+                self.row({**old, "text": old["text"] + text(u.get("content")), "media": old.get("media", []) + self.media(u.get("content")), "status": "running", **({"timestampMs": ts} if ts and not old.get("timestampMs") else {})})
             elif kind in ("tool_call", "tool_call_update"):
-                self.finish_chunk()
+                self.finish_chunk(end_ms=ts)
                 self.chunk_kind = None
                 if kind == "tool_call" and getattr(self, "preexisting_tool_ids", None) is not None:
                     self.preexisting_tool_ids.discard(u["toolCallId"])
-                ident = "tool-" + u["toolCallId"]; old = self.rows.get(ident, item(ident, "tool", tr("工具", "Tool"), kind="tool"))
+                ident = "tool-" + u["toolCallId"]; old = self.rows.get(ident) or item(ident, "tool", tr("工具", "Tool"), kind="tool")
                 changes = {}
+                if ts and not old.get("timestampMs"): changes["timestampMs"] = ts
                 if "title" in u: changes["text"] = u["title"]
                 if isinstance(u.get("name"), str) and u["name"]:
                     changes["toolName"] = u["name"]
@@ -293,7 +313,10 @@ class AcpSession(Session):
                         changes["toolName"] = cand
                 if u.get("kind") is not None: changes["toolKind"] = u["kind"]
                 if "rawInput" in u: changes["input"] = json.dumps(u["rawInput"], ensure_ascii=False)
-                if "status" in u: changes["status"] = u["status"]
+                if "status" in u:
+                    changes["status"] = u["status"]
+                    if ts and u["status"] in ("completed", "failed", "cancelled") and not old.get("completedAtMs"):
+                        changes["completedAtMs"] = ts
                 if "content" in u or "rawOutput" in u:
                     has_content = "content" in u
                     has_raw = "rawOutput" in u
@@ -443,10 +466,15 @@ class AcpSession(Session):
     def apply_prompt_result(self, result):
         pass
 
-    def finish_chunk(self, status="completed"):
-        chunk_id = getattr(self, "chunk_id", None)
+    def finish_chunk(self, status="completed", end_ms=None, chunk_id=None):
+        if chunk_id is None: chunk_id = getattr(self, "chunk_id", None)
         if chunk_id and chunk_id in self.rows and self.rows[chunk_id].get("status") in ("running", "in_progress", "pending"):
-            self.row({**self.rows[chunk_id], "status": status})
+            row = self.rows[chunk_id]
+            extra = {}
+            if status in ("completed", "failed", "cancelled") and (row.get("role") == "reasoning" or row.get("kind") == "reasoning") and not row.get("completedAtMs"):
+                end = self._acp_time() if end_ms is None else end_ms
+                if end and row.get("timestampMs"): extra["completedAtMs"] = end
+            self.row({**row, "status": status, **extra})
 
     def prompt(self, p):
         command = p.get("text", "").strip().split(maxsplit=1)
@@ -462,7 +490,7 @@ class AcpSession(Session):
             self.prompt_wait_error = None
             self.chunk_kind = None
             self.update(running=True)
-            self.row(item(p["submissionId"], "user", p["text"], origin="local"))
+            self.row(item(p["submissionId"], "user", p["text"], origin="local", timestampMs=_now_ms()))
         def execute():
             try:
                 params = {"sessionId": self.data["nativeId"], "prompt": blocks}

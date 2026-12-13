@@ -27,6 +27,9 @@ import androidx.compose.ui.unit.dp
 import io.github.modao7067.luma.gui.agent.CodexProjection
 import io.github.modao7067.luma.gui.session.ConversationItem
 import io.github.modao7067.luma.gui.session.MediaResource
+import io.github.modao7067.luma.gui.session.TaskPlan
+import io.github.modao7067.luma.gui.session.TaskPlanEntry
+import io.github.modao7067.luma.gui.session.TaskPlanEntryStatus
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -269,7 +272,7 @@ class ProcessToolDetailInteractionTest {
     }
 
     @Test
-    fun failedAndCancelledSemanticsDistinguishErrorToneAndGroupSummaryCount() {
+    fun failedCommandKeepsNeutralOutputAndShowsExitCodeInHeader() {
         val okItem = ConversationItem(
             id = "ok-1",
             role = "tool",
@@ -282,11 +285,12 @@ class ProcessToolDetailInteractionTest {
         val failedItem = ConversationItem(
             id = "fail-1",
             role = "tool",
-            text = "false",
-            input = "false",
-            detail = "Permission denied",
+            text = "ls; command -v optional-tool",
+            input = "ls; command -v optional-tool",
+            detail = "README.md\nsrc",
             kind = "commandExecution",
             outcome = "failed",
+            commandExitCode = 1,
         )
         val cancelledItem = ConversationItem(
             id = "cancel-1",
@@ -297,13 +301,16 @@ class ProcessToolDetailInteractionTest {
             kind = "commandExecution",
             outcome = "cancelled",
         )
+        val unknownExitItem = failedItem.copy(id = "unknown-exit", text = "false", input = "false", detail = "", commandExitCode = null)
         lateinit var expectedPalette: ProcessRowPalette
+        lateinit var expectedCardColors: ProcessCardColors
         rule.setContent {
             MaterialTheme {
                 expectedPalette = processRowPalette(MaterialTheme.colorScheme)
+                expectedCardColors = processCardColors(MaterialTheme.colorScheme)
                 Box(Modifier.width(350.dp)) {
                     ProcessGroup(
-                        listOf(okItem, failedItem, cancelledItem),
+                        listOf(okItem, failedItem, unknownExitItem, cancelledItem),
                         cli = "Codex",
                         initiallyExpanded = true,
                         initiallyOpenItem = failedItem.id,
@@ -312,27 +319,34 @@ class ProcessToolDetailInteractionTest {
             }
         }
         rule.waitForIdle()
-        rule.onNodeWithText("3 步").assertIsDisplayed()
-        rule.onNodeWithText("3 步 · 1 失败").assertDoesNotExist()
-        rule.onNodeWithText("false")
+        rule.onNodeWithText("4 步").assertIsDisplayed()
+        rule.onNodeWithText("4 步 · 2 失败").assertDoesNotExist()
+        rule.onNodeWithText(failedItem.input)
             .assert(SemanticsMatcher.expectValue(ProcessRowIconKey, MenuSymbol.TERMINAL))
-            .assert(SemanticsMatcher.expectValue(ProcessRowTintKey, expectedPalette.error))
+            .assert(SemanticsMatcher.expectValue(ProcessRowTintKey, expectedPalette.emphasis))
         rule.onNodeWithText("ls")
             .assert(SemanticsMatcher.expectValue(ProcessRowIconKey, MenuSymbol.TERMINAL))
             .assert(SemanticsMatcher.expectValue(ProcessRowTintKey, expectedPalette.emphasis))
+        rule.onNodeWithText("失败", useUnmergedTree = true).assertIsDisplayed()
+        val status = rule.onNodeWithText("退出码 1", useUnmergedTree = true)
+        val statusLayouts = mutableListOf<TextLayoutResult>()
+        status.assertIsDisplayed().performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(statusLayouts) }
+        assertEquals(expectedPalette.error, statusLayouts.single().layoutInput.style.color)
+
         val failedLayouts = mutableListOf<TextLayoutResult>()
         rule.onNodeWithTag("process-tool-output", useUnmergedTree = true)
+            .assertTextEquals(failedItem.detail)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(failedLayouts) }
-        val failedColor = failedLayouts.single().layoutInput.style.color
+        assertEquals(expectedCardColors.primaryText, failedLayouts.single().layoutInput.style.color)
 
         rule.onNodeWithText("sleep 99", useUnmergedTree = true).performClick()
         rule.waitForIdle()
+        status.assertIsDisplayed()
         val cancelledLayouts = mutableListOf<TextLayoutResult>()
         rule.onNodeWithText("已取消。", useUnmergedTree = true)
             .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(cancelledLayouts) }
-        val cancelledColor = cancelledLayouts.single().layoutInput.style.color
-        assertNotEquals(failedColor, cancelledColor)
+        assertEquals(expectedCardColors.secondaryText, cancelledLayouts.single().layoutInput.style.color)
     }
 
     @Test
@@ -1204,5 +1218,55 @@ class ProcessToolDetailInteractionTest {
             collapseTops.any { it < expandedTop - 4f && it > foldedTop + 4f },
         )
         assertEquals(foldedTop, settledTop, 1.5f)
+    }
+
+    @Test
+    fun taskPlanManualExpansionSurvivesProcessGroupCollapseAndReexpand() {
+        val tool = ConversationItem(
+            id = "tp-tool-1",
+            role = "tool",
+            text = "ls",
+            input = "ls",
+            detail = "ok",
+            kind = "commandExecution",
+            outcome = "succeeded",
+        )
+        val plan = TaskPlan(
+            entries = listOf(
+                TaskPlanEntry("Audit step alpha", TaskPlanEntryStatus.Completed),
+                TaskPlanEntry("Audit step beta", TaskPlanEntryStatus.Completed),
+            ),
+            turnOrdinal = 1,
+            source = "codex",
+        )
+        rule.setContent {
+            MaterialTheme {
+                Box(Modifier.width(350.dp)) {
+                    ProcessGroup(
+                        entries = listOf(tool),
+                        cli = "Codex",
+                        taskPlan = plan,
+                        taskPlanRunning = false,
+                        initiallyExpanded = true,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Audit step alpha", substring = true, useUnmergedTree = true).assertDoesNotExist()
+
+        rule.onNodeWithText("执行计划", substring = true, useUnmergedTree = true).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Audit step alpha", substring = true, useUnmergedTree = true).assertIsDisplayed()
+
+        rule.onNodeWithText("1 步", useUnmergedTree = true).performClick()
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        rule.onNodeWithText("Audit step alpha", substring = true, useUnmergedTree = true).assertDoesNotExist()
+
+        rule.onNodeWithText("1 步", useUnmergedTree = true).performClick()
+        rule.mainClock.advanceTimeBy(600L)
+        rule.waitForIdle()
+        rule.onNodeWithText("Audit step alpha", substring = true, useUnmergedTree = true).assertIsDisplayed()
     }
 }

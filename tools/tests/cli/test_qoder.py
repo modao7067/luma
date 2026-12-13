@@ -86,6 +86,21 @@ class QoderTests(unittest.TestCase):
             call.assert_called_once()
             self.assertEqual(s.data["model"], "fixture")
 
+    def test_replay_does_not_invent_timestamps_or_disable_live_timing(self):
+        s = session()
+        s.replaying_history = True
+        for kind in ("user_message_chunk", "agent_thought_chunk", "agent_message_chunk"):
+            s.event(update(kind, messageId=kind, content={"type": "text", "text": "hello"}))
+        s.event(update("tool_call", toolCallId="t", title="read", status="in_progress"))
+        s.event(update("tool_call_update", toolCallId="t", status="completed"))
+        self.assertTrue(all("timestampMs" not in row and "completedAtMs" not in row for row in s.rows.values()))
+        s.event(update("tool_call", toolCallId="dated", title="read", timestampMs=1700000000000))
+        s.event(update("tool_call_update", toolCallId="dated", status="completed", timestampMs=1700000002000))
+        self.assertEqual(s.rows["tool-dated"]["completedAtMs"], 1700000002000)
+        s.replaying_history = False
+        s.event(update("tool_call", toolCallId="live", title="read", status="in_progress"))
+        self.assertGreater(s.rows["tool-live"]["timestampMs"], 0)
+
     def test_history_ids_separate_adjacent_users_and_thought_from_text(self):
         s = session(); s.replaying_history = True
         for kind, ident, body in [("user_message_chunk", "u1", "same"), ("user_message_chunk", "u2", "same"),

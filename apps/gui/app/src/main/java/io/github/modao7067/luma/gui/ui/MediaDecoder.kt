@@ -12,6 +12,8 @@ import androidx.compose.ui.unit.IntSize
 import com.caverock.androidsvg.SVG
 import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
 import io.github.modao7067.luma.gui.session.ResolvedMedia
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -34,96 +36,47 @@ internal data class MediaFrameKey(
     val sessionId: String,
     val cwd: String,
     val source: String,
-    val resolvedFileStamp: String,
     val maxDimension: Int,
     val page: Int,
 )
 
-internal fun resolvedFileStamp(media: ResolvedMedia): String {
-    val uri = Uri.parse(media.uri)
-    val file = uri.path?.takeIf { uri.scheme == "file" }?.let(::File)
-    return if (file != null && file.isFile) {
-        "${media.uri}|${file.length()}|${file.lastModified()}"
-    } else {
-        "${media.uri}|${media.sizeBytes}"
-    }
-}
+internal const val MEDIA_GRID_DIMENSION = 256
+internal const val MEDIA_CARD_DIMENSION = 768
+internal const val MEDIA_VIEWER_DIMENSION = 2048
 
 internal class BoundedMediaFrameCache(
     thumbnailBudgetBytes: Int = THUMBNAIL_BUDGET_BYTES,
     fullscreenBudgetBytes: Int = FULLSCREEN_BUDGET_BYTES,
 ) {
-    private fun createCache(budgetBytes: Int): LruCache<MediaFrameKey, MediaFrame> =
-        object : LruCache<MediaFrameKey, MediaFrame>(budgetBytes.coerceAtLeast(1)) {
-            override fun sizeOf(key: MediaFrameKey, value: MediaFrame): Int =
-                value.bitmap.allocationByteCount.coerceAtLeast(1)
+    private data class Entry(val resolvedUri: String, val frame: MediaFrame)
+
+    private fun createCache(budgetBytes: Int) =
+        object : LruCache<MediaFrameKey, Entry>(budgetBytes.coerceAtLeast(1)) {
+            override fun sizeOf(key: MediaFrameKey, value: Entry): Int =
+                value.frame.bitmap.allocationByteCount.coerceAtLeast(1)
         }
 
     private val thumbnailPool = createCache(thumbnailBudgetBytes)
     private val fullscreenPool = createCache(fullscreenBudgetBytes)
 
-    private fun poolFor(maxDimension: Int): LruCache<MediaFrameKey, MediaFrame> =
-        if (maxDimension >= 2048) fullscreenPool else thumbnailPool
+    private fun poolFor(key: MediaFrameKey): LruCache<MediaFrameKey, Entry> =
+        if (key.maxDimension >= MEDIA_VIEWER_DIMENSION) fullscreenPool else thumbnailPool
 
-    fun get(key: MediaFrameKey): MediaFrame? =
-        poolFor(key.maxDimension).get(key)?.takeUnless { it.bitmap.isRecycled }
+    private fun entry(key: MediaFrameKey): Entry? =
+        poolFor(key).get(key)?.takeUnless { it.frame.bitmap.isRecycled }
 
-    fun put(key: MediaFrameKey, frame: MediaFrame) {
-        if (frame.bitmap.isRecycled) return
-        poolFor(key.maxDimension).put(key, frame)
+    fun preview(key: MediaFrameKey): MediaFrame? = entry(key)?.frame
+
+    fun put(key: MediaFrameKey, resolvedUri: String, frame: MediaFrame) {
+        if (!frame.bitmap.isRecycled) poolFor(key).put(key, Entry(resolvedUri, frame))
     }
 
-    fun findPreviewFrame(
-        owner: String,
-        sessionId: String,
-        cwd: String,
-        source: String,
-        page: Int,
-    ): MediaFrame? {
-        val entries = thumbnailPool.snapshot().entries
-        var best: MediaFrame? = null
-        var bestDim = -1
-        for ((key, frame) in entries) {
-            if (frame.bitmap.isRecycled) continue
-            if (key.owner == owner &&
-                key.sessionId == sessionId &&
-                key.cwd == cwd &&
-                key.source == source &&
-                key.page == page &&
-                key.maxDimension < 2048
-            ) {
-                if (key.maxDimension >= bestDim) {
-                    best = frame
-                    bestDim = key.maxDimension
-                }
-            }
+    suspend fun getOrDecode(key: MediaFrameKey, media: ResolvedMedia, decode: () -> MediaFrame): MediaFrame {
+        val cached = entry(key)
+        if (cached?.resolvedUri == media.uri) return cached.frame
+        return withContext(Dispatchers.IO) {
+            decode().also { put(key, media.uri, it) }
         }
-        return best
-    }
-
-    fun findExactFrame(
-        owner: String,
-        sessionId: String,
-        cwd: String,
-        source: String,
-        maxDimension: Int,
-        page: Int,
-    ): MediaFrame? {
-        val entries = poolFor(maxDimension).snapshot().entries
-        var match: MediaFrame? = null
-        for ((key, frame) in entries) {
-            if (frame.bitmap.isRecycled) continue
-            if (key.owner == owner &&
-                key.sessionId == sessionId &&
-                key.cwd == cwd &&
-                key.source == source &&
-                key.maxDimension == maxDimension &&
-                key.page == page
-            ) {
-                match = frame
-            }
-        }
-        return match
     }
 
     fun clear() {
@@ -135,17 +88,6 @@ internal class BoundedMediaFrameCache(
         internal const val THUMBNAIL_BUDGET_BYTES = 24 * 1024 * 1024
         internal const val FULLSCREEN_BUDGET_BYTES = 64 * 1024 * 1024
     }
-}
-
-internal object MediaFrameCache {
-    private val delegate = BoundedMediaFrameCache()
-    fun get(key: MediaFrameKey): MediaFrame? = delegate.get(key)
-    fun put(key: MediaFrameKey, frame: MediaFrame) = delegate.put(key, frame)
-    fun findExactFrame(owner: String, sessionId: String, cwd: String, source: String, maxDimension: Int, page: Int): MediaFrame? =
-        delegate.findExactFrame(owner, sessionId, cwd, source, maxDimension, page)
-    fun findPreviewFrame(owner: String, sessionId: String, cwd: String, source: String, page: Int): MediaFrame? =
-        delegate.findPreviewFrame(owner, sessionId, cwd, source, page)
-    fun clear() = delegate.clear()
 }
 
 internal const val MAX_SVG_BYTES = 4L * 1024 * 1024

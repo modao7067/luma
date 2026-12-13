@@ -31,6 +31,21 @@ class GlobalUsageTest {
         else System.setProperty("luma.lang", previousLangProp)
     }
 
+    @Test fun groupedBarsUseRealActivePeriodsAndInclusiveDates() {
+        val summary = parseGlobalUsageSummary(JSONObject("""
+            {"period":"all","granularity":"day","bucketSize":3,
+             "activity":{"activeDays":5,"activeMonths":2},
+             "buckets":[{"date":"2026-12-30","endDate":"2027-01-01","totalTokens":500},
+                        {"date":"2027-01-02","endDate":"2027-01-04","totalTokens":200}]}
+        """))
+        assertEquals(3, summary.bucketSize)
+        assertEquals(5, summary.activePeriodCount())
+        assertEquals("2026-12-30 – 2027-01-01", summary.buckets.first().detailTitle())
+        assertEquals("2027-01-02 – 01-04", summary.buckets.last().detailTitle())
+        assertEquals(2, summary.copy(granularity = "month", buckets = summary.buckets.take(1)).activePeriodCount())
+        assertEquals(2, summary.copy(period = "week", bucketSize = 1).activePeriodCount())
+    }
+
     @Test fun quotaLabelsKeepOnlyPeriodAndModelNames() {
         val zhLabels = mapOf(
             "5h 窗口" to "短期",

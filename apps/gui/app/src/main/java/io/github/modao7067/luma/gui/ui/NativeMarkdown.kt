@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -205,34 +206,63 @@ private val pluginCardStripInlineRegex = Regex(
 
 private fun extractStandalonePluginCatalogId(node: MarkdownAst): String? = when (node.kind) {
     MarkdownKind.HTML_BLOCK -> {
-        val m = pluginCardBlockRegex.matchEntire(node.literal.trim())
-        m?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
-    }
-    MarkdownKind.PARAGRAPH -> {
-        if (node.children.isEmpty() || !node.children.all {
-                it.kind in setOf(MarkdownKind.HTML_INLINE, MarkdownKind.TEXT, MarkdownKind.SOFT_BREAK, MarkdownKind.HARD_BREAK)
-            }
-        ) {
+        if (!node.literal.contains("plugin-card", ignoreCase = true)) {
             null
         } else {
-            val joined = node.children.joinToString("") {
-                if (it.kind == MarkdownKind.SOFT_BREAK || it.kind == MarkdownKind.HARD_BREAK) "" else it.literal
-            }.trim()
-            val m = pluginCardBlockRegex.matchEntire(joined)
+            val m = pluginCardBlockRegex.matchEntire(node.literal.trim())
             m?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
+        }
+    }
+    MarkdownKind.PARAGRAPH -> {
+        val children = node.children
+        if (children.isEmpty()) {
+            null
+        } else {
+            var hasCandidate = false
+            for (i in children.indices) {
+                val child = children[i]
+                val k = child.kind
+                if (k != MarkdownKind.HTML_INLINE && k != MarkdownKind.TEXT && k != MarkdownKind.SOFT_BREAK && k != MarkdownKind.HARD_BREAK) {
+                    return null
+                }
+                if (!hasCandidate && (k == MarkdownKind.HTML_INLINE || k == MarkdownKind.TEXT) && child.literal.contains("plugin-card", ignoreCase = true)) {
+                    hasCandidate = true
+                }
+            }
+            if (!hasCandidate) {
+                null
+            } else {
+                val joined = children.joinToString("") {
+                    if (it.kind == MarkdownKind.SOFT_BREAK || it.kind == MarkdownKind.HARD_BREAK) "" else it.literal
+                }.trim()
+                val m = pluginCardBlockRegex.matchEntire(joined)
+                m?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
+            }
         }
     }
     else -> null
 }
 
-private fun extractInlinePluginCatalogIds(node: MarkdownAst): List<String> = buildList {
+private fun extractInlinePluginCatalogIds(node: MarkdownAst): List<String> {
+    var result: MutableList<String>? = null
     fun walk(n: MarkdownAst) {
-        if (n.kind == MarkdownKind.HTML_INLINE) {
-            pluginCardOpenTagRegex.find(n.literal)?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }?.let(::add)
+        if (n.kind == MarkdownKind.HTML_INLINE && n.literal.contains("plugin-card", ignoreCase = true)) {
+            val id = pluginCardOpenTagRegex.find(n.literal)?.groupValues?.getOrNull(1)
+            if (!id.isNullOrEmpty()) {
+                val list = result ?: ArrayList<String>(2).also { result = it }
+                list.add(id)
+            }
         }
-        n.children.forEach(::walk)
+        val children = n.children
+        for (i in children.indices) {
+            walk(children[i])
+        }
     }
-    node.children.forEach(::walk)
+    val children = node.children
+    for (i in children.indices) {
+        walk(children[i])
+    }
+    return result ?: emptyList()
 }
 
 private val pluginCatalogAllowedHosts = mapOf(
@@ -242,15 +272,20 @@ private val pluginCatalogAllowedHosts = mapOf(
     "slack" to setOf("slack.com", "auth.openai.com", "chatgpt.com"),
 )
 
-private fun collectMarkdownPluginLinks(nodes: List<MarkdownAst>): List<String> {
+private fun collectMarkdownPluginLinks(blocks: List<MarkdownDocumentBlock>): List<String> {
     val links = mutableListOf<String>()
     fun walk(n: MarkdownAst) {
         if (n.kind == MarkdownKind.LINK && n.destination.startsWith("https://", ignoreCase = true)) {
             links.add(n.destination)
         }
-        n.children.forEach(::walk)
+        val children = n.children
+        for (i in children.indices) {
+            walk(children[i])
+        }
     }
-    nodes.forEach(::walk)
+    for (i in blocks.indices) {
+        walk(blocks[i].node)
+    }
     return links
 }
 
@@ -296,6 +331,7 @@ private fun MarkdownPluginCard(catalogId: String, links: List<String>) {
         Surface(
             shape = LumaCardShape(12.dp),
             color = contentBlockColors(colors).surface,
+            border = contentBlockBorder(colors),
             modifier = Modifier.fillMaxWidth().testTag("plugin-card-$idLower"),
         ) {
             Row(
@@ -388,38 +424,162 @@ internal fun NativeMarkdown(
         }
     }
     val shown = presentation ?: rememberMarkdownPresentation(remember { Any() }, source)
-    val nodes = remember(shown.document) { shown.document.blocks.map { it.node } }
-    val offsets = remember(shown.document) { shown.document.blocks.map { it.offset } }
-    val pluginLinks = remember(nodes) { collectMarkdownPluginLinks(nodes) }
+    val document = shown.document
+    val pluginLinks = remember(document) {
+        if (document.source.contains("plugin-card", ignoreCase = true)) {
+            collectMarkdownPluginLinks(document.blocks)
+        } else {
+            emptyList()
+        }
+    }
     CompositionLocalProvider(
         LocalMarkdownPluginLinks provides pluginLinks,
         LocalEditorialMarkdown provides editorial,
         LocalListNestingDepth provides 0,
         LocalQuoteNestingDepth provides 0,
         LocalMarkdownIndentDp provides 0.dp,
-        LocalMarkdownStreamingTail provides !shown.document.complete,
+        LocalMarkdownStreamingTail provides !document.complete,
         LocalMarkdownFootnote provides false,
     ) {
         LumaSelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.fillMaxWidth()) {
-                MarkdownChildren(
-                    nodes = nodes,
-                    budget = shown.visibleUnits,
-                    onFileLink = fileLink,
-                    keys = offsets,
-                )
+                if (shown.isAnimated) {
+                    MarkdownAnimatedDocumentBlocks(
+                        document = document,
+                        presentation = shown,
+                        onFileLink = fileLink,
+                    )
+                } else {
+                    MarkdownStaticDocumentBlocks(
+                        blocks = document.blocks,
+                        budget = shown.visibleUnits,
+                        onFileLink = fileLink,
+                    )
+                }
             }
         }
     }
 }
 
-private data class LazyMarkdownBlockItem(
-    val key: String,
-    val node: MarkdownAst,
-    val budget: Int,
-    val isFirstBlock: Boolean,
-    val streamingTail: Boolean,
-)
+private fun countRevealedBlocks(prefixStarts: IntArray, visibleUnits: Int): Int {
+    if (visibleUnits <= 0 || prefixStarts.isEmpty()) return 0
+    var lo = 0
+    var hi = prefixStarts.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (prefixStarts[mid] < visibleUnits) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+@Composable
+private fun MarkdownStaticDocumentBlocks(
+    blocks: List<MarkdownDocumentBlock>,
+    budget: Int,
+    onFileLink: ((String) -> Unit)?,
+) {
+    val parentStreamingTail = LocalMarkdownStreamingTail.current
+    var remaining = budget
+    val lastIndex = blocks.lastIndex
+    for (index in blocks.indices) {
+        if (remaining <= 0) break
+        val block = blocks[index]
+        val child = block.node
+        val full = remaining >= child.revealUnits
+        val childStreamingTail = parentStreamingTail && index == lastIndex
+        key(block.offset) {
+            CompositionLocalProvider(LocalMarkdownStreamingTail provides childStreamingTail) {
+                MarkdownBlock(
+                    node = child,
+                    onFileLink = onFileLink,
+                    budget = if (full) Int.MAX_VALUE else remaining,
+                    isFirstBlock = index == 0,
+                )
+            }
+        }
+        remaining = if (remaining == Int.MAX_VALUE) Int.MAX_VALUE else (remaining - child.revealUnits).coerceAtLeast(0)
+    }
+}
+
+@Composable
+private fun MarkdownAnimatedDocumentBlocks(
+    document: MarkdownDocument,
+    presentation: MarkdownPresentation,
+    onFileLink: ((String) -> Unit)?,
+) {
+    val blocks = document.blocks
+    val parentStreamingTail = LocalMarkdownStreamingTail.current
+    val prefixStarts = remember(document) {
+        IntArray(blocks.size).also { starts ->
+            var acc = 0
+            for (i in blocks.indices) {
+                starts[i] = acc
+                acc += blocks[i].node.revealUnits
+            }
+        }
+    }
+    val visibleCount by remember(document, presentation) {
+        derivedStateOf {
+            countRevealedBlocks(prefixStarts, presentation.readVisibleUnits())
+        }
+    }
+    val lastBlockIndex = blocks.lastIndex
+    for (index in 0 until visibleCount) {
+        val block = blocks[index]
+        val blockStart = prefixStarts[index]
+        val blockEnd = blockStart + block.node.revealUnits
+        val settled = index < visibleCount - 1
+        val childStreamingTail = parentStreamingTail && index == lastBlockIndex
+        key(block.offset) {
+            MarkdownRevealBlockSlot(
+                node = block.node,
+                onFileLink = onFileLink,
+                isFirstBlock = index == 0,
+                streamingTail = childStreamingTail,
+                settled = settled,
+                blockStart = blockStart,
+                blockEnd = blockEnd,
+                presentation = presentation,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MarkdownRevealBlockSlot(
+    node: MarkdownAst,
+    onFileLink: ((String) -> Unit)?,
+    isFirstBlock: Boolean,
+    streamingTail: Boolean,
+    settled: Boolean,
+    blockStart: Int,
+    blockEnd: Int,
+    presentation: MarkdownPresentation,
+) {
+    val budget = if (settled) {
+        Int.MAX_VALUE
+    } else {
+        val current = presentation.readVisibleUnits()
+        when {
+            current <= blockStart -> 0
+            current >= blockEnd -> Int.MAX_VALUE
+            else -> current - blockStart
+        }
+    }
+    if (budget <= 0) return
+    CompositionLocalProvider(LocalMarkdownStreamingTail provides streamingTail) {
+        MarkdownBlock(
+            node = node,
+            onFileLink = onFileLink,
+            budget = budget,
+            isFirstBlock = isFirstBlock,
+        )
+    }
+}
 
 @Composable
 internal fun LazyNativeMarkdown(
@@ -450,33 +610,29 @@ internal fun LazyNativeMarkdown(
     val fallbackIdentity = remember { Any() }
     val presentationKey = identity ?: fallbackIdentity
     val shown = presentation ?: rememberMarkdownPresentation(presentationKey, source)
-    val nodes = remember(shown.document) { shown.document.blocks.map { it.node } }
-    val pluginLinks = remember(nodes) { collectMarkdownPluginLinks(nodes) }
-    val visibleBlocks = remember(shown.document, shown.visibleUnits) {
-        val blocks = shown.document.blocks
-        val parentStreamingTail = !shown.document.complete
-        var remaining = shown.visibleUnits
-        buildList(blocks.size) {
-            blocks.forEachIndexed { index, block ->
-                if (remaining > 0) {
-                    val node = block.node
-                    val full = remaining >= node.revealUnits
-                    add(
-                        LazyMarkdownBlockItem(
-                            key = "md-block-$index-${block.offset}",
-                            node = node,
-                            budget = if (full) Int.MAX_VALUE else remaining,
-                            isFirstBlock = index == 0,
-                            streamingTail = parentStreamingTail && index == blocks.lastIndex,
-                        ),
-                    )
-                    remaining = if (remaining == Int.MAX_VALUE) {
-                        Int.MAX_VALUE
-                    } else {
-                        (remaining - node.revealUnits).coerceAtLeast(0)
-                    }
-                }
+    val document = shown.document
+    val blocks = document.blocks
+    val pluginLinks = remember(document) {
+        if (document.source.contains("plugin-card", ignoreCase = true)) {
+            collectMarkdownPluginLinks(blocks)
+        } else {
+            emptyList()
+        }
+    }
+    val prefixStarts = remember(document) {
+        IntArray(blocks.size).also { starts ->
+            var acc = 0
+            for (i in blocks.indices) {
+                starts[i] = acc
+                acc += blocks[i].node.revealUnits
             }
+        }
+    }
+    val visibleCountState = remember(document, shown) {
+        if (shown.isAnimated) {
+            derivedStateOf { countRevealedBlocks(prefixStarts, shown.readVisibleUnits()) }
+        } else {
+            null
         }
     }
     val isScrolling by remember(listState) {
@@ -488,7 +644,7 @@ internal fun LazyNativeMarkdown(
         LocalListNestingDepth provides 0,
         LocalQuoteNestingDepth provides 0,
         LocalMarkdownIndentDp provides 0.dp,
-        LocalMarkdownStreamingTail provides !shown.document.complete,
+        LocalMarkdownStreamingTail provides !document.complete,
         LocalMarkdownFootnote provides false,
         LocalConversationScrolling provides isScrolling,
     ) {
@@ -506,19 +662,46 @@ internal fun LazyNativeMarkdown(
                         }
                     }
                 }
+                val visibleCount = visibleCountState?.value ?: countRevealedBlocks(prefixStarts, shown.visibleUnits)
+                val parentStreamingTail = !document.complete
+                val lastBlockIndex = blocks.lastIndex
                 items(
-                    count = visibleBlocks.size,
-                    key = { idx -> visibleBlocks[idx].key },
-                    contentType = { idx -> visibleBlocks[idx].node.kind },
+                    count = visibleCount,
+                    key = { idx -> "md-block-$idx-${blocks[idx].offset}" },
+                    contentType = { idx -> blocks[idx].node.kind },
                 ) { idx ->
-                    val block = visibleBlocks[idx]
-                    CompositionLocalProvider(LocalMarkdownStreamingTail provides block.streamingTail) {
-                        MarkdownBlock(
+                    val block = blocks[idx]
+                    val blockStart = prefixStarts[idx]
+                    val blockEnd = blockStart + block.node.revealUnits
+                    val childStreamingTail = parentStreamingTail && idx == lastBlockIndex
+                    if (shown.isAnimated) {
+                        MarkdownRevealBlockSlot(
                             node = block.node,
                             onFileLink = fileLink,
-                            budget = block.budget,
-                            isFirstBlock = block.isFirstBlock,
+                            isFirstBlock = idx == 0,
+                            streamingTail = childStreamingTail,
+                            settled = idx < visibleCount - 1,
+                            blockStart = blockStart,
+                            blockEnd = blockEnd,
+                            presentation = shown,
                         )
+                    } else {
+                        val staticUnits = shown.visibleUnits
+                        val blockBudget = if (staticUnits == Int.MAX_VALUE || staticUnits >= blockEnd) {
+                            Int.MAX_VALUE
+                        } else {
+                            (staticUnits - blockStart).coerceAtLeast(0)
+                        }
+                        if (blockBudget > 0) {
+                            CompositionLocalProvider(LocalMarkdownStreamingTail provides childStreamingTail) {
+                                MarkdownBlock(
+                                    node = block.node,
+                                    onFileLink = fileLink,
+                                    budget = blockBudget,
+                                    isFirstBlock = idx == 0,
+                                )
+                            }
+                        }
                     }
                 }
                 if (footer != null) {
@@ -1132,20 +1315,25 @@ internal fun markdownImages(node: Node): List<MediaResource> = buildList {
     visit(node)
 }
 
-internal fun markdownImages(node: MarkdownAst, resourceLinks: Boolean = true): List<MediaResource> = buildList {
-    fun visit(current: MarkdownAst) {
-        when {
-            current.kind == MarkdownKind.IMAGE -> {
-                fun alt(n: MarkdownAst): String = if (n.kind == MarkdownKind.TEXT) n.literal else n.children.joinToString("") { alt(it) }
-                add(MediaResource(markdownDestination(current.destination), alt(current), "image/*"))
-            }
-            current.kind == MarkdownKind.LINK && markdownResourceLink(current.destination) -> {
-                if (resourceLinks) add(MediaResource(markdownDestination(current.destination)))
-            }
-            else -> current.children.forEach(::visit)
-        }
+internal fun markdownImages(node: MarkdownAst, resourceLinks: Boolean = true): List<MediaResource> {
+    if (node.mediaCount == 0 && node.kind != MarkdownKind.FOOTNOTES && node.kind != MarkdownKind.FOOTNOTE_ITEM) {
+        return emptyList()
     }
-    visit(node)
+    return buildList {
+        fun visit(current: MarkdownAst) {
+            when {
+                current.kind == MarkdownKind.IMAGE -> {
+                    fun alt(n: MarkdownAst): String = if (n.kind == MarkdownKind.TEXT) n.literal else n.children.joinToString("") { alt(it) }
+                    add(MediaResource(markdownDestination(current.destination), alt(current), "image/*"))
+                }
+                current.kind == MarkdownKind.LINK && markdownResourceLink(current.destination) -> {
+                    if (resourceLinks) add(MediaResource(markdownDestination(current.destination)))
+                }
+                else -> current.children.forEach(::visit)
+            }
+        }
+        visit(node)
+    }
 }
 
 private val inlineMath = Regex("\\\\\\((.+?)\\\\\\)|(?<!\\\\)\\$([^$\\n]+?)\\$")
@@ -1279,49 +1467,39 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
     val columnCount = remember(rows) { rows.maxOfOrNull { it.size } ?: 0 }
     if (rows.isEmpty() || columnCount == 0) return
     val colors = MaterialTheme.colorScheme
-    val borderColor = colors.outlineVariant.copy(alpha = 0.50f)
-    val headerBg = contentBlockColors(colors).header
-    val stripeBg = contentBlockColors(colors).header.copy(alpha = 0.45f)
+    val blockColors = contentBlockColors(colors)
+    val ruleColor = colors.onSurface.copy(alpha = 0.07f)
+    val headerBg = blockColors.header
     val density = LocalDensity.current
     val hPadPx = with(density) { 10.dp.roundToPx() }
-    val vPadPx = with(density) { 7.dp.roundToPx() }
+    val vPadPx = with(density) { 6.dp.roundToPx() }
     val minColPx = with(density) { 44.dp.roundToPx() }
     val maxColPx = with(density) { 248.dp.roundToPx() }
     val strokePx = with(density) { 0.5.dp.toPx() }
-    val gridOffsets = remember { mutableStateOf(intArrayOf() to intArrayOf()) }
-    Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        LiquidSurface(
-            cornerRadius = 12.dp,
-            tonalTint = contentBlockColors(colors).surface,
+    val gridOffsets = remember { mutableStateOf(intArrayOf()) }
+    val lastGridOffsetsRef = remember { arrayOf(intArrayOf()) }
+    Surface(
+        shape = LumaCardShape(12.dp),
+        color = blockColors.surface,
+        border = contentBlockBorder(colors),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            propagateMinConstraints = true,
         ) {
             androidx.compose.ui.layout.Layout(
                 modifier = Modifier.drawBehind {
-                    val (colOffsets, rowOffsets) = gridOffsets.value
+                    val rowOffsets = gridOffsets.value
                     if (rowOffsets.isNotEmpty()) {
-                        val headerH = (if (rowOffsets.size > 1) rowOffsets[1] else size.height.toInt()).toFloat()
+                        val headerH = if (rowOffsets.size > 1) rowOffsets[1].toFloat() else size.height
                         drawRect(headerBg, Offset.Zero, Size(size.width, headerH))
-                        for (r in 1 until rowOffsets.size) {
-                            val top = rowOffsets[r].toFloat()
-                            val bottom = (if (r + 1 < rowOffsets.size) rowOffsets[r + 1].toFloat() else size.height)
-                            if (r % 2 == 1) {
-                                drawRect(stripeBg, Offset(0f, top), Size(size.width, bottom - top))
-                            }
-                            drawLine(
-                                borderColor,
-                                Offset(0f, top),
-                                Offset(size.width, top),
-                                strokeWidth = if (r == 1) strokePx * 1.6f else strokePx,
-                            )
-                        }
-                        for (c in 1 until colOffsets.size) {
-                            val x = colOffsets[c].toFloat()
-                            drawLine(
-                                borderColor,
-                                Offset(x, 0f),
-                                Offset(x, size.height),
-                                strokeWidth = strokePx,
-                            )
-                        }
+                    }
+                    for (r in 1 until rowOffsets.size) {
+                        val y = rowOffsets[r].toFloat()
+                        drawLine(ruleColor, Offset(0f, y), Offset(size.width, y), strokeWidth = strokePx)
                     }
                 },
                 content = {
@@ -1352,7 +1530,7 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
                         }
                     }
                 },
-            ) { measurables, _ ->
+            ) { measurables, constraints ->
                 val rowCount = visibleRows.size
                 val colWidths = IntArray(columnCount) { minColPx }
                 val rowHeights = IntArray(rowCount)
@@ -1380,18 +1558,22 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
                     rowOffsets[r] = totalHeight
                     totalHeight += rowHeights[r]
                 }
-                gridOffsets.value = colOffsets to rowOffsets
-                layout(totalWidth, totalHeight) {
+                if (!lastGridOffsetsRef[0].contentEquals(rowOffsets)) {
+                    lastGridOffsetsRef[0] = rowOffsets
+                    gridOffsets.value = rowOffsets
+                }
+                layout(maxOf(totalWidth, constraints.minWidth), totalHeight) {
                     for (r in 0 until rowCount) {
                         for (c in 0 until columnCount) {
                             val p = placeables[r][c]
                             val cell = visibleRows[r].getOrNull(c)
                             val colW = colWidths[c]
                             val rowH = rowHeights[r]
-                            val x = colOffsets[c] + when (cell?.alignment) {
-                                "CENTER" -> (colW - p.width) / 2
-                                "RIGHT" -> colW - hPadPx - p.width
-                                else -> hPadPx
+                            val innerW = colW - hPadPx * 2
+                            val x = colOffsets[c] + hPadPx + when (cell?.alignment) {
+                                "CENTER" -> (innerW - p.width) / 2
+                                "RIGHT" -> innerW - p.width
+                                else -> 0
                             }
                             val y = rowOffsets[r] + (rowH - p.height) / 2
                             p.placeRelative(x, y)
@@ -1452,7 +1634,7 @@ internal fun MarkdownDocumentCard(
     Surface(
         shape = LumaCardShape(12.dp),
         color = outerBodyBg,
-        border = BorderStroke(0.5.dp, if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0B0B0B).copy(alpha = 0.09f)),
+        border = contentBlockBorder(colors),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("markdown-document-card")
@@ -1683,18 +1865,27 @@ internal fun MarkdownDocumentCard(
                                     trim = LineHeightStyle.Trim.None,
                                 ),
                             )
+                            val lineTable = remember(truncatedSource) { buildCodeLineTable(truncatedSource) }
+                            val trackViewport = lineTable.chunks.size > 1
                             Column(
                                 Modifier
                                     .fillMaxWidth()
-                                    .onGloballyPositioned { coords ->
-                                        if (coords.isAttached) {
-                                            windowTopPx = coords.positionInWindow().y
-                                            windowHeightPx = coords.findRootCoordinates().size.height.toFloat()
-                                        }
-                                    },
+                                    .then(
+                                        if (trackViewport) {
+                                            Modifier.onGloballyPositioned { coords ->
+                                                if (coords.isAttached) {
+                                                    val nextTop = coords.positionInWindow().y
+                                                    val nextHeight = coords.findRootCoordinates().size.height.toFloat()
+                                                    if (abs(nextTop - windowTopPx) >= 16f) windowTopPx = nextTop
+                                                    if (abs(nextHeight - windowHeightPx) >= 16f) windowHeightPx = nextHeight
+                                                }
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                val lineTable = remember(truncatedSource) { buildCodeLineTable(truncatedSource) }
                                 LumaSelectionContainer(allowSelectAll = lineTable.isShort) {
                                     ViewportWrappedCode(
                                         lineTable = lineTable,
@@ -1858,14 +2049,14 @@ internal fun CodeBlock(
     Surface(
         shape = LumaCardShape(12.dp),
         color = blockColors.surface,
-        border = BorderStroke(0.5.dp, if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0B0B0B).copy(alpha = 0.09f)),
+        border = contentBlockBorder(colors),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .height(32.dp)
+                    .height(30.dp)
                     .padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1918,14 +2109,10 @@ internal fun CodeBlock(
                     }
                 }
             }
-            HorizontalDivider(
-                thickness = 0.5.dp,
-                color = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFF0B0B0B).copy(alpha = 0.07f),
-            )
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .then(if (wrapped) Modifier.padding(vertical = 9.dp) else Modifier.padding(horizontal = 12.dp, vertical = 9.dp))
+                    .then(if (wrapped) Modifier.padding(top = 1.dp, bottom = 9.dp) else Modifier.padding(start = 12.dp, end = 12.dp, top = 1.dp, bottom = 9.dp))
                     .heightIn(max = 242.dp)
                     .onSizeChanged { viewportHeightPx = it.height.toFloat() }
                     .clipToBounds()

@@ -313,6 +313,49 @@ class TaskPlanBridgeTest(unittest.TestCase):
         self.assertEqual(pty.rows['tool-h1']['kind'], 'task_plan')
         self.assertEqual(pty.data['taskPlan']['entries'][0]['text'], 'Check logs')
 
+    def test_dsh_only_commits_native_todos_or_completed_legacy_writes(self):
+        s = self._init_acp(DshSession(self._cfg('DeepSeek Harness'), lambda: None))
+        s.row(item('u', 'user', 'Go', origin='native'))
+        def write(ident, status, label=None):
+            update = {'sessionUpdate': 'tool_call_update', 'toolCallId': ident, 'status': status}
+            if label is not None:
+                todos = [{'content': label, 'status': 'pending'}] if label else []
+                update.update(sessionUpdate='tool_call', title='todo_write', rawInput={'todos': todos})
+            s.event({'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': update}})
+        write('a', 'completed', 'A')
+        baseline = s.data['taskPlan']
+        write('b', 'in_progress', '')
+        self.assertEqual(s.data['taskPlan'], baseline)
+        write('b', 'failed')
+        write('c', 'in_progress', 'C')
+        write('d', 'in_progress', 'D')
+        write('c', 'failed')
+        write('d', 'failed')
+        self.assertEqual(s.data['taskPlan'], baseline)
+        write('e', 'in_progress', 'late')
+        s.event({'method': 'luma/todos/updated', 'params': {'sessionId': 'sess-1', 'todos': [], 'seq': 5}})
+        write('e', 'completed')
+        self.assertIsNone(s.data['taskPlan'])
+        self.assertEqual(s.rows['tool-e']['kind'], 'task_plan')
+        self.assertEqual(s.rows['tool-c']['kind'], 'tool')
+
+    def test_kimi_cancelled_or_pending_todo_never_replaces_confirmed_plan(self):
+        s = KimiWebSession(self._cfg('Kimi Code'), lambda: None)
+        initial = {'todos': [{'content': 'Keep', 'status': 'pending'}]}
+        for status in ('interrupted', 'cancelled', 'running', 'failed', 'pending', 'unknown', None):
+            rows = s.project_turns({'turns': [{'turn_id': 't', 'status': 'ended', 'outcome': 'interrupted', 'items': [
+                {'type': 'tool_call', 'name': 'TodoList', 'item_id': 'a', 'status': 'ended', 'outcome': 'completed', 'input_text': json.dumps(initial)},
+                {'type': 'tool_call', 'name': 'TodoList', 'item_id': 'b', 'status': status if status in ('pending', 'running') else 'ended', 'outcome': status, 'input_text': '{"todos":[]}'},
+            ]}]})
+            self.assertEqual(rows['b']['kind'], 'tool')
+            self.assertEqual(s._last_task_plan['sourceItemId'], 'a')
+            rows = s.project({'items': [{'kind': 'turn', 'turnId': 't', 'state': 'interrupted', 'steps': [{'frames': [
+                {'kind': 'tool', 'name': 'TodoList', 'frameId': 'a', 'state': 'done', 'input': initial},
+                {'kind': 'tool', 'name': 'TodoList', 'frameId': 'b', 'state': status, 'input': {'todos': []}},
+            ]}]}]})
+            self.assertEqual(rows['b']['kind'], 'tool')
+            self.assertEqual(s._last_task_plan['sourceItemId'], 'a')
+
     def test_dsh_qoder_grok_codebuddy_and_codex_rollout(self):
         dsh = self._init_acp(DshSession(self._cfg('DeepSeek Harness'), lambda: None), 'd1')
         dsh.row(item('u1', 'user', 'Go', origin='native'))
@@ -331,6 +374,52 @@ class TaskPlanBridgeTest(unittest.TestCase):
         })
         self.assertEqual(dsh.rows['tool-d-tc1']['kind'], 'task_plan')
         self.assertEqual(dsh.data['taskPlan']['source'], 'dshTodo')
+        dsh.event({
+            'method': 'session/update',
+            'params': {
+                'sessionId': 'd1',
+                'update': {
+                    'sessionUpdate': 'tool_call',
+                    'toolCallId': 'd-tc-bad',
+                    'title': 'todo_write',
+                    'rawInput': {'todos': [{'content': 'Dup', 'status': 'pending'}, {'content': 'Dup', 'status': 'in_progress'}]},
+                    'status': 'in_progress',
+                },
+            },
+        })
+        dsh.event({
+            'method': 'session/update',
+            'params': {
+                'sessionId': 'd1',
+                'update': {
+                    'sessionUpdate': 'tool_call_update',
+                    'toolCallId': 'd-tc-bad',
+                    'status': 'failed',
+                },
+            },
+        })
+        self.assertEqual(dsh.rows['tool-d-tc-bad']['kind'], 'tool')
+        self.assertEqual([e['text'] for e in dsh.data['taskPlan']['entries']], ['Step A'])
+        dsh.event({
+            'method': 'luma/todos/updated',
+            'params': {
+                'sessionId': 'd1',
+                'seq': 12,
+                'turnId': '1',
+                'todos': [{'content': 'PTC step', 'status': 'in_progress'}],
+            },
+        })
+        self.assertEqual(dsh.data['taskPlan']['entries'], [{'text': 'PTC step', 'status': 'in_progress'}])
+        dsh.event({
+            'method': 'luma/todos/updated',
+            'params': {
+                'sessionId': 'd1',
+                'seq': 13,
+                'turnId': '1',
+                'todos': [],
+            },
+        })
+        self.assertIsNone(dsh.data['taskPlan'])
 
         qoder = self._init_acp(QoderSession(self._cfg('Qoder CLI'), lambda: None), 'q1')
         qoder.row(item('u1', 'user', 'Go', origin='native'))
