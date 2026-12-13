@@ -87,6 +87,10 @@ class CliBridgePerfTests(unittest.TestCase):
             "luma_cli.grok",
             "luma_cli.metrics",
             "luma_cli.global_usage",
+            "luma_cli.usage",
+            "luma_cli.usage.pricing",
+            "luma_cli.usage.summary",
+            "luma_cli.usage.limits",
             "luma_cli.native_owner",
             "luma_cli.base",
         ):

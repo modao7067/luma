@@ -10,7 +10,7 @@
   "lumaBuild": ":apps:gui:assembleRelease (existing NoRoot release certificate; luma is a compatibility alias)",
   "artifactSha256": {
     "$AAPT2": [
-      "a5018f64ecab4ac0446495c7c04da285a3f203f9bad773f84ade5dbaaa099835",
+      "f05a9f32fae026b75a45fcd8a18536640d955e237ea41f5d2a8ab23b5aaccd55",
       "0f1c0e560f99db510a76ebc99ad5c3e68438f62e8e8617018a716ca4a589a699"
     ],
     "$ANDROID_HOME/build-tools/37.0.0/aapt2": "0f1c0e560f99db510a76ebc99ad5c3e68438f62e8e8617018a716ca4a589a699",

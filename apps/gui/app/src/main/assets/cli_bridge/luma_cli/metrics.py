@@ -4,21 +4,20 @@ from collections import OrderedDict
 import math
 import os
 import re
-import sqlite3
 import threading
 import time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
-from .global_usage import (
-    _concrete_kimi_code_model,
-    _extract_agy_db_session,
+from .usage.pricing import (
     _get_pricing_catalog,
     _lookup_model_rate,
     _price_record,
     _sync_pricing_catalog,
 )
+from .usage.scanners.antigravity import _extract_agy_db_session
+from .usage.scanners.kimi import _concrete_kimi_code_model
 from .i18n import tr
 
 _BG_PRICING_LOCK = threading.Lock()

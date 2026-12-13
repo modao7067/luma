@@ -38,7 +38,7 @@ Copyright Anthropic. The MIT license is retained in `app/src/main/assets/cli_bri
 
 ## Global usage and quota probes
 
-`cli_bridge/luma_cli/global_usage.py` uses usage-format and session-database references from `junhoyeo/tokscale` (CLI/core, MIT) and `MoonshotAI/kimi-cli` (Apache-2.0). Quota probes read only official CLI outputs or the user's existing credentials without refreshing or rewriting them.
+`cli_bridge/luma_cli/global_usage.py` and `cli_bridge/luma_cli/usage/` use usage-format and session-database references from `junhoyeo/tokscale` (CLI/core, MIT) and `MoonshotAI/kimi-cli` (Apache-2.0). Quota probes read only official CLI outputs or the user's existing credentials without refreshing or rewriting them.
 
 Source: https://github.com/junhoyeo/tokscale
 

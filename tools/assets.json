@@ -100,8 +100,8 @@
     "sha256": "67cd01303a7845376c46c13d27a5f8e174e5d811ab6a7681d33b5c33ccd2ef2f"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/global_usage.py": {
-    "bytes": 315514,
-    "sha256": "bed1091e4543b1380ce420db7b63b1f48f60dd30544bbcfa4ce000667177c5ff"
+    "bytes": 15262,
+    "sha256": "93d96ad139263de878a9603b1ebcad9f75ee2691a5471dd536d77a6ea73b3944"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/grok.py": {
     "bytes": 86998,
@@ -128,8 +128,8 @@
     "sha256": "92d6aadb2f2f4d4b92878e987cd6659b041fba0fbaadd82b6405864a94479588"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/metrics.py": {
-    "bytes": 39889,
-    "sha256": "10ff0c616e05d4f806452a992f2f1e152aa374985d7f032396f11713fe781201"
+    "bytes": 39938,
+    "sha256": "8e709bdb256d8dd35ddf5202bfa4c8658308c83b443bd21c45fed7174395347e"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/model_pricing.json": {
     "bytes": 6351,
@@ -166,6 +166,114 @@
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/transport.py": {
     "bytes": 10798,
     "sha256": "42a67b65063788ce4a68afa82369dccbdeed73462b9416c7cc5a232c2fb7cdd8"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/__init__.py": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/archive.py": {
+    "bytes": 16123,
+    "sha256": "d23d3ce8537930d73ca290caefc6c235b9a1c80bc6535cd593b9957541643ace"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/cache.py": {
+    "bytes": 10756,
+    "sha256": "0351b97183432564697a1cf010b2f6fd117c65d511206cb8e289c9348001bb4f"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/common.py": {
+    "bytes": 15415,
+    "sha256": "78c132ab8e59182381824bc6a46d936d4e69c1cadd6acd737dea3398780ef463"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/__init__.py": {
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/antigravity.py": {
+    "bytes": 9017,
+    "sha256": "b2a596ef7b0a6982cc7ee91c3db174b71c12b8bcf94a93f8b099a45c2d74b11a"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/claude.py": {
+    "bytes": 9406,
+    "sha256": "42fe15f74d7b303bea3b1c54834fcc0577811d007ec6c2e38e505a8cbfc0e762"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/codex.py": {
+    "bytes": 11812,
+    "sha256": "e93f4b84f5de99be1b73daf4a09d1812546e41d356e8efb8a60b0fe986d45512"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/collector.py": {
+    "bytes": 8145,
+    "sha256": "02acf66cd94b9e9641e680af859529f469a64f3fdea17cacc9ccafc8c09d31ab"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/deepseek.py": {
+    "bytes": 7328,
+    "sha256": "44f317b1109cf06fb8e8cee92efda3ded0e2f4064f3f6f330d25ccbdbcf38385"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/grok.py": {
+    "bytes": 13414,
+    "sha256": "b9a8cebed052f077b8a693ed260646df6b4c6c0bb067146105bb7866f44db789"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/kimi.py": {
+    "bytes": 15071,
+    "sha256": "d31805c749917056c2eccff9e502e95686e4c715bb229653aba96ab921c37b7a"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/opencode.py": {
+    "bytes": 10029,
+    "sha256": "0a7188939c7969f6cd486bad900000b593f232b9103cc0aecbba89006ecb813d"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/limits/store.py": {
+    "bytes": 9702,
+    "sha256": "545f9bc1844caafc2751abe015d8c25512442997348e74b332a8c7e0ce25c366"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/pricing.py": {
+    "bytes": 34354,
+    "sha256": "6b4248c84c7aa588a6cccae8f41921a2c9dd96d3efd05b39b0b5d567107f665c"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/__init__.py": {
+    "bytes": 52,
+    "sha256": "534d0f6e476c072abc874b59e84f3ade005e66329658478cc55b44885dfd50ce"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/antigravity.py": {
+    "bytes": 24825,
+    "sha256": "4acc08ce75abfc8571a7b471750a4bf362f85448598b630c1778f138565ce123"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/claude.py": {
+    "bytes": 3445,
+    "sha256": "cccbec759953f86023b18e3a14ab4b33bb0a1f2641a97685dc4b8e5fe7bf1c68"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/codebuddy.py": {
+    "bytes": 5479,
+    "sha256": "ee6582ea030699d7f78f89881acf00d76ba458d363a72b05f99210cf292ae3eb"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/codex.py": {
+    "bytes": 18894,
+    "sha256": "b138cd3512428f45305f0c7e166c6ca84812025949a8ba7a6a025b1370e773d4"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/deepseek.py": {
+    "bytes": 17018,
+    "sha256": "c38c56e99ea7afc856b96708be3153918e0b2421d2797d6fdcf11f6c48f09641"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/grok.py": {
+    "bytes": 21255,
+    "sha256": "a2860a1b7ba26a93fe261049b49805c23f902a5ae32372ca9273a15ef6487664"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/kimi.py": {
+    "bytes": 12208,
+    "sha256": "dd88e99ff64cb103ccde68bd24e8548335f2ebb468134e92cebb747d81af4a2a"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/opencode.py": {
+    "bytes": 4998,
+    "sha256": "f7ee612e0437d0f9b33e8fea7cc524dde1b9256ba595252515fa1b7635a8f1e0"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/pi.py": {
+    "bytes": 2766,
+    "sha256": "3da5026aad36195cbb91e4576dfe8a3e5de035b40c2407d93f0b9eec75d22f21"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/qoder.py": {
+    "bytes": 9605,
+    "sha256": "25c8e880703755b7a93c21e42a775601c0ad0fd5036c16f17330770a9b958d83"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/summary.py": {
+    "bytes": 34398,
+    "sha256": "4cf6f79dd6a734921ee1163b854f82c6b472c7bc7219e2f422ff44c26eb7a86b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/main.py": {
     "bytes": 279,

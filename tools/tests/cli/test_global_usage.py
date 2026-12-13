@@ -21,6 +21,17 @@ sys.path.insert(0, str(REPO / "apps/gui/app/src/main/assets/cli_bridge"))
 
 from luma_cli import balances
 from luma_cli import global_usage as gu
+from luma_cli.usage import cache as usage_cache
+from luma_cli.usage import common as usage_common
+from luma_cli.usage import pricing as usage_pricing
+from luma_cli.usage.limits import antigravity as usage_agy_limits
+from luma_cli.usage.limits import claude as usage_claude_limits
+from luma_cli.usage.limits import codex as usage_codex_limits
+from luma_cli.usage.limits import deepseek as usage_dsh_limits
+from luma_cli.usage.limits import grok as usage_grok_limits
+from luma_cli.usage.limits import kimi as usage_kimi_limits
+from luma_cli.usage.limits import opencode as usage_opencode_limits
+from luma_cli.usage.scanners import codex as usage_codex_scanner
 
 
 def _write_zstd_events(path, events):
@@ -37,8 +48,8 @@ def _write_zstd_events(path, events):
 class GlobalUsageTest(unittest.TestCase):
     def setUp(self):
         self._cache_tmp = tempfile.TemporaryDirectory()
-        self._cache_patch = patch.object(gu, "_cache_dir", return_value=Path(self._cache_tmp.name))
-        self._remote_patch = patch.object(gu, "_fetch_remote_json", return_value=None)
+        self._cache_patch = patch.object(usage_common, "_cache_dir", return_value=Path(self._cache_tmp.name))
+        self._remote_patch = patch.object(usage_pricing, "_fetch_remote_json", return_value=None)
         self._cache_patch.start()
         self._remote_patch.start()
         gu._PRICING_RUNTIME_STATE.update(cache_path="", mtime_ns=-1, checked_mono=0.0, catalog=None)
@@ -148,7 +159,7 @@ class GlobalUsageTest(unittest.TestCase):
             (proj / "split.jsonl").write_text(json.dumps(split_only) + "\n", "utf-8")
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=home / ".cache"),
+                patch.object(usage_common, "_cache_dir", return_value=home / ".cache"),
             ):
                 summary = gu.collect_summary(period="all", tz_name="UTC", refresh=True, sync_pricing=False)
                 expected_cw = (500 * write_m + 900 * in_m * 2.0) / 1_000_000.0
@@ -188,7 +199,9 @@ class GlobalUsageTest(unittest.TestCase):
             con.close()
 
             cache_files = {}
-            recs = gu._scan_opencode(home, cache_files, cutoff_ms=0)
+            clean_env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
+            with patch.dict(os.environ, clean_env, clear=True):
+                recs = gu._scan_opencode(home, cache_files, cutoff_ms=0)
             self.assertEqual(len(recs), 1)
             self.assertEqual(recs[0]["model"], "gemini-4-argon")
             self.assertAlmostEqual(recs[0]["reportedCostUsd"], 0.42)
@@ -330,7 +343,7 @@ class GlobalUsageTest(unittest.TestCase):
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
                 res = gu.collect_limits(fresh=True)
@@ -359,7 +372,7 @@ class GlobalUsageTest(unittest.TestCase):
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
                 patch("subprocess.Popen") as mock_popen,
             ):
@@ -419,10 +432,10 @@ class GlobalUsageTest(unittest.TestCase):
             t0 = time.monotonic()
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex"), "LUMA_AGY_BIN": str(fake_agy)}, clear=False),
-                patch.object(gu, "_probe_codex_limits", side_effect=fast_codex),
-                patch.object(gu, "_probe_antigravity_limits", side_effect=slow_agy),
+                patch.object(usage_codex_limits, "_probe_codex_limits", side_effect=fast_codex),
+                patch.object(usage_agy_limits, "_probe_antigravity_limits", side_effect=slow_agy),
             ):
                 res = gu.collect_limits(fresh=True, probe_timeout=0.12)
             elapsed = time.monotonic() - t0
@@ -500,8 +513,8 @@ sys.stdin.read()
             started = time.monotonic()
             with (
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}),
-                patch.object(gu, "_has_codex_oauth", return_value=True),
-                patch.object(gu, "_resolve_codex_binary", return_value=str(server)),
+                patch.object(usage_codex_limits, "_has_codex_oauth", return_value=True),
+                patch.object(usage_codex_limits, "_resolve_codex_binary", return_value=str(server)),
                 patch.object(gu.subprocess, "Popen", side_effect=spawn),
             ):
                 result = gu._probe_codex_limits(home)
@@ -646,7 +659,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
             ):
                 summary = gu.collect_summary(period="today", tz_name="UTC", refresh=True)
 
@@ -827,7 +840,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.object(gu.dt, "datetime", _FrozenDt),
             ):
                 today_summary = gu.collect_summary(period="today", tz_name="UTC", refresh=True, sync_pricing=False)
@@ -1120,7 +1133,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
                 s1 = gu.collect_summary(period="all", tz_name="UTC", refresh=True)
@@ -1209,7 +1222,7 @@ sys.stdin.read()
             rollout.write_text(meta + "\n" + tok, "utf-8")
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
                 s_before_nl = gu.collect_summary(period="today", tz_name="UTC", refresh=True)
@@ -1251,7 +1264,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.object(gu.dt, "datetime", _FrozenDt),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
@@ -1310,7 +1323,7 @@ sys.stdin.read()
                         return ll_v1
                     return None
 
-                with patch.object(gu, "_fetch_remote_json", side_effect=fake_fetch_v1):
+                with patch.object(usage_pricing, "_fetch_remote_json", side_effect=fake_fetch_v1):
                     online_s1 = gu.collect_summary(period="week", tz_name="UTC", refresh=True)
                     self.assertEqual(online_s1["pricingSource"]["mode"], "online")
                     self.assertTrue(all(s["active"] for s in online_s1["pricingSource"]["sources"]))
@@ -1339,7 +1352,7 @@ sys.stdin.read()
                         return md_v1
                     return ll_v2
 
-                with patch.object(gu, "_fetch_remote_json", side_effect=fake_fetch_v2):
+                with patch.object(usage_pricing, "_fetch_remote_json", side_effect=fake_fetch_v2):
                     repriced_s3 = gu.collect_summary(period="week", tz_name="UTC", refresh=True)
                     self.assertAlmostEqual(repriced_s3["totals"]["costUsd"], 7.20, places=5)
                     self.assertAlmostEqual(repriced_s3["rolling30dCostByCli"]["Codex"], 7.20, places=5)
@@ -1578,7 +1591,7 @@ sys.stdin.read()
             }
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, env_overrides, clear=False),
             ):
                 s = gu.collect_summary(period="today", tz_name="UTC", refresh=True, sync_pricing=False)
@@ -1638,9 +1651,9 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"KIMI_SHARE_DIR": str(home / ".kimi")}, clear=False),
-                patch.object(gu, "_urlopen_auth", return_value=FakeResp(usages_payload)),
+                patch.object(usage_common, "_urlopen_auth", return_value=FakeResp(usages_payload)),
             ):
                 lim = gu._probe_kimi_limits(home)
                 self.assertEqual(lim["cli"], "Kimi Code")
@@ -1741,9 +1754,9 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"GROK_HOME": str(grok_home), "LUMA_GROK_BIN": str(fake_grok), "FAKE_GROK_MODE": "ok"}, clear=False),
-                patch.object(gu, "_urlopen_auth") as mock_open,
+                patch.object(usage_common, "_urlopen_auth") as mock_open,
             ):
                 s = gu.collect_summary(period="today", tz_name="UTC", refresh=True, sync_pricing=False)
                 by_cli = {row["cli"]: row for row in s["byProvider"]}
@@ -1880,9 +1893,9 @@ sys.stdin.read()
             }
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, env, clear=False),
-                patch.object(gu, "_urlopen_auth", side_effect=fake_urlopen),
+                patch.object(usage_common, "_urlopen_auth", side_effect=fake_urlopen),
             ):
                 s = gu.collect_summary(period="today", tz_name="UTC", refresh=True, sync_pricing=False)
                 by_cli = {row["cli"]: row for row in s["byProvider"]}
@@ -1998,9 +2011,9 @@ sys.stdin.read()
             kimi_cred.write_text(expired_kimi_raw, "utf-8")
 
             with (
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"KIMI_SHARE_DIR": str(root / ".kimi")}, clear=False),
-                patch.object(gu, "_urlopen_auth") as mock_open,
+                patch.object(usage_common, "_urlopen_auth") as mock_open,
             ):
                 c_exp = gu._probe_claude_limits(root)
                 k_exp = gu._probe_kimi_limits(root)
@@ -2042,9 +2055,9 @@ sys.stdin.read()
                 return _JsonResp({"usage": {"limit": "100", "used": "10"}})
 
             with (
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"KIMI_SHARE_DIR": str(root / ".kimi")}, clear=False),
-                patch.object(gu, "_urlopen_auth", side_effect=fake_ok_headers),
+                patch.object(usage_common, "_urlopen_auth", side_effect=fake_ok_headers),
             ):
                 c_ok = gu._probe_claude_limits(root)
                 k_ok = gu._probe_kimi_limits(root)
@@ -2063,8 +2076,8 @@ sys.stdin.read()
                 raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "180"}, None)
 
             with (
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
-                patch.object(gu, "_urlopen_auth", side_effect=fake_429),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_urlopen_auth", side_effect=fake_429),
             ):
                 first_429 = gu._probe_claude_limits(root)
                 second_cached = gu._probe_claude_limits(root)
@@ -2103,7 +2116,7 @@ sys.stdin.read()
             cache = gu._load_scan_cache()
             record = cache["files"][str(bad)]["records"][0]
             for damage in ({"corrupt": True}, dict(record, outputTokens=True), dict(record, cachedInputTokens=-1)):
-                with self.subTest(damage=damage), patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+                with self.subTest(damage=damage), patch.object(usage_codex_scanner, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
                     cache["files"][str(bad)]["records"] = [damage]
                     gu._save_scan_cache(cache)
                     summary = gu.collect_summary(sync_pricing=False)
@@ -2111,7 +2124,7 @@ sys.stdin.read()
                     self.assertEqual(summary["totals"]["totalTokens"], 300)
                     self.assertEqual(gu._load_scan_cache()["files"][str(bad)]["records"], [record])
             (home / "usage-scan-cache-v1.json").write_text("{broken", encoding="utf-8")
-            with patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+            with patch.object(usage_codex_scanner, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
                 gu.collect_summary(sync_pricing=False)
                 self.assertEqual(parse.call_count, 2)
 
@@ -2120,7 +2133,7 @@ sys.stdin.read()
         self._cached_rollout(home, "run.jsonl", 100)
         with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
             cold = gu.collect_summary(period="all", refresh=True)
-            with patch.object(gu, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
+            with patch.object(usage_codex_scanner, "_codex_rollout_parse_line", wraps=gu._codex_rollout_parse_line) as parse:
                 warm = gu.collect_summary(period="all", refresh=True)
                 self.assertEqual(warm["totals"], cold["totals"])
                 parse.assert_not_called()
@@ -2138,6 +2151,105 @@ sys.stdin.read()
                         limits.assert_called_once_with(fresh=True)
                         result = result["summary"]
                     self.assertEqual(result["totals"], updated["totals"])
+
+    def test_codex_corrupt_state_in_scan_cache_triggers_clean_rescan(self):
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        ev1 = {
+            "type": "event_msg",
+            "timestamp": now_iso,
+            "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 100}}},
+        }
+        ev2 = {
+            "type": "event_msg",
+            "timestamp": now_iso,
+            "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 300}}},
+        }
+        mutations = (
+            lambda st: st.pop("prev_totals", None),
+            lambda st: st.__setitem__("prev_totals", "corrupt"),
+            lambda st: st.__setitem__("prev_totals", {"in": "bad", "cached": 0, "write": 0, "out": 0, "reason": 0}),
+            lambda st: st.__setitem__("fast", "yes"),
+        )
+        for idx, mutate in enumerate(mutations):
+            with self.subTest(case=idx), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                cache_dir = home / ".cache"
+                path = home / ".codex" / "sessions" / "rollout.jsonl"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(ev1) + "\n", encoding="utf-8")
+                with (
+                    patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+                    patch.object(gu.Path, "home", return_value=home),
+                    patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                ):
+                    self.assertEqual(gu.collect_summary(sync_pricing=False)["totals"]["totalTokens"], 100)
+                    raw_cache = gu._load_scan_cache()
+                    entry = raw_cache["files"][str(path)]
+                    mutate(entry["state"])
+                    gu._save_scan_cache(raw_cache)
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(ev2) + "\n")
+                    summary = gu.collect_summary(sync_pricing=False)
+                    self.assertEqual(summary["totals"]["totalTokens"], 300)
+
+                    direct_files = {str(path): dict(entry, state=dict(entry["state"]))}
+                    direct_recs = gu._scan_codex(home, direct_files, 0)
+                    self.assertEqual(sum(r["uncachedInputTokens"] for r in direct_recs), 300)
+
+    def test_rebuild_corrects_overcounted_archive_while_preserving_deleted_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache_dir = home / ".cache"
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            today_key = now_dt.strftime("%Y-%m-%d")
+            past_key = (now_dt - dt.timedelta(days=5)).strftime("%Y-%m-%d")
+            rollout = home / ".codex" / "sessions" / "live.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "event_msg",
+                        "timestamp": now_dt.isoformat(),
+                        "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 100}}},
+                    }),
+                    json.dumps({
+                        "type": "event_msg",
+                        "timestamp": now_dt.isoformat(),
+                        "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 300}}},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+                patch.object(gu.Path, "home", return_value=home),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+            ):
+                base = gu.collect_summary(period="all", tz_name="UTC", sync_pricing=False)
+                self.assertEqual(base["totals"]["totalTokens"], 300)
+                arch = gu._load_daily_archive()
+                live_entry = arch["byTz"]["UTC"][today_key]["Codex::gpt-5-codex"]
+                live_entry["uncachedInputTokens"] = 400
+                live_entry["totalTokens"] = 400
+                arch["byTz"]["UTC"][past_key] = {
+                    "Codex::gpt-5-codex": {
+                        **dict(live_entry),
+                        "events": 1,
+                        "uncachedInputTokens": 500,
+                        "totalTokens": 500,
+                        "sourceDigests": ["deleted-source-digest"],
+                    }
+                }
+                gu._save_daily_archive(arch)
+
+                refreshed = gu.collect_summary(period="all", tz_name="UTC", refresh=True, sync_pricing=False)
+                self.assertEqual(refreshed["totals"]["totalTokens"], 900)
+
+                rebuilt = gu.collect_summary(period="all", tz_name="UTC", rebuild=True, sync_pricing=False)
+                self.assertEqual(rebuilt["totals"]["totalTokens"], 800)
+                updated_arch = gu._load_daily_archive()
+                self.assertEqual(updated_arch["byTz"]["UTC"][today_key]["Codex::gpt-5-codex"]["totalTokens"], 300)
+                self.assertEqual(updated_arch["byTz"]["UTC"][past_key]["Codex::gpt-5-codex"]["totalTokens"], 500)
 
     def test_grok_cached_session_id_still_excludes_unified_fallback(self):
         home = Path(self._cache_tmp.name)
@@ -2191,7 +2303,7 @@ sys.stdin.read()
             live_kimi.write_text("", encoding="utf-8")
 
             with patch.dict(os.environ, {"HOME": str(home), "XDG_CACHE_HOME": str(cache_dir), "XDG_DATA_HOME": str(home / ".local" / "share")}):
-                with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 5):
+                with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 5):
                     report = gu.collect_summary(period="all", tz_name="UTC", sync_pricing=False)
                 self.assertEqual(report["totals"]["events"], 12)
                 saved = gu._load_scan_cache()["files"]
@@ -2203,7 +2315,7 @@ sys.stdin.read()
                 saved[f"kimi::{home / 'deleted-wire.jsonl'}"] = {"fp_sig": "1:1", "records": []}
                 saved[f"kimi::{live_kimi}"] = {"fp_sig": "1:1", "records": []}
                 gu._save_scan_cache({"version": gu.CACHE_VERSION, "files": saved})
-                with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 5):
+                with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 5):
                     gu.collect_summary(period="week", tz_name="UTC", refresh=False, sync_pricing=False)
                 pruned = gu._load_scan_cache()["files"]
                 self.assertNotIn(str(home / "deleted.jsonl"), pruned)
@@ -2397,7 +2509,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
                 today_summary = gu.collect_summary(period="today", tz_name="UTC", refresh=False, sync_pricing=False)
@@ -2495,7 +2607,7 @@ sys.stdin.read()
                     return None
                 return {"timestampMs": obj["ts"], "usage": obj["usage"]}
 
-            with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 2):
+            with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 2):
                 first = gu._read_jsonl_incremental(str(log), cache_files, parser, cutoff_ms=0)
                 self.assertEqual([r["timestampMs"] for r in first], [1, 2, 3])
                 self.assertTrue(cache_files[str(log)].get("truncated"))
@@ -2558,7 +2670,7 @@ sys.stdin.read()
                 return {"timestampMs": obj["ts"], "usage": obj["usage"]}
 
             with patch.dict(os.environ, {"HOME": str(home), "XDG_CACHE_HOME": str(cache_dir), "XDG_DATA_HOME": str(home / ".local" / "share")}):
-                with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 2):
+                with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 2):
                     seed_report = gu.collect_summary(period="all", tz_name="UTC", sync_pricing=False)
                 self.assertEqual(seed_report["totals"]["events"], 3)
                 seeded = gu._load_scan_cache()
@@ -2578,22 +2690,22 @@ sys.stdin.read()
                     },
                 }
                 gu._save_scan_cache(legacy_cache)
-                archive_file = gu._cache_dir() / f"usage-daily-archive-v{gu.ARCHIVE_VERSION}.json"
-                if archive_file.exists():
-                    archive_file.unlink()
+                archive_file = usage_common._cache_dir() / "usage-daily-archive-v1.json"
+                self.assertTrue(archive_file.exists())
+                archive_file.unlink()
 
                 loaded = gu._load_scan_cache()
                 self.assertEqual(loaded["version"], gu.CACHE_VERSION)
                 self.assertGreater(gu.CACHE_VERSION, 6)
                 self.assertEqual(loaded["files"], {})
 
-                with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 2):
+                with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 2):
                     all_rows = gu._read_jsonl_incremental(str(log), loaded["files"], parser, cutoff_ms=0)
                 self.assertEqual([r["timestampMs"] for r in all_rows], [1, 2, 3])
                 self.assertTrue(loaded["files"][str(log)].get("truncated"))
 
                 gu._save_scan_cache(legacy_cache)
-                with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 2):
+                with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 2):
                     upgraded = gu.collect_summary(period="all", tz_name="UTC", refresh=False, sync_pricing=False)
                 self.assertEqual(upgraded["totals"]["events"], 3)
                 self.assertEqual(upgraded["totals"]["totalTokens"], 750)
@@ -2617,7 +2729,7 @@ sys.stdin.read()
             def parser(obj, _state):
                 return {"id": obj["id"], "timestampMs": obj["ts"], "usage": obj["usage"]}
 
-            with patch.object(gu, "MAX_RECORDS_PER_SOURCE", 2):
+            with patch.object(usage_cache, "MAX_RECORDS_PER_SOURCE", 2):
                 initial = gu._read_jsonl_incremental(str(log), cache_files, parser, cutoff_ms=0)
                 self.assertEqual([(r["id"], r["timestampMs"], r["usage"]) for r in initial], [("A", 10, 100), ("B", 10, 200), ("C", 11, 300)])
                 entry = cache_files[str(log)]
@@ -2637,7 +2749,7 @@ sys.stdin.read()
         self.assertIsNotNone(gu._lookup_model_rate("claude-4.5-sonnet"))
         self.assertIsNotNone(gu._lookup_model_rate("anthropic/claude-4.5-sonnet"))
 
-        with patch.object(gu, "_fetch_remote_json", return_value=None) as m_fetch:
+        with patch.object(usage_pricing, "_fetch_remote_json", return_value=None) as m_fetch:
             gu._sync_pricing_catalog(force=True)
             self.assertGreater(m_fetch.call_count, 0)
             self.assertTrue(gu._pricing_backoff_path().is_file())
@@ -2677,7 +2789,7 @@ sys.stdin.read()
 
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"QODER_HOME": str(home / ".qoder")}, clear=False),
             ):
                 s1 = gu.collect_summary(period="today", tz_name="UTC", refresh=False, sync_pricing=False)
@@ -2860,7 +2972,9 @@ sys.stdin.read()
             c.close()
             self.assertFalse(Path(str(wal_db) + "-shm").exists())
 
-            recs = gu._scan_opencode(home, {}, 0)
+            clean_env = {k: v for k, v in os.environ.items() if k != "XDG_DATA_HOME"}
+            with patch.dict(os.environ, clean_env, clear=True):
+                recs = gu._scan_opencode(home, {}, 0)
             self.assertEqual(len(recs), 1)
             self.assertFalse(Path(str(wal_db) + "-shm").exists())
 
@@ -2871,7 +2985,8 @@ sys.stdin.read()
             c_lock.execute("BEGIN EXCLUSIVE")
             cache_files: dict = {}
             try:
-                with patch.object(gu.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+                with patch.dict(os.environ, clean_env, clear=True), \
+                        patch.object(gu.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")):
                     recs2 = gu._scan_opencode(home, cache_files, 0)
                 self.assertEqual(recs2, [])
                 self.assertNotIn(str(locked_db), cache_files)
@@ -2900,7 +3015,7 @@ sys.stdin.read()
             cache_dir.mkdir()
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.object(gu.dt, "datetime", _FrozenDt),
             ):
                 _FrozenDt.fixed_utc = dt.datetime(2026, 11, 1, 12, 0, tzinfo=dt.timezone.utc)
@@ -2928,10 +3043,12 @@ sys.stdin.read()
                 "from unittest.mock import patch",
                 f"sys.path.insert(0, {str(REPO / 'apps/gui/app/src/main/assets/cli_bridge')!r})",
                 "from luma_cli import global_usage as gu",
+                "from luma_cli.usage import common as usage_common",
+                "from luma_cli.usage.limits import codex as usage_codex_limits",
                 "with (",
                 "    patch.object(gu.Path, 'home', return_value=pathlib.Path(sys.argv[1])),",
-                "    patch.object(gu, '_cache_dir', return_value=pathlib.Path(sys.argv[2])),",
-                "    patch.object(gu, '_probe_codex_limits', side_effect=lambda _h: time.sleep(10)),",
+                "    patch.object(usage_common, '_cache_dir', return_value=pathlib.Path(sys.argv[2])),",
+                "    patch.object(usage_codex_limits, '_probe_codex_limits', side_effect=lambda _h: time.sleep(10)),",
                 "):",
                 "    res = gu.collect_limits(fresh=True, probe_timeout=0.05)",
                 "assert res['providers'][0]['status'] == 'error', res",
@@ -3114,7 +3231,7 @@ sys.stdin.read()
                         }
                     })
 
-                with patch.object(gu, "_urlopen_auth", side_effect=fake_urlopen):
+                with patch.object(usage_common, "_urlopen_auth", side_effect=fake_urlopen):
                     res = gu._probe_opencode_limits(home)
                 self.assertEqual(seen_tokens, ["db-go-key", "auth-go-key"])
                 self.assertEqual(res["cli"], "OpenCode")
@@ -3130,7 +3247,7 @@ sys.stdin.read()
                 def fake_403(req, timeout=None):
                     raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
 
-                with patch.object(gu, "_urlopen_auth", side_effect=fake_403):
+                with patch.object(usage_common, "_urlopen_auth", side_effect=fake_403):
                     non_go = gu._probe_opencode_limits(home)
                 self.assertEqual(non_go["status"], "unconfigured")
 
@@ -3138,14 +3255,14 @@ sys.stdin.read()
                 cache_dir.mkdir()
                 with (
                     patch.object(gu.Path, "home", return_value=home),
-                    patch.object(gu, "_cache_dir", return_value=cache_dir),
-                    patch.object(gu, "_has_codex_oauth", return_value=False),
-                    patch.object(gu, "_has_claude_oauth", return_value=False),
-                    patch.object(gu, "_has_antigravity_oauth", return_value=False),
-                    patch.object(gu, "_has_grok_oauth", return_value=False),
-                    patch.object(gu, "_has_deepseek_auth", return_value=False),
-                    patch.object(gu, "_has_kimi_oauth", return_value=False),
-                    patch.object(gu, "_urlopen_auth", side_effect=lambda req, timeout=None: _FakeResp({
+                    patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                    patch.object(usage_codex_limits, "_has_codex_oauth", return_value=False),
+                    patch.object(usage_claude_limits, "_has_claude_oauth", return_value=False),
+                    patch.object(usage_agy_limits, "_has_antigravity_oauth", return_value=False),
+                    patch.object(usage_grok_limits, "_has_grok_oauth", return_value=False),
+                    patch.object(usage_dsh_limits, "_has_deepseek_auth", return_value=False),
+                    patch.object(usage_kimi_limits, "_has_kimi_oauth", return_value=False),
+                    patch.object(usage_common, "_urlopen_auth", side_effect=lambda req, timeout=None: _FakeResp({
                         "usage": {
                             "rolling": {"percent": 5, "resetsAt": resets_at},
                             "weekly": {"percent": 20, "resetsAt": resets_at},
@@ -3219,7 +3336,7 @@ sys.stdin.read()
                 clean_env = {k: v for k, v in os.environ.items() if k not in ("XDG_DATA_HOME", "OPENCODE_API_KEY", "OPENCODE_AUTH_CONTENT", "OPENCODE_DB")}
                 with (
                     patch.dict(os.environ, {**clean_env, "OPENCODE_API_KEY": "top-secret-key"}, clear=True),
-                    patch.object(gu, "OPENCODE_GO_USAGE_URL", f"http://127.0.0.1:{redir_port}/zen/go/v1/usage"),
+                    patch.object(usage_opencode_limits, "OPENCODE_GO_USAGE_URL", f"http://127.0.0.1:{redir_port}/zen/go/v1/usage"),
                 ):
                     res = gu._probe_opencode_limits(home)
                 self.assertEqual(res["status"], "error")
@@ -3254,14 +3371,14 @@ sys.stdin.read()
                 }
                 with (
                     patch.object(gu.Path, "home", return_value=home),
-                    patch.object(gu, "_cache_dir", return_value=cache_dir),
-                    patch.object(gu, "_has_codex_oauth", side_effect=RuntimeError("corrupt codex")),
-                    patch.object(gu, "_has_claude_oauth", return_value=True),
-                    patch.object(gu, "_probe_claude_limits", return_value=fake_claude),
-                    patch.object(gu, "_has_antigravity_oauth", return_value=False),
-                    patch.object(gu, "_has_grok_oauth", return_value=False),
-                    patch.object(gu, "_has_deepseek_auth", return_value=False),
-                    patch.object(gu, "_has_kimi_oauth", return_value=False),
+                    patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                    patch.object(usage_codex_limits, "_has_codex_oauth", side_effect=RuntimeError("corrupt codex")),
+                    patch.object(usage_claude_limits, "_has_claude_oauth", return_value=True),
+                    patch.object(usage_claude_limits, "_probe_claude_limits", return_value=fake_claude),
+                    patch.object(usage_agy_limits, "_has_antigravity_oauth", return_value=False),
+                    patch.object(usage_grok_limits, "_has_grok_oauth", return_value=False),
+                    patch.object(usage_dsh_limits, "_has_deepseek_auth", return_value=False),
+                    patch.object(usage_kimi_limits, "_has_kimi_oauth", return_value=False),
                 ):
                     limits = gu.collect_limits(fresh=True)
                 self.assertEqual([p["cli"] for p in limits["providers"]], ["Claude Code"])
@@ -3323,15 +3440,15 @@ sys.stdin.read()
                 with (
                     patch.dict(os.environ, clean_env, clear=True),
                     patch.object(gu.Path, "home", return_value=home),
-                    patch.object(gu, "_cache_dir", return_value=cache_dir),
-                    patch.object(gu, "_has_codex_oauth", return_value=False),
-                    patch.object(gu, "_has_claude_oauth", return_value=False),
-                    patch.object(gu, "_has_antigravity_oauth", return_value=False),
-                    patch.object(gu, "_has_grok_oauth", return_value=False),
-                    patch.object(gu, "_has_deepseek_auth", return_value=False),
-                    patch.object(gu, "_has_kimi_oauth", return_value=False),
-                    patch.object(gu, "_open_readonly_sqlite", wraps=gu._open_readonly_sqlite) as open_spy,
-                    patch.object(gu, "_urlopen_auth", side_effect=fake_urlopen),
+                    patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                    patch.object(usage_codex_limits, "_has_codex_oauth", return_value=False),
+                    patch.object(usage_claude_limits, "_has_claude_oauth", return_value=False),
+                    patch.object(usage_agy_limits, "_has_antigravity_oauth", return_value=False),
+                    patch.object(usage_grok_limits, "_has_grok_oauth", return_value=False),
+                    patch.object(usage_dsh_limits, "_has_deepseek_auth", return_value=False),
+                    patch.object(usage_kimi_limits, "_has_kimi_oauth", return_value=False),
+                    patch.object(usage_common, "_open_readonly_sqlite", wraps=gu._open_readonly_sqlite) as open_spy,
+                    patch.object(usage_common, "_urlopen_auth", side_effect=fake_urlopen),
                 ):
                     limits = gu.collect_limits(fresh=True)
                 self.assertEqual(open_spy.call_count, 1)
@@ -3391,7 +3508,7 @@ sys.stdin.read()
             }
             with (
                 patch.dict(os.environ, {"KIMI_SHARE_DIR": str(home / ".kimi")}, clear=False),
-                patch.object(gu, "_urlopen_auth", return_value=_FakeResp(payload)),
+                patch.object(usage_common, "_urlopen_auth", return_value=_FakeResp(payload)),
             ):
                 lim = gu._probe_kimi_limits(home)
             labels = [w["label"] for w in lim["windows"]]
@@ -3446,33 +3563,96 @@ sys.stdin.read()
             gu.MODEL_RATES_PER_M["gemini-4-carbon"],
         )
         with tempfile.TemporaryDirectory() as tmp:
-            stage_dir = Path(tmp)
-            shutil.copyfile(
-                REPO / "apps/gui/app/src/main/assets/cli_bridge/luma_cli/global_usage.py",
-                stage_dir / "global-usage.py",
+            stage_dir = Path(tmp) / "cli_bridge"
+            shutil.copytree(
+                REPO / "apps/gui/app/src/main/assets/cli_bridge/luma_cli",
+                stage_dir / "luma_cli",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
-            shutil.copyfile(pricing_path, stage_dir / "model_pricing.json")
+            staged_script = stage_dir / "luma_cli" / "global_usage.py"
+            staged_pricing = stage_dir / "luma_cli" / "usage" / "pricing.py"
+            cache_root = Path(tmp) / "luma"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            (cache_root / "pricing-catalog-backoff-v1.json").write_text(
+                json.dumps({"failedAtEpoch": int(time.time())}),
+                encoding="utf-8",
+            )
             proc = subprocess.run(
-                [sys.executable, "-I", str(stage_dir / "global-usage.py"), "codex-session"],
+                [sys.executable, "-I", "-B", str(staged_script), "codex-session"],
                 env={"PATH": os.environ.get("PATH", ""), "HOME": tmp, "XDG_CACHE_HOME": tmp},
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(list(stage_dir.rglob("__pycache__")), [])
             payload = json.loads(proc.stdout)
             self.assertIn("gpt-6.1-sol", payload["catalog"]["rates"])
             self.assertEqual(payload["catalog"]["aliases"]["kimi-for-coding"], "kimi-k2.7-code")
-            with unittest.mock.patch.object(gu, "__file__", str(stage_dir / "global-usage.py")), \
-                    unittest.mock.patch.object(Path, "resolve", return_value=stage_dir / "missing" / "global-usage.py"):
+            summary_proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(staged_script), "summary", "today", "UTC"],
+                env={"PATH": os.environ.get("PATH", ""), "HOME": tmp, "XDG_CACHE_HOME": tmp},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(summary_proc.returncode, 0, summary_proc.stderr)
+            self.assertEqual(list(stage_dir.rglob("__pycache__")), [])
+            self.assertIn("totals", json.loads(summary_proc.stdout))
+            lazy_probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        f"import json, sys; sys.path.insert(0, {str(stage_dir)!r}); "
+                        "import luma_cli.global_usage as g; "
+                        "before = sorted(k for k in sys.modules if k.startswith('luma_cli.usage')); "
+                        "g.collect_codex_session_pricing(None); "
+                        "after = sorted(k for k in sys.modules if k.startswith('luma_cli.usage')); "
+                        "print(json.dumps({'before': before, 'after': after}))"
+                    ),
+                ],
+                env={"PATH": os.environ.get("PATH", ""), "HOME": tmp, "XDG_CACHE_HOME": tmp},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(lazy_probe.returncode, 0, lazy_probe.stderr)
+            lazy_data = json.loads(lazy_probe.stdout)
+            self.assertEqual(lazy_data["before"], [])
+            self.assertIn("luma_cli.usage.scanners.codex", lazy_data["after"])
+            self.assertNotIn("luma_cli.usage.summary", lazy_data["after"])
+            self.assertNotIn("luma_cli.usage.limits", lazy_data["after"])
+            metrics_probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    f"import json, sys; sys.path.insert(0, {str(stage_dir)!r}); import luma_cli.metrics; print(json.dumps(sorted(k for k in sys.modules if k.startswith('luma_cli'))))",
+                ],
+                env={"PATH": os.environ.get("PATH", ""), "HOME": tmp, "XDG_CACHE_HOME": tmp},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(metrics_probe.returncode, 0, metrics_probe.stderr)
+            loaded_for_metrics = set(json.loads(metrics_probe.stdout))
+            self.assertIn("luma_cli.usage.pricing", loaded_for_metrics)
+            self.assertNotIn("luma_cli.usage.summary", loaded_for_metrics)
+            self.assertNotIn("luma_cli.usage.limits", loaded_for_metrics)
+            with unittest.mock.patch.object(usage_pricing, "__file__", str(staged_pricing)), \
+                    unittest.mock.patch.object(Path, "resolve", return_value=stage_dir / "missing" / "pricing.py"):
                 aliases, rates = gu._load_builtin_pricing_table()
             self.assertEqual(aliases.get("k3.1-pro"), "kimi-k3.1-pro")
             self.assertIn("kimi-k3.1-pro", rates)
             link_dir = Path(tmp) / "linked"
             link_dir.mkdir()
-            linked_script = link_dir / "global-usage.py"
-            linked_script.symlink_to(stage_dir / "global-usage.py")
-            with unittest.mock.patch.object(gu, "__file__", str(linked_script)):
+            linked_pricing = link_dir / "pricing.py"
+            linked_pricing.symlink_to(staged_pricing)
+            with unittest.mock.patch.object(usage_pricing, "__file__", str(linked_pricing)):
                 linked_aliases, linked_rates = gu._load_builtin_pricing_table()
             self.assertEqual(linked_aliases.get("k3.1-pro"), "kimi-k3.1-pro")
             self.assertIn("kimi-k3.1-pro", linked_rates)
@@ -3545,8 +3725,8 @@ sys.stdin.read()
             cache_dir = Path(tmp) / ".cache"
             cache_dir.mkdir()
             with (
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
-                patch.object(gu, "_fetch_remote_json", side_effect=fake_fetch),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_pricing, "_fetch_remote_json", side_effect=fake_fetch),
             ):
                 cat = gu._sync_pricing_catalog(force=True)
                 self.assertEqual(gu._lookup_model_rate_in_catalog("deepseek-r1", cat), (0.55, 2.19, 0.14, 0.55, None))
@@ -3674,9 +3854,9 @@ sys.stdin.read()
             }
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
-                patch.object(gu, "_probe_kimi_limits", return_value=kimi_live),
-                patch.object(gu, "_probe_claude_limits", return_value=claude_live),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_kimi_limits, "_probe_kimi_limits", return_value=kimi_live),
+                patch.object(usage_claude_limits, "_probe_claude_limits", return_value=claude_live),
             ):
                 ok_res = gu.collect_limits(fresh=True)
             by_cli = {p["cli"]: p for p in ok_res["providers"]}
@@ -3697,8 +3877,8 @@ sys.stdin.read()
             }
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
-                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_claude_limits, "_probe_claude_limits", return_value=claude_err),
             ):
                 fb_res = gu.collect_limits(fresh=True)
             fb_by_cli = {p["cli"]: p for p in fb_res["providers"]}
@@ -3717,8 +3897,8 @@ sys.stdin.read()
             kimi_cred.unlink()
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
-                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_claude_limits, "_probe_claude_limits", return_value=claude_err),
             ):
                 after_logout = gu.collect_limits(fresh=True)
             self.assertNotIn("Kimi Code", {p["cli"] for p in after_logout["providers"]})
@@ -3732,8 +3912,8 @@ sys.stdin.read()
             )
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=legacy_cache),
-                patch.object(gu, "_probe_claude_limits", return_value=claude_err),
+                patch.object(usage_common, "_cache_dir", return_value=legacy_cache),
+                patch.object(usage_claude_limits, "_probe_claude_limits", return_value=claude_err),
             ):
                 migrated = gu.collect_limits(fresh=True)
             mig_by_cli = {p["cli"]: p for p in migrated["providers"]}
@@ -3809,7 +3989,7 @@ sys.stdin.read()
             }
             with (
                 patch.object(gu.Path, "home", return_value=home),
-                patch.object(gu, "_cache_dir", return_value=cache_dir),
+                patch.object(usage_common, "_cache_dir", return_value=cache_dir),
                 patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}, clear=False),
             ):
                 gu._save_daily_archive(legacy_archive)

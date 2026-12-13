@@ -662,10 +662,11 @@ class AgentRuntime(context: Context) {
         val cleanPath = rolloutPath?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanPath != null) validatePath(cleanPath)
         runCatching {
-            val script = stageGlobalUsageScript(environment)
+            val script = preparedGlobalUsageScript(environment)
             val cmd = buildList {
                 add("/usr/bin/python3")
                 add("-I")
+                add("-B")
                 add(script)
                 add("codex-session")
                 if (cleanPath != null) add(cleanPath)
@@ -697,25 +698,9 @@ class AgentRuntime(context: Context) {
         }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
     }
 
-    private fun stageGlobalUsageAsset(dir: File, assetPath: String, fileName: String) {
-        val target = File(dir, fileName)
-        val content = app.assets.open(assetPath).bufferedReader().use { it.readText() }
-        if (!target.isFile || runCatching { target.readText() }.getOrNull() != content) {
-            val tmp = File(dir, "$fileName.${UUID.randomUUID()}.tmp")
-            try {
-                writePrivate(tmp, content)
-                if (!tmp.renameTo(target)) writePrivate(target, content)
-            } finally {
-                if (tmp.exists()) tmp.delete()
-            }
-        }
-    }
-
-    private fun stageGlobalUsageScript(environment: String): String = synchronized(globalUsageStageLock) {
-        val dir = privateDirectory(environment)
-        stageGlobalUsageAsset(dir, "cli_bridge/luma_cli/model_pricing.json", "model_pricing.json")
-        stageGlobalUsageAsset(dir, "cli_bridge/luma_cli/global_usage.py", "global-usage.py")
-        return runtimePath(environment, "global-usage.py")
+    private fun preparedGlobalUsageScript(environment: String): String {
+        prepareNativeCliAssets(environment)
+        return runtimePath(environment, "${NativeCliRuntimePolicy.revision}/luma_cli/global_usage.py")
     }
 
     suspend fun readGlobalUsageSummary(
@@ -726,13 +711,14 @@ class AgentRuntime(context: Context) {
         period: String? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         validateEnvironment(environment)
-        val script = stageGlobalUsageScript(environment)
+        val script = preparedGlobalUsageScript(environment)
         val windowArg = period?.trim()?.lowercase()?.takeIf {
             it == "today" || it == "week" || it == "month" || it == "all"
         } ?: days.coerceIn(1, 365).toString()
         val cmd = buildList {
             add("/usr/bin/python3")
             add("-I")
+            add("-B")
             add(script)
             add("summary")
             add(windowArg)
@@ -747,10 +733,11 @@ class AgentRuntime(context: Context) {
         fresh: Boolean = false,
     ): JSONObject = withContext(Dispatchers.IO) {
         validateEnvironment(environment)
-        val script = stageGlobalUsageScript(environment)
+        val script = preparedGlobalUsageScript(environment)
         val cmd = buildList {
             add("/usr/bin/python3")
             add("-I")
+            add("-B")
             add(script)
             add("limits")
             if (fresh) add("--fresh")
@@ -1258,7 +1245,6 @@ finally:
         private val nativeAssetsLock = Any()
         private val serviceLaunchStageLock = Any()
         private val prunedRevisions = ConcurrentHashMap.newKeySet<String>()
-        private val globalUsageStageLock = Any()
         private val fastProbeHttp by lazy {
             OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
