@@ -1,5 +1,6 @@
 import copy
 import json
+import mimetypes
 import os
 import pathlib
 import re
@@ -47,6 +48,67 @@ def truncate_tool_text(value, limit):
     if len(value) <= limit:
         return value
     return value[:limit]
+
+def _merge_media_entries(existing, incoming):
+    merged = []
+    index_by_source = {}
+    for seq in (existing or (), incoming or ()):
+        if not isinstance(seq, list):
+            continue
+        for entry in seq:
+            if not isinstance(entry, dict):
+                continue
+            source = entry.get("source")
+            if not isinstance(source, str) or not source:
+                continue
+            idx = index_by_source.get(source)
+            if idx is None:
+                index_by_source[source] = len(merged)
+                merged.append(dict(entry))
+            else:
+                cur = merged[idx]
+                if entry.get("description") and not cur.get("description"):
+                    cur["description"] = entry["description"]
+                if entry.get("mimeType") and cur.get("mimeType") in ("", "application/octet-stream"):
+                    cur["mimeType"] = entry["mimeType"]
+    return merged
+
+def _transcript_media_entries(raw_media):
+    if not isinstance(raw_media, list) or not raw_media:
+        return []
+    out = []
+    for entry in raw_media:
+        if not isinstance(entry, dict):
+            continue
+        raw_uri = entry.get("uri") or entry.get("path") or ""
+        if not isinstance(raw_uri, str) or not raw_uri:
+            continue
+        local_path = urllib.parse.unquote(raw_uri[7:]) if raw_uri.startswith("file://") else raw_uri
+        raw_mime = (entry.get("mime_type") or entry.get("mimeType") or mimetypes.guess_type(local_path)[0] or "").split(";", 1)[0].strip().lower()
+        norm_mime = "image/jpeg" if raw_mime == "image/jpg" else (raw_mime or "application/octet-stream")
+        out.append({"source": local_path, "name": pathlib.Path(local_path).name or local_path, "mimeType": norm_mime})
+    return _merge_media_entries([], out)
+
+def _artifact_media_from_params(raw_params):
+    if not isinstance(raw_params, dict):
+        return []
+    meta = raw_params.get("ArtifactMetadata")
+    if not isinstance(meta, dict) or meta.get("UserFacing") is not True:
+        return []
+    raw_path = raw_params.get("Path") or raw_params.get("TargetFile") or ""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return []
+    path_str = raw_path.strip()
+    local_path = urllib.parse.unquote(path_str[7:]) if path_str.startswith("file://") else path_str
+    guessed = (mimetypes.guess_type(local_path)[0] or "").split(";", 1)[0].strip().lower()
+    if not guessed:
+        guessed = "text/markdown" if local_path.lower().endswith((".md", ".markdown")) else "application/octet-stream"
+    summary = meta.get("Summary")
+    desc = " ".join(summary.split())[:200] if isinstance(summary, str) and summary.strip() else ""
+    entry = {"source": local_path, "name": pathlib.Path(local_path).name or local_path, "mimeType": guessed}
+    if desc:
+        entry["description"] = desc
+    return [entry]
 
 def _shrink_json_value(value, str_limit):
     if isinstance(value, str):
@@ -766,8 +828,10 @@ class _ChildTranscriptProjector:
                     name = call.get("name") if isinstance(call.get("name"), str) else ""
                     args = transcript_args(call)
                     msg_idx = len(self.messages)
+                    art_media = _artifact_media_from_params(args) if name in ("write_file", "edit_file", "write_to_file") else []
                     self.messages.append(item(f"{base}:tool:{number}", "tool", name, kind="tool", toolName=name,
-                        input=compact_tool_input(args, _CHILD_TOOL_TEXT_LIMIT), status="failed" if status == "failed" else "running", turnId=ident, timestampMs=step_ts))
+                        input=compact_tool_input(args, _CHILD_TOOL_TEXT_LIMIT), status="failed" if status == "failed" else "running", turnId=ident, timestampMs=step_ts,
+                        **({"media": art_media} if art_media else {})))
                     self.open_tools.append((msg_idx, name, args))
                 self._trim_messages()
                 return
@@ -776,6 +840,7 @@ class _ChildTranscriptProjector:
                 self.messages.append(item(base + ":text", "assistant", content[:_CHILD_TEXT_LIMIT], status=status, turnId=ident, timestampMs=step_ts))
         elif kind == "GENERIC":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
+            step_media = _transcript_media_entries(step.get("media"))
             if self.open_tools:
                 msg_idx, cname, decoded = self.open_tools.pop(0)
                 cleaned = clean_agy_tool_output(content)
@@ -787,6 +852,9 @@ class _ChildTranscriptProjector:
                     start_ts = cur_msg.get("timestampMs") or t_created or step_ts
                     done_ts = t_completed or step_ts
                     updates = {"outcome": truncate_tool_text(cleaned, _CHILD_TOOL_TEXT_LIMIT), "status": tool_status}
+                    merged_media = _merge_media_entries(cur_msg.get("media"), step_media)
+                    if merged_media:
+                        updates["media"] = merged_media
                     if start_ts > 0:
                         updates["timestampMs"] = start_ts
                     if tool_status not in ("running", "in_progress", "pending") and done_ts > 0:
@@ -801,12 +869,15 @@ class _ChildTranscriptProjector:
                             self.conditional_timers[tid] = cond
                 if cname == "manage_task" and state == "DONE":
                     self._handle_manage_task(decoded, content, settled_at_ms=step_ts)
-            elif content:
-                self.messages.append(item(base + ":out", "assistant", content[:_CHILD_TEXT_LIMIT], status=status, turnId=ident, timestampMs=step_ts))
+            elif content or step_media:
+                self.messages.append(item(base + ":out", "assistant", content[:_CHILD_TEXT_LIMIT], status=status, turnId=ident, timestampMs=step_ts,
+                    **({"media": step_media} if step_media else {})))
         elif kind == "USER_INPUT":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
-            if content:
-                self.messages.append(item(base + ":user", "user", content[:_CHILD_TEXT_LIMIT], status="completed", turnId=ident, timestampMs=step_ts))
+            step_media = _transcript_media_entries(step.get("media"))
+            if content or step_media:
+                self.messages.append(item(base + ":user", "user", content[:_CHILD_TEXT_LIMIT], status="completed", turnId=ident, timestampMs=step_ts,
+                    **({"media": step_media} if step_media else {})))
         elif kind == "ERROR_MESSAGE":
             content = step.get("content") if isinstance(step.get("content"), str) else ""
             self.messages.append(item(base + ":error", "assistant", content[:_CHILD_TEXT_LIMIT] or tr("agy 子代理错误", "agy subagent error"), status="failed", turnId=ident, timestampMs=step_ts))
@@ -1810,8 +1881,14 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                         changes["timestampMs"] = t_created or step_ts
                     if status != "running" and done_ts:
                         changes["completedAtMs"] = done_ts
-                    if not old.get("input"): changes["input"] = json.dumps(transcript_args(call), ensure_ascii=False)[:16000]
+                    args = transcript_args(call)
+                    if not old.get("input"): changes["input"] = json.dumps(args, ensure_ascii=False)[:16000]
                     if content and status != "running": changes["outcome"] = clean_agy_tool_output(content)[:16000]
+                    step_media = _transcript_media_entries(step.get("media"))
+                    art_media = _artifact_media_from_params(args) if name in ("write_file", "edit_file", "write_to_file") else []
+                    merged_media = _merge_media_entries(old.get("media"), _merge_media_entries(art_media, step_media))
+                    if merged_media:
+                        changes["media"] = merged_media
                     self.row({**old, **changes})
                     self._reanchor_cli_swarm(index, ident, turn)
             self.pending_transcript.clear()

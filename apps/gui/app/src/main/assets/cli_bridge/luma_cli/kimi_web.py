@@ -297,7 +297,7 @@ class KimiWebSession(Session):
             return self.turns_transcript(agent)
 
     def _resolve_turn_attachment(self, att):
-        fid = att.get("file_id")
+        fid = att.get("file_id") or att.get("attachment_id")
         if fid:
             key = ("turn_file", fid)
             if key in self.attachment_cache:
@@ -306,14 +306,34 @@ class KimiWebSession(Session):
                 content, mime = self.api.request("GET", "/files/" + encoded(fid), binary=True)
             except KimiWebRejected:
                 content, mime = self.api.request("GET", self.path + "/media/" + encoded(fid), binary=True)
+            fallback_mime = att.get("media_type", "")
+            resolved_mime = fallback_mime if (not mime or mime == "application/octet-stream") and fallback_mime else (mime or fallback_mime)
             result = self.media({"type": "resource", "resource": {"uri": att.get("name", ""),
-                "mimeType": mime or att.get("media_type", ""), "blob": base64.b64encode(content).decode()}})
+                "mimeType": resolved_mime, "blob": base64.b64encode(content).decode()}})
             self.attachment_cache[key] = result
             return result
-        if att.get("url"):
-            return self.attachment({"source": {"kind": "url", "url": att["url"]},
+        url = att.get("url")
+        if isinstance(url, str) and url:
+            if url.startswith("data:"):
+                kind = att.get("kind") if att.get("kind") in ("image", "audio") else "document"
+                return self.media({"type": kind, "data": url, "name": att.get("name", ""), "mimeType": att.get("media_type", "")})
+            return self.attachment({"source": {"kind": "url", "url": url},
                 "name": att.get("name", ""), "mediaType": att.get("media_type", "")})
         return []
+
+    def _resolve_tool_media(self, raw_media):
+        if not isinstance(raw_media, list) or not raw_media:
+            return []
+        resources = []
+        for entry in raw_media:
+            if not isinstance(entry, dict):
+                continue
+            default_mime = {"image": "image/*", "video": "video/*", "audio": "audio/*"}.get(entry.get("kind", ""), "")
+            normalized = {**entry, "media_type": entry.get("media_type") or default_mime}
+            for resource in self._resolve_turn_attachment(normalized):
+                if resource not in resources:
+                    resources.append(resource)
+        return resources
 
     def transcript(self, agent="main"):
         query = {"agent_id": agent, "page_size": 100}
@@ -599,13 +619,15 @@ class KimiWebSession(Session):
                                     turn_id=turn_id,
                                     source_item_id=ident,
                                 )
+                    tool_media = self._resolve_tool_media(it.get("media"))
                     rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind=row_kind,
                         toolName=tname, toolKind=_web_tool_kind(tname, disp),
                         input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else it.get("input_text", ""),
                         detail=it.get("error") or out_text,
+                        media=tool_media,
                         status=state, turnId=turn_id, timestampMs=it_start, completedAtMs=done_ms)
                     if not prefix:
-                        tool_frames[it["item_id"]] = {"itemId": ident, "turnId": turn_id, "input": inp}
+                        tool_frames[it["item_id"]] = {"itemId": ident, "turnId": turn_id, "input": inp, "display": disp}
                         out_meta = _parse_agent_output(out_text) if tname in ("Agent", "Task", "AgentSwarm") and out_text else {}
                         ref_ids = [
                             r.get("agent_id") or r.get("agentId")
@@ -831,7 +853,50 @@ class KimiWebSession(Session):
                 tc_id = interaction.get("toolCallId") or request.get("tool_call_id") or request.get("toolCallId") or ""
                 frame_meta = self._last_tool_frames.get(tc_id, {})
                 inp = frame_meta.get("input") if isinstance(frame_meta.get("input"), dict) and frame_meta.get("input") else None
-                disp = request.get("tool_input_display") or request.get("toolInputDisplay")
+                disp = request.get("tool_input_display") or request.get("toolInputDisplay") or frame_meta.get("display")
+                if isinstance(disp, dict) and disp.get("kind") == "plan_review":
+                    plan_text = disp.get("plan") if isinstance(disp.get("plan"), str) else ""
+                    plan_path = disp.get("path") if isinstance(disp.get("path"), str) else ""
+                    body_parts = []
+                    if plan_path:
+                        body_parts.append(f"`{plan_path}`")
+                    if plan_text:
+                        body_parts.append(plan_text)
+                    body = "\n\n".join(body_parts) or tr("请审阅当前计划", "Please review the current plan")
+                    raw_opts = disp.get("options") if isinstance(disp.get("options"), list) else []
+                    labels = []
+                    for opt in raw_opts:
+                        if isinstance(opt, str) and opt.strip():
+                            labels.append(opt.strip())
+                        elif isinstance(opt, dict) and isinstance(opt.get("label"), str) and opt["label"].strip():
+                            labels.append(opt["label"].strip())
+                    if labels:
+                        opt_labels = [*labels, tr("拒绝计划", "Reject plan")]
+                        opt_values = [*("opt:" + lbl for lbl in labels), "rejected"]
+                    else:
+                        opt_labels = [tr("批准计划", "Approve plan"), tr("拒绝计划", "Reject plan")]
+                        opt_values = ["approved", "rejected"]
+                    questions = [{
+                        "id": "decision",
+                        "header": "Plan",
+                        "prompt": tr("选择计划审阅结果（或输入修改意见）", "Choose a plan review action (or enter feedback)"),
+                        "options": opt_labels,
+                        "optionValues": opt_values,
+                        "multiple": False,
+                        "allowOther": True,
+                        "required": True,
+                    }]
+                    self.request(
+                        ident,
+                        {**interaction, "_planReview": True, "_cancelChoice": "rejected"},
+                        tr("计划审阅 (Plan Review)", "Plan Review"),
+                        body,
+                        [{"id": "submit", "label": tr("提交", "Submit")}, {"id": "rejected", "label": tr("拒绝", "Reject")}],
+                        questions,
+                        submit_choice="submit",
+                        skip_choice="rejected",
+                    )
+                    continue
                 if inp:
                     body = json.dumps(inp, ensure_ascii=False)
                 elif isinstance(disp, dict) and disp:
@@ -902,11 +967,30 @@ class KimiWebSession(Session):
         kind = raw["interactionKind"]
         choice = payload["choice"]
         if kind == "approval":
-            if choice not in ("approved", "rejected", "session"):
-                raise Rejected(tr("无效审批选项", "Invalid approval choice"))
-            body = {"kind": "approval", "decision": "approved" if choice == "session" else choice}
-            if choice == "session":
-                body["scope"] = "session"
+            if raw.get("_planReview"):
+                if choice == "rejected":
+                    body = {"kind": "approval", "decision": "rejected"}
+                elif choice == "submit":
+                    vals = payload.get("answers", {}).get("decision", [])
+                    if not isinstance(vals, list) or len(vals) != 1 or not isinstance(vals[0], str) or not vals[0].removeprefix("\u0000raw:").strip():
+                        raise Rejected(tr("请选择计划审阅结果或输入意见", "Choose a plan review action or enter feedback"))
+                    val = vals[0]
+                    if val == "approved":
+                        body = {"kind": "approval", "decision": "approved"}
+                    elif val == "rejected":
+                        body = {"kind": "approval", "decision": "rejected"}
+                    elif val.startswith("opt:"):
+                        body = {"kind": "approval", "decision": "approved", "selected_label": val[4:]}
+                    else:
+                        body = {"kind": "approval", "decision": "rejected", "feedback": val.removeprefix("\u0000raw:").strip()}
+                else:
+                    raise Rejected(tr("无效审批选项", "Invalid approval choice"))
+            else:
+                if choice not in ("approved", "rejected", "session"):
+                    raise Rejected(tr("无效审批选项", "Invalid approval choice"))
+                body = {"kind": "approval", "decision": "approved" if choice == "session" else choice}
+                if choice == "session":
+                    body["scope"] = "session"
         elif choice == "cancel":
             body = {"kind": "question", "dismissed": True}
         elif choice == "submit":

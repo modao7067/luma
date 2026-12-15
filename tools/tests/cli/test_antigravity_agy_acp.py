@@ -2828,5 +2828,66 @@ class SwarmProjectionAcpTests(unittest.TestCase):
         self.assertEqual(s.parent_full_offset, 0)
         self.assertEqual(s._child_tail_states, {})
 
+    def test_live_transcript_media_artifact_metadata_and_child_projector_media(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"GEMINI_HOME": str(self.gemini_home)}):
+            root = pathlib.Path(tmp)
+            img = root / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            artifact_md = root / "report.md"
+            artifact_md.write_text("# Report\n", encoding="utf-8")
+
+            s = self._make_session("parent-1")
+            s.history_loaded = True
+            s.event({"method": "session/update", "params": {"update": {
+                "sessionUpdate": "tool_call", "toolCallId": "art-1", "name": "write_file",
+                "title": "Write report.md", "kind": "edit", "status": "completed",
+                "rawInput": {
+                    "Path": str(artifact_md),
+                    "Content": "# Report\n",
+                    "ArtifactMetadata": {"UserFacing": True, "Summary": "Final audit report\nwith metrics", "RequestFeedback": False},
+                },
+            }}})
+            self.assertEqual(len(s.rows["tool-art-1"]["media"]), 1)
+            self.assertEqual(s.rows["tool-art-1"]["media"][0]["source"], str(artifact_md))
+            self.assertEqual(s.rows["tool-art-1"]["media"][0]["description"], "Final audit report with metrics")
+
+            s.event({"method": "session/update", "params": {"update": {
+                "sessionUpdate": "tool_call", "toolCallId": "rf-1", "name": "read_file",
+                "title": "Read shot.png", "kind": "read", "status": "completed",
+                "rawInput": {"Path": str(img)},
+                "rawOutput": "Image loaded",
+            }}})
+            self.assertFalse(s.rows["tool-rf-1"].get("media"))
+            self._write_steps("parent-1", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                    {"name": "read_file", "args": {"Path": str(img)}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Image loaded",
+                 "media": [{"uri": f"file://{img}", "mime_type": "image/png"}]},
+            ])
+            s.refresh_parent_log(hydrate_history=False)
+            self.assertEqual(len(s.rows["tool-rf-1"]["media"]), 1)
+            self.assertEqual(s.rows["tool-rf-1"]["media"][0]["mimeType"], "image/png")
+
+            child_id = "child-media-1"
+            s.register_child(child_id, "tool-rf-1", "t1", "research", "Media Checker", "inspect", "", "")
+            child_log = self._write_steps(child_id, [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                    {"name": "read_file", "args": {"Path": str(img)}},
+                    {"name": "write_file", "args": {
+                        "Path": str(artifact_md),
+                        "ArtifactMetadata": {"UserFacing": True, "Summary": "Child summary", "RequestFeedback": False},
+                    }},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "read ok",
+                 "media": [{"uri": f"file://{img}", "mime_type": "image/png"}]},
+                {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "written"},
+            ])
+            s.refresh_child_log(child_id, str(child_log))
+            child_msgs = s.subagents[child_id]["messages"]
+            self.assertEqual(child_msgs[0]["media"][0]["source"], str(img))
+            self.assertEqual(child_msgs[1]["media"][0]["source"], str(artifact_md))
+            self.assertEqual(child_msgs[1]["media"][0]["description"], "Child summary")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

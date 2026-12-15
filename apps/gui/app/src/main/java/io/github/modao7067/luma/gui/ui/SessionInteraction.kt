@@ -79,6 +79,7 @@ internal class CurrentSessionActions(
     override fun configurePermissionGroup(configId: String, id: String) = dispatch { configurePermissionGroup(configId, id) }
     override fun configurePlanMode(enabled: Boolean) = dispatch { configurePlanMode(enabled) }
     override fun configureSpeed(id: String) = dispatch { configureSpeed(id) }
+    override fun configurePreset(id: String) = dispatch { configurePreset(id) }
     override fun showInventory(kind: String) = dispatch { showInventory(kind) }
     override fun loadPlugins() = dispatch { loadPlugins() }
     override fun toggleSkill(skill: DraftSkill) = dispatch { toggleSkill(skill) }

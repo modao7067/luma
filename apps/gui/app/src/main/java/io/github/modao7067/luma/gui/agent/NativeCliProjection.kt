@@ -31,7 +31,13 @@ object NativeCliProjection {
             status = status, media = rows("media").mapNotNull { media ->
                 val source = media.optString("source")
                 if (source.isBlank() || !MediaProjection.isAllowedProjectedSource(source)) null
-                else MediaResource(source, media.optString("name"), media.optString("mimeType"), sizeBytes = if (media.has("sizeBytes") && !media.isNull("sizeBytes")) media.optLong("sizeBytes").takeIf { it >= 0 } else null)
+                else MediaResource(
+                    source,
+                    media.optString("name"),
+                    media.optString("mimeType"),
+                    sizeBytes = if (media.has("sizeBytes") && !media.isNull("sizeBytes")) media.optLong("sizeBytes").takeIf { it >= 0 } else null,
+                    description = media.optString("description").trim(),
+                )
             }, kind = optString("kind"), input = optString("input"),
             delivery = if (optString("role") == "user") when (snapshot.optJSONObject("receipts")?.optString(optString("id"))) { "unknown" -> "pending"; "rejected" -> "rejected"; else -> "" } else "",
             turnId = optString("turnId"), toolName = stringOrNull("toolName").orEmpty(), toolKind = stringOrNull("toolKind").orEmpty(),
@@ -127,6 +133,11 @@ object NativeCliProjection {
                 RequestChoice(it.getString("id"), it.getString("label"), it.optString("description"), it.optString("sandbox"), it.optString("approval"),
                     it.optString("configId"), it.optString("configName"), if (it.has("selected") && !it.isNull("selected")) it.getBoolean("selected") else null)
             },
+            preset = s.optString("preset"), presets = s.rows("presets").mapNotNull {
+                val id = it.optString("id").trim()
+                if (id.isEmpty()) null else RequestChoice(id, it.optString("label").ifBlank { id }, it.optString("description"))
+            },
+            presetChangeable = s.optBoolean("presetChangeable"),
             planModeSupported = s.optBoolean("planModeSupported"),
             planMode = s.optBoolean("planMode"),
             skipPermissionsActive = s.optBoolean("skipPermissionsActive"),

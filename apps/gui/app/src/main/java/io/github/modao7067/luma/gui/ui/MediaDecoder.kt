@@ -40,6 +40,19 @@ internal data class MediaFrameKey(
     val page: Int,
 )
 
+internal fun mediaFrameKey(
+    cacheOwner: String,
+    sessionId: String,
+    cwd: String,
+    source: String,
+    maxDimension: Int,
+    page: Int,
+): MediaFrameKey = if (SessionMediaResolver.isRemoteHttpSource(source)) {
+    MediaFrameKey("remote", "", "", source, maxDimension, page)
+} else {
+    MediaFrameKey(cacheOwner, sessionId, cwd, source, maxDimension, page)
+}
+
 internal const val MEDIA_GRID_DIMENSION = 256
 internal const val MEDIA_CARD_DIMENSION = 768
 internal const val MEDIA_VIEWER_DIMENSION = 2048
@@ -58,22 +71,50 @@ internal class BoundedMediaFrameCache(
 
     private val thumbnailPool = createCache(thumbnailBudgetBytes)
     private val fullscreenPool = createCache(fullscreenBudgetBytes)
+    private val dimensionsLock = Any()
+    private val dimensionsMap = object : LinkedHashMap<String, IntSize>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, IntSize>?): Boolean =
+            size > DIMENSION_CACHE_LIMIT
+    }
 
     private fun poolFor(key: MediaFrameKey): LruCache<MediaFrameKey, Entry> =
         if (key.maxDimension >= MEDIA_VIEWER_DIMENSION) fullscreenPool else thumbnailPool
+
+    private fun dimensionKey(key: MediaFrameKey): String =
+        if (SessionMediaResolver.isRemoteHttpSource(key.source)) key.source
+        else "${key.owner}|${key.sessionId}|${key.cwd}|${key.source}|${key.page}"
 
     private fun entry(key: MediaFrameKey): Entry? =
         poolFor(key).get(key)?.takeUnless { it.frame.bitmap.isRecycled }
 
     fun preview(key: MediaFrameKey): MediaFrame? = entry(key)?.frame
 
+    fun dimensions(key: MediaFrameKey): IntSize? = synchronized(dimensionsLock) {
+        dimensionsMap[dimensionKey(key)]
+    }
+
+    internal fun recordDimensions(key: MediaFrameKey, width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        synchronized(dimensionsLock) {
+            dimensionsMap[dimensionKey(key)] = IntSize(width, height)
+        }
+    }
+
     fun put(key: MediaFrameKey, resolvedUri: String, frame: MediaFrame) {
+        recordDimensions(key, frame.intrinsicWidth, frame.intrinsicHeight)
         if (!frame.bitmap.isRecycled) poolFor(key).put(key, Entry(resolvedUri, frame))
     }
 
-    suspend fun getOrDecode(key: MediaFrameKey, media: ResolvedMedia, decode: () -> MediaFrame): MediaFrame {
-        val cached = entry(key)
-        if (cached?.resolvedUri == media.uri) return cached.frame
+    suspend fun getOrDecode(
+        key: MediaFrameKey,
+        media: ResolvedMedia,
+        forceDecode: Boolean = false,
+        decode: () -> MediaFrame,
+    ): MediaFrame {
+        if (!forceDecode) {
+            val cached = entry(key)
+            if (cached?.resolvedUri == media.uri) return cached.frame
+        }
         return withContext(Dispatchers.IO) {
             decode().also { put(key, media.uri, it) }
         }
@@ -85,8 +126,9 @@ internal class BoundedMediaFrameCache(
     }
 
     companion object {
-        internal const val THUMBNAIL_BUDGET_BYTES = 24 * 1024 * 1024
+        internal const val THUMBNAIL_BUDGET_BYTES = 64 * 1024 * 1024
         internal const val FULLSCREEN_BUDGET_BYTES = 64 * 1024 * 1024
+        internal const val DIMENSION_CACHE_LIMIT = 1024
     }
 }
 
@@ -163,12 +205,16 @@ internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimensi
         }
         var rawW = 0
         var rawH = 0
+        val lowRamThumbnail = limit < MEDIA_VIEWER_DIMENSION && media.mimeType.equals("image/jpeg", ignoreCase = true)
         val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
             rawW = info.size.width
             rawH = info.size.height
             val size = decodedMediaSize(info.size.width, info.size.height, limit)
             decoder.setTargetSize(size.width, size.height)
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            if (lowRamThumbnail) {
+                decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
+            }
             decoder.setTargetColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
         }
         return MediaFrame(

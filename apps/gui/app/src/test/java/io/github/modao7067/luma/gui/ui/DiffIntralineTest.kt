@@ -1,0 +1,135 @@
+package io.github.modao7067.luma.gui.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DiffIntralineTest {
+    private fun extractSegments(line: String, ranges: List<IntRange>): List<String> =
+        ranges.map { line.substring(it.first, it.last + 1) }
+
+    @Test fun `pairs cross-numbered hunk edits and isolates changed tokens like github diff`() {
+        val old1 = """old = self.rows.get(self.chunk_id, item(self.chunk_id, role, kind="reasoning" if role == "reasoning" else ""))"""
+        val old2 = """self.row({**old, "text": old["text"] + text(u.get("content")), "media": old.get("media", []) + self.media(u.get("content")), "status": "running"})"""
+        val new1 = """old = self.rows.get(self.chunk_id) or item(self.chunk_id, role, kind="reasoning" if role == "reasoning" else "")"""
+        val new2 = """self.row({**old, "text": old["text"] + text(u.get("content")), "media": old.get("media", []) + self.media(u.get("content")), "status": "running", **({"timestampMs": ts} if ts and not old.get("timestampMs") else {})})"""
+        val lines = listOf(
+            DiffLine(DiffLineKind.CONTEXT, 277, 296, "self.consumed(matched_echo)"),
+            DiffLine(DiffLineKind.DELETION, 278, null, old1),
+            DiffLine(DiffLineKind.DELETION, 279, null, old2),
+            DiffLine(DiffLineKind.ADDITION, null, 297, new1),
+            DiffLine(DiffLineKind.ADDITION, null, 298, new2),
+            DiffLine(DiffLineKind.CONTEXT, 280, 299, """elif kind in ("tool_call", "tool_call_update"):"""),
+        )
+        val index = computeIntralineDiff(lines)
+        assertTrue(index.rangesOf(0).isEmpty())
+        assertEquals(listOf(",", ")"), extractSegments(old1, index.rangesOf(1)))
+        assertTrue(index.rangesOf(2).isEmpty())
+        assertEquals(listOf(") or"), extractSegments(new1, index.rangesOf(3)))
+        assertEquals(
+            listOf(""", **({"timestampMs": ts} if ts and not old.get("timestampMs") else {})"""),
+            extractSegments(new2, index.rangesOf(4)),
+        )
+        assertTrue(index.rangesOf(5).isEmpty())
+    }
+
+    @Test fun `unequal deletion and addition blocks pair only similar lines in order`() {
+        val lines = listOf(
+            DiffLine(DiffLineKind.DELETION, 10, null, "val timeoutMs = 5000"),
+            DiffLine(DiffLineKind.ADDITION, null, 20, "val header = buildHeader()"),
+            DiffLine(DiffLineKind.ADDITION, null, 21, "val timeoutMs = 10000"),
+        )
+        val index = computeIntralineDiff(lines)
+        assertEquals(listOf("5000"), extractSegments(lines[0].text, index.rangesOf(0)))
+        assertTrue(index.rangesOf(1).isEmpty())
+        assertEquals(listOf("10000"), extractSegments(lines[2].text, index.rangesOf(2)))
+
+        val splitStatement = listOf(
+            DiffLine(DiffLineKind.DELETION, 296, null, """                if "status" in u: changes["status"] = u["status"]"""),
+            DiffLine(DiffLineKind.ADDITION, null, 316, """                if "status" in u:"""),
+            DiffLine(DiffLineKind.ADDITION, null, 317, """                    changes["status"] = u["status"]"""),
+            DiffLine(DiffLineKind.ADDITION, null, 318, """                    if ts and u["status"] in ("completed", "failed", "cancelled") and not old.get("completedAtMs"):"""),
+            DiffLine(DiffLineKind.ADDITION, null, 319, """                        changes["completedAtMs"] = ts"""),
+        )
+        val splitIndex = computeIntralineDiff(splitStatement)
+        for (i in splitStatement.indices) {
+            assertTrue("expected no false emphasis on line $i", splitIndex.rangesOf(i).isEmpty())
+        }
+
+        val addedPrefixLine = listOf(
+            DiffLine(DiffLineKind.DELETION, 270, null, """                            self.row(item(self.chunk_id, "user", "", origin="native"))"""),
+            DiffLine(DiffLineKind.ADDITION, null, 288, """                            prev_ts = self.rows.get(self.chunk_id, {}).get("timestampMs") or ts"""),
+            DiffLine(DiffLineKind.ADDITION, null, 289, """                            self.row(item(self.chunk_id, "user", "", origin="native", timestampMs=prev_ts))"""),
+        )
+        val addedPrefixIndex = computeIntralineDiff(addedPrefixLine)
+        assertTrue(addedPrefixIndex.rangesOf(0).isEmpty())
+        assertTrue(addedPrefixIndex.rangesOf(1).isEmpty())
+        assertEquals(listOf(", timestampMs=prev_ts"), extractSegments(addedPrefixLine[2].text, addedPrefixIndex.rangesOf(2)))
+
+        val finishChunk = listOf(
+            DiffLine(DiffLineKind.DELETION, 446, null, """    def finish_chunk(self, status="completed"):"""),
+            DiffLine(DiffLineKind.DELETION, 447, null, """        chunk_id = getattr(self, "chunk_id", None)"""),
+            DiffLine(DiffLineKind.ADDITION, null, 469, """    def finish_chunk(self, status="completed", end_ms=None, chunk_id=None):"""),
+            DiffLine(DiffLineKind.ADDITION, null, 470, """        if chunk_id is None: chunk_id = getattr(self, "chunk_id", None)"""),
+        )
+        val finishIndex = computeIntralineDiff(finishChunk)
+        assertTrue(finishIndex.rangesOf(0).isEmpty())
+        assertTrue(finishIndex.rangesOf(1).isEmpty())
+        assertEquals(listOf(", end_ms=None, chunk_id=None"), extractSegments(finishChunk[2].text, finishIndex.rangesOf(2)))
+        assertEquals(listOf("if chunk_id is None:"), extractSegments(finishChunk[3].text, finishIndex.rangesOf(3)))
+    }
+
+    @Test fun `unrelated replacements suppress noisy emphasis and word renames snap to identifiers`() {
+        val unrelated = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "val x = alpha(1)"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "return omega.beta(99)"),
+        )
+        val unrelatedIndex = computeIntralineDiff(unrelated)
+        assertTrue(unrelatedIndex.rangesOf(0).isEmpty())
+        assertTrue(unrelatedIndex.rangesOf(1).isEmpty())
+
+        val rename = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "val fooBar = compute(1)"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "val fooBaz = compute(1)"),
+        )
+        val renameIndex = computeIntralineDiff(rename)
+        assertEquals(listOf("fooBar"), extractSegments(rename[0].text, renameIndex.rangesOf(0)))
+        assertEquals(listOf("fooBaz"), extractSegments(rename[1].text, renameIndex.rangesOf(1)))
+    }
+
+    @Test fun `full file intraline diff matches unified diff behavior and stays bounded on long lines`() {
+        val full = listOf(
+            FullFileDiffLine(FullFileDiffLineKind.CONTEXT, 1, 1, "fun demo() {"),
+            FullFileDiffLine(FullFileDiffLineKind.REMOVED, 2, null, "    val retries = 2"),
+            FullFileDiffLine(FullFileDiffLineKind.ADDED, null, 2, "    val retries = 5"),
+            FullFileDiffLine(FullFileDiffLineKind.CONTEXT, 3, 3, "}"),
+        )
+        val index = computeFullFileIntralineDiff(full)
+        assertEquals(listOf("2"), extractSegments(full[1].text, index.rangesOf(1)))
+        assertEquals(listOf("5"), extractSegments(full[2].text, index.rangesOf(2)))
+
+        val longA = "x".repeat(2048) + "1"
+        val longB = "x".repeat(2048) + "2"
+        val longIndex = computeIntralineDiff(
+            listOf(
+                DiffLine(DiffLineKind.DELETION, 1, null, longA),
+                DiffLine(DiffLineKind.ADDITION, null, 1, longB),
+            ),
+        )
+        assertTrue(longIndex.rangesOf(0).isEmpty())
+        assertTrue(longIndex.rangesOf(1).isEmpty())
+    }
+
+    @Test fun `single column line numbers prioritize new lines for context and additions`() {
+        assertEquals(296, diffDisplayLineNumber(DiffLine(DiffLineKind.CONTEXT, 277, 296, "ctx")))
+        assertEquals(278, diffDisplayLineNumber(DiffLine(DiffLineKind.DELETION, 278, null, "del")))
+        assertEquals(297, diffDisplayLineNumber(DiffLine(DiffLineKind.ADDITION, null, 297, "add")))
+        assertEquals(12, diffDisplayLineNumber(DiffLine(DiffLineKind.CONTEXT, 12, null, "fallback")))
+        assertTrue(diffGutterWidthDp(999, 14).value < 36f)
+        for (dark in listOf(false, true)) {
+            val base = codePalette(dark).added
+            assertTrue(diffRowBgColor(base, dark).alpha < diffGutterBgColor(base, dark).alpha)
+            assertTrue(diffGutterBgColor(base, dark).alpha < diffEmphasisBgColor(base, dark).alpha)
+        }
+    }
+}

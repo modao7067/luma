@@ -28,6 +28,8 @@ private val openCodeToolCategories = mapOf(
     "grep" to ProcessCategory.Search, "glob" to ProcessCategory.Search, "websearch" to ProcessCategory.WebSearch,
     "webfetch" to ProcessCategory.Browse,
     "experimental_image_generate" to ProcessCategory.Image,
+    "generate_image" to ProcessCategory.Image,
+    "generate_video" to ProcessCategory.Image,
 )
 private val claudeToolCategories = mapOf(
     "Bash" to ProcessCategory.Terminal, "PowerShell" to ProcessCategory.Terminal,
@@ -74,6 +76,10 @@ private val grokToolCategories = mapOf(
     "grep" to ProcessCategory.Search, "glob" to ProcessCategory.Search, "search" to ProcessCategory.Search, "Grep" to ProcessCategory.Search, "Glob" to ProcessCategory.Search,
     "web_search" to ProcessCategory.WebSearch, "WebSearch" to ProcessCategory.WebSearch,
     "web_fetch" to ProcessCategory.Browse, "WebFetch" to ProcessCategory.Browse,
+    "image_gen" to ProcessCategory.Image, "image_edit" to ProcessCategory.Image,
+    "video_gen" to ProcessCategory.Image, "image_to_video" to ProcessCategory.Image, "reference_to_video" to ProcessCategory.Image,
+    "ImageGen" to ProcessCategory.Image, "ImageEdit" to ProcessCategory.Image,
+    "VideoGen" to ProcessCategory.Image, "ImageToVideo" to ProcessCategory.Image, "ReferenceToVideo" to ProcessCategory.Image,
 )
 private val codeBuddyToolCategories = mapOf(
     "Bash" to ProcessCategory.Terminal, "Shell" to ProcessCategory.Terminal, "Terminal" to ProcessCategory.Terminal,
@@ -176,7 +182,8 @@ internal fun processCategory(item: ConversationItem, cli: String = "Codex"): Pro
             "read" -> ProcessCategory.Read
             "search" -> nativeToolCategory(item, cli)?.takeIf { it == ProcessCategory.WebSearch } ?: ProcessCategory.Search
             "fetch" -> ProcessCategory.Browse
-            else -> ProcessCategory.Tool
+            "image_gen", "image_edit", "video_gen", "image_to_video", "reference_to_video" -> ProcessCategory.Image
+            else -> nativeToolCategory(item, cli)?.takeIf { it == ProcessCategory.Image } ?: ProcessCategory.Tool
         }
         else -> nativeToolCategory(item, cli) ?: ProcessCategory.Tool
     }

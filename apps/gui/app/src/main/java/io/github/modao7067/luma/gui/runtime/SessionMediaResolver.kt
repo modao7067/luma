@@ -29,7 +29,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import io.github.modao7067.luma.gui.session.BoundedTextPreview
 import io.github.modao7067.luma.gui.session.MAX_FILE_PREVIEW_BYTES
 import io.github.modao7067.luma.gui.session.MediaResource
@@ -45,6 +47,7 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ProxySelector
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -286,6 +289,7 @@ internal class SessionMediaResolver(
 
     private val stateLock = Any()
     private val openLock = Mutex()
+    private val remoteFetchPermits = Semaphore(REMOTE_FETCH_CONCURRENCY)
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cached = linkedMapOf<List<String>, CachedEntry>()
     private val inFlight = hashMapOf<List<String>, InFlightTask>()
@@ -553,10 +557,13 @@ internal class SessionMediaResolver(
         return ResolvedMedia(Uri.fromFile(file).toString(), mime, name, file.length())
     }
 
-    private fun isCacheEntryFresh(environment: String, resource: MediaResource, entry: CachedEntry): Boolean {
+    private fun isCacheEntryFresh(environment: String, effectiveSource: String, entry: CachedEntry): Boolean {
         if (!entry.file.isFile) return false
-        if (resource.source.startsWith("data:")) return true
-        val imported = runtime.importedImageFile(environment, resource.source)
+        if (effectiveSource.startsWith("data:")) return true
+        if (isRemoteHttpSource(effectiveSource)) {
+            return clockMs() - entry.cachedAtMs <= REMOTE_DISK_TTL_MS
+        }
+        val imported = runtime.importedImageFile(environment, effectiveSource)
         if (imported != null) {
             return imported.isFile &&
                 entry.sourceLength == imported.length() &&
@@ -565,15 +572,53 @@ internal class SessionMediaResolver(
         return clockMs() - entry.cachedAtMs <= SOFT_TTL_MS
     }
 
+    private fun readRemoteDiskCachedMedia(effectiveSource: String, resource: MediaResource): Pair<File, ResolvedMedia>? {
+        val diskFile = remoteCacheFile(directory, effectiveSource)
+        val pin = pinFile(diskFile)
+        try {
+            if (!diskFile.isFile) return null
+            val len = diskFile.length()
+            if (len <= 0L) return null
+            val now = clockMs()
+            if (now - diskFile.lastModified() > REMOTE_DISK_TTL_MS) return null
+            val name = resource.name.ifBlank { MediaSourcePolicy.name(effectiveSource) }
+            val fallbackMime = resource.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+                .takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+            val header = diskFile.inputStream().use { input ->
+                ByteArray(4096).let { bytes ->
+                    val count = input.read(bytes)
+                    bytes.copyOf(count.coerceAtLeast(0))
+                }
+            }
+            var mime = MediaSourcePolicy.sniff(header, fallbackMime)
+            if (mime.startsWith("image/") && mime != "image/svg+xml") {
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(diskFile.absolutePath, options)
+                if (options.outWidth <= 0 || options.outHeight <= 0 || options.outWidth.toLong() * options.outHeight > 64_000_000L) {
+                    return null
+                }
+                mime = options.outMimeType ?: mime
+            }
+            runCatching { diskFile.setLastModified(now) }
+            return diskFile to ResolvedMedia(Uri.fromFile(diskFile).toString(), mime, name, len)
+        } catch (_: Exception) {
+            return null
+        } finally {
+            unpinPath(pin)
+        }
+    }
+
     suspend fun resolve(environment: String, resource: MediaResource, forceRefresh: Boolean = false): ResolvedMedia {
-        val key = listOf(environment, resource.sessionId.orEmpty(), resource.cwd.orEmpty(), resource.source)
+        val effectiveSource = MediaSourcePolicy.relativeHttp(resource.source, resource.cwd)
+        val isRemote = isRemoteHttpSource(effectiveSource)
+        val key = resolveCacheKey(environment, resource, effectiveSource)
         var taskToStart: Job? = null
         val task: InFlightTask
         synchronized(stateLock) {
             if (!forceRefresh) {
                 val entry = cached[key]
                 if (entry != null) {
-                    if (isCacheEntryFresh(environment, resource, entry)) {
+                    if (isCacheEntryFresh(environment, effectiveSource, entry)) {
                         cached.remove(key)
                         cached[key] = entry
                         runCatching { entry.file.setLastModified(clockMs()) }
@@ -590,43 +635,79 @@ internal class SessionMediaResolver(
                 val created = InFlightTask(generation = ++nextGeneration, forceRefresh = forceRefresh)
                 inFlight[key] = created
                 val job = resolverScope.launch(start = CoroutineStart.LAZY) {
+                    if (isRemote && !forceRefresh) {
+                        val diskHit = runCatching {
+                            runInterruptible(Dispatchers.IO) { readRemoteDiskCachedMedia(effectiveSource, resource) }
+                        }.getOrNull()
+                        if (diskHit != null) {
+                            val (diskFile, diskMedia) = diskHit
+                            val now = clockMs()
+                            synchronized(stateLock) {
+                                val current = cached[key]
+                                if (current == null || current.generation <= created.generation) {
+                                    cached.remove(key)
+                                    cached[key] = CachedEntry(diskMedia, diskFile, now, null, null, created.generation)
+                                    while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
+                                        cached.remove(cached.keys.first())
+                                    }
+                                }
+                                if (inFlight[key] === created) inFlight.remove(key)
+                            }
+                            created.deferred.complete(diskMedia)
+                            return@launch
+                        }
+                    }
                     val file = File(directory, "media-${UUID.randomUUID()}")
                     val filePath = canonicalOrAbsolute(file)
-                    synchronized(stateLock) { writingFiles.add(filePath) }
+                    val remoteTarget = if (isRemote) remoteCacheFile(directory, effectiveSource) else null
+                    val remoteTargetPath = remoteTarget?.let(::canonicalOrAbsolute)
+                    synchronized(stateLock) {
+                        writingFiles.add(filePath)
+                        if (remoteTargetPath != null) writingFiles.add(remoteTargetPath)
+                    }
+                    var publishedFile = file
                     try {
-                        val resolvedTuple = runInterruptible(Dispatchers.IO) {
-                            val importedBefore = runtime.importedImageFile(environment, resource.source)
-                            val sourceLength = importedBefore?.length()
-                            val sourceLastModified = importedBefore?.lastModified()
-                            val result = readOriginal(environment, resource, file, MediaSourcePolicy.MAX_BYTES)
-                            if (file.length() == 0L) throw IOException(tr("附件为空", "Attachment is empty"))
-                            val finalMedia = if (result.mimeType.startsWith("image/") && result.mimeType != "image/svg+xml") {
-                                val header = file.inputStream().use { input -> ByteArray(4096).let { bytes -> val count = input.read(bytes); bytes.copyOf(count.coerceAtLeast(0)) } }
-                                if (result.mimeType in setOf("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp") &&
-                                    MediaSourcePolicy.sniff(header, "application/octet-stream") == "application/octet-stream") throw IOException(tr("图片数据损坏", "Corrupted image data"))
-                                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                BitmapFactory.decodeFile(file.absolutePath, options)
-                                if (options.outWidth <= 0 || options.outHeight <= 0) throw IOException(tr("图片损坏或系统不支持此格式", "Corrupted image or unsupported format"))
-                                if (options.outWidth.toLong() * options.outHeight > 64_000_000L) throw IOException(tr("图片像素过大，请缩小后查看", "Image dimensions are too large to preview"))
-                                result.copy(mimeType = options.outMimeType ?: result.mimeType)
-                            } else result
-                            val now = clockMs()
-                            runCatching { file.setLastModified(now) }
-                            Triple(finalMedia, sourceLength to sourceLastModified, now)
+                        val fetchAction: suspend () -> Triple<ResolvedMedia, Pair<Long?, Long?>, Long> = {
+                            runInterruptible(Dispatchers.IO) {
+                                val importedBefore = if (isRemote) null else runtime.importedImageFile(environment, resource.source)
+                                val sourceLength = importedBefore?.length()
+                                val sourceLastModified = importedBefore?.lastModified()
+                                val result = readOriginal(environment, resource, file, MediaSourcePolicy.MAX_BYTES)
+                                if (file.length() == 0L) throw IOException(tr("附件为空", "Attachment is empty"))
+                                var finalMedia = if (result.mimeType.startsWith("image/") && result.mimeType != "image/svg+xml") {
+                                    val header = file.inputStream().use { input -> ByteArray(4096).let { bytes -> val count = input.read(bytes); bytes.copyOf(count.coerceAtLeast(0)) } }
+                                    if (result.mimeType in setOf("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp") &&
+                                        MediaSourcePolicy.sniff(header, "application/octet-stream") == "application/octet-stream") throw IOException(tr("图片数据损坏", "Corrupted image data"))
+                                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(file.absolutePath, options)
+                                    if (options.outWidth <= 0 || options.outHeight <= 0) throw IOException(tr("图片损坏或系统不支持此格式", "Corrupted image or unsupported format"))
+                                    if (options.outWidth.toLong() * options.outHeight > 64_000_000L) throw IOException(tr("图片像素过大，请缩小后查看", "Image dimensions are too large to preview"))
+                                    result.copy(mimeType = options.outMimeType ?: result.mimeType)
+                                } else result
+                                if (remoteTarget != null && file.renameTo(remoteTarget)) {
+                                    publishedFile = remoteTarget
+                                    runCatching { Os.chmod(remoteTarget.absolutePath, 0x180) }
+                                    finalMedia = finalMedia.copy(uri = Uri.fromFile(remoteTarget).toString())
+                                }
+                                val now = clockMs()
+                                runCatching { publishedFile.setLastModified(now) }
+                                Triple(finalMedia, sourceLength to sourceLastModified, now)
+                            }
                         }
+                        val resolvedTuple = if (isRemote) remoteFetchPermits.withPermit { fetchAction() } else fetchAction()
                         val (finalMedia, stamp, now) = resolvedTuple
                         synchronized(stateLock) {
                             val current = cached[key]
                             if (current == null || current.generation <= created.generation) {
                                 cached.remove(key)
-                                cached[key] = CachedEntry(finalMedia, file, now, stamp.first, stamp.second, created.generation)
-                                while (cached.size > 128 || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
+                                cached[key] = CachedEntry(finalMedia, publishedFile, now, stamp.first, stamp.second, created.generation)
+                                while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
                                     cached.remove(cached.keys.first())
                                 }
                             }
                             if (inFlight[key] === created) inFlight.remove(key)
                         }
-                        trim(file)
+                        trim(publishedFile)
                         created.deferred.complete(finalMedia)
                     } catch (error: Throwable) {
                         file.delete()
@@ -635,7 +716,10 @@ internal class SessionMediaResolver(
                         }
                         created.deferred.completeExceptionally(error)
                     } finally {
-                        synchronized(stateLock) { writingFiles.remove(filePath) }
+                        synchronized(stateLock) {
+                            writingFiles.remove(filePath)
+                            if (remoteTargetPath != null) writingFiles.remove(remoteTargetPath)
+                        }
                     }
                 }
                 created.workerJob = job
@@ -1035,7 +1119,8 @@ internal class SessionMediaResolver(
         for (file in allFiles) {
             val filePath = canonicalOrAbsolute(file)
             if (filePath == keepPath || filePath in activeWrites || isPinned(file)) continue
-            if (bytes > MediaSourcePolicy.CACHE_BYTES || now - file.lastModified() > 24 * 60 * 60_000L) {
+            val maxAgeMs = if (file.name.startsWith(REMOTE_FILE_PREFIX)) REMOTE_DISK_TTL_MS else 24 * 60 * 60_000L
+            if (bytes > MediaSourcePolicy.CACHE_BYTES || now - file.lastModified() > maxAgeMs) {
                 val size = file.length()
                 if (file.delete()) {
                     bytes -= size
@@ -1056,12 +1141,40 @@ internal class SessionMediaResolver(
 
     companion object {
         internal const val SOFT_TTL_MS = 20_000L
+        internal const val REMOTE_DISK_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+        internal const val REMOTE_FETCH_CONCURRENCY = 4
+        internal const val MEMORY_ENTRY_LIMIT = 512
+        internal const val REMOTE_FILE_PREFIX = "remote-"
         internal const val OPEN_MAX_BYTES = 512L * 1024 * 1024
         internal const val MIN_FREE_RESERVE_BYTES = 256L * 1024 * 1024
         internal const val OPEN_TEMP_TTL_MS = ExternalOpenTempStore.DEFAULT_TTL_MS
         internal const val FOREGROUND_CLEAN_GRACE_MS = OPEN_TEMP_TTL_MS
         internal const val AUTO_CLEAN_DELAY_MS = 3 * 60_000L
         internal const val REMOTE_FOCUS_SCAN_MAX_BYTES = 8L * 1024 * 1024
+
+        internal fun isRemoteHttpSource(source: String): Boolean =
+            source.startsWith("https:", ignoreCase = true) || source.startsWith("http:", ignoreCase = true)
+
+        internal fun resolveCacheKey(
+            environment: String,
+            resource: MediaResource,
+            effectiveSource: String = MediaSourcePolicy.relativeHttp(resource.source, resource.cwd),
+        ): List<String> = if (isRemoteHttpSource(effectiveSource)) {
+            listOf("remote", effectiveSource)
+        } else {
+            listOf(environment, resource.sessionId.orEmpty(), resource.cwd.orEmpty(), resource.source)
+        }
+
+        internal fun remoteCacheFile(directory: File, normalizedUrl: String): File {
+            val digest = MessageDigest.getInstance("SHA-256").digest(normalizedUrl.toByteArray(Charsets.UTF_8))
+            val hex = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                hex.append("0123456789abcdef"[v ushr 4])
+                hex.append("0123456789abcdef"[v and 0x0F])
+            }
+            return File(directory, REMOTE_FILE_PREFIX + hex.toString())
+        }
         private val cleanupExecutor = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "LumaOpenCacheCleaner").apply { isDaemon = true }
         }

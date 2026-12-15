@@ -278,4 +278,59 @@ class DshPermissions(unittest.TestCase):
         self.assertTrue(s.data['connected'])
         self.assertIn('SyntaxError: unexpected export in dsh-acp',s.data['permissionNotice'])
         self.assertIsNone(s.data['error'])
+    def test_work_mode_preset_configuration_and_lock_enforcement(self):
+        s=session();s.preset_protocol=True;calls=[]
+        catalog=[
+            {'id':'standard','name':'标准模式','description':'处理代码、文件和资料'},
+            {'id':'chat','name':'聊天模式','description':'纯对话与联网搜索'},
+            {'id':'ptc','name':'PTC 模式','description':'批量调用工具'},
+            {'id':'minimal','name':'极简模式','description':'终端和图片读取'},
+            {'id':'cordis','name':'创造模式','description':'定制 DSH 插件'},
+        ]
+        s.apply_presets({'sessionId':'native','currentPreset':'standard','changeable':True,'presets':catalog})
+        self.assertEqual(s.data['preset'],'standard')
+        self.assertTrue(s.data['presetChangeable'])
+        self.assertEqual([p['id'] for p in s.data['presets']],['standard','chat','ptc','minimal','cordis'])
+        def call(method,params,timeout=45):
+            calls.append((method,params))
+            if method=='luma/presets/set':
+                return {'sessionId':'native','currentPreset':params['preset'],'changeable':True,'presets':catalog}
+            return {'sessionId':'native','currentPreset':s.data['preset'],'changeable':s.data['presetChangeable'],'presets':catalog}
+        s.call=call
+        s.configure({'preset':'chat'})
+        self.assertEqual(s.data['preset'],'chat')
+        self.assertEqual(calls[-1],('luma/presets/set',{'sessionId':'native','preset':'chat'}))
+        self.assertRaises(Rejected,s.configure,{'preset':'invented'})
+        s.apply_permissions({**state(),'preset':'chat','presetChangeable':False})
+        self.assertFalse(s.data['presetChangeable'])
+        self.assertRaises(Rejected,s.configure,{'preset':'ptc'})
+    def test_remembered_initial_preset_applies_only_on_new_session(self):
+        catalog=[
+            {'id':'standard','name':'标准模式','description':'处理代码'},
+            {'id':'ptc','name':'PTC 模式','description':'批量调用'},
+        ]
+        s_new=DshSession({'cli':'DeepSeek Harness','cwd':'/tmp','preset':'ptc'},lambda:None)
+        s_new.update(nativeId='native')
+        new_calls=[]
+        def call_new(method,params,timeout=45):
+            new_calls.append((method,params))
+            if method=='luma/presets/read':
+                return {'sessionId':'native','currentPreset':'standard','changeable':True,'presets':catalog}
+            if method=='luma/presets/set':
+                return {'sessionId':'native','currentPreset':params['preset'],'changeable':True,'presets':catalog}
+            return {}
+        s_new.call=call_new
+        s_new._sync_extensions({'lumaPresets':{'protocol':1,'available':True}},restoring=False)
+        self.assertEqual(s_new.data['preset'],'ptc')
+        self.assertIn(('luma/presets/set',{'sessionId':'native','preset':'ptc'}),new_calls)
+        s_old=DshSession({'cli':'DeepSeek Harness','cwd':'/tmp','nativeId':'native','preset':'ptc'},lambda:None)
+        s_old.update(nativeId='native')
+        old_calls=[]
+        def call_old(method,params,timeout=45):
+            old_calls.append((method,params))
+            return {'sessionId':'native','currentPreset':'standard','changeable':True,'presets':catalog}
+        s_old.call=call_old
+        s_old._sync_extensions({'lumaPresets':{'protocol':1,'available':True}},restoring=True)
+        self.assertEqual(s_old.data['preset'],'standard')
+        self.assertFalse(any(m=='luma/presets/set' for m,_ in old_calls))
 if __name__=='__main__':unittest.main(verbosity=2)

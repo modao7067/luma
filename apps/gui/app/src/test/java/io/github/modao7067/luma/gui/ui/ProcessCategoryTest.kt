@@ -636,4 +636,17 @@ class ProcessCategoryTest {
         assertTrue(failedTool.hasToolErrorOutput)
         assertFalse(failedCommand.hasToolErrorOutput)
     }
+
+    @Test fun grokAndOpenCodeMediaGenerationToolsUseImageCategory() {
+        listOf("image_gen", "image_edit", "video_gen", "image_to_video", "reference_to_video", "ImageGen", "ImageEdit", "VideoGen", "ImageToVideo", "ReferenceToVideo").forEach { name ->
+            assertEquals(ProcessCategory.Image, processCategory(named(name), "Grok Build"))
+            assertEquals(ProcessCategory.Image, processCategory(named(name).copy(toolKind = "other"), "Grok Build"))
+        }
+        listOf("image_gen", "image_edit", "video_gen", "image_to_video", "reference_to_video").forEach { kind ->
+            assertEquals(ProcessCategory.Image, processCategory(named("custom").copy(toolKind = kind), "Grok Build"))
+        }
+        assertEquals(ProcessCategory.Image, processCategory(named("generate_image"), "OpenCode"))
+        assertEquals(ProcessCategory.Image, processCategory(named("generate_video"), "OpenCode"))
+        assertEquals(ProcessCategory.Tool, processCategory(named("read").copy(toolKind = "other"), "DeepSeek Harness"))
+    }
 }

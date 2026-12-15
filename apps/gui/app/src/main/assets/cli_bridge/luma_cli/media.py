@@ -31,9 +31,17 @@ def media_blocks(value):
     elif kind in ("file", "attachment", "resource_link"):
         source = value.get("uri") or value.get("url") or value.get("path")
     elif kind == "image_url":
-        source = value.get("image_url")
+        source = value.get("image_url") if "image_url" in value else value.get("imageUrl")
         if isinstance(source, dict): source = source.get("url")
         mime = mime or "image/*"
+    elif kind == "video_url":
+        source = value.get("video_url") if "video_url" in value else value.get("videoUrl")
+        if isinstance(source, dict): source = source.get("url")
+        mime = mime or "video/*"
+    elif kind == "audio_url":
+        source = value.get("audio_url") if "audio_url" in value else value.get("audioUrl")
+        if isinstance(source, dict): source = source.get("url")
+        mime = mime or "audio/*"
     elif kind == "resource":
         resource = value.get("resource") or {}
         mime = resource.get("mimeType") or mime
@@ -174,4 +182,4 @@ def display_tool_output(content=None, raw_output=None):
 def display_object(value):
     if isinstance(value, list): return [display_object(v) for v in value]
     if not isinstance(value, dict): return value
-    return {k: tr("[附件数据]", "[attachment data]") if isinstance(v, str) and len(v) > 256 and (k in ("data", "blob", "image_url", "imageUrl", "audioUrl") or v.startswith("data:")) else display_object(v) for k, v in value.items()}
+    return {k: tr("[附件数据]", "[attachment data]") if isinstance(v, str) and len(v) > 256 and (k in ("data", "blob", "image_url", "imageUrl", "audio_url", "audioUrl", "video_url", "videoUrl") or v.startswith("data:")) else display_object(v) for k, v in value.items()}

@@ -23,6 +23,7 @@ internal object ManagedSessionPolicy {
         nativeProtocol: String? = null,
         externalSocket: String? = null,
         initialPermission: String = "",
+        initialPreset: String = "",
     ): SessionRecord {
         io.github.modao7067.luma.gui.runtime.ExternalCodexPolicy.validateAttachment(cli, environment, threadId, externalSocket)
         val nativeTitle = title.isBlank()
@@ -31,11 +32,14 @@ internal object ManagedSessionPolicy {
         val normalizedPermission = initialPermission.trim().takeIf {
             threadId == null && cli == "Antigravity" && protocol == "antigravity-agy-acp" && it.isNotEmpty() && it != "plan"
         }.orEmpty()
+        val normalizedPreset = initialPreset.trim().takeIf {
+            threadId == null && cli == "DeepSeek Harness" && it.isNotEmpty()
+        }.orEmpty()
         return SessionRecord(id, title.trim().ifEmpty { SessionTitlePolicy.unnamed }, environment, cwd.trim(), model,
             threadId = threadId, needsName = externalSocket == null && (threadId == null || !nativeTitle),
             requireLoaded = threadId != null, cli = cli, useNativeTitle = nativeTitle,
             manualTitle = title.trim().takeIf { it.isNotEmpty() }, nativeProtocol = protocol, externalSocket = externalSocket,
-            initialPermission = normalizedPermission)
+            initialPermission = normalizedPermission, initialPreset = normalizedPreset)
     }
 
     fun acceptLoaded(record: SessionRecord, loaded: Set<String>) {

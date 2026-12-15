@@ -2024,6 +2024,7 @@ internal fun FullFileInlineDiffView(
     val mergedLines = remember(fullText, rawDiff, safeStartLine) {
         mergeFullFileWithUnifiedDiff(fullText, rawDiff, safeStartLine)
     }
+    val mergedIntraline = remember(mergedLines) { computeFullFileIntralineDiff(mergedLines) }
     val chunks = remember(mergedLines) { buildFullFileDiffChunks(mergedLines) }
     val maxLineNumber = remember(mergedLines) {
         mergedLines.maxOfOrNull { maxOf(it.oldLine ?: 0, it.newLine ?: 0) } ?: 1
@@ -2035,10 +2036,12 @@ internal fun FullFileInlineDiffView(
     val borderColor = nativeDetailTopBarBorderColor(colors)
     val addBarColor = diffPalette.added
     val delBarColor = diffPalette.removed
-    val addRowBg = addBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val delRowBg = delBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val addGutterBg = addBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
-    val delGutterBg = delBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
+    val addRowBg = diffRowBgColor(addBarColor, dark)
+    val delRowBg = diffRowBgColor(delBarColor, dark)
+    val addGutterBg = diffGutterBgColor(addBarColor, dark)
+    val delGutterBg = diffGutterBgColor(delBarColor, dark)
+    val addEmphasisBg = diffEmphasisBgColor(addBarColor, dark)
+    val delEmphasisBg = diffEmphasisBgColor(delBarColor, dark)
     val focusHighlightColor = codeFocusHighlightColor(colors)
     val focusBarColor = codeFocusBarColor(colors)
 
@@ -2270,12 +2273,15 @@ internal fun FullFileInlineDiffView(
                                 },
                         )
                         val rowBgModifier = Modifier.drawBehind {
+                            val padStartPx = 8.dp.toPx()
+                            val cornerPx = 3.dp.toPx()
                             val fallbackH = metrics.lineStepPx.toFloat()
                             val layout = chunkLayout
                             val hasLayout = layout != null && layout.lineCount > 0
                             val textLen = chunk.text.length
                             for (localIdx in 0 until lineCountInChunk) {
-                                val dLine = mergedLines[chunk.startLine + localIdx]
+                                val globalIdx = chunk.startLine + localIdx
+                                val dLine = mergedLines[globalIdx]
                                 val focused = focusLineRange != null &&
                                     dLine.kind == FullFileDiffLineKind.CONTEXT &&
                                     dLine.newLine != null &&
@@ -2302,6 +2308,21 @@ internal fun FullFileInlineDiffView(
                                     bottom = top + fallbackH
                                 }
                                 drawRect(rowBg, Offset(0f, top), Size(size.width, (bottom - top).coerceAtLeast(1f)))
+                                if (hasLayout && dLine.kind != FullFileDiffLineKind.CONTEXT && mergedIntraline.hasRanges(globalIdx)) {
+                                    val emphasis = if (dLine.kind == FullFileDiffLineKind.ADDED) addEmphasisBg else delEmphasisBg
+                                    drawIntralineEmphasis(
+                                        layout = layout!!,
+                                        intraline = mergedIntraline,
+                                        globalLineIdx = globalIdx,
+                                        lineStartInText = chunk.lineStarts[localIdx],
+                                        lineEndInText = chunk.lineEnds[localIdx],
+                                        prefixChars = 0,
+                                        emphasisColor = emphasis,
+                                        padStartPx = padStartPx,
+                                        padTopPx = 0f,
+                                        cornerRadiusPx = cornerPx,
+                                    )
+                                }
                             }
                         }
                         if (wrapLines) {
@@ -2363,6 +2384,8 @@ private sealed class LazyDiffRow(val key: String) {
         val chunkIdx: Int,
         val language: String,
         val lines: List<DiffLine>,
+        val intraline: IntralineDiffIndex,
+        val lineOffsetInHunk: Int,
         val gutterWidthDp: Dp,
         val isFirstInHunk: Boolean,
         val isLastInHunk: Boolean,
@@ -2407,10 +2430,12 @@ private fun LazyDiffDocumentView(
     val hunkBandBg = if (dark) Color(0xFF1A1A19) else Color(0xFFF4F3F1)
     val addBarColor = diffPalette.added
     val delBarColor = diffPalette.removed
-    val addRowBg = addBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val delRowBg = delBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val addGutterBg = addBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
-    val delGutterBg = delBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
+    val addRowBg = diffRowBgColor(addBarColor, dark)
+    val delRowBg = diffRowBgColor(delBarColor, dark)
+    val addGutterBg = diffGutterBgColor(addBarColor, dark)
+    val delGutterBg = diffGutterBgColor(delBarColor, dark)
+    val addEmphasisBg = diffEmphasisBgColor(addBarColor, dark)
+    val delEmphasisBg = diffEmphasisBgColor(delBarColor, dark)
     val focusHighlightColor = codeFocusHighlightColor(colors)
     val focusBarColor = codeFocusBarColor(colors)
 
@@ -2422,6 +2447,12 @@ private fun LazyDiffDocumentView(
             fontFeatureSettings = "tnum",
             color = viewerMutedPivot.copy(alpha = if (dark) 0.85f else 0.78f),
         )
+    }
+    val addGutterNumStyle = remember(gutterNumStyle, addBarColor) {
+        gutterNumStyle.copy(color = addBarColor.copy(alpha = 0.88f))
+    }
+    val delGutterNumStyle = remember(gutterNumStyle, delBarColor) {
+        gutterNumStyle.copy(color = delBarColor.copy(alpha = 0.80f))
     }
     val metrics = rememberCodeTextMetrics(codeStyle)
     val gutterMeasurer = rememberTextMeasurer(cacheSize = 256)
@@ -2448,6 +2479,7 @@ private fun LazyDiffDocumentView(
                     if (hunkIdx > 0) {
                         add(LazyDiffRow.HunkHeader(fileIdx, hunkIdx, hunk.headerLabel))
                     }
+                    val hunkIntraline = computeIntralineDiff(hunk.diffLines)
                     val total = hunk.diffLines.size
                     var start = 0
                     var chunkIdx = 0
@@ -2460,6 +2492,8 @@ private fun LazyDiffDocumentView(
                                 chunkIdx = chunkIdx,
                                 language = file.language,
                                 lines = hunk.diffLines.subList(start, end),
+                                intraline = hunkIntraline,
+                                lineOffsetInHunk = start,
                                 gutterWidthDp = gutterWidthDp,
                                 isFirstInHunk = start == 0,
                                 isLastInHunk = end >= total,
@@ -2720,9 +2754,7 @@ private fun LazyDiffDocumentView(
                                             val gw = gutterW.toPx()
                                             val divW = dividerDp.toPx().coerceAtLeast(1f)
                                             val barW = 2.dp.toPx()
-                                            val colPad = 3.dp.toPx()
-                                            val colGap = 3.dp.toPx()
-                                            val singleColW = ((gw - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                                            val colPad = 4.dp.toPx()
                                             val padTopF = topPadDp.toPx()
                                             val fallbackH = metrics.lineStepPx.toFloat()
                                             val layout = chunkLayout
@@ -2770,15 +2802,14 @@ private fun LazyDiffDocumentView(
                                                     drawRect(focusHighlightColor, Offset(0f, top), Size(gw, rowH))
                                                     drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
                                                 }
-                                                dLine.oldLine?.let { oldNum ->
-                                                    val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                                    val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
-                                                    val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                                    drawText(m, topLeft = Offset(x, y))
-                                                }
-                                                dLine.newLine?.let { newNum ->
-                                                    val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                                    val x = (gw - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                                                diffDisplayLineNumber(dLine)?.let { lineNum ->
+                                                    val numStyle = when (dLine.kind) {
+                                                        DiffLineKind.DELETION -> delGutterNumStyle
+                                                        DiffLineKind.ADDITION -> addGutterNumStyle
+                                                        DiffLineKind.CONTEXT -> gutterNumStyle
+                                                    }
+                                                    val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+                                                    val x = (gw - colPad - m.size.width).coerceAtLeast(barW + 2f)
                                                     val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                                     drawText(m, topLeft = Offset(x, y))
                                                 }
@@ -2788,12 +2819,15 @@ private fun LazyDiffDocumentView(
                                 )
                                 val rowBgModifier = Modifier.drawBehind {
                                     val padTopF = topPadDp.toPx()
+                                    val padStartPx = 8.dp.toPx()
+                                    val cornerPx = 3.dp.toPx()
                                     val fallbackH = metrics.lineStepPx.toFloat()
                                     val layout = chunkLayout
                                     val hasLayout = layout != null && layout.lineCount > 0
                                     val textLen = annotated.length
                                     for (localIdx in chunkLines.indices) {
                                         val dLine = chunkLines[localIdx]
+                                        val hunkLineIdx = row.lineOffsetInHunk + localIdx
                                         val focused = activeFocusRange != null && (
                                             (dLine.newLine != null && dLine.newLine in activeFocusRange) ||
                                                 (dLine.newLine == null && dLine.oldLine != null && dLine.oldLine in activeFocusRange)
@@ -2823,6 +2857,21 @@ private fun LazyDiffDocumentView(
                                         drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
                                         if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                             drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                        }
+                                        if (hasLayout && dLine.kind != DiffLineKind.CONTEXT && row.intraline.hasRanges(hunkLineIdx)) {
+                                            val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
+                                            drawIntralineEmphasis(
+                                                layout = layout!!,
+                                                intraline = row.intraline,
+                                                globalLineIdx = hunkLineIdx,
+                                                lineStartInText = starts[localIdx],
+                                                lineEndInText = ends[localIdx],
+                                                prefixChars = 2,
+                                                emphasisColor = emphasis,
+                                                padStartPx = padStartPx,
+                                                padTopPx = padTopF,
+                                                cornerRadiusPx = cornerPx,
+                                            )
                                         }
                                     }
                                 }

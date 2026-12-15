@@ -327,4 +327,52 @@ console.log(JSON.stringify({{
         s.event({'type':'message_start','message':{'id':'m2','role':'assistant','content':[]}})
         s.event({'type':'message_update','_messageId':'m2','assistantMessageEvent':{'type':'toolcall_start','contentIndex':0,'id':'tc2','toolName':'write'}})
         self.assertEqual(s.rows['tool-tc2']['toolName'],'write');self.assertEqual(s.rows['tool-tc2']['status'],'running')
+    def test_pi_refresh_while_running_never_appends_earlier_compaction_into_active_turn(self):
+        import subprocess
+        from unittest.mock import patch
+        from luma_cli.pi_native import PiNativeSession
+        s = PiNativeSession({'cli': 'pi', 'cwd': '/tmp', 'nativeId': 'pi-n1'}, lambda: None)
+        s.project({'id': 'old-1', 'role': 'user', 'content': 'before compact'}, 'old-1')
+        s.project({'id': 'kept-1', 'role': 'user', 'content': 'kept turn'}, 'kept-1')
+        s.event({'type': 'agent_start'})
+        s.event({'type': 'message_start', 'message': {'id': 'u2', 'role': 'user', 'content': 'current prompt'}})
+        s.event({'type': 'message_start', 'message': {'id': 'a2', 'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'checking'}], 'timestamp': 1797318343956}})
+        s.event({'type': 'tool_execution_start', 'toolCallId': 'call_bash_1', 'toolName': 'bash', 'args': {'command': 'echo hi'}, 'timestamp': 1797318344000})
+        s.event({'type': 'tool_execution_update', 'toolCallId': 'call_bash_1', 'toolName': 'bash', 'partialResult': {'content': [{'type': 'text', 'text': 'running output'}]}})
+        compacted_messages = [
+            {'id': '4e1db9a6', 'role': 'compactionSummary', 'summary': 'earlier summary', 'timestamp': 1797318088514},
+            {'id': 'kept-1', 'role': 'user', 'content': 'kept turn', 'timestamp': 1797073235298},
+            {'id': 'u2', 'role': 'user', 'content': 'current prompt', 'timestamp': 1797318269324},
+            {'id': 'a2', 'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': 'checking'},
+                {'type': 'toolCall', 'id': 'call_bash_1', 'name': 'bash', 'arguments': {'command': 'echo hi'}},
+            ], 'timestamp': 1797318343956},
+        ]
+        s._apply_messages_snapshot(compacted_messages)
+        keys = list(s.rows.keys())
+        self.assertEqual(keys[0], '4e1db9a6')
+        self.assertNotIn('old-1', keys)
+        self.assertLess(keys.index('4e1db9a6'), keys.index('kept-1'))
+        self.assertLess(keys.index('u2'), keys.index('tool-call_bash_1'))
+        self.assertEqual(s.rows['tool-call_bash_1']['status'], 'running')
+        self.assertEqual(s.rows['tool-call_bash_1']['outcome'], 'running output')
+
+        with patch.object(s, '_schedule_post_compaction_sync') as sync_mock:
+            s.event({'type': 'compaction_start', 'reason': 'manual'})
+            s.event({'type': 'compaction_end', 'reason': 'manual', 'aborted': False, 'willRetry': False})
+            sync_mock.assert_called_once()
+
+        script = (
+            "import {observeMessages} from './apps/gui/app/src/main/assets/cli_bridge/native/message-identity.mjs';"
+            "const entries=[{type:'compaction',id:'4e1db9a6',timestamp:'2026-12-15T07:01:28.514Z',summary:'sum'}];"
+            "let msgs=[{role:'compactionSummary',summary:'sum',timestamp:Date.parse('2026-12-15T07:01:28.514Z')}];"
+            "const session={agent:{prompt:()=>{},steer:()=>{},followUp:()=>{}},subscribe:()=>()=>{},sessionManager:{getEntries:()=>entries},get messages(){return msgs;}};"
+            "const obs=observeMessages(session,{entries:{},settle:()=>{}},()=>{});"
+            "const id1=obs.messages()[0].id;"
+            "msgs=[{role:'compactionSummary',summary:'sum',timestamp:Date.parse('2026-12-15T07:01:28.514Z')}];"
+            "const id2=obs.messages()[0].id;"
+            "if(id1!=='4e1db9a6'||id2!=='4e1db9a6'){console.error(id1,id2);process.exit(1);}"
+        )
+        res = subprocess.run(['node', '--input-type=module', '-e', script], cwd=str(pathlib.Path(__file__).resolve().parents[3]), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
 if __name__=='__main__':unittest.main(verbosity=2)

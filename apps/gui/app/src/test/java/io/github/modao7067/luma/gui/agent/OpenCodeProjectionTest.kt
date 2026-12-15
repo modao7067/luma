@@ -172,4 +172,71 @@ class OpenCodeProjectionTest {
         assertEquals(1760000001000L, stillRunning[0].timestampMs)
         assertEquals(0L, stillRunning[0].completedAtMs)
     }
+
+    @Test fun syntheticShellSkillAndSystemMessagesProjectWithRealMediaPaths() {
+        val syntheticImg = OpenCodeProjection.message(JSONObject(
+            """{"id":"syn_img","type":"synthetic","text":"Saved image: /tmp/opencode/out_123.png (1024x1024)","metadata":{"source":"generate_image","path":"/tmp/opencode/out_123"}}""",
+        ))
+        assertEquals(1, syntheticImg.size)
+        assertEquals("assistant", syntheticImg[0].role)
+        assertEquals("attachment", syntheticImg[0].kind)
+        assertEquals(listOf("/tmp/opencode/out_123.png"), syntheticImg[0].media.map { it.source })
+        assertEquals(listOf("image/*"), syntheticImg[0].media.map { it.mimeType })
+
+        val syntheticVideo = OpenCodeProjection.message(JSONObject(
+            """{"id":"syn_vid","type":"synthetic","text":"Generated video saved to /tmp/opencode/clip.mp4","metadata":{"source":"generate_video","path":"/tmp/opencode/clip"}}""",
+        ))
+        assertEquals(1, syntheticVideo.size)
+        assertEquals("assistant", syntheticVideo[0].role)
+        assertEquals("attachment", syntheticVideo[0].kind)
+        assertEquals(listOf("/tmp/opencode/clip.mp4"), syntheticVideo[0].media.map { it.source })
+        assertEquals(listOf("video/*"), syntheticVideo[0].media.map { it.mimeType })
+
+        val syntheticSubagent = OpenCodeProjection.message(JSONObject(
+            """{"id":"syn_sub","type":"synthetic","text":"Subagent finished","metadata":{"source":"subagent"}}""",
+        ))
+        assertTrue(syntheticSubagent.isEmpty())
+
+        val syntheticShell = OpenCodeProjection.message(JSONObject(
+            """{"id":"syn_sh","type":"synthetic","text":"exit 0\nok","metadata":{"source":"shell","command":"echo ok","state":"completed"}}""",
+        ))
+        assertEquals(1, syntheticShell.size)
+        assertEquals("tool", syntheticShell[0].role)
+        assertEquals("shell", syntheticShell[0].toolName)
+        assertEquals("echo ok", JSONObject(syntheticShell[0].input).getString("command"))
+
+        val shellMsg = OpenCodeProjection.message(JSONObject(
+            """{"id":"sh1","type":"shell","command":"ls -la","output":"README.md","exitCode":0}""",
+        ))
+        assertEquals(1, shellMsg.size)
+        assertEquals("tool", shellMsg[0].role)
+        assertEquals("shell", shellMsg[0].toolName)
+        assertEquals("ls -la", JSONObject(shellMsg[0].input).getString("command"))
+        assertEquals("README.md", shellMsg[0].detail)
+        assertEquals("succeeded", shellMsg[0].outcome)
+        assertEquals(0, shellMsg[0].commandExitCode)
+
+        val shellFail = OpenCodeProjection.message(JSONObject(
+            """{"id":"sh2","type":"shell","command":"false","output":"err","exitCode":1}""",
+        ))
+        assertEquals("failed", shellFail.single().outcome)
+        assertEquals(1, shellFail.single().commandExitCode)
+
+        val skillMsg = OpenCodeProjection.message(JSONObject(
+            """{"id":"sk1","type":"skill","name":"android-cli","text":"Loaded skill body"}""",
+        ))
+        assertEquals(1, skillMsg.size)
+        assertEquals("tool", skillMsg[0].role)
+        assertEquals("notice", skillMsg[0].kind)
+        assertEquals("Skill · android-cli", skillMsg[0].text)
+        assertEquals("Loaded skill body", skillMsg[0].detail)
+
+        val sysMsg = OpenCodeProjection.message(JSONObject(
+            """{"id":"sys1","type":"system","text":"Context compacted."}""",
+        ))
+        assertEquals(1, sysMsg.size)
+        assertEquals("tool", sysMsg[0].role)
+        assertEquals("notice", sysMsg[0].kind)
+        assertEquals("Context compacted.", sysMsg[0].detail)
+    }
 }

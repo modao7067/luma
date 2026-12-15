@@ -53,6 +53,7 @@ data class SessionRecord(
     var unread: Boolean = false,
     val processDurations: MutableMap<String, Long> = linkedMapOf(),
     val initialPermission: String = "",
+    val initialPreset: String = "",
 )
 data class StoredSubmission(
     val id: String, val text: String, val images: List<StoredImage> = emptyList(), val skills: List<DraftSkill> = emptyList(),
@@ -139,7 +140,8 @@ internal fun decodeSessionIndex(root: JSONObject): List<SessionRecord> {
                 !value.has("initialNativeTitle") && value.optBoolean("needsName", value.stringOrNull("threadId") == null) &&
                     !value.optBoolean("useNativeTitle") && it.isNotEmpty()
             },
-            initialPermission = value.optString("initialPermission")).also { record ->
+            initialPermission = value.optString("initialPermission"),
+            initialPreset = value.optString("initialPreset")).also { record ->
                 if (value.has("manualTitle")) record.manualTitle = value.stringOrNull("manualTitle")?.takeIf { it.isNotBlank() }
                 if (value.has("nativeTitle")) record.nativeTitle = SessionTitlePolicy.validNativeTitle(record.cli, value.stringOrNull("nativeTitle"))
                 record.messageTitle = value.stringOrNull("messageTitle")?.takeIf { it.isNotBlank() }
@@ -183,6 +185,7 @@ internal fun encodeSessionIndex(records: Collection<SessionRecord>): JSONObject 
             "manualTitle" to r.manualTitle, "nativeTitle" to r.nativeTitle, "messageTitle" to r.messageTitle,
             "initialNativeTitle" to r.initialNativeTitle,
             "initialPermission" to r.initialPermission.takeIf { it.isNotBlank() },
+            "initialPreset" to r.initialPreset.takeIf { it.isNotBlank() },
             "draftRevision" to r.draftRevision, "submissionDraftRevision" to r.submissionDraftRevision,
             "submissionState" to r.submissionState, "submissionDeadlineMs" to r.submissionDeadlineMs, "submissionRecovery" to r.submissionRecovery,
             "submissionExternal" to r.submissionExternal,

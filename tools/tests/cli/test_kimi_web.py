@@ -1244,5 +1244,71 @@ class KimiWebTest(unittest.TestCase):
             self.assertEqual(legacy_rows['lf1']['timestampMs'], 1775037602000)
             self.assertEqual(legacy_rows['lf1']['completedAtMs'], 1775037604000)
 
+    def test_tool_call_media_and_plan_review_approval_roundtrip(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = self.session(root)
+            s.api.files['att-1'] = ('pic.png', 'image/png', b'\x89PNG\r\n\x1a\n')
+            rows = s.project_turns({
+                'turns': [{
+                    'turn_id': 't-media',
+                    'status': 'ended',
+                    'outcome': 'completed',
+                    'items': [
+                        {'type': 'user_message', 'item_id': 'u1', 'prompt_ids': ['p1'], 'origin': {'kind': 'user'}, 'text': 'read img'},
+                        {
+                            'type': 'tool_call', 'item_id': 'tc-img', 'name': 'ReadMediaFile', 'status': 'ended', 'outcome': 'completed',
+                            'input': {'path': '/tmp/pic.png'},
+                            'media': [{'kind': 'image', 'file_id': 'att-1', 'name': 'pic.png'}],
+                        },
+                    ],
+                }]
+            })
+            self.assertEqual(len(rows['tc-img']['media']), 1)
+            self.assertEqual(rows['tc-img']['media'][0]['name'], 'pic.png')
+
+            s.project_requests({'interactions': [
+                {
+                    'interactionId': 'plan-req-1',
+                    'interactionKind': 'approval',
+                    'state': 'pending',
+                    'toolCallId': 'tc-plan',
+                    'request': {
+                        'tool_name': 'ExitPlanMode',
+                        'tool_input_display': {
+                            'kind': 'plan_review',
+                            'path': '/tmp/plan.md',
+                            'plan': '# Plan\n1. Fix bridge',
+                            'options': [{'label': 'Approve & implement'}, {'label': 'Approve without edits'}],
+                        },
+                    },
+                }
+            ]})
+            req = s.data['requests'][-1]
+            self.assertIn('/tmp/plan.md', req['body'])
+            self.assertIn('# Plan', req['body'])
+            self.assertEqual(req['questions'][0]['options'][:2], ['Approve & implement', 'Approve without edits'])
+            s.answer({'id': 'plan-req-1', 'choice': 'submit', 'answers': {'decision': ['opt:Approve & implement']}})
+            method, path, body = s.api.calls[-1]
+            self.assertEqual((method, path), ('POST', '/sessions/native/interactions/plan-req-1'))
+            self.assertEqual(body['decision'], 'approved')
+            self.assertEqual(body['selected_label'], 'Approve & implement')
+
+            s.project_requests({'interactions': [
+                {
+                    'interactionId': 'plan-req-2',
+                    'interactionKind': 'approval',
+                    'state': 'pending',
+                    'toolCallId': 'tc-plan-2',
+                    'request': {
+                        'tool_name': 'ExitPlanMode',
+                        'tool_input_display': {'kind': 'plan_review', 'plan': '# Plan 2'},
+                    },
+                }
+            ]})
+            s.answer({'id': 'plan-req-2', 'choice': 'submit', 'answers': {'decision': ['Please add tests first']}})
+            _, _, body2 = s.api.calls[-1]
+            self.assertEqual(body2['decision'], 'rejected')
+            self.assertEqual(body2['feedback'], 'Please add tests first')
+
 if __name__ == '__main__':
     unittest.main()

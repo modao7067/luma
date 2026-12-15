@@ -8,6 +8,7 @@ from .transport import Rejected
 class QoderSession(AcpSession):
     replay_release = True
     release_empty = True
+    supports_forms = True
     argv = ["qoder", "--acp"]
     desired_model_on_create = True
 

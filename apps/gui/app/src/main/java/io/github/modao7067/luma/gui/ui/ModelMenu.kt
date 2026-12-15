@@ -45,27 +45,36 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
             view.speed.isBlank() && speeds.any { it.id == "default" } -> "default"
             else -> view.speed
         }
+        val presets = view.presets
         val rows = buildList {
             add("模型" to (model?.label ?: view.summary.model))
             add("思考强度" to view.effort)
             if (speeds.isNotEmpty()) add("速度" to (speeds.find { it.id == selectedSpeed }?.label ?: view.speed))
+            if (presets.isNotEmpty()) add("Agent 预设" to (presets.find { it.id == view.preset }?.label ?: view.preset))
         }
         rows.forEach { (name, value) ->
             val icon = when (name) {
                 "模型" -> MenuSymbol.MODEL
                 "思考强度" -> MenuSymbol.THINKING
+                "Agent 预设" -> MenuSymbol.PRESET
                 else -> MenuSymbol.SPEED
             }
             val currentProvider = if (name == "模型" && '/' in view.summary.model) view.summary.model.substringBefore('/') else ""
+            val rowBadge = when (name) {
+                "模型" -> currentProvider
+                "Agent 预设" -> if (!view.presetChangeable) tr("已锁定", "Locked") else ""
+                else -> ""
+            }
             ActionMenuItem(
                 label = when (name) {
                     "模型" -> tr("模型", "Model")
                     "思考强度" -> if (view.summary.cli == "OpenCode") tr("思考强度 / 变体", "Reasoning / Variant") else tr("思考强度", "Reasoning effort")
+                    "Agent 预设" -> tr("Agent 预设", "Agent preset")
                     else -> tr("速度", "Speed")
                 },
                 icon = icon,
                 description = value,
-                badge = currentProvider,
+                badge = rowBadge,
                 badgeOnDescription = name == "模型",
                 trailing = if (section == name) MenuSymbol.UP else MenuSymbol.DOWN,
                 enabled = true,
@@ -85,7 +94,16 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
                     val options = when (name) {
                         "模型" -> remember(state.models) { state.models.distinctBy { it.id }.map { RequestChoice(it.id, it.label) } }
                         "思考强度" -> remember(model?.efforts) { model?.efforts.orEmpty().distinct().map { RequestChoice(it, it) } }
+                        "Agent 预设" -> remember(presets) { presets.distinctBy { it.id } }
                         else -> remember(model?.speeds) { model?.speeds.orEmpty().distinctBy { it.id } }
+                    }
+                    if (name == "Agent 预设" && !view.presetChangeable) {
+                        Text(
+                            tr("开始对话前可切换，本任务开始后已锁定", "Switchable before starting; locked once the task begins"),
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (options.isEmpty()) {
                         Text(
@@ -99,6 +117,7 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
                             val selected = when (name) {
                                 "模型" -> view.summary.model
                                 "思考强度" -> view.effort
+                                "Agent 预设" -> view.preset
                                 else -> selectedSpeed
                             }
                             val providerId = if (name == "模型" && '/' in option.id) option.id.substringBefore('/') else ""
@@ -108,7 +127,7 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
                                 badge = providerId,
                                 selected = option.id == selected,
                                 selectionAtStart = name == "模型",
-                                enabled = idle,
+                                enabled = idle && (name != "Agent 预设" || view.presetChangeable),
                                 onClick = {
                                     when (name) {
                                         "模型" -> actions.configure(
@@ -117,6 +136,7 @@ internal fun ModelMenu(expanded: Boolean, dismiss: () -> Unit, state: CockpitSta
                                                 ?: state.models.find { it.id == option.id }?.defaultEffort.orEmpty(),
                                         )
                                         "思考强度" -> actions.configure(view.summary.model, option.id)
+                                        "Agent 预设" -> actions.configurePreset(option.id)
                                         else -> actions.configureSpeed(option.id)
                                     }
                                     dismiss()

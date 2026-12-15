@@ -37,6 +37,36 @@ object OpenCodeProjection {
         if (!MediaProjection.isAllowedProjectedSource(source)) return null
         return MediaResource(source, file.optString("name"), mime)
     }
+    private val syntheticSavedMediaRegex = Regex(
+        """(?:Saved\s+(?:image|video)\s*(?::|to|at)\s*|saved\s+(?:to|at)\s+)([^\r\n]+?)(?:\s+\([^\r\n)]*\))?\.?(?=$|\r|\n)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val mediaExtensionRegex = Regex(
+        """\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|webm|mov|mkv|avi|m4v)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private fun extractSyntheticMedia(text: String, metaPath: String, isVideo: Boolean): List<MediaResource> {
+        val paths = LinkedHashSet<String>()
+        syntheticSavedMediaRegex.findAll(text).forEach { match ->
+            val cand = match.groupValues[1].trim().trimEnd('.', ',', ';', ')', '"', '\'', '`')
+            if (cand.isNotBlank()) paths.add(cand)
+        }
+        if (paths.isEmpty()) {
+            text.lineSequence().forEach { line ->
+                val trimmed = line.trim().trim('"', '\'', '`').trimEnd('.', ',', ';')
+                if ((trimmed.startsWith("/") || trimmed.startsWith("file://")) && mediaExtensionRegex.containsMatchIn(trimmed)) {
+                    paths.add(trimmed)
+                }
+            }
+        }
+        if (paths.isEmpty() && metaPath.isNotBlank() && mediaExtensionRegex.containsMatchIn(metaPath)) {
+            paths.add(metaPath)
+        }
+        val defaultMime = if (isVideo) "video/*" else "image/*"
+        return paths.filter(MediaProjection::isAllowedProjectedSource).map { path ->
+            MediaResource(path, path.substringAfterLast('/'), defaultMime)
+        }
+    }
     private fun extractMetadataPatch(metadata: JSONObject?): String {
         val files = metadata?.optJSONArray("files") ?: return ""
         val patches = ArrayList<String>(files.length())
@@ -137,6 +167,75 @@ object OpenCodeProjection {
             })
             "compaction" -> listOf(ConversationItem(id, "tool", tr("上下文压缩", "Context compaction"), m.optString("summary"), kind = "compaction",
                 timestampMs = mCreated, completedAtMs = if (mCompleted > 0L) mCompleted else mCreated))
+            "synthetic" -> {
+                val meta = m.optJSONObject("metadata")
+                val source = meta?.optString("source").orEmpty()
+                if (source == "subagent") emptyList()
+                else {
+                    val body = m.optString("text").trim()
+                    val state = meta?.optString("state").orEmpty()
+                    val outcome = when (state) {
+                        "error", "failed" -> "failed"
+                        "cancelled", "aborted" -> "cancelled"
+                        "running", "pending" -> "running"
+                        else -> "succeeded"
+                    }
+                    val doneAt = if (outcome == "running") 0L else if (mCompleted > 0L) mCompleted else mCreated
+                    when (source) {
+                        "generate_image", "generate_video" -> {
+                            val media = extractSyntheticMedia(body, meta?.stringOrNull("path").orEmpty().trim(), source == "generate_video")
+                            if (media.isNotEmpty()) {
+                                listOf(ConversationItem(id, "assistant", body, media = media, kind = "attachment", status = "completed", timestampMs = mCreated))
+                            } else if (body.isNotEmpty()) {
+                                listOf(ConversationItem(id, "tool", source, detail = body, status = state, kind = "tool", toolName = source, outcome = outcome, timestampMs = mCreated, completedAtMs = doneAt))
+                            } else emptyList()
+                        }
+                        "shell" -> {
+                            val command = meta?.stringOrNull("command").orEmpty().trim()
+                            if (command.isEmpty() && body.isEmpty()) emptyList()
+                            else listOf(ConversationItem(id, "tool", command.ifEmpty { tr("后台命令", "Background shell") }, detail = body, status = state, kind = "tool",
+                                toolName = "shell", toolKind = "execute", input = if (command.isNotEmpty()) obj("command" to command).toString() else "",
+                                outcome = outcome, timestampMs = mCreated, completedAtMs = doneAt))
+                        }
+                        else -> if (body.isEmpty()) emptyList()
+                        else listOf(ConversationItem(id, "tool", source.ifBlank { tr("系统通知", "Notice") }, detail = body, status = state, kind = "notice",
+                            outcome = outcome, timestampMs = mCreated, completedAtMs = doneAt))
+                    }
+                }
+            }
+            "shell" -> {
+                val meta = m.optJSONObject("metadata")
+                val command = (m.stringOrNull("command") ?: meta?.stringOrNull("command")).orEmpty().trim()
+                val output = (m.stringOrNull("output") ?: m.stringOrNull("text")).orEmpty()
+                val exitCode = if (m.has("exitCode") && !m.isNull("exitCode")) m.optInt("exitCode") else null
+                val status = m.optString("status")
+                val outcome = when {
+                    status == "running" || status == "pending" -> "running"
+                    status == "error" || status == "failed" || (exitCode != null && exitCode != 0) -> "failed"
+                    status == "cancelled" || status == "aborted" -> "cancelled"
+                    else -> "succeeded"
+                }
+                if (command.isEmpty() && output.isBlank()) emptyList()
+                else listOf(ConversationItem(id, "tool", command.ifEmpty { "shell" }, detail = output, status = status, kind = "tool",
+                    toolName = "shell", toolKind = "execute", input = if (command.isNotEmpty()) obj("command" to command).toString() else "",
+                    outcome = outcome, timestampMs = mCreated,
+                    completedAtMs = if (outcome == "running") 0L else if (mCompleted > 0L) mCompleted else mCreated,
+                    commandExitCode = exitCode))
+            }
+            "skill" -> {
+                val meta = m.optJSONObject("metadata")
+                val skillName = (m.stringOrNull("name") ?: meta?.stringOrNull("name") ?: m.stringOrNull("skill")).orEmpty().trim()
+                val body = m.optString("text").trim()
+                if (skillName.isEmpty() && body.isEmpty()) emptyList()
+                else listOf(ConversationItem(id, "tool", if (skillName.isNotEmpty()) "Skill · $skillName" else "Skill", detail = body, kind = "notice",
+                    outcome = "succeeded", timestampMs = mCreated, completedAtMs = if (mCompleted > 0L) mCompleted else mCreated))
+            }
+            "system" -> {
+                val body = m.optString("text").trim()
+                if (body.isEmpty()) emptyList()
+                else listOf(ConversationItem(id, "tool", tr("系统消息", "System"), detail = body, kind = "notice",
+                    outcome = "succeeded", timestampMs = mCreated, completedAtMs = if (mCompleted > 0L) mCompleted else mCreated))
+            }
             else -> emptyList()
         }
     }

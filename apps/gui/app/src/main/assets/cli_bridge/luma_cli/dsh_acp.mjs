@@ -21,28 +21,50 @@ const TOOL_KINDS = {
   web_fetch: 'fetch', web_search: 'fetch', session_event_read: 'read',
 };
 
-const PRESET_CATALOG = Object.freeze([
-  {
-    id: 'standard',
-    name: 'Standard',
-    description: 'Default DeepSeek Harness agent preset with native tool calling.',
-  },
-  {
-    id: 'ptc',
-    name: 'PTC (Programmatic Tool Calling)',
-    description: 'Execute TypeScript programs via run_code against the SDK toolset.',
-  },
-  {
-    id: 'minimal',
-    name: 'Minimal',
-    description: 'Minimal tool surface focused on shell execution and image reading.',
-  },
-  {
-    id: 'cordis',
-    name: 'Cordis',
-    description: 'Standard agent preset plus Cordis runtime inspection tools.',
-  },
-]);
+function builtinPresets() {
+  return [
+    {
+      id: 'standard',
+      name: tr('标准模式', 'Standard mode'),
+      description: tr(
+        '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
+        'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
+      ),
+    },
+    {
+      id: 'chat',
+      name: tr('聊天模式', 'Chat mode'),
+      description: tr(
+        '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+        'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+      ),
+    },
+    {
+      id: 'ptc',
+      name: tr('PTC 模式', 'PTC mode'),
+      description: tr(
+        '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
+        'Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.',
+      ),
+    },
+    {
+      id: 'minimal',
+      name: tr('极简模式', 'Minimal mode'),
+      description: tr(
+        'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
+        'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.',
+      ),
+    },
+    {
+      id: 'cordis',
+      name: tr('创造模式', 'Creator mode'),
+      description: tr(
+        '用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。',
+        'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.',
+      ),
+    },
+  ];
+}
 
 export function toolKindFor(name) { return TOOL_KINDS[String(name ?? '')] ?? 'other'; }
 
@@ -130,6 +152,56 @@ export function mapSubagentStatus(nativeStatus) {
   }
 }
 
+function isPresentedFile(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { path, description } = value;
+  return typeof path === 'string' && path.trim().length > 0 && (description === undefined || typeof description === 'string');
+}
+
+function isPresentedData(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { turn, callId, files } = value;
+  return typeof turn === 'number' && Number.isSafeInteger(turn) && turn >= 1 && typeof callId === 'string' && callId.length > 0 && Array.isArray(files);
+}
+
+function presentedFileName(path) {
+  const at = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return at === -1 ? path : path.slice(at + 1);
+}
+
+function subagentRole(name, ...candidates) {
+  const lowerName = String(name ?? '').trim().toLowerCase();
+  for (const candidate of candidates) {
+    const value = typeof candidate === 'string' ? candidate.trim() : '';
+    if (!value) continue;
+    if (lowerName && value.toLowerCase() === lowerName) continue;
+    return value;
+  }
+  return '';
+}
+
+function presentedMedia(previous, files) {
+  const media = Array.isArray(previous) ? previous.map(entry => ({ ...entry })) : [];
+  const bySource = new Map(media.map((entry, index) => [entry?.source, index]));
+  for (const file of files) {
+    if (!isPresentedFile(file)) continue;
+    const description = typeof file.description === 'string' ? file.description.trim() : '';
+    const entry = {
+      source: file.path,
+      name: presentedFileName(file.path),
+      mimeType: '',
+      ...(description ? { description } : {}),
+    };
+    const index = bySource.get(entry.source);
+    if (index !== undefined) media[index] = entry;
+    else {
+      bySource.set(entry.source, media.length);
+      media.push(entry);
+    }
+  }
+  return media;
+}
+
 async function awaitLoaderEntries(entries, timeoutMs = 10_000) {
   if (!entries.length) return;
   let timer;
@@ -150,7 +222,7 @@ async function awaitNativeServices(ctx) {
   const coreIds = new Set([
     'permission', 'plan-mode', 'goal', 'subagent', 'commands', 'skill',
     'session-query-sqlite', 'tool-todo', 'tool-fs-search', 'tool-goal',
-    'agent-team', 'compaction-basic', 'token-meter', 'session-title',
+    'agent-team', 'agent-preset-registry', 'compaction-basic', 'token-meter', 'session-title',
     'deepseek-account', 'luma-time-context', 'luma-tool-ask-user', 'luma-tool-present',
   ]);
   const allEntries = [...ctx.loader.entries()];
@@ -172,8 +244,39 @@ export function createPresetController(ctx, sessionApi, prompting) {
   let nativeToolApi = null;
   let cordisRunnerApi = null;
   let cordisToolApi = null;
+  let personaApi = null;
+
+  async function listPresets() {
+    const builtins = builtinPresets();
+    const byId = new Map(builtins.map(item => [item.id, item]));
+    const reg = ctx.get?.('agentPresets');
+    if (reg && typeof reg.list === 'function') {
+      try {
+        const rows = await reg.list();
+        const usable = (Array.isArray(rows) ? rows : [])
+          .filter(row => row && typeof row.id === 'string' && row.id && !row.broken)
+          .map(row => {
+            const fallback = byId.get(row.id);
+            return {
+              id: row.id,
+              name: (typeof row.name === 'string' && row.name.trim()) ? row.name.trim() : (fallback?.name ?? row.id),
+              description: (typeof row.description === 'string' && row.description.trim()) ? row.description.trim() : (fallback?.description ?? ''),
+            };
+          });
+        if (usable.length) return usable;
+      } catch {}
+    }
+    return builtins;
+  }
 
   function getAgentPreset(agent) {
+    const reg = ctx.get?.('agentPresets');
+    if (reg && typeof reg.composedPreset === 'function' && agent?.ctx) {
+      try {
+        const composed = reg.composedPreset(agent.ctx);
+        if (typeof composed === 'string' && composed.trim()) return composed.trim();
+      } catch {}
+    }
     const id = agent?.session?.id;
     if (id && agentSelectedPresets.has(id)) return agentSelectedPresets.get(id);
     try {
@@ -187,6 +290,15 @@ export function createPresetController(ctx, sessionApi, prompting) {
   }
 
   function canChangePreset(agent) {
+    const projections = ctx.get?.('sessionProjections');
+    if (agent?.session && projections) {
+      try {
+        if (typeof projections.getProjections === 'function') {
+          const snap = projections.getProjections(agent.session, ['agentPresetSelectable']);
+          if (typeof snap?.values?.agentPresetSelectable === 'boolean') return snap.values.agentPresetSelectable;
+        }
+      } catch {}
+    }
     try {
       const events = agent?.session?.snapshotEvents?.() ?? [];
       return !events.some(e => e?.type === 'turn/start' || e?.type === 'request/header');
@@ -205,6 +317,18 @@ export function createPresetController(ctx, sessionApi, prompting) {
     if (effects) {
       for (const remove of effects.reverse()) await remove();
     }
+  }
+
+  async function mountPersona(agent, config, effects) {
+    if (!ctx.get?.('systemPrompt')) return;
+    try {
+      personaApi ??= await ctx.loader.import('@deepseek-ai/dsh-persona');
+      const plugin = personaApi.default ?? personaApi;
+      if (!plugin) return;
+      const effect = agent.ctx.plugin(plugin, config);
+      effects.push(() => effect.dispose());
+      await effect.await?.();
+    } catch {}
   }
 
   async function install(agent, presetId, scopedRoot) {
@@ -226,32 +350,110 @@ export function createPresetController(ctx, sessionApi, prompting) {
       nativeToolApi ??= await ctx.loader.import('@deepseek-ai/dsh-tool-registry-native');
       effects.push(tools.setRoot(new nativeToolApi.NativeToolRegistry()));
     }
-    if (presetId === 'minimal') {
+    if (presetId === 'chat') {
+      const names = tools.names?.(agent)?.restrictable ?? tools.view?.(agent)?.restrictableNames;
+      if (!names) throw new Error('DSH tool restrictions are unavailable');
+      const allowed = [...names].filter(n => ['web_search', 'web_fetch'].includes(n));
+      effects.push(tools.restrict({ allow: allowed }));
+      await mountPersona(agent, {
+        prefix: '该助手为DeepSeek，由深度求索公司创造。',
+        complete: true,
+        includeRuntimeContext: false,
+      }, effects);
+    } else if (presetId === 'minimal') {
       const names = tools.names?.(agent)?.restrictable ?? tools.view?.(agent)?.restrictableNames;
       if (!names) throw new Error('DSH tool restrictions are unavailable');
       const allowed = [...names].filter(n => ['bash', 'pwsh', 'read_image', 'ask_user_question'].includes(n));
       if (!allowed.length) throw new Error('DSH minimal tools are unavailable');
       effects.push(tools.restrict({ allow: allowed }));
+      await mountPersona(agent, {
+        prefix: 'You are a helpful software engineer assistant.',
+        complete: true,
+        includeRuntimeContext: false,
+      }, effects);
     } else if (presetId === 'cordis') {
-      if (!ctx.get('cordisInspect')) {
+      if (!ctx.get?.('cordisInspect')) {
         cordisRunnerApi ??= await ctx.loader.import('@deepseek-ai/dsh-cordis-host-runner');
         const runner = ctx.plugin(cordisRunnerApi.default ?? cordisRunnerApi);
         await runner.await?.();
-        if (!ctx.get('cordisInspect')) throw new Error('DSH Cordis inspection is unavailable');
+        if (!ctx.get?.('cordisInspect')) throw new Error('DSH Cordis inspection is unavailable');
       }
       cordisToolApi ??= await ctx.loader.import('@deepseek-ai/dsh-tool-cordis');
       const effect = agent.ctx.plugin(cordisToolApi);
       effects.push(() => effect.dispose());
       await effect.await?.();
+      await mountPersona(agent, {
+        prefix: 'You are a coding agent powered by the {{model}} model.\nYou help the user customize DeepSeek Harness itself.',
+      }, effects);
     }
   }
 
   async function applyAgentPreset(agent, presetId, recordEvent = true) {
     const id = agent.session.id;
-    if (!PRESET_CATALOG.some(item => item.id === presetId)) throw new Error('Unknown agent preset: ' + presetId);
     if (blocked(id) || prompting.has(id) || agent.status !== 'idle') throw new Error('Preset switch requires an idle, healthy session');
+    const reg = ctx.get?.('agentPresets');
+    const useNative = Boolean(reg && typeof reg.select === 'function' && typeof reg.recompose === 'function');
+    const builtins = builtinPresets();
+    if (!useNative && !builtins.some(item => item.id === presetId)) throw new Error('Unknown agent preset: ' + presetId);
     const current = getAgentPreset(agent);
     if (recordEvent && !canChangePreset(agent)) throw new Error('Agent preset can only be switched before the first turn starts');
+    if (useNative) {
+      switching.add(id);
+      let attemptedMutation = false;
+      let restored = false;
+      let before;
+      let hasComposed = false;
+      if (typeof reg.composedPreset === 'function' && agent?.ctx) {
+        try {
+          before = reg.composedPreset(agent.ctx);
+          hasComposed = true;
+        } catch {}
+      }
+      try {
+        const catalog = await listPresets();
+        if (!catalog.some(item => item.id === presetId)) throw new Error('Unknown agent preset: ' + presetId);
+        attemptedMutation = true;
+        try {
+          if (recordEvent) {
+            await reg.select(agent, presetId);
+          } else {
+            await reg.recompose(agent.ctx, presetId);
+          }
+          agentSelectedPresets.set(id, presetId);
+        } catch (error) {
+          if (!recordEvent) throw error;
+          let after;
+          let afterKnown = false;
+          if (typeof reg.composedPreset === 'function' && agent?.ctx) {
+            try {
+              after = reg.composedPreset(agent.ctx);
+              afterKnown = true;
+            } catch {}
+          }
+          if (hasComposed && afterKnown && after === before) {
+            restored = true;
+            throw error;
+          }
+          const rollbackTarget = (typeof before === 'string' && before.trim()) ? before.trim() : current;
+          if (!rollbackTarget) throw error;
+          await reg.recompose(agent.ctx, rollbackTarget);
+          if (typeof reg.composedPreset === 'function' && agent?.ctx) {
+            const verified = reg.composedPreset(agent.ctx);
+            if (verified !== rollbackTarget) throw new Error('DSH preset rollback did not restore ' + rollbackTarget);
+          }
+          agentSelectedPresets.set(id, rollbackTarget);
+          restored = true;
+          throw error;
+        }
+        return { sessionId: id, currentPreset: presetId, changeable: canChangePreset(agent), presets: await listPresets() };
+      } catch (error) {
+        if (!attemptedMutation || restored) throw error;
+        broken.add(id);
+        throw new Error('DSH preset state unavailable; reconnect: ' + error.message);
+      } finally {
+        switching.delete(id);
+      }
+    }
     const scopedRoot = typeof agent.ctx.tools.setRoot === 'function' && !agent.ctx.tools.setExecutor;
     switching.add(id);
     let restored = false;
@@ -274,7 +476,7 @@ export function createPresetController(ctx, sessionApi, prompting) {
         restored = true;
         throw error;
       }
-      return { sessionId: id, currentPreset: presetId, changeable: canChangePreset(agent), presets: PRESET_CATALOG };
+      return { sessionId: id, currentPreset: presetId, changeable: canChangePreset(agent), presets: builtins };
     } catch (error) {
       if (restored) throw error;
       broken.add(id);
@@ -290,7 +492,7 @@ export function createPresetController(ctx, sessionApi, prompting) {
     await dispose(id);
   }
 
-  return { getAgentPreset, canChangePreset, applyAgentPreset, blocked, close };
+  return { listPresets, getAgentPreset, canChangePreset, applyAgentPreset, blocked, close };
 }
 
 export function createChildStream(api, llm, publish) {
@@ -316,9 +518,10 @@ export function createChildStream(api, llm, publish) {
     const state = timeline(id);
     const messages = [...state.rows.values()];
     const nativeStatus = info.nativeStatus || state.status || 'unknown';
-    const role = info.role || info.agentType || info.name || 'subagent';
+    const name = info.name || info.role || info.agentType || 'subagent';
+    const role = subagentRole(name, info.role);
     return {
-      ...info, id, role, name: info.name || role, agentType: info.agentType || role,
+      ...info, id, role, name, agentType: info.agentType || role || 'subagent',
       status: mapSubagentStatus(nativeStatus), nativeStatus,
       task: info.task || messages.find(m => m.role === 'user')?.text?.slice(0, 240) || '',
       detail: info.detail || messages.findLast(m => m.role === 'assistant')?.text?.slice(0, 500) || '',
@@ -356,7 +559,12 @@ export function createChildStream(api, llm, publish) {
       const id = info.id;
       const state = timeline(id);
       if (!state.next) append(state, events);
-      records.set(id, { ...info, ...records.get(id), ...(active ? { nativeStatus: 'running' } : {}) });
+      const existing = records.get(id) ?? {};
+      const merged = { ...info, ...existing };
+      for (const key of ['name', 'role', 'agentType', 'itemId', 'turnId', 'task', 'detail']) {
+        if (!merged[key] && info[key]) merged[key] = info[key];
+      }
+      records.set(id, { ...merged, ...(active ? { nativeStatus: 'running' } : {}) });
       return snapshot(id);
     },
     parentEvent(event) {
@@ -364,7 +572,13 @@ export function createChildStream(api, llm, publish) {
       foldHistory([event], api, llm, parent);
       const id = event.data?.childId;
       if (id && parent.subagents.has(id)) {
-        records.set(id, { ...records.get(id), ...parent.subagents.get(id) });
+        const prev = records.get(id) ?? {};
+        const next = parent.subagents.get(id);
+        const merged = { ...prev, ...next };
+        for (const key of ['itemId', 'turnId', 'task', 'detail', 'nativeStatus', 'runId']) {
+          if (!merged[key] && prev[key]) merged[key] = prev[key];
+        }
+        records.set(id, merged);
         schedule(id, false);
       }
     },
@@ -378,19 +592,21 @@ export function createChildStream(api, llm, publish) {
       if (type === 'subagent/end' && previous.runId && payload.runId && payload.runId !== previous.runId) return;
       const ending = type === 'subagent/end';
       const call = payload.callId ?? payload.toolCallId;
-      const role = payload.role || payload.agentName || previous.role || payload.mode || payload.provider || 'subagent';
+      const name = payload.name || previous.name || payload.agentName || payload.label || payload.provider || 'subagent';
+      const role = subagentRole(name, payload.role, previous.role);
+      const itemId = previous.itemId || (call ? 'tool-' + call : '');
       records.set(id, {
         ...previous, id, role, runId: payload.runId,
-        name: payload.name || previous.name || payload.label || role,
-        agentType: payload.mode || previous.agentType || payload.provider || role,
-        ...(call && !previous.itemId ? { itemId: 'tool-' + call } : {}),
+        name,
+        agentType: payload.mode || previous.agentType || payload.provider || role || 'subagent',
+        ...(itemId ? { itemId } : {}),
         ...(payload.turn != null && !previous.turnId ? { turnId: String(payload.turn) } : {}),
         ...(payload.task ? { task: payload.task } : {}),
         nativeStatus: ending ? payload.stopReason || payload.status || 'completed' : 'running',
         detail: ending ? extractBlocksText(payload.lastAssistantMessage) || payload.error || '' : '',
       });
       sync(id, session);
-      schedule(id, true);
+      schedule(id, ending || Boolean(itemId));
     },
     close() {
       for (const state of timelines.values()) clearTimeout(state.timer);
@@ -529,7 +745,7 @@ export async function apply(ctx) {
   }
 
   const presets = createPresetController(ctx, sessionApi, prompting);
-  const { getAgentPreset, canChangePreset, applyAgentPreset } = presets;
+  const { listPresets, getAgentPreset, canChangePreset, applyAgentPreset } = presets;
 
   function snapshot(id) {
     const agent = requireAgent(id); const permissions = service();
@@ -555,6 +771,7 @@ export async function apply(ctx) {
       planAvailable: Boolean(plan.available),
       planActive: Boolean(plan.active),
       preset: getAgentPreset(agent),
+      presetChangeable: canChangePreset(agent),
       goal: getGoalState(agent),
     };
   }
@@ -602,13 +819,14 @@ export async function apply(ctx) {
           if (!cid) continue;
           const prev = byId.get(cid) ?? {};
           const callId = entry.callId ?? entry.toolCallId ?? '';
-          const role = entry.role || entry.agentName || entry.name || entry.mode || prev.role || prev.agentType || 'subagent';
+          const name = entry.name || entry.label || prev.name || entry.agentName || entry.mode || 'subagent';
+          const role = subagentRole(name, entry.role, prev.role);
           byId.set(cid, {
             ...prev,
             id: cid,
-            name: entry.name || entry.label || prev.name || entry.agentName || entry.mode || 'subagent',
+            name,
             role,
-            agentType: entry.mode || prev.agentType || role,
+            agentType: entry.mode || prev.agentType || role || 'subagent',
             ...(prev.itemId || callId ? { itemId: prev.itemId || ('tool-' + callId) } : {}),
             ...(prev.turnId || entry.turn != null ? { turnId: prev.turnId || String(entry.turn) } : {}),
             ...(prev.task || entry.task || entry.label ? { task: prev.task || entry.task || entry.label } : {}),
@@ -631,16 +849,20 @@ export async function apply(ctx) {
           const cid = entry?.id ?? entry?.sessionId ?? entry?.childSessionId;
           if (!cid) continue;
           const prev = byId.get(cid) ?? {};
+          const ancestor = entry.parentId && entry.parentId !== parentId ? byId.get(entry.parentId) : undefined;
           const callId = entry.callId ?? entry.toolCallId ?? '';
-          const role = entry.role || entry.agentName || entry.name || entry.mode || entry.provider || prev.role || prev.agentType || 'subagent';
+          const itemId = prev.itemId || (callId ? 'tool-' + callId : '') || ancestor?.itemId || '';
+          const turnId = prev.turnId || (entry.turn != null ? String(entry.turn) : '') || ancestor?.turnId || '';
+          const name = entry.name || entry.label || prev.name || entry.agentName || entry.mode || entry.provider || 'subagent';
+          const role = subagentRole(name, entry.role, prev.role);
           byId.set(cid, {
             ...prev,
             id: cid,
-            name: entry.name || entry.label || prev.name || entry.agentName || entry.mode || entry.provider || 'subagent',
+            name,
             role,
-            agentType: entry.mode || entry.provider || prev.agentType || role,
-            ...(prev.itemId || callId ? { itemId: prev.itemId || ('tool-' + callId) } : {}),
-            ...(prev.turnId || entry.turn != null ? { turnId: prev.turnId || String(entry.turn) } : {}),
+            agentType: entry.mode || entry.provider || prev.agentType || role || 'subagent',
+            ...(itemId ? { itemId } : {}),
+            ...(turnId ? { turnId } : {}),
             ...(prev.task || entry.task || entry.label ? { task: prev.task || entry.task || entry.label } : {}),
             ...(entry.status || prev.nativeStatus ? { nativeStatus: entry.status || prev.nativeStatus } : {}),
           });
@@ -671,14 +893,15 @@ export async function apply(ctx) {
     try {
       commandsSvc.register({
         name: 'preset',
-        description: 'Inspect or switch the session agent preset (standard, ptc, minimal, cordis) before the first turn',
-        input: { hint: '[standard|ptc|minimal|cordis]' },
+        description: 'Inspect or switch the session agent preset (standard, chat, ptc, minimal, cordis) before the first turn',
+        input: { hint: '[standard|chat|ptc|minimal|cordis]' },
         handler: async ({ agent, rawInput }) => {
           if (!agent) return { kind: 'error', text: 'No active agent.' };
           const target = (rawInput || '').trim().toLowerCase();
           if (!target) {
             const current = getAgentPreset(agent);
-            const list = PRESET_CATALOG.map(p => `${p.id === current ? '* ' : '  '}${p.id} — ${p.description}`).join('\n');
+            const catalog = await listPresets();
+            const list = catalog.map(p => `${p.id === current ? '* ' : '  '}${p.id} (${p.name}) — ${p.description}`).join('\n');
             return { kind: 'success', text: `Current agent preset: ${current}\n${list}` };
           }
           try {
@@ -698,8 +921,33 @@ export async function apply(ctx) {
     if (parentId && owned.has(parentId)) children(parentId).update(session, event);
     if (owned.get(session.id)?.session !== session) return;
     if (event.type === 'turn/start' || event.type === 'subagent/catalog'
-        || (event.type === 'tool/call' && ['subagent', 'subagent_fork'].includes(event.data?.name))) {
+        || event.type === 'tool/call' || event.type === 'tool/result'
+        || (event.type === 'tool/ptc-dispatch-start' && ['subagent', 'subagent_fork'].includes(event.data?.name))) {
       children(session.id).parentEvent(event);
+    }
+    if (event.type === 'turn/start' && Number.isSafeInteger(event.data?.turn) && event.data.turn >= 1) {
+      void output.write({
+        jsonrpc: '2.0',
+        method: 'luma/turn/start',
+        params: {
+          sessionId: session.id,
+          turn: event.data.turn,
+          ...(Number.isFinite(event.seq) ? { seq: event.seq } : {}),
+          ...(Number.isFinite(event.time) ? { time: event.time } : {}),
+        },
+      }).catch(() => {});
+    }
+    if (event.type === 'turn/end') {
+      void output.write({
+        jsonrpc: '2.0',
+        method: 'luma/turn/end',
+        params: {
+          sessionId: session.id,
+          ...(Number.isSafeInteger(event.data?.turn) && event.data.turn >= 1 ? { turn: event.data.turn } : {}),
+          ...(Number.isFinite(event.seq) ? { seq: event.seq } : {}),
+          ...(Number.isFinite(event.time) ? { time: event.time } : {}),
+        },
+      }).catch(() => {});
     }
     if (event.type === 'todo/write' && Array.isArray(event.data?.todos)) {
       const turnId = String(event.data.turn ?? ctx.agents.turnBoundaryOf?.(session)?.lastTurn ?? '');
@@ -745,6 +993,26 @@ export async function apply(ctx) {
       }).catch(() => {});
       changed(session.id);
     }
+    if (event.type === 'deliverables/presented' && isPresentedData(event.data)) {
+      const files = event.data.files.filter(isPresentedFile).map(file => ({
+        path: file.path,
+        ...(typeof file.description === 'string' ? { description: file.description } : {}),
+      }));
+      if (files.length) {
+        void output.write({
+          jsonrpc: '2.0',
+          method: 'luma/deliverables/presented',
+          params: {
+            sessionId: session.id,
+            turn: event.data.turn,
+            callId: event.data.callId,
+            files,
+            ...(Number.isFinite(event.seq) ? { seq: event.seq } : {}),
+            ...(Number.isFinite(event.time) ? { time: event.time } : {}),
+          },
+        }).catch(() => {});
+      }
+    }
     if (event.type === 'agent/inbox/spliced') {
       const agent = owned.get(session.id);
       if (agent) {
@@ -755,7 +1023,7 @@ export async function apply(ctx) {
         }).catch(() => {});
       }
     }
-    if (['permission/preset', 'sandbox/mode', 'approval/policy', 'plan/mode', 'goal/change', 'agent/preset', 'agent-preset/selected'].includes(event.type)) {
+    if (['permission/preset', 'sandbox/mode', 'approval/policy', 'plan/mode', 'goal/change', 'agent/preset', 'agent-preset/selected', 'turn/start'].includes(event.type)) {
       changed(session.id);
     }
   });
@@ -989,7 +1257,7 @@ export async function apply(ctx) {
           sessionId: id,
           currentPreset: getAgentPreset(agent),
           changeable: canChangePreset(agent),
-          presets: PRESET_CATALOG,
+          presets: await listPresets(),
         } };
       }
       if (message.method === 'luma/presets/set') {
@@ -1316,6 +1584,15 @@ function blockTimes(stream, llm) {
 export function projectHistory(events, api, llm) {
   const state = {};
   const summary = foldHistory(events, api, llm, state);
+  if (state.deliverables?.size) {
+    for (const entry of state.deliverables.values()) {
+      if (!entry?.media?.length) continue;
+      const id = 'dsh-deliverables-' + entry.turn;
+      state.rows.delete(id);
+      state.rows.set(id, { id, role: 'assistant', text: '', status: 'completed', media: entry.media, ...entry.source });
+    }
+    state.deliverables.clear();
+  }
   return {
     ...summary,
     messages: [...state.rows.values()],
@@ -1327,13 +1604,24 @@ function foldHistory(events, api, llm, state) {
   const rows = state.rows ??= new Map();
   const subagents = state.subagents ??= new Map();
   const subagentCalls = state.calls ??= [];
+  const activeTools = state.activeTools ??= [];
+  const pendingDeliverables = state.deliverables ??= new Map();
   let title = ''; let turn = state.turn ?? ''; let planMode; let goal; let todoSnapshot;
   let totalInput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalOutput = 0, hasUsage = false, lastUsed = null, lastSize = null;
   const add = row => rows.set(row.id, row);
   const body = extractBlocksText;
-  const trackSubagentCall = (callId, toolName, rawArgs, turnId) => {
-    if (!callId || (toolName !== 'subagent' && toolName !== 'subagent_fork')) return;
-    if (subagentCalls.some(c => c.callId === callId)) return;
+  const flushDeliverables = turnKey => {
+    if (!turnKey || !pendingDeliverables.has(turnKey)) return;
+    const entry = pendingDeliverables.get(turnKey);
+    pendingDeliverables.delete(turnKey);
+    if (!entry?.media?.length) return;
+    const id = 'dsh-deliverables-' + entry.turn;
+    rows.delete(id);
+    add({ id, role: 'assistant', text: '', status: 'completed', media: entry.media, ...entry.source });
+  };
+  const trackSubagentCall = (dispatchId, callId, toolName, rawArgs, turnId) => {
+    if (!dispatchId || !callId || (toolName !== 'subagent' && toolName !== 'subagent_fork')) return;
+    if (subagentCalls.some(c => c.dispatchId === dispatchId)) return;
     let parsed = null;
     if (typeof rawArgs === 'string') {
       try { parsed = JSON.parse(rawArgs); } catch {}
@@ -1341,17 +1629,27 @@ function foldHistory(events, api, llm, state) {
       parsed = rawArgs;
     }
     subagentCalls.push({
+      dispatchId,
       callId,
       turnId,
+      toolName,
       name: typeof parsed?.name === 'string' ? parsed.name : '',
       description: typeof parsed?.description === 'string' ? parsed.description : '',
+      agentPreset: typeof parsed?.agent_preset === 'string' ? parsed.agent_preset.trim() : '',
       used: false,
     });
   };
   for (const event of events) {
     if (!event || typeof event !== 'object') continue;
     const data = event.data;
-    if (event.type === 'turn/start' && data?.turn != null) turn = String(data.turn);
+    if (event.type === 'turn/start' && data?.turn != null) {
+      const nextTurn = String(data.turn);
+      if (turn && turn !== nextTurn) flushDeliverables(turn);
+      turn = nextTurn;
+    }
+    if (event.type === 'turn/end') {
+      flushDeliverables(data?.turn == null ? turn : String(data.turn));
+    }
     if (event.type === 'todo/write' && Array.isArray(data?.todos)) {
       todoSnapshot = {
         todos: data.todos,
@@ -1375,25 +1673,30 @@ function foldHistory(events, api, llm, state) {
         ?? [...subagentCalls].reverse().find(c => !c.used && c.turnId === turn)
         ?? [...subagentCalls].reverse().find(c => !c.used);
       if (matched) matched.used = true;
-      const role = data.name || data.mode || 'subagent';
+      const fallback = matched ? null : ([...activeTools].reverse().find(c => c.turnId === turn) ?? activeTools.at(-1) ?? null);
+      const anchorCallId = matched?.callId || fallback?.callId || '';
       const prev = subagents.get(data.childId) ?? {};
+      const name = data.name || data.label || prev.name || data.mode || 'subagent';
+      const inferredRole = matched?.agentPreset || (matched?.toolName === 'subagent_fork' ? 'fork' : '');
+      const role = subagentRole(name, prev.role, data.role, inferredRole);
       subagents.set(data.childId, {
         ...prev,
         id: data.childId,
-        name: data.name || data.label || prev.name || data.mode || 'subagent',
-        role: prev.role || role,
-        agentType: data.mode || prev.agentType || role,
-        itemId: prev.itemId || (matched ? 'tool-' + matched.callId : ''),
-        turnId: prev.turnId || matched?.turnId || turn,
+        name,
+        role,
+        agentType: data.mode || prev.agentType || inferredRole || 'subagent',
+        itemId: prev.itemId || (anchorCallId ? 'tool-' + anchorCallId : ''),
+        turnId: prev.turnId || matched?.turnId || fallback?.turnId || turn,
         task: prev.task || data.label || '',
       });
     } else if (event.type === 'subagent/start' && data?.sessionId) {
-      const role = data.role || data.agentName || data.mode || 'subagent';
+      const name = data.agentName || data.label || data.mode || 'subagent';
+      const role = subagentRole(name, data.role);
       subagents.set(data.sessionId, {
         id: data.sessionId,
-        name: data.agentName || data.label || data.mode || 'subagent',
+        name,
         role,
-        agentType: data.mode || role,
+        agentType: data.mode || role || 'subagent',
         itemId: data.callId ? 'tool-' + data.callId : '',
         turnId: data.turn == null ? turn : String(data.turn),
         task: data.task ?? '',
@@ -1404,12 +1707,13 @@ function foldHistory(events, api, llm, state) {
       const prev = subagents.get(data.sessionId) ?? { id: data.sessionId };
       const nativeStatus = data.status ?? 'done';
       const status = mapSubagentStatus(nativeStatus);
-      const role = prev.role || data.role || data.agentName || data.mode || 'subagent';
+      const name = data.agentName || prev.name || 'subagent';
+      const role = subagentRole(name, prev.role, data.role);
       subagents.set(data.sessionId, {
         ...prev,
-        name: data.agentName || prev.name || 'subagent',
+        name,
         role,
-        agentType: prev.agentType || data.mode || role,
+        agentType: prev.agentType || data.mode || role || 'subagent',
         itemId: prev.itemId || (data.callId ? 'tool-' + data.callId : ''),
         turnId: prev.turnId || (data.turn == null ? turn : String(data.turn)),
         status,
@@ -1443,17 +1747,38 @@ function foldHistory(events, api, llm, state) {
       ...(ts ? { timestampMs: ts } : {}),
       turnId: data?.turn == null ? turn : String(data.turn),
     };
+    if (event.type === 'deliverables/presented' && isPresentedData(data)) {
+      const turnKey = String(data.turn);
+      const id = 'dsh-deliverables-' + data.turn;
+      const previous = pendingDeliverables.get(turnKey)?.media ?? rows.get(id)?.media;
+      const media = presentedMedia(previous, data.files);
+      if (media.length) pendingDeliverables.set(turnKey, { turn: data.turn, media, source });
+    }
     if (event.type === 'session/title' && typeof data?.title === 'string') title = data.title;
     if (event.type === 'command/done' && typeof data?.text === 'string' && data.text.trim()) {
       const id = 'dsh-command-' + event.seq;
       add({ id, role: 'system', kind: 'status', title: '/' + (data.command || 'command'),
         text: data.text.trim(), status: 'completed', ...source });
     }
+    if (event.type === 'tool/ptc-dispatch-start' && data?.subCallId) {
+      const anchorCallId = data.rootCallId || data.parentCallId || data.subCallId;
+      trackSubagentCall(data.subCallId, anchorCallId, data.name, data.arguments, source.turnId);
+    }
     if (event.type === 'tool/call' && data?.callId) {
-      trackSubagentCall(data.callId, data.name, data.arguments, source.turnId);
+      trackSubagentCall(data.callId, data.callId, data.name, data.arguments, source.turnId);
+      if (!activeTools.some(c => c.callId === data.callId)) {
+        activeTools.push({ callId: data.callId, turnId: source.turnId });
+      }
       const id = 'tool-' + data.callId;
       add({ ...rows.get(id), id, role: 'tool', kind: 'tool', text: data.name, toolName: data.name,
         toolKind: toolKindFor(data.name), input: data.arguments, status: 'unknown', ...source });
+    }
+    if (event.type === 'tool/result') {
+      const doneCallId = data?.message?.toolCallId;
+      if (doneCallId) {
+        const idx = activeTools.findIndex(c => c.callId === doneCallId);
+        if (idx >= 0) activeTools.splice(idx, 1);
+      }
     }
     if (!api.isAppendSurfaceEvent(event)) continue;
     const message = api.deriveEventMessage(event);
@@ -1473,7 +1798,7 @@ function foldHistory(events, api, llm, state) {
             ...(times[index] ? { timestampMs: times[index].start } : {}),
             ...(block.type === 'reasoning' && (times[index]?.end || ts) ? { completedAtMs: times[index]?.end || ts } : {}) });
         } else if (block.type === 'tool-call') {
-          trackSubagentCall(block.id, block.name, block.arguments, source.turnId);
+          trackSubagentCall(block.id, block.id, block.name, block.arguments, source.turnId);
           add({ id: 'tool-' + block.id, role: 'tool', kind: 'tool', text: block.name, toolName: block.name,
             toolKind: toolKindFor(block.name), input: block.arguments, status: 'unknown', nativeMessageId: message.id, ...source });
         }

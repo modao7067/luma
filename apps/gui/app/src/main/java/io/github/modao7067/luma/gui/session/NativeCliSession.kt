@@ -26,6 +26,7 @@ internal class NativeCliSession(
     private var resetCatalogOnSnapshot: Boolean = false,
     private val persistCheckpoint: () -> Unit = persist,
     private val onPermissionConfigured: (String) -> Unit = {},
+    private val onPresetConfigured: (String) -> Unit = {},
     private val persistCheckpointAsync: (suspend () -> Unit)? = null,
     private val onPersistenceBlocked: (() -> Long)? = null,
     private val submissionMutex: Mutex = Mutex(),
@@ -323,6 +324,7 @@ internal class NativeCliSession(
             "nativeId" to record.threadId, "model" to record.model, "initialTitle" to record.initialNativeTitle.takeIf { record.needsName && !record.requireLoaded && !record.useNativeTitle }, "browserConfig" to bindBrowser(record.threadId)).also {
             record.nativeProtocol?.let { protocol -> it.put("nativeProtocol", protocol) }
             if (record.threadId == null && record.initialPermission.isNotBlank()) it.put("permission", record.initialPermission)
+            if (record.threadId == null && record.initialPreset.isNotBlank()) it.put("preset", record.initialPreset)
             if (record.cli == "Antigravity" && record.threadId == null) it.put("standby", true)
         }))
     }
@@ -512,6 +514,10 @@ internal class NativeCliSession(
                         val confirmed = view.permission.trim()
                         if (confirmed.isNotEmpty() && confirmed != "plan") onPermissionConfigured(confirmed)
                     }
+                }
+                if (body.has("preset")) {
+                    val confirmed = view.preset.trim()
+                    if (confirmed.isNotEmpty()) onPresetConfigured(confirmed)
                 }
             } finally { view = view.copy(configuring = false) }
         }

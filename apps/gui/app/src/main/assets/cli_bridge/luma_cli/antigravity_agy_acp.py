@@ -16,8 +16,10 @@ from .antigravity import AntigravitySession
 from .antigravity_cli import (
     _PARENT_TOOL_TEXT_LIMIT,
     _SWARM_BOARD_PING_RE,
+    _artifact_media_from_params,
     _line_unique_step_index,
     _matching_bg_task_ids,
+    _merge_media_entries,
     _settle_terminal_child_messages,
     AgyChildTailMixin,
     agy_timer_condition,
@@ -1197,6 +1199,13 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             raw_params = parsed_in if isinstance(parsed_in, dict) else {}
                         except (ValueError, TypeError):
                             raw_params = {}
+                if tool_name in ("write_file", "edit_file", "write_to_file"):
+                    artifact_media = _artifact_media_from_params(raw_params)
+                    if artifact_media:
+                        merged_media = _merge_media_entries(row.get("media"), artifact_media)
+                        if merged_media != (row.get("media") or []):
+                            row = {**row, "media": merged_media}
+                            self.row(row)
                 if tool_name == "update_steps":
                     cur_status = row.get("status", "")
                     if cur_status == "failed":
@@ -1254,7 +1263,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                             allow_revive = getattr(self, "history_loaded", False)
                             if self.note_post_message(raw_params, row.get("outcome", ""), allow_revive=allow_revive):
                                 self.handled_swarm_rows.add(ident)
-                if row.get("status") in ("completed", "succeeded") and not row.get("outcome"):
+                if row.get("status") in ("completed", "succeeded") and (not row.get("outcome") or (tool_name in ("read_file", "view_file") and not row.get("media"))):
                     if getattr(self, "history_loaded", False):
                         self.ensure_child_tail()
                         self.tail_wake.set()
@@ -1977,12 +1986,14 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                                     source_item_id=rid,
                                                 )
                                             )
+                                    init_media = _artifact_media_from_params(params) if cname in ("write_file", "edit_file", "write_to_file") else []
                                     self.row({
                                         **item(rid, "tool", str(title), status=tool_init_status, kind=row_kind, timestampMs=step_ts),
                                         "toolName": plan_kind or cname,
                                         **({"toolKind": inferred_kind} if inferred_kind else {}),
                                         "input": json.dumps(params, ensure_ascii=False) if plan_kind else compact_tool_input(params, _PARENT_TOOL_TEXT_LIMIT),
                                         **({"outcome": init_outcome} if init_outcome else {}),
+                                        **({"media": init_media} if init_media else {}),
                                         "origin": "native",
                                     })
                                     if not hydrate_history:
@@ -2040,12 +2051,13 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                         final_out = old_tool["outcome"]
                                     elif not final_out and old_tool.get("outcome"):
                                         final_out = old_tool["outcome"]
-                                    gen_media = self._resolve_transcript_media(step.get("media")) if hydrate_history and step.get("media") else []
+                                    gen_media = self._resolve_transcript_media(step.get("media")) if step.get("media") else []
+                                    merged_media = _merge_media_entries(old_tool.get("media"), gen_media)
                                     tool_updates = {
                                         "status": tool_status,
                                         "outcome": final_out,
                                         **({"kind": "tool"} if tool_status == "failed" and old_tool.get("kind") == "task_plan" else {}),
-                                        **({"media": gen_media} if gen_media else {}),
+                                        **({"media": merged_media} if merged_media else {}),
                                     }
                                     start_ts = old_tool.get("timestampMs") or t_created or step_ts
                                     if start_ts:
@@ -2085,14 +2097,19 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                 call = self.parent_calls.pop(0)
                                 params = transcript_args(call)
                                 cname = call.get("name")
-                                if not tool_row_id and cname and (cleaned_output or cname in ("swarm", "post_message")):
+                                step_media = self._resolve_transcript_media(step.get("media")) if step.get("media") else []
+                                art_media = _artifact_media_from_params(params) if cname in ("write_file", "edit_file", "write_to_file") else []
+                                extra_media = _merge_media_entries(art_media, step_media)
+                                if not tool_row_id and cname and (cleaned_output or extra_media or cname in ("swarm", "post_message")):
                                     fallback_id = ""
                                     for r in self.rows.values():
                                         if r.get("role") != "tool" or r.get("toolName") != cname:
                                             continue
                                         needs_outcome = bool(cleaned_output) and not r.get("outcome")
+                                        merged_row_media = _merge_media_entries(r.get("media"), extra_media) if extra_media else (r.get("media") or [])
+                                        needs_media = bool(extra_media) and merged_row_media != (r.get("media") or [])
                                         unhandled_swarm = cname in ("swarm", "post_message") and r["id"] not in self.handled_swarm_rows
-                                        if not needs_outcome and not unhandled_swarm:
+                                        if not needs_outcome and not needs_media and not unhandled_swarm:
                                             continue
                                         raw_in = r.get("input")
                                         if not raw_in:
@@ -2106,10 +2123,14 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                                 continue
                                             r_params = parsed_in
                                         if self._tool_params_match(params, r_params):
-                                            if needs_outcome:
+                                            if needs_outcome or needs_media:
                                                 tool_row_id = r["id"]
-                                                fb_out = cleaned_output if _plan_tool_kind(cname) == "exit_plan_mode" else truncate_tool_text(cleaned_output, _PARENT_TOOL_TEXT_LIMIT)
-                                                fb_updates = {"outcome": fb_out}
+                                                fb_updates = {}
+                                                if needs_outcome:
+                                                    fb_out = cleaned_output if _plan_tool_kind(cname) == "exit_plan_mode" else truncate_tool_text(cleaned_output, _PARENT_TOOL_TEXT_LIMIT)
+                                                    fb_updates["outcome"] = fb_out
+                                                if needs_media:
+                                                    fb_updates["media"] = merged_row_media
                                                 if not r.get("timestampMs") and (t_created or step_ts):
                                                     fb_updates["timestampMs"] = t_created or step_ts
                                                 if r.get("status") not in ("running", "in_progress", "pending") and done_ts:

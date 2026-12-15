@@ -237,4 +237,18 @@ class QoderTests(unittest.TestCase):
         self.assertEqual(s.rows["qoder:user:native-u2"]["text"], "second")
         self.assertEqual(s.config["qoderUserMessages"], {"native-u1": "client-1"})
 
+    def test_qoder_advertises_form_elicitation_capability(self):
+        self.assertTrue(QoderSession.supports_forms)
+        s = session(None); s.start = lambda argv: None
+        seen = []
+        def fake_call(method, params):
+            seen.append((method, params))
+            if method == "initialize":
+                return {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            return {"sessionId": "new", "configOptions": copy.deepcopy(OPTIONS)}
+        s.call = fake_call
+        s.connect()
+        init_params = dict(seen)["initialize"]
+        self.assertEqual(init_params["clientCapabilities"].get("elicitation"), {"form": {}})
+
 if __name__ == "__main__": unittest.main()

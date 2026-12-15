@@ -201,4 +201,60 @@ class CodeBuddyContracts(unittest.TestCase):
     with patch('luma_cli.codebuddy_owner.shutil.which',return_value='/bin/true'), \
          patch('luma_cli.codebuddy_owner.subprocess.run',return_value=Mock(returncode=0,stdout=bad)):
      with self.assertRaisesRegex(Rejected,'2.180.0'):owner.launch()
+ def test_checkpoint_artifact_tasks_and_exit_plan_mode_body(self):
+  s=CodeBuddySession({'cli':'CodeBuddy Code','cwd':'/tmp','nativeId':'native'},lambda:None)
+  s.chunk_kind=None;s.chunk_id=None;s.current_submission=None;s.preexisting_tool_ids=set()
+  s.peer=Mock()
+  s.event({'method':'_codebuddy.ai/checkpoint','params':{'sessionId':'native','checkpoint':{
+   'id':'cp-1','label':'Before refactor',
+   'fileChanges':{'files':[{'uri':'file:///tmp/a.py','changeType':'modified','additions':3,'deletions':1}],'totalAdditions':3,'totalDeletions':1},
+  }}})
+  cp_row=s.rows['codebuddy:checkpoint:cp-1']
+  self.assertEqual(cp_row['toolName'],'Checkpoint')
+  self.assertIn('Before refactor',cp_row['text'])
+  self.assertIn('/tmp/a.py',cp_row['detail'])
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','tasks':[
+   {'id':'1','content':'Audit bridge','status':'completed'},
+   {'id':'2','content':'Add tests','status':'in_progress'},
+  ]}})
+  self.assertIsNotNone(s.data.get('taskPlan'))
+  self.assertEqual(len(s.data['taskPlan']['entries']),2)
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','tasks':[]}})
+  self.assertIsNone(s.data.get('taskPlan'))
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','items':[
+   {'id':'3','content':'Verify clear','status':'pending'},
+  ]}})
+  self.assertEqual(len(s.data['taskPlan']['entries']),1)
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','items':[]}})
+  self.assertIsNone(s.data.get('taskPlan'))
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','data':{'tasks':[
+   {'id':'4','content':'Nested list','status':'pending'},
+  ]}}})
+  self.assertEqual(len(s.data['taskPlan']['entries']),1)
+  s.event({'method':'_codebuddy.ai/artifact','params':{'sessionId':'native','type':'tasks','data':{'items':[]}}})
+  self.assertIsNone(s.data.get('taskPlan'))
+  s.event({'method':'session/update','params':{'update':{
+   'sessionUpdate':'tool_call_update','toolCallId':'ep1','title':'ExitPlanMode','status':'in_progress',
+   '_meta':{'codebuddy.ai/planContent':'# Plan Step 1\nUpdate bridge'},
+  }}})
+  self.assertIn('# Plan Step 1',s.rows['tool-ep1']['outcome'])
+  s.event({'id':91,'method':'session/request_permission','params':{
+   'sessionId':'native',
+   'toolCall':{'toolCallId':'ep1','title':'ExitPlanMode','_meta':{'codebuddy.ai/toolName':'ExitPlanMode','codebuddy.ai/planFilePath':'/tmp/plan.md'}},
+   'options':[{'optionId':'allow','name':'Approve'}],
+  }})
+  req91=s.data['requests'][-1]
+  self.assertIn('/tmp/plan.md',req91['body'])
+  self.assertIn('# Plan Step 1',req91['body'])
+  s.event({'method':'session/update','params':{'sessionId':'native','update':{
+   'sessionUpdate':'tool_call_update','toolCallId':'ep2',
+   '_meta':{'codebuddy.ai/interruptionRequest':{
+    'interruptionId':'ir-plan','toolCallId':'ep2','toolName':'ExitPlanMode','toolTitle':'ExitPlanMode',
+    'plan':'# Interruption Plan\nRun checks','planFilePath':'/tmp/ir.md',
+    'options':['allow','deny'],
+   }},
+  }}})
+  req92=s.data['requests'][-1]
+  self.assertIn('/tmp/ir.md',req92['body'])
+  self.assertIn('# Interruption Plan',req92['body'])
 if __name__=='__main__':unittest.main()

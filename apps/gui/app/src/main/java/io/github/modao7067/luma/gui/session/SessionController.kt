@@ -1601,7 +1601,8 @@ class SessionController(private val context: Context) : CockpitActions {
             (cli != "Antigravity" || it.record.nativeProtocol == null || it.record.nativeProtocol == "antigravity-acp") }
         if (existing != null) { openSession(existing.record.id); return }
         val initialPermission = if (threadId == null && cli == "Antigravity") rememberedAntigravityPermission() else ""
-        val r = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), cli, title, environment, cwd, model, threadId, initialPermission = initialPermission)
+        val initialPreset = if (threadId == null && cli == "DeepSeek Harness") rememberedDshPreset() else ""
+        val r = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), cli, title, environment, cwd, model, threadId, initialPermission = initialPermission, initialPreset = initialPreset)
         r.lastActiveAt = activityClock.next()
         if (!prunePreviousIfEmpty(r.id)) return
         val prevSelected = selected
@@ -1926,6 +1927,23 @@ class SessionController(private val context: Context) : CockpitActions {
         if (!prunePreviousIfEmpty(null)) return
         enterBlank(previousSession = previous); saveNavigation(); publishBlank()
     }
+    private fun rememberNativePreset(record: SessionRecord, preset: String) {
+        if (record.cli != "DeepSeek Harness") return
+        val normalized = preset.trim()
+        if (normalized.isEmpty()) return
+        preferences.edit().putString(DSH_PRESET_PREF, normalized).apply()
+    }
+    private fun rememberedDshPreset(fallbackSession: Live? = current()): String {
+        if (preferences.contains(DSH_PRESET_PREF)) {
+            return preferences.getString(DSH_PRESET_PREF, "").orEmpty().trim()
+        }
+        val candidate = fallbackSession?.takeIf {
+            it.record.cli == "DeepSeek Harness" && it.view.connected
+        } ?: sessions.values
+            .filter { it.record.cli == "DeepSeek Harness" && it.view.connected }
+            .maxByOrNull { it.record.lastActiveAt }
+        return candidate?.view?.preset?.trim().orEmpty()
+    }
     private fun rememberNativePermission(record: SessionRecord, permission: String) {
         if (record.cli != "Antigravity" || record.nativeProtocol != "antigravity-agy-acp") return
         val normalized = permission.trim()
@@ -2063,6 +2081,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 initialModels = cachedModels, resetCatalogOnSnapshot = recoverExternal,
                 persistCheckpoint = ::persistDurable,
                 onPermissionConfigured = { permission -> rememberNativePermission(s.record, permission) },
+                onPresetConfigured = { preset -> rememberNativePreset(s.record, preset) },
                 persistCheckpointAsync = ::persistDurableAsync,
                 onPersistenceBlocked = { markStorageBlocked(s) },
                 submissionMutex = s.submissionMutex).also { s.nativeCli = it }
@@ -2799,7 +2818,8 @@ class SessionController(private val context: Context) : CockpitActions {
     private fun sendFromBlank() {
         if (storeError != null || blankImports.isNotEmpty() || (blank.text.isBlank() && blank.images.isEmpty() && blank.skills.isEmpty())) return
         val initialPermission = if (blank.cli == "Antigravity") rememberedAntigravityPermission() else ""
-        val record = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), blank.cli, "", environment, blank.cwd, "", null, initialPermission = initialPermission)
+        val initialPreset = if (blank.cli == "DeepSeek Harness") rememberedDshPreset() else ""
+        val record = ManagedSessionPolicy.newRecord(UUID.randomUUID().toString(), blank.cli, "", environment, blank.cwd, "", null, initialPermission = initialPermission, initialPreset = initialPreset)
         record.lastActiveAt = activityClock.next()
         record.draft = blank.text; record.images.addAll(blank.images); record.skills.addAll(blank.skills)
         val prevSelected = selected
@@ -3251,6 +3271,7 @@ class SessionController(private val context: Context) : CockpitActions {
             if (params.has("permissionConfigId")) body.put("permissionConfigId", params.getString("permissionConfigId"))
             if (params.has("serviceTier")) body.put("speed", params.optString("serviceTier", "default"))
             if (params.has("planMode")) body.put("planMode", params.getBoolean("planMode"))
+            if (params.has("preset")) body.put("preset", params.getString("preset"))
             s.nativeCli?.configure(body); return
         }
         if (s.record.cli == "OpenCode") { s.view = s.view.copy(error = tr("OpenCode 未提供此设置选项", "Setting not supported by OpenCode")); publish(s.record.id); return }
@@ -3313,6 +3334,10 @@ class SessionController(private val context: Context) : CockpitActions {
     }
     override fun configureSpeed(id: String) = configureNative(obj("serviceTier" to if (id == "default") JSONObject.NULL else id)) { s ->
         check(s.models.find { it.id == s.record.model }?.speeds?.any { it.id == id } == true) { tr("该模型未声明此速度选项", "Speed option not declared for this model") }
+    }
+    override fun configurePreset(id: String) = configureNative(obj("preset" to id)) { s ->
+        check(s.view.presetChangeable) { tr("任务开始后已锁定 Agent 预设；请新建会话切换", "Agent preset is locked after the task starts; start a new session to switch") }
+        check(s.view.presets.any { it.id == id }) { tr("CLI 未提供此 Agent 预设", "Agent preset not provided by CLI") }
     }
     override fun command(id: String) {
         val s = current() ?: return
@@ -3729,6 +3754,7 @@ class SessionController(private val context: Context) : CockpitActions {
 
 private const val AGY_PERMISSION_PREF = "antigravity_permission"
 private const val AGY_FULL_ACCESS = "always-proceed"
+private const val DSH_PRESET_PREF = "dsh_agent_preset"
 
 internal fun acceptCodexRequest(parentThreadId: String?, subAgents: CodexSubAgents, approval: PendingApproval): Boolean =
     !parentThreadId.isNullOrBlank() && (

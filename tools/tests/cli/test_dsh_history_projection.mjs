@@ -229,4 +229,176 @@ await assert.rejects(controller.applyAgentPreset(agent, 'standard'), /reconnect/
 assert.ok(controller.blocked('preset'));
 await controller.close('preset');
 
+{
+  const delivered = projectHistory([
+    { type: 'turn/start', seq: 0, time: 0, data: { turn: 2 } },
+    { type: 'tool/call', seq: 1, time: 1000, data: { turn: 2, step: 1, callId: 'present-a', name: 'present', arguments: '{}' } },
+    { type: 'deliverables/presented', seq: 2, time: 2200, data: { turn: 2, callId: 'present-a', files: [
+      { path: '/work/report.pdf', description: 'Final report' },
+      { path: '/work/preview.png' },
+      { path: '' },
+    ] } },
+    { type: 'tool/call', seq: 3, time: 2250, data: { turn: 2, step: 2, callId: 'after-present', name: 'read', arguments: '{}' } },
+    assistant(4, 'answer', [{ type: 'text', text: 'Native answer stays untouched.' }], { turn: 2, step: 3 }),
+    { type: 'deliverables/presented', seq: 5, time: 2300, data: { turn: 2, callId: 'present-b', files: [
+      { path: '/work/report.pdf', description: 'Updated report' },
+      { path: '/work/appendix.txt' },
+    ] } },
+    { type: 'deliverables/presented', seq: 6, time: 2400, data: { turn: 2, callId: '', files: [{ path: '/work/invalid.txt' }] } },
+    { type: 'turn/end', seq: 7, time: 2500, data: { turn: 2, reason: { kind: 'completed' } } },
+  ], api);
+  const rows = delivered.messages.filter(row => row.id.startsWith('dsh-deliverables-'));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'dsh-deliverables-2');
+  assert.equal(rows[0].role, 'assistant');
+  assert.equal(rows[0].text, '');
+  assert.equal(rows[0].status, 'completed');
+  assert.equal(rows[0].turnId, '2');
+  assert.equal(rows[0].timestampMs, 2300);
+  assert.deepEqual(rows[0].media, [
+    { source: '/work/report.pdf', name: 'report.pdf', mimeType: '', description: 'Updated report' },
+    { source: '/work/preview.png', name: 'preview.png', mimeType: '' },
+    { source: '/work/appendix.txt', name: 'appendix.txt', mimeType: '' },
+  ]);
+  assert.deepEqual(
+    delivered.messages.map(row => row.id),
+    ['tool-present-a', 'tool-after-present', 'dsh-message-answer-0', 'dsh-deliverables-2'],
+  );
+  assert.equal(delivered.messages.find(row => row.id === 'dsh-message-answer-0').text, 'Native answer stays untouched.');
+}
+
+{
+  const ptcProjected = projectHistory([
+    { type: 'turn/start', seq: 0, time: 0, data: { turn: 3 } },
+    { type: 'tool/call', seq: 1, time: 100, data: { turn: 3, step: 1, callId: 'rc-1', name: 'run_code', arguments: '{}' } },
+    { type: 'tool/ptc-dispatch-start', seq: 2, time: 110, data: { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:1', name: 'subagent', arguments: { name: 'audit-claude', description: 'Audit Claude bridge' } } },
+    { type: 'tool/ptc-dispatch-start', seq: 3, time: 115, data: { rootCallId: 'rc-1', parentCallId: 'rc-1', subCallId: 'rc-1:ptc:2', name: 'subagent', arguments: { name: 'audit-kimi', description: 'Audit Kimi bridge', agent_preset: 'ptc' } } },
+    { type: 'subagent/catalog', seq: 4, time: 120, data: { version: 3, childId: 'child-claude', mode: 'continuable', label: 'Audit Claude bridge', name: 'audit-claude' } },
+    { type: 'subagent/catalog', seq: 5, time: 125, data: { version: 3, childId: 'child-kimi', mode: 'continuable', label: 'Audit Kimi bridge', name: 'audit-kimi' } },
+  ], api);
+  assert.equal(ptcProjected.subagents.length, 2);
+  assert.equal(ptcProjected.subagents[0].itemId, 'tool-rc-1');
+  assert.equal(ptcProjected.subagents[0].turnId, '3');
+  assert.equal(ptcProjected.subagents[0].name, 'audit-claude');
+  assert.equal(ptcProjected.subagents[0].role, '');
+  assert.equal(ptcProjected.subagents[1].itemId, 'tool-rc-1');
+  assert.equal(ptcProjected.subagents[1].turnId, '3');
+  assert.equal(ptcProjected.subagents[1].name, 'audit-kimi');
+  assert.equal(ptcProjected.subagents[1].role, 'ptc');
+}
+
+{
+  const liveUpdates = [];
+  const liveChildren = createChildStream(api, llm, update => liveUpdates.push(update));
+  liveChildren.parentEvent({ type: 'turn/start', seq: 0, time: 0, data: { turn: 4 } });
+  liveChildren.parentEvent({ type: 'tool/call', seq: 1, time: 10, data: { turn: 4, step: 1, callId: 'rc-live', name: 'run_code', arguments: '{}' } });
+  liveChildren.parentEvent({ type: 'tool/ptc-dispatch-start', seq: 2, time: 11, data: { rootCallId: 'rc-live', parentCallId: 'rc-live', subCallId: 'rc-live:ptc:1', name: 'subagent', arguments: { name: 'audit-codex', description: 'Audit Codex' } } });
+  const liveChildSession = { id: 'child-live', snapshotEvents() { return []; } };
+  liveChildren.lifecycle('subagent/start', 'child-live', { runId: 'r-live', provider: 'spawn', parentSessionId: 'parent', id: 'child-live', local: true }, liveChildSession);
+  assert.equal(liveUpdates.length, 0);
+  liveChildren.parentEvent({ type: 'subagent/catalog', seq: 3, time: 12, data: { version: 3, childId: 'child-live', mode: 'continuable', label: 'Audit Codex', name: 'audit-codex' } });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(liveUpdates.length, 1);
+  assert.equal(liveUpdates[0].itemId, 'tool-rc-live');
+  assert.equal(liveUpdates[0].turnId, '4');
+  assert.equal(liveUpdates[0].name, 'audit-codex');
+  assert.equal(liveUpdates[0].role, '');
+  assert.equal(liveUpdates[0].status, 'running');
+  liveChildren.close();
+}
+
+{
+  let composed = 'standard';
+  let failLog = false;
+  let failRollback = false;
+  let failBeforeRecompose = false;
+  let recomposeCalls = [];
+  const nativeEvents = [];
+  const reg = {
+    async list() {
+      return [
+        { id: 'standard', name: 'Standard', description: 'Default' },
+        { id: 'minimal', name: 'Minimal', description: 'Minimal' },
+        { id: 'ptc', name: 'PTC', description: 'PTC' },
+      ];
+    },
+    composedPreset() { return composed; },
+    async recompose(agentCtx, id) {
+      recomposeCalls.push(id);
+      if (failRollback) throw new Error('rollback failed');
+      composed = id;
+      return { id };
+    },
+    async select(targetAgent, id) {
+      if (failBeforeRecompose) throw new Error('This session has already started');
+      const preset = await this.recompose(targetAgent.ctx, id);
+      targetAgent.session.append('agent-preset/selected', { agentPreset: preset.id });
+      return preset.id;
+    },
+  };
+  const nativeController = createPresetController({ get(name) { return name === 'agentPresets' ? reg : undefined; } }, api, new Set());
+  const nativeAgent = {
+    id: 'native-preset',
+    status: 'idle',
+    ctx: {},
+    session: {
+      id: 'native-preset',
+      snapshotEvents: () => nativeEvents,
+      append(type, data) {
+        if (failLog) throw new Error('log unavailable');
+        nativeEvents.push({ type, data });
+      },
+    },
+  };
+  await nativeController.applyAgentPreset(nativeAgent, 'minimal', true);
+  assert.equal(composed, 'minimal');
+  assert.equal(nativeController.getAgentPreset(nativeAgent), 'minimal');
+  assert.ok(!nativeController.blocked('native-preset'));
+
+  recomposeCalls = [];
+  await assert.rejects(nativeController.applyAgentPreset(nativeAgent, 'unknown', true), /Unknown agent preset/);
+  assert.deepEqual(recomposeCalls, []);
+  assert.ok(!nativeController.blocked('native-preset'));
+
+  failBeforeRecompose = true;
+  await assert.rejects(nativeController.applyAgentPreset(nativeAgent, 'ptc', true), /already started/);
+  assert.deepEqual(recomposeCalls, []);
+  assert.equal(composed, 'minimal');
+  assert.ok(!nativeController.blocked('native-preset'));
+  failBeforeRecompose = false;
+
+  failLog = true;
+  await assert.rejects(nativeController.applyAgentPreset(nativeAgent, 'ptc', true), /log unavailable/);
+  assert.deepEqual(recomposeCalls, ['ptc', 'minimal']);
+  assert.equal(composed, 'minimal');
+  assert.equal(nativeController.getAgentPreset(nativeAgent), 'minimal');
+  assert.ok(!nativeController.blocked('native-preset'));
+
+  recomposeCalls = [];
+  await assert.rejects((async () => {
+    const origRecompose = reg.recompose;
+    reg.recompose = async (agentCtx, id) => {
+      recomposeCalls.push(id);
+      if (id === 'minimal') throw new Error('rollback failed');
+      composed = id;
+      return { id };
+    };
+    try {
+      await nativeController.applyAgentPreset(nativeAgent, 'ptc', true);
+    } finally {
+      reg.recompose = origRecompose;
+    }
+  })(), /reconnect/);
+  assert.deepEqual(recomposeCalls, ['ptc', 'minimal']);
+  assert.ok(nativeController.blocked('native-preset'));
+  await assert.rejects(nativeController.applyAgentPreset(nativeAgent, 'standard', true), /idle/);
+  await nativeController.close('native-preset');
+  assert.ok(!nativeController.blocked('native-preset'));
+
+  failRollback = true;
+  await assert.rejects(nativeController.applyAgentPreset(nativeAgent, 'ptc', false), /reconnect/);
+  assert.ok(nativeController.blocked('native-preset'));
+  await nativeController.close('native-preset');
+}
+
 console.log('PASS constructed native-type projection events with installed official helpers: repeated text keeps native IDs; compaction retains human history; interrupted prefix; unknown tool result; native title and stable provenance.');

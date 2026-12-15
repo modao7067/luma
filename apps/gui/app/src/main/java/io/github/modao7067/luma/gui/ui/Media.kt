@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
 import io.github.modao7067.luma.gui.session.*
 import kotlin.math.max
 import kotlin.math.min
@@ -60,7 +61,7 @@ internal val LocalOpenMedia = compositionLocalOf<((MediaResource, Offset?) -> Un
 internal val LocalMediaFixtureFrame = compositionLocalOf<MediaFrame?> { null }
 internal val LocalMediaFrameLoader = compositionLocalOf<(suspend (MediaResource, Int, Int) -> MediaFrame)?> { null }
 internal val LocalMediaOwnerKey = compositionLocalOf { "" }
-private data class FrameState(val frame: MediaFrame? = null, val error: String? = null)
+private data class FrameState(val frame: MediaFrame? = null, val error: String? = null, val knownSize: IntSize? = null)
 private data class MediaRoute(val resource: MediaResource, val origin: Offset?)
 
 internal fun MediaResource.inContext(context: MediaContext) = copy(
@@ -170,28 +171,37 @@ private fun rememberMediaFrame(resource: MediaResource, maxDimension: Int, page:
     val bound = resource.inContext(LocalMediaContext.current)
     val cacheOwner = remember(ownerKey, actions) { "${actions?.environment.orEmpty()}:$ownerKey" }
     val key = remember(cacheOwner, bound, maxDimension, page) {
-        MediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, maxDimension, page)
+        mediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, maxDimension, page)
     }
     val warmCached = remember(key, retry, override) {
         if (retry == 0 && override == null) MediaFrameCache.preview(key) else null
     }
+    val knownSize = remember(key, override) {
+        if (override == null) MediaFrameCache.dimensions(key) else null
+    }
+    val skipRemoteResolve = warmCached != null && retry == 0 && override == null &&
+        (SessionMediaResolver.isRemoteHttpSource(bound.source) || bound.source.startsWith("data:"))
     return produceState(
-        initialValue = warmCached?.let { FrameState(frame = it) } ?: FrameState(),
-        bound, maxDimension, page, retry, actions, override, cacheOwner,
+        initialValue = FrameState(frame = warmCached, knownSize = knownSize),
+        key, bound, maxDimension, page, retry, actions, override, cacheOwner,
     ) {
-        if (warmCached == null) value = FrameState()
+        if (skipRemoteResolve) {
+            value = FrameState(frame = warmCached, knownSize = knownSize)
+            return@produceState
+        }
+        if (warmCached == null) value = FrameState(knownSize = knownSize)
         value = try {
             val frame = if (override != null) override(bound, maxDimension, page) else {
                 val resolved = requireNotNull(actions) { tr("无法读取", "Unable to read") }.let { act ->
                     if (retry > 0) act.resolveMedia(bound, forceRefresh = true) else act.resolveMedia(bound)
                 }
-                MediaFrameCache.getOrDecode(key, resolved) {
+                MediaFrameCache.getOrDecode(key, resolved, forceDecode = retry > 0) {
                     decodeMediaFrame(context, resolved, maxDimension, page)
                 }
             }
-            FrameState(frame = frame)
+            FrameState(frame = frame, knownSize = IntSize(frame.intrinsicWidth, frame.intrinsicHeight))
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { FrameState(error = error.message?.take(120)?.ifBlank { null } ?: tr("无法预览", "Preview unavailable")) }
+        catch (error: Exception) { FrameState(error = error.message?.take(120)?.ifBlank { null } ?: tr("无法预览", "Preview unavailable"), knownSize = knownSize) }
     }.value
 }
 
@@ -282,6 +292,8 @@ internal fun MediaImageCard(
     var origin by remember { mutableStateOf<Offset?>(null) }
     val cardLayout = state.frame?.let { frame ->
         mediaImageCardLayout(frame.intrinsicWidth, frame.intrinsicHeight)
+    } ?: state.knownSize?.let { known ->
+        mediaImageCardLayout(known.width, known.height)
     }
     val corner = (if (crop) 12f else cardLayout?.cornerDp ?: 12f).dp
     val sizeModifier = when {
@@ -513,8 +525,7 @@ internal fun MediaFileCard(
             MenuIcon(mediaFileSymbol(metadata), size = 24.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(mediaTitle(metadata), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                val kind = if (isDir) tr("文件夹", "Folder") else metadata.sizeBytes?.let(::formatMediaSize) ?: mediaFormatLabel(metadata)
-                Text(kind, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                Text(mediaFileSubtitle(metadata), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -543,7 +554,7 @@ internal fun MediaViewerScreen(resource: MediaResource, previewLoading: Boolean 
     val hasFixtureFrame = LocalMediaFixtureFrame.current != null
     val placeholderFrame = remember(bound, page, retry, state.frame, state.error, previewLoading, previewError, cacheOwner, raster, hasFixtureFrame) {
         if (retry == 0 && !previewLoading && previewError == null && state.frame == null && state.error == null && raster && !hasFixtureFrame) {
-            val card = MediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, MEDIA_CARD_DIMENSION, page)
+            val card = mediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, MEDIA_CARD_DIMENSION, page)
             MediaFrameCache.preview(card) ?: MediaFrameCache.preview(card.copy(maxDimension = MEDIA_GRID_DIMENSION))
         } else null
     }
@@ -832,6 +843,13 @@ internal fun codeBlockSymbol(language: String, caption: String = ""): MenuSymbol
         caption.isNotBlank() && caption != "代码" && caption != "Code" -> fileNameSymbol(caption) ?: MenuSymbol.CODE
         else -> MenuSymbol.CODE
     }
+}
+
+internal fun mediaFileSubtitle(resource: MediaResource): String {
+    val base = if (mediaIsDirectory(resource)) tr("文件夹", "Folder")
+    else resource.sizeBytes?.let(::formatMediaSize) ?: mediaFormatLabel(resource)
+    val detail = resource.description.trim().replace(Regex("\\s+"), " ")
+    return if (detail.isEmpty()) base else "$base · $detail"
 }
 
 internal fun mediaFormatLabel(resource: MediaResource): String = when (mediaFileSymbol(resource)) {

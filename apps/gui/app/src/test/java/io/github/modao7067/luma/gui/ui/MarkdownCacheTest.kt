@@ -30,6 +30,27 @@ class MarkdownCacheTest {
         assertEquals("文件夹", mediaFormatLabel(trailingSlashDir))
         assertFalse(mediaSourceNamesDirectory("https://example.test/assets/"))
     }
+    @Test fun mediaFileSubtitleCombinesSizeOrFormatWithOptionalDescription() {
+        val withSizeAndDesc = io.github.modao7067.luma.gui.session.MediaResource(
+            "/workspace/app.apk",
+            name = "app.apk",
+            sizeBytes = 43_201_331L,
+            description = "  最新\ndogfood   安装包 ",
+        )
+        assertEquals("41.2 MB · 最新 dogfood 安装包", mediaFileSubtitle(withSizeAndDesc))
+        val withoutSizeWithDesc = io.github.modao7067.luma.gui.session.MediaResource(
+            "/workspace/app.apk",
+            name = "app.apk",
+            description = "构建产物",
+        )
+        assertEquals("APK · 构建产物", mediaFileSubtitle(withoutSizeWithDesc))
+        val withoutDesc = io.github.modao7067.luma.gui.session.MediaResource(
+            "/workspace/report.pdf",
+            name = "report.pdf",
+            sizeBytes = 2048L,
+        )
+        assertEquals("2.0 KB", mediaFileSubtitle(withoutDesc))
+    }
     @Test fun nestedFencedCodeBlocksInsideMarkdownFenceDoNotTruncateOrLeaveEmptyFence() {
         val source = buildString {
             appendLine("下面是一份包含嵌套代码块的示例文档：")
@@ -217,5 +238,32 @@ class MarkdownCacheTest {
         val resolvedStream = docParser.parse("流式正文引用[^1]。\n\n[^1]: 脚注已到达。", complete = false, previous = midStream)
         assertEquals(listOf("[1]"), collect(resolvedStream.blocks[0].node, MarkdownKind.FOOTNOTE_REF).map { it.literal })
         assertEquals(MarkdownKind.FOOTNOTES, resolvedStream.blocks.last().node.kind)
+    }
+
+    @Test fun agentEmbedHtmlTagsExtractHtmlMediaResourcesAndSkipNonFileUrls() {
+        val docParser = MarkdownDocumentParser()
+        val standalone = docParser.parse("<agent-embed src=\"file:///tmp/demo%20chart.html\" />", complete = true)
+        assertEquals(1, standalone.blocks.size)
+        assertEquals(1, standalone.blocks[0].node.mediaCount)
+        val blockMedia = markdownImages(standalone.blocks[0].node)
+        assertEquals(1, blockMedia.size)
+        assertEquals("file:///tmp/demo%20chart.html", blockMedia[0].source)
+        assertEquals("demo chart.html", blockMedia[0].name)
+        assertEquals("text/html", blockMedia[0].mimeType)
+
+        val inline = docParser.parse("预览：<agent-embed src=\"file:///tmp/report.html\"></agent-embed>", complete = true)
+        assertEquals(1, inline.blocks.size)
+        assertEquals(MarkdownKind.PARAGRAPH, inline.blocks[0].node.kind)
+        assertEquals(1, inline.blocks[0].node.mediaCount)
+        val inlineMedia = markdownImages(inline.blocks[0].node)
+        assertEquals(listOf("file:///tmp/report.html"), inlineMedia.map { it.source })
+        assertEquals(listOf("report.html"), inlineMedia.map { it.name })
+        assertTrue(isAgentEmbedInlineTag("<agent-embed src=\"file:///tmp/report.html\">"))
+        assertTrue(isAgentEmbedInlineTag("</agent-embed>"))
+
+        val rejected = docParser.parse("<agent-embed src=\"https://example.com/evil.html\" />", complete = true)
+        assertEquals(0, rejected.blocks[0].node.mediaCount)
+        assertTrue(markdownImages(rejected.blocks[0].node).isEmpty())
+        assertFalse(isAgentEmbedInlineTag("<agent-embed src=\"https://example.com/evil.html\" />"))
     }
 }

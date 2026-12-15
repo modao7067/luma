@@ -62,4 +62,19 @@ class MediaCardLayoutTest {
         assertEquals(IntSize(768, 614), decodedVectorSize(1000, 800, 768, density = 3f))
         assertEquals(IntSize(136, 20), decodedVectorSize(136, 20, 768, density = 1f))
     }
+
+    @Test fun remoteFrameKeysShareAcrossSessionsAndKeepDimensionCache() {
+        val url = "https://cdn.example.com/pics/sample.jpg"
+        val r1 = mediaFrameKey("root:s1", "s1", "/w1", url, MEDIA_CARD_DIMENSION, 0)
+        val r2 = mediaFrameKey("root:s2", "s2", "/w2", url, MEDIA_CARD_DIMENSION, 0)
+        assertEquals(r1, r2)
+        val l1 = mediaFrameKey("root:s1", "s1", "/w1", "/w1/a.png", MEDIA_CARD_DIMENSION, 0)
+        val l2 = mediaFrameKey("root:s2", "s2", "/w2", "/w1/a.png", MEDIA_CARD_DIMENSION, 0)
+        assertFalse(l1 == l2)
+        assertTrue(BoundedMediaFrameCache.THUMBNAIL_BUDGET_BYTES >= 64 * 1024 * 1024)
+        val cache = BoundedMediaFrameCache(thumbnailBudgetBytes = 1024, fullscreenBudgetBytes = 1024)
+        cache.recordDimensions(r1, 800, 538)
+        assertEquals(IntSize(800, 538), cache.dimensions(r2))
+        assertEquals(IntSize(800, 538), cache.dimensions(r2.copy(maxDimension = MEDIA_GRID_DIMENSION)))
+    }
 }

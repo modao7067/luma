@@ -1,5 +1,6 @@
 package io.github.modao7067.luma.gui.runtime
 
+import io.github.modao7067.luma.gui.session.MediaResource
 import io.github.modao7067.luma.gui.session.PreviewFileReadResult
 import io.github.modao7067.luma.gui.session.parsePreviewFileTarget
 import io.github.modao7067.luma.gui.session.readBoundedPreviewText
@@ -236,5 +237,31 @@ class SessionMediaResolverTempFileTest {
         assertEquals(1, readResult.startLineNumber)
         assertFalse(readResult.truncated)
         assertEquals(fullContent, readResult.text)
+    }
+
+    @Test
+    fun remoteHttpMediaUsesSharedDeterministicDiskCacheKeyWhileLocalMediaStaysScoped() = withTempDir { dir ->
+        val url = "https://cdn.example.com/images/cover.jpg"
+        assertTrue(SessionMediaResolver.isRemoteHttpSource(url))
+        assertTrue(SessionMediaResolver.isRemoteHttpSource("http://cdn.example.com/a.png"))
+        assertFalse(SessionMediaResolver.isRemoteHttpSource("/workspace/a.png"))
+        assertFalse(SessionMediaResolver.isRemoteHttpSource("data:image/png;base64,AAAA"))
+
+        val k1 = SessionMediaResolver.resolveCacheKey("root", MediaResource(url, sessionId = "s1", cwd = "/w1"))
+        val k2 = SessionMediaResolver.resolveCacheKey("noroot", MediaResource(url, sessionId = "s2", cwd = "/w2"))
+        assertEquals(k1, k2)
+        assertEquals(listOf("remote", url), k1)
+
+        val local1 = SessionMediaResolver.resolveCacheKey("root", MediaResource("/workspace/a.png", sessionId = "s1", cwd = "/w1"))
+        val local2 = SessionMediaResolver.resolveCacheKey("root", MediaResource("/workspace/a.png", sessionId = "s2", cwd = "/w2"))
+        assertFalse(local1 == local2)
+
+        val f1 = SessionMediaResolver.remoteCacheFile(dir, url)
+        val f2 = SessionMediaResolver.remoteCacheFile(dir, url)
+        val fOther = SessionMediaResolver.remoteCacheFile(dir, "https://cdn.example.com/images/other.jpg")
+        assertEquals(f1, f2)
+        assertTrue(f1.name.startsWith(SessionMediaResolver.REMOTE_FILE_PREFIX))
+        assertFalse(f1 == fOther)
+        assertTrue(SessionMediaResolver.REMOTE_DISK_TTL_MS >= 7L * 24L * 60L * 60L * 1000L)
     }
 }

@@ -130,7 +130,7 @@ internal fun codeGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
 internal fun diffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
     val digits = maxLineNumber.coerceAtLeast(1).toString().length.coerceAtLeast(2)
     val scale = fontSizeSp.coerceIn(8, 24) / 14f
-    return (digits * 2f * 6.4f * scale + (12f * scale).coerceAtLeast(10f)).dp
+    return (digits * 6.8f * scale + (12f * scale).coerceAtLeast(10f)).dp
 }
 
 internal fun fullFileDiffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
@@ -1565,6 +1565,8 @@ internal fun ViewportDiffHunkView(
     focusLineRange: IntRange? = null,
     focusHighlightColor: Color = codeFocusHighlightColor(colors),
     focusBarColor: Color = codeFocusBarColor(colors),
+    addEmphasisBg: Color = diffEmphasisBgColor(addBarColor, codePaletteDark(colors)),
+    delEmphasisBg: Color = diffEmphasisBgColor(delBarColor, codePaletteDark(colors)),
 ) {
     val effectiveCodeStyle = remember(codeStyle, fontSizeSp) {
         if (fontSizeSp != null) codeStyle.copy(fontSize = fontSizeSp.sp, lineHeight = codeLineHeightSp(fontSizeSp)) else codeStyle
@@ -1577,6 +1579,13 @@ internal fun ViewportDiffHunkView(
             fontFeatureSettings = "tnum",
         )
     }
+    val delGutterStyle = remember(effectiveGutterStyle, delBarColor) {
+        effectiveGutterStyle.copy(color = delBarColor.copy(alpha = 0.80f))
+    }
+    val addGutterStyle = remember(effectiveGutterStyle, addBarColor) {
+        effectiveGutterStyle.copy(color = addBarColor.copy(alpha = 0.88f))
+    }
+    val intraline = remember(diffLines) { computeIntralineDiff(diffLines) }
     if (softWrap) {
         ViewportWrappedDiffHunkView(
             diffLines = diffLines,
@@ -1584,15 +1593,20 @@ internal fun ViewportDiffHunkView(
             colors = colors,
             codeStyle = effectiveCodeStyle,
             gutterNumStyle = effectiveGutterStyle,
+            addGutterStyle = addGutterStyle,
+            delGutterStyle = delGutterStyle,
             gutterWidthDp = gutterWidthDp,
             gutterDefaultBg = gutterDefaultBg,
             borderColor = borderColor,
             addGutterBg = addGutterBg,
             addRowBg = addRowBg,
             addBarColor = addBarColor,
+            addEmphasisBg = addEmphasisBg,
             delGutterBg = delGutterBg,
             delRowBg = delRowBg,
             delBarColor = delBarColor,
+            delEmphasisBg = delEmphasisBg,
+            intraline = intraline,
             vPad = vPad,
             viewportTopPx = viewportTopPx,
             viewportHeightPx = viewportHeightPx,
@@ -1638,9 +1652,7 @@ internal fun ViewportDiffHunkView(
                         val barW = 2.dp.toPx()
                         val gutterW = gutterWidthDp.toPx()
                         val dividerW = 1.dp.toPx()
-                        val colPad = 3.dp.toPx()
-                        val colGap = 3.dp.toPx()
-                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                        val colPad = 4.dp.toPx()
                         val fallbackH = lineStepPx.toFloat()
                         val layout = codeLayout
                         drawRect(gutterDefaultBg, Offset.Zero, Size(gutterW, size.height))
@@ -1665,15 +1677,14 @@ internal fun ViewportDiffHunkView(
                                 drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
                                 drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
                             }
-                            dLine.oldLine?.let { oldNum ->
-                                val m = gutterMeasurer.measure(oldNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
-                                val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
-                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                drawText(m, topLeft = Offset(x, y))
-                            }
-                            dLine.newLine?.let { newNum ->
-                                val m = gutterMeasurer.measure(newNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
-                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                            diffDisplayLineNumber(dLine)?.let { lineNum ->
+                                val numStyle = when (dLine.kind) {
+                                    DiffLineKind.DELETION -> delGutterStyle
+                                    DiffLineKind.ADDITION -> addGutterStyle
+                                    DiffLineKind.CONTEXT -> effectiveGutterStyle
+                                }
+                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                 drawText(m, topLeft = Offset(x, y))
                             }
@@ -1695,6 +1706,8 @@ internal fun ViewportDiffHunkView(
                                 .widthIn(min = minWidthDp)
                                 .drawBehind {
                                     val padPx = vPad.toPx()
+                                    val padStartPx = 8.dp.toPx()
+                                    val cornerPx = 3.dp.toPx()
                                     val fallbackH = lineStepPx.toFloat()
                                     val layout = codeLayout
                                     for (idx in diffLines.indices) {
@@ -1711,6 +1724,21 @@ internal fun ViewportDiffHunkView(
                                         drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
                                         if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                             drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                        }
+                                        if (layout != null && idx < layout.lineCount && dLine.kind != DiffLineKind.CONTEXT && intraline.hasRanges(idx)) {
+                                            val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
+                                            drawIntralineEmphasis(
+                                                layout = layout,
+                                                intraline = intraline,
+                                                globalLineIdx = idx,
+                                                lineStartInText = layout.getLineStart(idx),
+                                                lineEndInText = layout.getLineEnd(idx, visibleEnd = false),
+                                                prefixChars = 2,
+                                                emphasisColor = emphasis,
+                                                padStartPx = padStartPx,
+                                                padTopPx = padPx,
+                                                cornerRadiusPx = cornerPx,
+                                            )
                                         }
                                     }
                                 }
@@ -1765,9 +1793,7 @@ internal fun ViewportDiffHunkView(
                                     .drawBehind {
                                         val barW = 2.dp.toPx()
                                         val gutterW = gutterWidthDp.toPx()
-                                        val colPad = 3.dp.toPx()
-                                        val colGap = 3.dp.toPx()
-                                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                                        val colPad = 4.dp.toPx()
                                         val fallbackH = lineStepPx.toFloat()
                                         for (localIdx in 0 until chunkLinesCount) {
                                             val dLine = diffLines[startLine + localIdx]
@@ -1790,15 +1816,14 @@ internal fun ViewportDiffHunkView(
                                                 drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
                                                 drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
                                             }
-                                            dLine.oldLine?.let { oldNum ->
-                                                val m = gutterMeasurer.measure(oldNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
-                                                val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
-                                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                                drawText(m, topLeft = Offset(x, y))
-                                            }
-                                            dLine.newLine?.let { newNum ->
-                                                val m = gutterMeasurer.measure(newNum.toString(), style = effectiveGutterStyle, softWrap = false, maxLines = 1)
-                                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                                            diffDisplayLineNumber(dLine)?.let { lineNum ->
+                                                val numStyle = when (dLine.kind) {
+                                                    DiffLineKind.DELETION -> delGutterStyle
+                                                    DiffLineKind.ADDITION -> addGutterStyle
+                                                    DiffLineKind.CONTEXT -> effectiveGutterStyle
+                                                }
+                                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+                                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
                                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                                 drawText(m, topLeft = Offset(x, y))
                                             }
@@ -1855,9 +1880,12 @@ internal fun ViewportDiffHunkView(
                                         Box(
                                             Modifier
                                                 .drawBehind {
+                                                    val padStartPx = 8.dp.toPx()
+                                                    val cornerPx = 3.dp.toPx()
                                                     val fallbackH = lineStepPx.toFloat()
                                                     for (localIdx in 0 until chunkLinesCount) {
-                                                        val dLine = diffLines[startLine + localIdx]
+                                                        val globalIdx = startLine + localIdx
+                                                        val dLine = diffLines[globalIdx]
                                                         val focused = isDiffLineFocused(dLine, focusLineRange)
                                                         val rowBg = when (dLine.kind) {
                                                             DiffLineKind.ADDITION -> addRowBg
@@ -1870,6 +1898,21 @@ internal fun ViewportDiffHunkView(
                                                         drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
                                                         if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                                             drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                                        }
+                                                        if (chunkLayout != null && localIdx < chunkLayout.lineCount && dLine.kind != DiffLineKind.CONTEXT && intraline.hasRanges(globalIdx)) {
+                                                            val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
+                                                            drawIntralineEmphasis(
+                                                                layout = chunkLayout,
+                                                                intraline = intraline,
+                                                                globalLineIdx = globalIdx,
+                                                                lineStartInText = chunkLayout.getLineStart(localIdx),
+                                                                lineEndInText = chunkLayout.getLineEnd(localIdx, visibleEnd = false),
+                                                                prefixChars = 2,
+                                                                emphasisColor = emphasis,
+                                                                padStartPx = padStartPx,
+                                                                padTopPx = 0f,
+                                                                cornerRadiusPx = cornerPx,
+                                                            )
                                                         }
                                                     }
                                                 }
@@ -1926,15 +1969,20 @@ private fun ViewportWrappedDiffHunkView(
     colors: ColorScheme,
     codeStyle: TextStyle,
     gutterNumStyle: TextStyle,
+    addGutterStyle: TextStyle,
+    delGutterStyle: TextStyle,
     gutterWidthDp: Dp,
     gutterDefaultBg: Color,
     borderColor: Color,
     addGutterBg: Color,
     addRowBg: Color,
     addBarColor: Color,
+    addEmphasisBg: Color,
     delGutterBg: Color,
     delRowBg: Color,
     delBarColor: Color,
+    delEmphasisBg: Color,
+    intraline: IntralineDiffIndex,
     vPad: Dp,
     viewportTopPx: () -> Float,
     viewportHeightPx: () -> Float,
@@ -1979,9 +2027,7 @@ private fun ViewportWrappedDiffHunkView(
                         val barW = 2.dp.toPx()
                         val gutterW = gutterWidthDp.toPx()
                         val dividerW = 1.dp.toPx()
-                        val colPad = 3.dp.toPx()
-                        val colGap = 3.dp.toPx()
-                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                        val colPad = 4.dp.toPx()
                         val fallbackH = lineStepPx.toFloat()
                         val layout = codeLayout
                         val hasLayout = layout != null && layout.lineCount > 0
@@ -2012,15 +2058,14 @@ private fun ViewportWrappedDiffHunkView(
                                 drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
                                 drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
                             }
-                            dLine.oldLine?.let { oldNum ->
-                                val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
-                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                drawText(m, topLeft = Offset(x, y))
-                            }
-                            dLine.newLine?.let { newNum ->
-                                val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                            diffDisplayLineNumber(dLine)?.let { lineNum ->
+                                val numStyle = when (dLine.kind) {
+                                    DiffLineKind.DELETION -> delGutterStyle
+                                    DiffLineKind.ADDITION -> addGutterStyle
+                                    DiffLineKind.CONTEXT -> gutterNumStyle
+                                }
+                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
                                 val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                 drawText(m, topLeft = Offset(x, y))
                             }
@@ -2035,6 +2080,8 @@ private fun ViewportWrappedDiffHunkView(
                             .fillMaxWidth()
                             .drawBehind {
                                 val padPx = vPad.toPx()
+                                val padStartPx = 8.dp.toPx()
+                                val cornerPx = 3.dp.toPx()
                                 val fallbackH = lineStepPx.toFloat()
                                 val layout = codeLayout
                                 val hasLayout = layout != null && layout.lineCount > 0
@@ -2057,6 +2104,21 @@ private fun ViewportWrappedDiffHunkView(
                                     drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
                                     if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                         drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                    }
+                                    if (hasLayout && dLine.kind != DiffLineKind.CONTEXT && intraline.hasRanges(idx)) {
+                                        val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
+                                        drawIntralineEmphasis(
+                                            layout = layout!!,
+                                            intraline = intraline,
+                                            globalLineIdx = idx,
+                                            lineStartInText = lineStarts[idx],
+                                            lineEndInText = lineEnds[idx],
+                                            prefixChars = 2,
+                                            emphasisColor = emphasis,
+                                            padStartPx = padStartPx,
+                                            padTopPx = padPx,
+                                            cornerRadiusPx = cornerPx,
+                                        )
                                     }
                                 }
                             }
@@ -2109,9 +2171,7 @@ private fun ViewportWrappedDiffHunkView(
                         val barW = 2.dp.toPx()
                         val gutterW = gutterWidthDp.toPx()
                         val dividerW = 1.dp.toPx()
-                        val colPad = 3.dp.toPx()
-                        val colGap = 3.dp.toPx()
-                        val singleColW = ((gutterW - colPad * 2f - colGap) / 2f).coerceAtLeast(8f)
+                        val colPad = 4.dp.toPx()
                         val fallbackH = lineStepPx.toFloat()
                         drawRect(gutterDefaultBg, Offset.Zero, Size(gutterW, size.height))
                         if (firstChunk >= 0 && lastChunk >= firstChunk) {
@@ -2148,15 +2208,14 @@ private fun ViewportWrappedDiffHunkView(
                                         drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
                                         drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
                                     }
-                                    dLine.oldLine?.let { oldNum ->
-                                        val m = gutterMeasurer.measure(oldNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                        val x = (colPad + singleColW - m.size.width).coerceAtLeast(1f)
-                                        val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                        drawText(m, topLeft = Offset(x, y))
-                                    }
-                                    dLine.newLine?.let { newNum ->
-                                        val m = gutterMeasurer.measure(newNum.toString(), style = gutterNumStyle, softWrap = false, maxLines = 1)
-                                        val x = (gutterW - colPad - m.size.width).coerceAtLeast(colPad + singleColW + colGap)
+                                    diffDisplayLineNumber(dLine)?.let { lineNum ->
+                                        val numStyle = when (dLine.kind) {
+                                            DiffLineKind.DELETION -> delGutterStyle
+                                            DiffLineKind.ADDITION -> addGutterStyle
+                                            DiffLineKind.CONTEXT -> gutterNumStyle
+                                        }
+                                        val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+                                        val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
                                         val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                         drawText(m, topLeft = Offset(x, y))
                                     }
@@ -2190,11 +2249,14 @@ private fun ViewportWrappedDiffHunkView(
                                             Modifier
                                                 .fillMaxWidth()
                                                 .drawBehind {
+                                                    val padStartPx = 8.dp.toPx()
+                                                    val cornerPx = 3.dp.toPx()
                                                     val fallbackH = lineStepPx.toFloat()
                                                     val hasLayout = chunkLayout != null && chunkLayout.lineCount > 0
                                                     val textLen = annotated.length
                                                     for (localIdx in 0 until (endLine - startLine)) {
-                                                        val dLine = diffLines[startLine + localIdx]
+                                                        val globalIdx = startLine + localIdx
+                                                        val dLine = diffLines[globalIdx]
                                                         val focused = isDiffLineFocused(dLine, focusLineRange)
                                                         val rowBg = when (dLine.kind) {
                                                             DiffLineKind.ADDITION -> addRowBg
@@ -2211,6 +2273,21 @@ private fun ViewportWrappedDiffHunkView(
                                                         drawRect(rowBg, Offset(0f, top), Size(size.width, rowH))
                                                         if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                                             drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
+                                                        }
+                                                        if (hasLayout && dLine.kind != DiffLineKind.CONTEXT && intraline.hasRanges(globalIdx)) {
+                                                            val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
+                                                            drawIntralineEmphasis(
+                                                                layout = chunkLayout!!,
+                                                                intraline = intraline,
+                                                                globalLineIdx = globalIdx,
+                                                                lineStartInText = starts[localIdx],
+                                                                lineEndInText = ends[localIdx],
+                                                                prefixChars = 2,
+                                                                emphasisColor = emphasis,
+                                                                padStartPx = padStartPx,
+                                                                padTopPx = 0f,
+                                                                cornerRadiusPx = cornerPx,
+                                                            )
                                                         }
                                                     }
                                                 }

@@ -750,9 +750,15 @@ private fun freezeMarkdownNode(
     val literal = when (node) { is Text -> node.literal; is Code -> node.literal; is HtmlInline -> node.literal; is HtmlBlock -> node.literal
         is FencedCodeBlock -> node.literal.trimEnd('\n'); is IndentedCodeBlock -> node.literal.trimEnd('\n'); else -> "" }
     val destination = when (node) { is Link -> node.destination; is Image -> node.destination; else -> "" }
-    val media = when { kind == MarkdownKind.IMAGE -> 1; kind == MarkdownKind.LINK && markdownResourceLink(destination) -> 1; else -> children.sumOf { it.mediaCount } }
+    val media = when {
+        kind == MarkdownKind.IMAGE -> 1
+        kind == MarkdownKind.LINK && markdownResourceLink(destination) -> 1
+        (kind == MarkdownKind.HTML_INLINE || kind == MarkdownKind.HTML_BLOCK) && literal.contains("agent-embed", ignoreCase = true) -> agentEmbedMediaCount(literal)
+        else -> children.sumOf { it.mediaCount }
+    }
     val inline = when (kind) {
-        MarkdownKind.TEXT, MarkdownKind.HTML_INLINE, MarkdownKind.FOOTNOTE_REF -> literal.length
+        MarkdownKind.TEXT, MarkdownKind.FOOTNOTE_REF -> literal.length
+        MarkdownKind.HTML_INLINE -> if (isAgentEmbedInlineTag(literal)) 0 else literal.length
         MarkdownKind.SOFT_BREAK, MarkdownKind.HARD_BREAK -> 1
         MarkdownKind.CODE -> literal.length + 2
         MarkdownKind.IMAGE -> 0

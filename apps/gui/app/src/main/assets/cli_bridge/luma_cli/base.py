@@ -285,7 +285,8 @@ class Session:
             if delivery["state"] == "dispatching": delivery["state"] = "unknown"
         self.data = {"cli": config["cli"], "nativeId": config.get("nativeId", ""), "title": "",
                      "connected": False, "running": False, "model": config.get("model", ""), "effort": "",
-                     "models": [], "permissions": [], "permission": "", "queue": [], "requests": [],
+                     "models": [], "permissions": [], "permission": "", "presets": [], "preset": "", "presetChangeable": False,
+                     "queue": [], "requests": [],
                      "metrics": [], "skills": [], "mcp": [], "capabilities": {}, "notice": "",
                      "permissionNotice": None, "planModeSupported": False, "planMode": False,
                      "skipPermissionsActive": False, "taskPlan": None, "error": None}
@@ -823,7 +824,7 @@ class Session:
             if not payload.get("text", "").strip() and not payload.get("images"):
                 raise Rejected(tr("请输入消息或图片", "Enter a message or attach an image"))
             deliveries[ident] = {"state": "queued", "payload": payload,
-                "settings": {k: self.data.get(k, "") for k in ("model", "effort", "permission", "speed")}}
+                "settings": {k: self.data.get(k, "") for k in ("model", "effort", "permission", "speed", "preset")}}
             try: self._save_delivery_state("admission")
             except DeliveryPersistenceError:
                 del deliveries[ident]

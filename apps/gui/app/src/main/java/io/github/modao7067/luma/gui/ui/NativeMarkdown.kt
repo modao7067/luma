@@ -83,6 +83,7 @@ import kotlinx.coroutines.withContext
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.tables.*
 import org.commonmark.node.*
+import io.github.modao7067.luma.gui.runtime.MediaSourcePolicy
 import io.github.modao7067.luma.gui.session.MediaResource
 import ru.noties.jlatexmath.JLatexMathAndroid
 import ru.noties.jlatexmath.JLatexMathDrawable
@@ -203,6 +204,39 @@ private val pluginCardStripInlineRegex = Regex(
     """</?plugin-card\b[^>]*>""",
     RegexOption.IGNORE_CASE,
 )
+private val agentEmbedOpenTagRegex = Regex(
+    """<agent-embed\b[^>]*\bsrc\s*=\s*["'](file:///[^"'<>]+\.html)["'][^>]*/?>""",
+    RegexOption.IGNORE_CASE,
+)
+private val agentEmbedCloseOnlyRegex = Regex(
+    """</agent-embed\s*>""",
+    RegexOption.IGNORE_CASE,
+)
+private val agentEmbedCloseFullRegex = Regex(
+    """^</agent-embed\s*>$""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun isAgentEmbedInlineTag(literal: String): Boolean {
+    if (!literal.contains("agent-embed", ignoreCase = true)) return false
+    val trimmed = literal.trim()
+    return agentEmbedOpenTagRegex.containsMatchIn(trimmed) || agentEmbedCloseFullRegex.matches(trimmed)
+}
+
+internal fun agentEmbedMediaCount(literal: String): Int =
+    if (!literal.contains("agent-embed", ignoreCase = true)) 0 else agentEmbedOpenTagRegex.findAll(literal).count()
+
+internal fun extractAgentEmbedResources(literal: String): List<MediaResource> {
+    if (!literal.contains("agent-embed", ignoreCase = true)) return emptyList()
+    return buildList {
+        agentEmbedOpenTagRegex.findAll(literal).forEach { match ->
+            val src = match.groupValues.getOrNull(1).orEmpty().trim()
+            if (src.isNotEmpty()) {
+                add(MediaResource(src, MediaSourcePolicy.name(src), "text/html"))
+            }
+        }
+    }
+}
 
 private fun extractStandalonePluginCatalogId(node: MarkdownAst): String? = when (node.kind) {
     MarkdownKind.HTML_BLOCK -> {
@@ -961,7 +995,25 @@ private fun MarkdownBlock(
             color = colors.outlineVariant.copy(alpha = 0.45f),
         )
         MarkdownKind.HTML_BLOCK -> {
-            Text(node.literal.substring(0, markdownVisibleEnd(node.literal, budget)), modifier = indentModifier, style = paragraphBodyStyle)
+            val embeds = remember(node) {
+                if (node.mediaCount > 0) extractAgentEmbedResources(node.literal) else emptyList()
+            }
+            if (embeds.isNotEmpty()) {
+                val remainingText = remember(node) {
+                    agentEmbedCloseOnlyRegex.replace(agentEmbedOpenTagRegex.replace(node.literal, ""), "").trim()
+                }
+                val mediaBudget = if (budget == Int.MAX_VALUE) embeds.size else (budget - remainingText.length).coerceIn(0, embeds.size)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (remainingText.isNotEmpty() && budget > 0) {
+                        Text(remainingText.substring(0, markdownVisibleEnd(remainingText, budget)), modifier = indentModifier, style = paragraphBodyStyle)
+                    }
+                    if (mediaBudget > 0) {
+                        DisableSelection { MessageMedia(embeds.take(mediaBudget)) }
+                    }
+                }
+            } else {
+                Text(node.literal.substring(0, markdownVisibleEnd(node.literal, budget)), modifier = indentModifier, style = paragraphBodyStyle)
+            }
         }
         else -> MarkdownChildren(node.children, budget, onFileLink)
     }
@@ -1310,6 +1362,10 @@ internal fun markdownImages(node: Node): List<MediaResource> = buildList {
             add(MediaResource(markdownDestination(current.destination), alt, "image/*"))
         } else if (current is Link && markdownResourceLink(current.destination)) {
             add(MediaResource(markdownDestination(current.destination)))
+        } else if (current is HtmlInline && current.literal.contains("agent-embed", ignoreCase = true)) {
+            addAll(extractAgentEmbedResources(current.literal))
+        } else if (current is HtmlBlock && current.literal.contains("agent-embed", ignoreCase = true)) {
+            addAll(extractAgentEmbedResources(current.literal))
         } else current.children().forEach(::visit)
     }
     visit(node)
@@ -1328,6 +1384,10 @@ internal fun markdownImages(node: MarkdownAst, resourceLinks: Boolean = true): L
                 }
                 current.kind == MarkdownKind.LINK && markdownResourceLink(current.destination) -> {
                     if (resourceLinks) add(MediaResource(markdownDestination(current.destination)))
+                }
+                (current.kind == MarkdownKind.HTML_INLINE || current.kind == MarkdownKind.HTML_BLOCK) &&
+                    current.literal.contains("agent-embed", ignoreCase = true) -> {
+                    addAll(extractAgentEmbedResources(current.literal))
                 }
                 else -> current.children.forEach(::visit)
             }
@@ -1439,7 +1499,8 @@ private fun buildRichText(
                 }
                 MarkdownKind.IMAGE -> Unit
                 MarkdownKind.HTML_INLINE -> {
-                    if (!pluginCardAnyTagRegex.matches(current.literal.trim())) {
+                    val trimmed = current.literal.trim()
+                    if (!pluginCardAnyTagRegex.matches(trimmed) && !isAgentEmbedInlineTag(trimmed)) {
                         append(current.literal)
                     }
                 }

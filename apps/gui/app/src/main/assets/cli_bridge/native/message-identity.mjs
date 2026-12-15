@@ -26,15 +26,34 @@ export function observeMessages(session,book,emit,after=()=>{},opts={}){
   claimedIds.add(candidate);
   return candidate;
  };
+ const findEntry=(entries,message)=>{
+  if(!message||typeof message!=='object')return undefined;
+  if(message.role==='compactionSummary'||message.role==='branchSummary'){
+   const target=message.role==='compactionSummary'?'compaction':'branch_summary';
+   const ts=typeof message.timestamp==='number'?message.timestamp:NaN;
+   for(let i=entries.length-1;i>=0;i--){
+    const e=entries[i];
+    if(e?.type!==target)continue;
+    const ets=typeof e.timestamp==='string'?Date.parse(e.timestamp):typeof e.timestamp==='number'?e.timestamp:NaN;
+    if((!Number.isNaN(ts)&&ets===ts)||(typeof message.summary==='string'&&e.summary===message.summary))return e;
+   }
+   return undefined;
+  }
+  return entries.find(e=>e.type==='message'&&e.message===message);
+ };
  const assignId=message=>{
   if(!message||typeof message!=='object')return undefined;
   if(tags.has(message))return tags.get(message);
   let id=liveIds.get(message);
   if(id)return id;
+  if(message.role==='compactionSummary'||message.role==='branchSummary'){
+   const entry=findEntry(session.sessionManager?.getEntries?.()??[],message);
+   if(entry?.id){liveIds.set(message,entry.id);claimedIds.add(entry.id);return entry.id;}
+  }
   id=uniqueNaturalId(message);
   if(!id){
    const entries=session.sessionManager?.getEntries?.()??[];
-   const entry=entries.find(e=>e.type==='message'&&e.message===message);
+   const entry=findEntry(entries,message);
    id=entry?.id??crypto.randomUUID();
    claimedIds.add(id);
   }
@@ -96,7 +115,11 @@ export function observeMessages(session,book,emit,after=()=>{},opts={}){
   const entries=session.sessionManager.getEntries();const byEntry=new Map(Object.entries(book.entries).filter(([,r])=>r.nativeEntryId).map(([id,r])=>[r.nativeEntryId,id]));
   return session.messages.map(message=>{
    let id=tags.get(message);
-   if(!id){const entry=entries.find(e=>e.type==='message'&&e.message===message);id=(entry&&byEntry.get(entry.id))??liveIds.get(message)??uniqueNaturalId(message)??entry?.id;}
+   if(!id){
+    const entry=findEntry(entries,message);
+    const stableSummaryId=(message?.role==='compactionSummary'||message?.role==='branchSummary')?entry?.id:undefined;
+    id=(entry&&byEntry.get(entry.id))??stableSummaryId??liveIds.get(message)??uniqueNaturalId(message)??entry?.id;
+   }
    if(id){liveIds.set(message,id);claimedIds.add(id);}
    const skill=skillMeta(message);
    return (id||skill)?{...message,...(id?{id}:{}),...(skill?{_skillBlock:skill}:{})}:message;

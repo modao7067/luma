@@ -324,7 +324,11 @@ class AcpSession(Session):
                     if has_content:
                         media_items.extend(self.media(u["content"]))
                     if has_raw:
-                        media_items.extend(self.media(u["rawOutput"].get("content") if isinstance(u["rawOutput"], dict) else None))
+                        raw_out = u["rawOutput"]
+                        raw_media = self.media(raw_out) if isinstance(raw_out, list) else (self.media(raw_out.get("content")) if isinstance(raw_out, dict) else [])
+                        for res in raw_media:
+                            if res not in media_items:
+                                media_items.append(res)
                     if media_items or has_content:
                         changes["media"] = media_items
                     if has_content and has_raw:

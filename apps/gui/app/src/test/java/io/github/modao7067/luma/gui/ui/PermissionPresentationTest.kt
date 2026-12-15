@@ -2,7 +2,10 @@ package io.github.modao7067.luma.gui.ui
 
 import io.github.modao7067.luma.gui.agent.OpenCodeProjection
 import io.github.modao7067.luma.gui.session.CliCatalog
+import io.github.modao7067.luma.gui.session.CockpitState
 import io.github.modao7067.luma.gui.session.RequestChoice
+import io.github.modao7067.luma.gui.session.SessionSummary
+import io.github.modao7067.luma.gui.session.SessionView
 import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
@@ -178,5 +181,23 @@ class PermissionPresentationTest {
         val (shortHeader, shortBody) = requestDialogPresentation("命令需要批准", "echo ok")
         assertEquals("命令需要批准", shortHeader)
         assertEquals("echo ok", shortBody)
+    }
+
+    @Test fun compactComposerStatePreservesAgentPresets() {
+        val choices = listOf(
+            RequestChoice("standard", "标准模式", "默认完整工具"),
+            RequestChoice("chat", "聊天模式", "联网对话"),
+        )
+        val view = SessionView(
+            summary = SessionSummary("s1", "未命名会话", "root", "/workspace", cli = "DeepSeek Harness"),
+            connected = true,
+            presets = choices,
+            preset = "standard",
+            presetChangeable = true,
+        )
+        val composer = compactComposerState(CockpitState(), view)
+        assertEquals("standard", composer.preset)
+        assertEquals(choices, composer.presets)
+        assertTrue(composer.presetChangeable)
     }
 }

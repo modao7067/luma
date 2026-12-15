@@ -246,7 +246,7 @@ class ClaudeProjectionMixin:
                 if not isinstance(e, dict): continue
                 if e.get("sessionId") not in (None, self.data["nativeId"]): continue
                 if e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str): self.update(title=e["customTitle"])
-                elif e.get("type") == "system" and e.get("subtype", "").startswith("task_"): self.task_event(e, from_history=True)
+                elif e.get("type") == "system" and (e.get("subtype", "").startswith("task_") or e.get("subtype") == "background_tasks_changed"): self.task_event(e, from_history=True)
                 elif e.get("type") == "summary" and not self.data["title"]: self.update(title=e.get("summary", ""))
                 elif e.get("type") == "permission-mode" and isinstance(e.get("permissionMode"), str):
                     last_perm = canonical_permission(e["permissionMode"])
@@ -453,6 +453,9 @@ class ClaudeProjectionMixin:
                     old = rows.get(key, item(key, "tool", tr("工具", "Tool"), kind="tool"))
                     next_status = "failed" if b.get("is_error") else "completed"
                     updates = {"outcome": text(b.get("content", "")), "status": next_status}
+                    sub_media = self.media(b.get("content"))
+                    if sub_media:
+                        updates["media"] = sub_media
                     if not old.get("timestampMs") and ts:
                         updates["timestampMs"] = ts
                     if ts:
@@ -558,6 +561,36 @@ class ClaudeProjectionMixin:
                     )
                 )
 
+    def _resource_links_media(self, links):
+        if not isinstance(links, list) or not links:
+            return []
+        resources = []
+        for entry in links:
+            if not isinstance(entry, dict):
+                continue
+            block = entry if entry.get("type") else {**entry, "type": "resource_link"}
+            desc = entry.get("description").strip() if isinstance(entry.get("description"), str) else ""
+            for resource in self.media(block):
+                if desc and not resource.get("description"):
+                    resource = {**resource, "description": desc}
+                if all(existing.get("source") != resource.get("source") for existing in resources):
+                    resources.append(resource)
+        return resources
+
+    def _merge_media_list(self, existing, additions):
+        merged = [dict(r) for r in (existing or []) if isinstance(r, dict)]
+        by_src = {r.get("source"): idx for idx, r in enumerate(merged) if r.get("source")}
+        for r in additions or []:
+            if not isinstance(r, dict) or not r.get("source"):
+                continue
+            idx = by_src.get(r["source"])
+            if idx is None:
+                by_src[r["source"]] = len(merged)
+                merged.append(dict(r))
+            elif r.get("description") and not merged[idx].get("description"):
+                merged[idx] = {**merged[idx], "description": r["description"]}
+        return merged
+
     def project(self, e):
         if _is_internal_message(e): return
         message = e.get("message", {})
@@ -605,9 +638,12 @@ class ClaudeProjectionMixin:
                 keep_bg = not b.get("is_error") and key in getattr(self, "background_tasks", {}).values()
                 next_status = "failed" if b.get("is_error") else ("running" if keep_bg else "completed")
                 outcome_text = text(b.get("content", ""))
+                result_meta = e.get("tool_use_result") if isinstance(e.get("tool_use_result"), dict) else (e.get("toolUseResult") if isinstance(e.get("toolUseResult"), dict) else None)
+                link_media = self._resource_links_media(result_meta.get("resourceLinks")) if result_meta else []
+                media_items = self._merge_media_list(self.media(b.get("content")), link_media)
                 updates = {
                     "outcome": outcome_text,
-                    "media": self.media(b.get("content")),
+                    "media": media_items,
                     "status": next_status,
                 }
                 if b.get("is_error") and old.get("kind") == "task_plan":
@@ -628,12 +664,47 @@ class ClaudeProjectionMixin:
         self.update(metrics=claude_context(getattr(self, "usage_message", {}), getattr(self, "usage_models", {}), fallback_model=fallback_model) + getattr(self, "usage_rows", []))
 
     def task_event(self, e, from_history=False):
+        subtype = e.get("subtype")
+        if subtype == "background_tasks_changed":
+            bg = getattr(self, "background_tasks", None)
+            if bg is None:
+                bg = {}
+                self.background_tasks = bg
+            raw_tasks = e.get("tasks") if isinstance(e.get("tasks"), list) else []
+            live = {}
+            for entry in raw_tasks:
+                if isinstance(entry, str) and entry:
+                    live[entry] = bg.get(entry, "")
+                elif isinstance(entry, dict):
+                    tid = entry.get("task_id") or entry.get("id")
+                    if not isinstance(tid, str) or not tid:
+                        continue
+                    if entry.get("task_type") == "local_agent" or entry.get("type") == "local_agent":
+                        continue
+                    tuid = entry.get("tool_use_id")
+                    live[tid] = ("tool-" + tuid) if isinstance(tuid, str) and tuid else bg.get(tid, "")
+            removed = [tid for tid in list(bg) if tid not in live]
+            for tid in removed:
+                tool_key = bg.pop(tid, "")
+                if not from_history:
+                    self.last_task_completed_at = time.monotonic()
+                if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") == "running":
+                    self.row({**self.rows[tool_key], "status": "completed"})
+            for tid, tool_key in live.items():
+                bg[tid] = tool_key
+                if tool_key and tool_key in self.rows and (not from_history or self.rows[tool_key].get("status") != "failed"):
+                    if self.rows[tool_key].get("status") != "running":
+                        self.row({**self.rows[tool_key], "status": "running"})
+            if removed and not from_history:
+                self.seq += 1
+            return
         ident = e.get("task_id")
         if not ident: return
-        subtype = e.get("subtype")
         old = self.subagents.get(ident, {})
         if subtype == "task_started":
             if e.get("task_type") != "local_agent":
+                if e.get("is_backgrounded") is False:
+                    return
                 tool_key = "tool-" + e["tool_use_id"] if e.get("tool_use_id") else ""
                 bg = getattr(self, "background_tasks", None)
                 if bg is None:
@@ -652,21 +723,48 @@ class ClaudeProjectionMixin:
             except (ValueError, TypeError): args = {}
             self.subagent(ident, itemId="tool-" + tool if tool else "", task=e.get("prompt", e.get("description", "")),
                           name=args.get("name", ""), role=e.get("subagent_type", args.get("subagent_type", "")), status="running", nativeStatus="started")
-        elif not old and ident in getattr(self, "background_tasks", {}) and subtype in ("task_progress", "task_notification", "task_updated"):
+        elif not old and subtype in ("task_progress", "task_notification", "task_updated"):
             patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
-            native = e.get("status") if subtype == "task_notification" else patch.get("status")
-            if native in ("completed", "failed", "stopped", "killed"):
-                tool_key = self.background_tasks.pop(ident, "")
-                if not from_history:
-                    self.last_task_completed_at = time.monotonic()
-                if tool_key and tool_key in self.rows:
-                    done_status = "completed" if native == "completed" else ("failed" if native == "failed" else "cancelled")
-                    updates = {"status": done_status}
-                    if e.get("summary") and not self.rows[tool_key].get("outcome"):
-                        updates["outcome"] = e["summary"]
-                    self.row({**self.rows[tool_key], **updates})
-                else:
-                    self.seq += 1
+            bg = getattr(self, "background_tasks", None)
+            if bg is None:
+                bg = {}
+                self.background_tasks = bg
+            if subtype == "task_updated" and "is_backgrounded" in patch:
+                if patch.get("is_backgrounded") is True and ident not in bg:
+                    tool_key = "tool-" + e["tool_use_id"] if e.get("tool_use_id") else ""
+                    bg[ident] = tool_key
+                    if tool_key and tool_key in self.rows and (not from_history or self.rows[tool_key].get("status") != "failed"):
+                        self.row({**self.rows[tool_key], "status": "running"})
+                    elif not from_history:
+                        self.seq += 1
+                elif patch.get("is_backgrounded") is False and ident in bg:
+                    bg.pop(ident, None)
+                    if not from_history:
+                        self.seq += 1
+            link_media = self._resource_links_media(e.get("resourceLinks")) if subtype == "task_notification" else []
+            direct_tool_key = ("tool-" + e["tool_use_id"]) if isinstance(e.get("tool_use_id"), str) and e.get("tool_use_id") else ""
+            if ident in bg:
+                native = e.get("status") if subtype == "task_notification" else patch.get("status")
+                if native in ("completed", "failed", "stopped", "killed"):
+                    tool_key = bg.pop(ident, "") or direct_tool_key
+                    if not from_history:
+                        self.last_task_completed_at = time.monotonic()
+                    if tool_key and tool_key in self.rows:
+                        done_status = "completed" if native == "completed" else ("failed" if native == "failed" else "cancelled")
+                        updates = {"status": done_status}
+                        if e.get("summary") and not self.rows[tool_key].get("outcome"):
+                            updates["outcome"] = e["summary"]
+                        if link_media:
+                            updates["media"] = self._merge_media_list(self.rows[tool_key].get("media"), link_media)
+                        self.row({**self.rows[tool_key], **updates})
+                    else:
+                        self.seq += 1
+                elif link_media and (bg.get(ident) or direct_tool_key):
+                    target = bg.get(ident) or direct_tool_key
+                    if target in self.rows:
+                        self.row({**self.rows[target], "media": self._merge_media_list(self.rows[target].get("media"), link_media)})
+            elif link_media and direct_tool_key and direct_tool_key in self.rows:
+                self.row({**self.rows[direct_tool_key], "media": self._merge_media_list(self.rows[direct_tool_key].get("media"), link_media)})
             return
         elif old and subtype in ("task_progress", "task_notification", "task_updated"):
             patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
@@ -680,7 +778,7 @@ class ClaudeProjectionMixin:
             if e.get("description") is not None: fields["task"] = e["description"]
             self.subagent(ident, **fields)
 
-    def _permission_request_spec(self, tool_name, args, title="", description=""):
+    def _permission_request_spec(self, tool_name, args, title="", description="", allow_auto_mode=False):
         args = args if isinstance(args, dict) else {}
         if tool_name == "AskUserQuestion":
             questions = [{"id": str(i), "header": q.get("header", ""), "prompt": q["question"],
@@ -689,10 +787,61 @@ class ClaudeProjectionMixin:
             return ("Answer", description,
                     [{"id": "allow", "label": tr("提交", "Submit")}, {"id": "deny", "label": tr("取消", "Cancel")}],
                     questions, "allow", "deny")
+        if tool_name == "ExitPlanMode":
+            body_parts = []
+            plan_path = args.get("planFilePath") or args.get("plan_file_path") or ""
+            plan_text = args.get("plan") if isinstance(args.get("plan"), str) else ""
+            if isinstance(plan_path, str) and plan_path.strip():
+                body_parts.append(f"`{plan_path.strip()}`")
+            if plan_text.strip():
+                body_parts.append(plan_text)
+            elif description:
+                body_parts.append(description)
+            body = "\n\n".join(body_parts) or tr("请审阅当前计划", "Please review the current plan")
+            opt_labels = [tr("批准计划", "Approve plan")]
+            opt_values = ["allow"]
+            if allow_auto_mode:
+                opt_labels.append(tr("批准并进入自动模式", "Approve & enter auto mode"))
+                opt_values.append("allow_auto")
+            opt_labels.append(tr("拒绝计划", "Reject plan"))
+            opt_values.append("deny")
+            questions = [{
+                "id": "decision",
+                "header": "Plan",
+                "prompt": tr("选择计划审阅结果（或输入修改意见）", "Choose a plan review action (or enter feedback)"),
+                "options": opt_labels,
+                "optionValues": opt_values,
+                "multiple": False,
+                "allowOther": True,
+                "required": True,
+            }]
+            return (tr("计划审阅 (Plan Review)", "Plan Review"),
+                    body,
+                    [{"id": "allow", "label": tr("提交", "Submit")}, {"id": "deny", "label": tr("拒绝", "Reject")}],
+                    questions, "allow", "deny")
         return (title or tool_name or tr("工具授权", "Tool permission"),
                 json.dumps(args, ensure_ascii=False),
                 [{"id": "allow", "label": tr("允许一次", "Allow once")}, {"id": "deny", "label": tr("拒绝", "Deny")}],
                 None, None, None)
+
+    def _resolve_plan_review_answer(self, payload):
+        choice = payload.get("choice", "")
+        if choice == "deny":
+            return ("deny", "User denied this request", None)
+        if choice != "allow":
+            raise Rejected(tr("无效审批选项", "Invalid approval choice"))
+        answers = payload.get("answers")
+        vals = answers.get("decision") if isinstance(answers, dict) else None
+        if not isinstance(vals, list) or len(vals) != 1 or not isinstance(vals[0], str) or not strip_raw_answer(vals[0]).strip():
+            raise Rejected(tr("请选择计划审阅结果或输入意见", "Choose a plan review action or enter feedback"))
+        val = vals[0]
+        if val in ("allow", "批准计划", "Approve plan"):
+            return ("allow", "", None)
+        if val in ("allow_auto", "批准并进入自动模式", "Approve & enter auto mode"):
+            return ("allow", "", [{"type": "setMode", "mode": "auto", "destination": "session"}])
+        if val in ("deny", "拒绝计划", "Reject plan"):
+            return ("deny", "User denied this request", None)
+        return ("deny", strip_raw_answer(val).strip() or "User denied this request", None)
 
     def _resolve_question_answers(self, args, payload):
         answers = {}
@@ -892,7 +1041,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
             self.update(error=tr("Claude Code 返回了不同会话身份，已拒绝同步", "Claude Code returned a different session identity; sync refused"))
             return
         typ = e.get("type")
-        if typ == "system" and e.get("subtype", "").startswith("task_"):
+        if typ == "system" and (e.get("subtype", "").startswith("task_") or e.get("subtype") == "background_tasks_changed"):
             self.task_event(e)
             return
         if e.get("parent_tool_use_id") and typ in ("stream_event", "assistant", "user"):
@@ -965,8 +1114,15 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
 
     def permission_request(self, e):
         p = e["request"]; args = p.get("input", {})
+        suggestions = p.get("permission_suggestions") if isinstance(p.get("permission_suggestions"), list) else []
+        allow_auto = bool(
+            p.get("can_enter_auto_mode")
+            or p.get("canEnterAutoMode")
+            or p.get("offerAutoMode")
+            or any(isinstance(s, dict) and s.get("type") == "setMode" and s.get("mode") == "auto" for s in suggestions)
+        )
         title, body, choices, questions, submit_choice, skip_choice = self._permission_request_spec(
-            p.get("tool_name", ""), args, p.get("title", ""), p.get("description", ""),
+            p.get("tool_name", ""), args, p.get("title", ""), p.get("description", ""), allow_auto_mode=allow_auto,
         )
         self.request(e["request_id"], e, title, body, choices, questions,
                      submit_choice=submit_choice, skip_choice=skip_choice)
@@ -977,8 +1133,17 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         choice = p["choice"]
         if choice not in ("allow", "deny"): raise Rejected(tr("无效审批选项", "Invalid approval choice"))
         request = raw["request"]; args = request.get("input", {})
-        if choice == "allow":
-            if request.get("tool_name") == "AskUserQuestion":
+        tool_name = request.get("tool_name")
+        if tool_name == "ExitPlanMode":
+            behavior, reason, updated_perms = self._resolve_plan_review_answer(p)
+            if behavior == "allow":
+                response = {"behavior": "allow", "updatedInput": args}
+                if updated_perms:
+                    response["updatedPermissions"] = updated_perms
+            else:
+                response = {"behavior": "deny", "message": reason}
+        elif choice == "allow":
+            if tool_name == "AskUserQuestion":
                 args = self._resolve_question_answers(args, p)
             response = {"behavior": "allow", "updatedInput": args}
         else: response = {"behavior": "deny", "message": "User denied this request"}

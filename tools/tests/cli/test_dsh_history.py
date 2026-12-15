@@ -46,6 +46,85 @@ class HistoryProtocol(unittest.TestCase):
         self.assertEqual(calls[1], ('luma/history/read',
             {'sessionId': 'native', 'offset': 1, 'throughSeq': 12}))
 
+    def test_live_deliverables_event_projects_cards_without_editing_text(self):
+        s = self.make()
+        s.row({'id': 'assistant', 'role': 'assistant', 'text': 'keep native body'})
+        s.event({'method': 'luma/deliverables/presented', 'params': {
+            'sessionId': 'native', 'seq': 4, 'time': 4000, 'turn': 1, 'callId': 'present-1',
+            'files': [{'path': '/work/report.pdf', 'description': 'Report'}, {'path': '/work/preview.png'}, {'path': ''}]}})
+        row = s.rows['dsh-deliverables-1']
+        self.assertEqual(row['role'], 'assistant')
+        self.assertEqual(row['text'], '')
+        self.assertEqual(row['status'], 'completed')
+        self.assertEqual(row['turnId'], '1')
+        self.assertEqual(row['timestampMs'], 4000)
+        self.assertEqual(row['eventSeq'], 4)
+        self.assertEqual(row['media'], [
+            {'source': '/work/report.pdf', 'name': 'report.pdf', 'mimeType': '', 'description': 'Report'},
+            {'source': '/work/preview.png', 'name': 'preview.png', 'mimeType': ''},
+        ])
+        self.assertEqual(s.rows['assistant']['text'], 'keep native body')
+        s.event({'method': 'luma/deliverables/presented', 'params': {
+            'sessionId': 'native', 'seq': 5, 'time': 5000, 'turn': 1, 'callId': 'present-2',
+            'files': [{'path': '/work/report.pdf', 'description': 'Updated'}, {'path': '/work/appendix.txt'}]}})
+        row = s.rows['dsh-deliverables-1']
+        self.assertEqual(row['media'], [
+            {'source': '/work/report.pdf', 'name': 'report.pdf', 'mimeType': '', 'description': 'Updated'},
+            {'source': '/work/preview.png', 'name': 'preview.png', 'mimeType': ''},
+            {'source': '/work/appendix.txt', 'name': 'appendix.txt', 'mimeType': ''},
+        ])
+        self.assertEqual(row['eventSeq'], 5)
+        before = copy.deepcopy(s.rows)
+        s.event({'method': 'luma/deliverables/presented', 'params': {
+            'sessionId': 'foreign', 'turn': 1, 'callId': 'present-x', 'files': [{'path': '/work/x'}]}})
+        s.event({'method': 'luma/deliverables/presented', 'params': {
+            'sessionId': 'native', 'turn': 1, 'callId': '', 'files': [{'path': '/work/x'}]}})
+        self.assertEqual(s.rows, before)
+
+    def test_running_turn_buffers_deliverables_until_turn_end_and_stamps_turn_id(self):
+        s = self.make()
+        s.current_submission = None
+        s.stream_blocks = {}
+        s.live_streamed = set()
+        s.chunk_id = s.chunk_kind = None
+        s.update(running=True)
+        s.event({'method': 'luma/turn/start', 'params': {'sessionId': 'native', 'turn': 2}})
+        s.event({'method': 'session/update', 'params': {'sessionId': 'native', 'update': {
+            'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'present', 'kind': 'other', 'status': 'in_progress'}}})
+        s.event({'method': 'luma/deliverables/presented', 'params': {
+            'sessionId': 'native', 'seq': 6, 'time': 6000, 'turn': 2, 'callId': 't1',
+            'files': [{'path': '/work/app.apk', 'description': 'Latest build'}]}})
+        self.assertNotIn('dsh-deliverables-2', s.rows)
+        s.event({'method': 'session/update', 'params': {'sessionId': 'native', 'update': {
+            'sessionUpdate': 'tool_call', 'toolCallId': 't2', 'title': 'read', 'kind': 'read', 'status': 'completed'}}})
+        s.event({'method': 'luma/stream/frame', 'params': {'sessionId': 'native', 'frame': {'type': 'start'}}})
+        s.event({'method': 'luma/stream/frame', 'params': {'sessionId': 'native', 'frame': {
+            'type': 'chunk', 'time': 6500, 'chunk': {'type': 'text-delta', 'index': 0, 'text': 'Done.'}}}})
+        s.event({'method': 'luma/stream/frame', 'params': {'sessionId': 'native', 'frame': {'type': 'end'}}})
+        self.assertNotIn('dsh-deliverables-2', s.rows)
+        s.event({'method': 'luma/turn/end', 'params': {'sessionId': 'native', 'turn': 2}})
+        row_ids = list(s.rows)
+        self.assertEqual(row_ids[0], 'tool-t1')
+        self.assertEqual(row_ids[1], 'tool-t2')
+        self.assertEqual(s.rows[row_ids[2]]['role'], 'assistant')
+        self.assertEqual(s.rows[row_ids[2]]['text'], 'Done.')
+        self.assertEqual(s.rows[row_ids[2]]['turnId'], '2')
+        self.assertEqual(row_ids[3], 'dsh-deliverables-2')
+        self.assertEqual(s.rows['tool-t1']['turnId'], '2')
+        self.assertEqual(s.rows['tool-t2']['turnId'], '2')
+        self.assertEqual(s.rows['dsh-deliverables-2']['media'], [
+            {'source': '/work/app.apk', 'name': 'app.apk', 'mimeType': '', 'description': 'Latest build'},
+        ])
+
+    def test_history_restores_deliverable_rows(self):
+        s = self.make()
+        delivered = {'id': 'dsh-deliverables-3', 'role': 'assistant', 'text': '', 'status': 'completed',
+                     'media': [{'source': '/work/report.pdf', 'name': 'report.pdf', 'mimeType': ''}],
+                     'turnId': '3', 'eventSeq': 8, 'time': 8000, 'timestampMs': 8000}
+        s.call = lambda *a: page([delivered])
+        s.restore_history()
+        self.assertEqual(s.rows['dsh-deliverables-3'], delivered)
+
     def test_legacy_unknown_is_not_accepted_or_text_matched(self):
         s = self.make({'unknown-original': 'unknown', 'accepted-original': 'accepted'})
         before = copy.deepcopy(s.config['receipts'])

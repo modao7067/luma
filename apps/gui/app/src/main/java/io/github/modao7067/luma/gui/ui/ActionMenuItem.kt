@@ -49,6 +49,7 @@ internal fun MenuIcon(
         MenuSymbol.SKILL -> R.drawable.ic_menu_extension_rounded
         MenuSymbol.PLUGINS -> R.drawable.ic_menu_widgets_rounded
         MenuSymbol.MCP -> R.drawable.ic_menu_hub_rounded
+        MenuSymbol.PRESET -> R.drawable.ic_menu_hub_rounded
         MenuSymbol.EXTENSION -> R.drawable.ic_menu_extension
         MenuSymbol.TOOLBOX -> R.drawable.ic_menu_home_repair_service
         MenuSymbol.NEW_CHAT -> R.drawable.ic_menu_add_comment

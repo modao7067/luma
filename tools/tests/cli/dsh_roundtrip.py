@@ -61,12 +61,14 @@ def run(unsupported_permissions=False, without_permission_service=False, preset=
                 assert {p['id'] for p in s.data['permissions']} == expected
             if preset:
                 catalog=s.call('luma/presets/read',{'sessionId':native})
-                assert {p['id'] for p in catalog['presets']}=={'standard','ptc','minimal','cordis'}
+                assert {p['id'] for p in catalog['presets']}=={'standard','chat','ptc','minimal','cordis'}
                 assert 'Python' not in next(p['description'] for p in catalog['presets'] if p['id']=='ptc')
+                assert s.data['presetChangeable'] is True
+                assert {p['id'] for p in s.data['presets']}=={'standard','chat','ptc','minimal','cordis'}
                 sequence=('ptc','standard') if preset=='standard' else ('minimal','standard','ptc') if preset=='ptc' else (preset,)
                 for target in sequence:
-                    selected=s.call('luma/presets/set',{'sessionId':native,'preset':target})
-                    assert selected['currentPreset']==target
+                    s.configure({'preset':target})
+                    assert s.data['preset']==target
             s.configure({'effort':'off'});assert s.data['effort']=='off'
             def submit_and_wait(ident,text):
                 s.submit({'submissionId':ident,'text':text})
@@ -91,9 +93,11 @@ def run(unsupported_permissions=False, without_permission_service=False, preset=
             if preset:
                 names={t['name'] for t in Model.requests[-1].get('tools',[])}
                 if preset=='ptc':assert names=={'run_code'},names
+                elif preset=='chat':assert names<={'web_search','web_fetch'} and 'bash' not in names and 'read' not in names,names
                 elif preset=='minimal':assert 'bash' in names and names<={'bash','read_image','ask_user_question'},names
                 elif preset=='standard':assert 'bash' in names and 'run_code' not in names,names
                 elif preset=='cordis':assert 'bash' in names and 'cordis_inspect' in names,names
+                assert s.data['presetChangeable'] is False
                 if preset in ('ptc','minimal','standard'):
                     expected='LUMA_PTC_EXEC_OK' if preset=='ptc' else 'LUMA_PRESET_EXEC_OK'
                     assert any(r.get('role')=='tool' and r.get('status')=='completed' and expected in r.get('outcome','') for r in snap['messages']),snap['messages']
@@ -110,6 +114,8 @@ def run(unsupported_permissions=False, without_permission_service=False, preset=
             if preset:
                 restored=s.call('luma/presets/read',{'sessionId':native})
                 assert restored['currentPreset']==preset
+                assert restored['changeable'] is False
+                assert s.data['preset']==preset and s.data['presetChangeable'] is False
             if preset=='ptc':
                 resumed=submit_and_wait('fixture-ptc-resumed','PTC_FIXTURE')
                 names={t['name'] for t in Model.requests[-1].get('tools',[])}
@@ -128,7 +134,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--unsupported-permissions',action='store_true',help='Exercise the standard ACP fallback without the DSH extension')
     p.add_argument('--without-native-permission-service',action='store_true',help='Exercise the same-process handshake when native service is absent')
-    p.add_argument('--preset',choices=['standard','ptc','minimal','cordis'],help='Exercise a native agent preset through real model tool calls')
+    p.add_argument('--preset',choices=['standard','chat','ptc','minimal','cordis'],help='Exercise a native agent preset through real model tool calls')
     p.add_argument('--projection',action='store_true',help='Check child and task plan projection across resume')
     args=p.parse_args()
     run(args.unsupported_permissions,args.without_native_permission_service,args.preset,args.projection)

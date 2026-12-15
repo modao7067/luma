@@ -57,7 +57,7 @@ data class UserRequest(
 )
 data class FileEntry(val name: String, val path: String, val directory: Boolean, val size: Long? = null, val modified: Long? = null)
 data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false)
-data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null)
+data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null, val description: String = "")
 data class ResolvedMedia(val uri: String, val mimeType: String, val name: String = "", val sizeBytes: Long = 0)
 enum class FilePreviewKind { TEXT, MARKDOWN, DIFF, MEDIA }
 data class FilePreview(
@@ -151,6 +151,7 @@ data class SessionView(
     val effort: String = "", val error: String? = null, val sending: Boolean = false,
     val uncertainSubmission: Boolean = false, val canOpenTui: Boolean = false,
     val permissions: List<RequestChoice> = emptyList(), val permission: String = "", val speed: String = "",
+    val presets: List<RequestChoice> = emptyList(), val preset: String = "", val presetChangeable: Boolean = false,
     val planModeSupported: Boolean = false,
     val planMode: Boolean = false,
     val skipPermissionsActive: Boolean = false,
@@ -232,6 +233,7 @@ interface CockpitActions {
     fun configurePermissionGroup(configId: String, id: String) {}
     fun configurePlanMode(enabled: Boolean) {}
     fun configureSpeed(id: String) {}
+    fun configurePreset(id: String) {}
     fun showInventory(kind: String) {}
     fun loadPlugins() {}
     fun toggleSkill(skill: DraftSkill) {}

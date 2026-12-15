@@ -3769,10 +3769,12 @@ private fun StreamingDiffViewer(
     val diffPalette = codePalette(dark)
     val addBarColor = diffPalette.added
     val delBarColor = diffPalette.removed
-    val addRowBg = addBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val delRowBg = delBarColor.copy(alpha = if (dark) 0.14f else 0.12f)
-    val addGutterBg = addBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
-    val delGutterBg = delBarColor.copy(alpha = if (dark) 0.22f else 0.18f)
+    val addRowBg = diffRowBgColor(addBarColor, dark)
+    val delRowBg = diffRowBgColor(delBarColor, dark)
+    val addGutterBg = diffGutterBgColor(addBarColor, dark)
+    val delGutterBg = diffGutterBgColor(delBarColor, dark)
+    val addEmphasisBg = diffEmphasisBgColor(addBarColor, dark)
+    val delEmphasisBg = diffEmphasisBgColor(delBarColor, dark)
     val termFont = terminalFont()
     val codeStyle = MaterialTheme.typography.bodySmall.copy(
         fontFamily = termFont,
@@ -3884,9 +3886,11 @@ private fun StreamingDiffViewer(
                         addGutterBg = addGutterBg,
                         addRowBg = addRowBg,
                         addBarColor = addBarColor,
+                        addEmphasisBg = addEmphasisBg,
                         delGutterBg = delGutterBg,
                         delRowBg = delRowBg,
                         delBarColor = delBarColor,
+                        delEmphasisBg = delEmphasisBg,
                         vPad = vPad,
                         hScroll = hScroll,
                         minCodeContentWidthPx = globalWidestLineWidthPx,

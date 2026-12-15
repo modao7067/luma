@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import os
 import pathlib
 import sys
 import tempfile
@@ -167,5 +168,94 @@ class MediaProjectionTest(unittest.TestCase):
             'rawOutput':{'output':'line1\nline2','exit_code':0},
         }}})
         self.assertEqual(s.rows['tool-c1']['outcome'], 'line1\nline2')
+
+    def test_video_audio_camel_case_acp_list_kimi_file_and_grok_media_gen(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            video_file = root / 'clip.mp4'
+            video_file.write_bytes(b'mp4')
+            audio_file = root / 'voice.wav'
+            audio_file.write_bytes(b'wav')
+            extracted = media_blocks([
+                {'type': 'image_url', 'imageUrl': {'url': 'https://example.com/a.png'}},
+                {'type': 'video_url', 'videoUrl': {'url': str(video_file)}},
+                {'type': 'audio_url', 'audio_url': {'url': str(audio_file)}},
+            ])
+            self.assertEqual([m['source'] for m in extracted], ['https://example.com/a.png', str(video_file), str(audio_file)])
+            self.assertEqual([m['mimeType'] for m in extracted], ['image/*', 'video/*', 'audio/*'])
+
+            acp = AcpSession(config('Qoder CLI'), lambda: None)
+            acp.chunk_kind = None; acp.chunk_id = None; acp.current_submission = None; acp.preexisting_tool_ids = set()
+            acp.event({'method': 'session/update', 'params': {'update': {
+                'sessionUpdate': 'tool_call_update', 'toolCallId': 'list-raw', 'status': 'completed',
+                'rawOutput': [{'type': 'image_url', 'imageUrl': {'url': 'https://example.com/b.png'}}],
+            }}})
+            self.assertEqual([m['source'] for m in acp.rows['tool-list-raw']['media']], ['https://example.com/b.png'])
+
+            kimi_home = root / 'kimi_home'
+            kimi_cwd = root / 'work'
+            kimi_cwd.mkdir()
+            import hashlib
+            digest = hashlib.sha256(str(kimi_cwd).encode('utf-8')).hexdigest()[:12]
+            sdir = kimi_home / 'sessions' / f'wd_work_{digest}' / 'session_ks1'
+            media_dir = sdir / 'media'
+            media_dir.mkdir(parents=True)
+            cached_img = media_dir / 'f_abc123.png'
+            cached_img.write_bytes(b'\x89PNG\r\n\x1a\n')
+            fallback_vid = kimi_cwd / 'demo.mp4'
+            fallback_vid.write_bytes(b'mp4')
+            kimi = KimiSession({'cli': 'Kimi Code', 'cwd': str(kimi_cwd), 'nativeId': 'ks1'}, lambda: None)
+            kimi.chunk_kind = None; kimi.chunk_id = None; kimi.current_submission = None; kimi.preexisting_tool_ids = set()
+            with patch.dict(os.environ, {'KIMI_CODE_HOME': str(kimi_home)}):
+                kimi.event({'method': 'session/update', 'params': {'update': {
+                    'sessionUpdate': 'tool_call_update', 'toolCallId': 'km1', 'status': 'completed',
+                    'rawOutput': [{'type': 'image_url', 'imageUrl': {'url': 'kimi-file://f_abc123'}}],
+                }}})
+                self.assertEqual([m['source'] for m in kimi.rows['tool-km1']['media']], [str(cached_img)])
+                kimi.event({'method': 'session/update', 'params': {'update': {
+                    'sessionUpdate': 'tool_call_update', 'toolCallId': 'km2', 'status': 'completed',
+                    'rawInput': {'path': 'demo.mp4'},
+                    'rawOutput': [{'type': 'video_url', 'videoUrl': {'url': 'kimi-file://f_missing'}}],
+                }}})
+                self.assertEqual([m['source'] for m in kimi.rows['tool-km2']['media']], [str(fallback_vid)])
+                kimi.event({'method': 'session/update', 'params': {'update': {
+                    'sessionUpdate': 'tool_call_update', 'toolCallId': 'km3', 'status': 'completed',
+                    'rawOutput': [{'type': 'image_url', 'imageUrl': {'url': 'kimi-file://f_unresolved'}}],
+                }}})
+                self.assertEqual(kimi.rows['tool-km3'].get('media', []), [])
+
+            grok_out = root / 'grok_out'
+            grok_out.mkdir()
+            gen_img = grok_out / 'img1.png'
+            gen_img.write_bytes(b'png')
+            gen_vid = grok_out / 'vid1.mp4'
+            gen_vid.write_bytes(b'mp4')
+            grok = GrokSession({'cli': 'Grok Build', 'cwd': str(root), 'nativeId': 'g1'}, lambda: None)
+            grok.chunk_kind = None; grok.chunk_id = None; grok.current_submission = None; grok.preexisting_tool_ids = set()
+            grok.loading = False; grok.processing_replay = False; grok.replay_queue = []
+            grok.subagents = {}
+            grok.event({'method': 'session/update', 'params': {'update': {
+                'sessionUpdate': 'tool_call_update', 'toolCallId': 'g-img', 'status': 'completed',
+                'title': 'ImageGen', 'kind': 'image_gen',
+                'rawOutput': {'path': str(gen_img), 'filename': 'img1.png'},
+            }}})
+            self.assertEqual([m['source'] for m in grok.rows['tool-g-img']['media']], [str(gen_img)])
+            grok.event({'method': 'session/update', 'params': {'update': {
+                'sessionUpdate': 'tool_call_update', 'toolCallId': 'g-vid', 'status': 'completed',
+                'title': 'ImageToVideo', 'kind': 'image_to_video',
+                'rawOutput': {'session_folder': str(grok_out), 'filename': 'vid1.mp4'},
+            }}})
+            self.assertEqual([m['source'] for m in grok.rows['tool-g-vid']['media']], [str(gen_vid)])
+            grok.event({'method': 'session/update', 'params': {'update': {
+                'sessionUpdate': 'tool_call_update', 'toolCallId': 'g-ref', 'status': 'completed',
+                'title': 'ReferenceToVideo', 'kind': 'reference_to_video',
+                'rawOutput': {'uploaded_url': 'https://cdn.example.com/ref.mp4'},
+            }}})
+            self.assertEqual([m['source'] for m in grok.rows['tool-g-ref']['media']], ['https://cdn.example.com/ref.mp4'])
+            grok.subagents['sa1'] = {'id': 'sa1', 'messages': []}
+            grok.child_tool('sa1', {'sessionUpdate': 'tool_call_update', 'toolCallId': 'cg1', 'status': 'completed',
+                'title': 'ImageEdit', 'kind': 'image_edit', 'rawOutput': {'path': str(gen_img)}})
+            self.assertEqual([m['source'] for m in grok.subagents['sa1']['messages'][0]['media']], [str(gen_img)])
 
 if __name__=='__main__': unittest.main()

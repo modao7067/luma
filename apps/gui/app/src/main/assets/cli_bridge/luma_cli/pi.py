@@ -281,6 +281,44 @@ class PiSession(Session):
                 pass
         threading.Thread(target=worker, daemon=True, name="LumaPiPostTurnSync").start()
 
+    def _schedule_post_compaction_sync(self):
+        if not isinstance(getattr(self, "peer", None), Peer) or self.peer.closed:
+            return
+        def worker():
+            try:
+                msg_rev = getattr(self, "message_revision", 0)
+                messages = self.call("get_messages", timeout=15, pause_for_user=False).get("messages", [])
+                with self.lock:
+                    if getattr(self, "message_revision", 0) == msg_rev:
+                        self._apply_messages_snapshot(messages)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True, name="LumaPiPostCompactionSync").start()
+
+    def _apply_messages_snapshot(self, messages):
+        if not self.data["running"]:
+            self.rows.clear()
+            self.active_message = None
+            self.active_stream_rows = set()
+            for n, message in enumerate(messages):
+                self.project(message, f"message-{n}")
+            return
+        live_tail = set(getattr(self, "active_stream_rows", ()))
+        touched = []
+        for n, message in enumerate(messages):
+            self.project(message, f"message-{n}", touched=touched)
+        rebuilt = {}
+        for k in touched:
+            if k in self.rows and k not in rebuilt:
+                rebuilt[k] = self.rows[k]
+        for k, v in self.rows.items():
+            if k not in rebuilt and (k in live_tail or v.get("status") in ("running", "in_progress", "pending")):
+                rebuilt[k] = v
+        if list(rebuilt.keys()) != list(self.rows.keys()) or rebuilt != self.rows:
+            self.rows = rebuilt
+            self.touch()
+            self.seq += 1
+
     def _can_parallel_rpc(self):
         return isinstance(getattr(self, "peer", None), Peer) and "call" not in self.__dict__
 
@@ -335,12 +373,7 @@ class PiSession(Session):
             messages = batch["get_messages"].get("messages", [])
             with self.lock:
                 if getattr(self, "message_revision", 0) == msg_rev:
-                    if not self.data["running"]:
-                        self.rows.clear()
-                        self.active_message = None
-                        self.active_stream_rows = set()
-                    for n, message in enumerate(messages):
-                        self.project(message, f"message-{n}")
+                    self._apply_messages_snapshot(messages)
             if "queuedMessages" in state:
                 self.project_queue(state["queuedMessages"])
             elif state.get("pendingMessageCount", 0) == 0:
@@ -362,12 +395,7 @@ class PiSession(Session):
             messages = self.call("get_messages").get("messages", [])
             with self.lock:
                 if getattr(self, "message_revision", 0) == msg_rev:
-                    if not self.data["running"]:
-                        self.rows.clear()
-                        self.active_message = None
-                        self.active_stream_rows = set()
-                    for n, message in enumerate(messages):
-                        self.project(message, f"message-{n}")
+                    self._apply_messages_snapshot(messages)
             if "queuedMessages" in state:
                 self.project_queue(state["queuedMessages"])
             elif state.get("pendingMessageCount", 0) == 0:
@@ -377,11 +405,15 @@ class PiSession(Session):
         self.update(metrics=metrics, capabilities={**self.data["capabilities"], "images": self.supports_images})
         return {}
 
-    def project(self, m, fallback, done=True):
+    def project(self, m, fallback, done=True, touched=None):
         ident = str(m.get("id") or m.get("timestamp") or fallback)
         ts = parse_ts_ms(m.get("timestamp"))
         role = m.get("role", "system")
         projected = set()
+        def emit_row(value):
+            self.row(value)
+            if touched is not None:
+                touched.append(value["id"])
         if role == "system" and ("sections" in m or not str(m.get("content") or "").strip()):
             return projected
         if role == "custom":
@@ -390,7 +422,7 @@ class PiSession(Session):
             role = "user" if m.get("attribution") == "user" else "assistant"
         if role in ("compactionSummary", "branchSummary"):
             summary = str(m.get("summary") or "")
-            self.row(item(ident, "tool", tr("上下文压缩", "Context compaction") if role == "compactionSummary" else tr("分支摘要", "Branch summary"),
+            emit_row(item(ident, "tool", tr("上下文压缩", "Context compaction") if role == "compactionSummary" else tr("分支摘要", "Branch summary"),
                           detail=summary, outcome=summary, kind="compaction", status="completed", timestampMs=ts, completedAtMs=ts))
             projected.add(ident)
             return projected
@@ -399,7 +431,7 @@ class PiSession(Session):
             out = str(m.get("output") or "")
             status = "cancelled" if m.get("cancelled") else ("failed" if m.get("exitCode") not in (0, None) else "completed")
             row_id = "bash-" + ident
-            self.row(item(row_id, "tool", _pi_tool_title("bash", {"command": cmd}), kind="tool",
+            emit_row(item(row_id, "tool", _pi_tool_title("bash", {"command": cmd}), kind="tool",
                           toolName="bash", input=json.dumps({"command": cmd}, ensure_ascii=False),
                           detail=out, outcome=out, status=status, timestampMs=ts, completedAtMs=ts))
             projected.add(row_id)
@@ -411,7 +443,7 @@ class PiSession(Session):
             resolved_input = old.get("input", "")
             label = _pi_tool_title(resolved_name, resolved_input) if resolved_name else old.get("text", tr("工具", "Tool"))
             out = _tool_patch_or_text(m)
-            self.row(item(tool_id, "tool", label,
+            emit_row(item(tool_id, "tool", label,
                           detail=out, outcome=out, media=self.media(m.get("content")),
                           input=resolved_input, toolName=resolved_name,
                           status="failed" if m.get("isError") else "completed", kind="tool",
@@ -425,11 +457,11 @@ class PiSession(Session):
                 body = f"/{skill['name']} {u_msg}".strip()
             else:
                 body = strip_pi_image_hints(user_text(m.get("content")))
-            self.row(item(ident, "user", body, media=self.media(m.get("content")), timestampMs=ts))
+            emit_row(item(ident, "user", body, media=self.media(m.get("content")), timestampMs=ts))
             projected.add(ident)
         elif isinstance(m.get("content"), str):
             if m["content"].strip() or role == "user":
-                self.row(item(ident, role, m["content"], timestampMs=ts))
+                emit_row(item(ident, role, m["content"], timestampMs=ts))
                 projected.add(ident)
         else:
             for n, block in enumerate(m.get("content") or []):
@@ -446,7 +478,7 @@ class PiSession(Session):
                         continue
                     old_b = self.rows.get(bid, {})
                     b_start = old_b.get("timestampMs") or ts
-                    self.row(item(bid, "reasoning" if kind == "thinking" else role, body_val,
+                    emit_row(item(bid, "reasoning" if kind == "thinking" else role, body_val,
                                   kind="reasoning" if kind == "thinking" else "",
                                   status="completed" if block_done else "running",
                                   timestampMs=b_start,
@@ -458,17 +490,17 @@ class PiSession(Session):
                     resolved_name = block.get("name") or old.get("toolName", "")
                     raw_args = block.get("arguments", block.get("input"))
                     encoded_input = json.dumps(raw_args, ensure_ascii=False) if raw_args is not None else old.get("input", "{}")
-                    self.row(item(tool_id, "tool", _pi_tool_title(resolved_name, raw_args if raw_args is not None else encoded_input), kind="tool",
+                    emit_row(item(tool_id, "tool", _pi_tool_title(resolved_name, raw_args if raw_args is not None else encoded_input), kind="tool",
                                   toolName=resolved_name,
                                   input=encoded_input,
                                   status=old.get("status", "running"), outcome=old.get("outcome", ""), media=old.get("media", []),
                                   timestampMs=old.get("timestampMs") or ts, completedAtMs=old.get("completedAtMs", 0)))
                 elif kind in ("image", "audio", "document", "file", "attachment", "resource", "resource_link", "image_url"):
-                    self.row(item(bid, role, "", media=self.media(block), status="completed" if done else "running", timestampMs=ts))
+                    emit_row(item(bid, role, "", media=self.media(block), status="completed" if done else "running", timestampMs=ts))
                     projected.add(bid)
             if m.get("errorMessage"):
                 err_id = ident + "-error"
-                self.row(item(err_id, "system", m["errorMessage"], status="failed", timestampMs=ts))
+                emit_row(item(err_id, "system", m["errorMessage"], status="failed", timestampMs=ts))
                 projected.add(err_id)
         return projected
 
@@ -503,6 +535,8 @@ class PiSession(Session):
                     self.message_revision = getattr(self, "message_revision", 0) + 1
                     self._finish_incomplete_rows()
                     self.update(running=False)
+                if not e.get("aborted"):
+                    self._schedule_post_compaction_sync()
                 if not getattr(self, "native_stats_pushed", False):
                     self._schedule_post_turn_sync()
         elif t == "auto_retry_end" and not e.get("success"):

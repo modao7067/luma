@@ -224,4 +224,38 @@ class NativeCliProjectionTest {
         assertEquals(listOf("https://example.com/a.png", "/workspace/chart.png"), media.map { it.source })
     }
 
+    @Test fun dshWorkModePresetsProjectWithLockStateAndDefaultEmptyForOthers() {
+        val snapshot = JSONObject(
+            """{"cli":"DeepSeek Harness","preset":"ptc","presetChangeable":true,"presets":[""" +
+                """{"id":"standard","label":"标准模式","description":"处理代码、文件和资料"},""" +
+                """{"id":"chat","label":"聊天模式","description":"按需联网搜索"},""" +
+                """{"id":"ptc","label":"PTC 模式","description":"批量调用工具"}]}""",
+        )
+        val view = NativeCliProjection.view(snapshot, initial)
+        assertEquals("ptc", view.preset)
+        assertTrue(view.presetChangeable)
+        assertEquals(listOf("standard", "chat", "ptc"), view.presets.map { it.id })
+        assertEquals("PTC 模式", view.presets.last().label)
+        assertEquals("批量调用工具", view.presets.last().description)
+        val locked = NativeCliProjection.view(JSONObject("""{"preset":"ptc","presetChangeable":false,"presets":[{"id":"ptc","label":"PTC 模式"}]}"""), view)
+        assertFalse(locked.presetChangeable)
+        val legacy = NativeCliProjection.view(JSONObject(), locked)
+        assertTrue(legacy.presets.isEmpty())
+        assertEquals("", legacy.preset)
+        assertFalse(legacy.presetChangeable)
+    }
+
+    @Test fun mediaProjectionPreservesTrimmedDescriptionAndDefaultsEmpty() {
+        val snapshot = JSONObject(
+            """{"messages":[{"id":"dsh-deliverables-1","role":"assistant","text":"","status":"completed","media":[""" +
+                """{"source":"/workspace/app.apk","name":"app.apk","mimeType":"","sizeBytes":43201331,"description":"  最新 dogfood 安装包  "},""" +
+                """{"source":"/workspace/notes.pdf","name":"notes.pdf","mimeType":"application/pdf"}]}]}""",
+        )
+        val media = NativeCliProjection.view(snapshot, initial).messages.single().media
+        assertEquals(2, media.size)
+        assertEquals("最新 dogfood 安装包", media[0].description)
+        assertEquals(43201331L, media[0].sizeBytes)
+        assertEquals("", media[1].description)
+    }
+
 }

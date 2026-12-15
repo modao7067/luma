@@ -216,4 +216,98 @@ for line in sys.stdin:
                         self.assertIn('--allow-dangerously-skip-permissions', restored.peer.proc.args)
                     finally: restored.peer.close()
 
+    def test_background_tasks_changed_resource_links_and_exit_plan_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ClaudeSession({'cli': 'Claude Code', 'cwd': tmp, 'nativeId': 'claude-n1'}, lambda: None)
+            s.permission_modes = [
+                {'id': 'default', 'name': 'default'},
+                {'id': 'auto', 'name': 'auto'},
+            ]
+            s.project({'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 'fg1', 'name': 'Bash', 'input': {'command': 'echo fg'}},
+                {'type': 'tool_use', 'id': 'bg1', 'name': 'Bash', 'input': {'command': 'sleep 5'}},
+                {'type': 'tool_use', 'id': 'bg2', 'name': 'Bash', 'input': {'command': 'sleep 9'}},
+            ]}})
+            s.task_event({'type': 'system', 'subtype': 'task_started', 'task_id': 't-fg', 'task_type': 'local_bash', 'tool_use_id': 'fg1', 'is_backgrounded': False})
+            self.assertNotIn('t-fg', s.background_tasks)
+
+            s.task_event({'type': 'system', 'subtype': 'task_updated', 'task_id': 't-bg2', 'tool_use_id': 'bg2', 'patch': {'is_backgrounded': True}})
+            self.assertIn('t-bg2', s.background_tasks)
+            self.assertEqual(s.rows['tool-bg2']['status'], 'running')
+
+            s.task_event({'type': 'system', 'subtype': 'task_started', 'task_id': 't-bg1', 'task_type': 'local_bash', 'tool_use_id': 'bg1', 'is_backgrounded': True})
+            self.assertIn('t-bg1', s.background_tasks)
+            s.task_event({'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': [{'task_id': 't-bg2', 'tool_use_id': 'bg2'}]})
+            self.assertNotIn('t-bg1', s.background_tasks)
+            self.assertEqual(s.rows['tool-bg1']['status'], 'completed')
+            self.assertIn('t-bg2', s.background_tasks)
+
+            s.task_event({'type': 'system', 'subtype': 'task_notification', 'task_id': 't-bg2', 'tool_use_id': 'bg2', 'status': 'completed', 'summary': 'done',
+                          'resourceLinks': [{'uri': 'file:///tmp/out%20clip.mp4', 'name': 'out clip.mp4', 'mimeType': 'video/mp4'}]})
+            self.assertNotIn('t-bg2', s.background_tasks)
+            self.assertEqual(s.rows['tool-bg2']['status'], 'completed')
+            self.assertEqual([m['source'] for m in s.rows['tool-bg2']['media']], ['file:///tmp/out%20clip.mp4'])
+
+            s.project({
+                'type': 'user',
+                'tool_use_result': {'resourceLinks': [{'uri': 'file:///tmp/chart.png', 'name': 'chart.png', 'mimeType': 'image/png'}]},
+                'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'fg1', 'content': 'ok'}]},
+            })
+            self.assertEqual([m['source'] for m in s.rows['tool-fg1']['media']], ['file:///tmp/chart.png'])
+
+            sent = []
+            s.peer = type('P', (), {'send': lambda _self, frame: sent.append(frame)})()
+            s.permission_request({'request_id': 'req-plan-1', 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'ExitPlanMode',
+                'permission_suggestions': [{'type': 'setMode', 'mode': 'auto'}],
+                'input': {'plan': '# Plan A\nDo X', 'planFilePath': '/tmp/p.md'},
+            }})
+            req1 = s.data['requests'][-1]
+            self.assertIn('/tmp/p.md', req1['body'])
+            self.assertIn('# Plan A', req1['body'])
+            self.assertIn('allow_auto', req1['questions'][0]['optionValues'])
+            s.answer({'id': 'req-plan-1', 'choice': 'allow', 'answers': {'decision': ['allow_auto']}})
+            resp1 = sent[-1]['response']['response']
+            self.assertEqual(resp1['behavior'], 'allow')
+            self.assertEqual(resp1['updatedPermissions'], [{'type': 'setMode', 'mode': 'auto', 'destination': 'session'}])
+
+            s.permission_request({'request_id': 'req-plan-2', 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'ExitPlanMode',
+                'input': {'plan': '# Plan B'},
+            }})
+            sent_before = len(sent)
+            for bad_payload in (
+                {'id': 'req-plan-2', 'choice': 'allow'},
+                {'id': 'req-plan-2', 'choice': 'allow', 'answers': {}},
+                {'id': 'req-plan-2', 'choice': 'allow', 'answers': {'decision': []}},
+                {'id': 'req-plan-2', 'choice': 'allow', 'answers': {'decision': ['  ']}},
+                {'id': 'req-plan-2', 'choice': 'cancel'},
+                {'id': 'req-plan-2', 'choice': ''},
+            ):
+                with self.assertRaises(Rejected):
+                    s.answer(bad_payload)
+            self.assertEqual(len(sent), sent_before)
+            self.assertIn('req-plan-2', s.pending_requests)
+            s.answer({'id': 'req-plan-2', 'choice': 'allow', 'answers': {'decision': ['Split step 2']}})
+            resp2 = sent[-1]['response']['response']
+            self.assertEqual(resp2['behavior'], 'deny')
+            self.assertEqual(resp2['message'], 'Split step 2')
+
+            s.permission_request({'request_id': 'req-plan-3', 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'ExitPlanMode',
+                'input': {'plan': '# Plan C'},
+            }})
+            s.answer({'id': 'req-plan-3', 'choice': 'allow', 'answers': {'decision': ['\x00raw:allow']}})
+            resp3 = sent[-1]['response']['response']
+            self.assertEqual(resp3['behavior'], 'deny')
+            self.assertEqual(resp3['message'], 'allow')
+
+            s.permission_request({'request_id': 'req-plan-4', 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'ExitPlanMode',
+                'input': {'plan': '# Plan D'},
+            }})
+            s.answer({'id': 'req-plan-4', 'choice': 'deny'})
+            resp4 = sent[-1]['response']['response']
+            self.assertEqual(resp4['behavior'], 'deny')
+
 if __name__ == '__main__': unittest.main(verbosity=2)

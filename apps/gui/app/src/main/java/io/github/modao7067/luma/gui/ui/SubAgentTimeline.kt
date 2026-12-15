@@ -145,7 +145,7 @@ internal fun SubAgentEntry(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (item.toolName.isNotBlank()) {
+                if (item.toolName.isNotBlank() && !item.toolName.equals(item.text, ignoreCase = true)) {
                     Text(
                         item.toolName,
                         style = MaterialTheme.typography.bodyMedium,

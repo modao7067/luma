@@ -1,4 +1,5 @@
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -920,6 +921,78 @@ class GrokSession(AcpSession):
         self._cancel_pending_requests()
         return {}
 
+    def _grok_raw_media(self, raw_output, tool_hint=""):
+        if isinstance(raw_output, str):
+            s = raw_output.strip()
+            if s.startswith("{") or s.startswith("["):
+                try:
+                    raw_output = json.loads(s)
+                except ValueError:
+                    return []
+            else:
+                return []
+        if isinstance(raw_output, list):
+            items = []
+            for entry in raw_output:
+                for res in self._grok_raw_media(entry, tool_hint=tool_hint):
+                    if res not in items:
+                        items.append(res)
+            return items
+        if not isinstance(raw_output, dict):
+            return []
+        items = []
+        if "content" in raw_output:
+            items.extend(self.media(raw_output.get("content")))
+        kind_raw = str(raw_output.get("type") or tool_hint or "").strip()
+        kind_key = kind_raw.lower().replace("_", "")
+        is_video = kind_key in ("videogen", "imagetovideo", "referencetovideo")
+        is_image = kind_key in ("imagegen", "imageedit")
+        has_media_fields = bool(raw_output.get("uploaded_url") or (raw_output.get("session_folder") and (raw_output.get("path") or raw_output.get("filename"))))
+        if is_image or is_video or has_media_fields:
+            raw_path = raw_output.get("path") if isinstance(raw_output.get("path"), str) else ""
+            filename = raw_output.get("filename") if isinstance(raw_output.get("filename"), str) else ""
+            folder = raw_output.get("session_folder") if isinstance(raw_output.get("session_folder"), str) else ""
+            uploaded_url = raw_output.get("uploaded_url") if isinstance(raw_output.get("uploaded_url"), str) else ""
+            local_path = raw_path.strip() or (str(Path(folder.strip()) / filename.strip()) if folder.strip() and filename.strip() else "")
+            source = ""
+            if local_path and (Path(local_path).is_file() or not uploaded_url.strip()):
+                source = local_path
+            elif uploaded_url.strip():
+                source = uploaded_url.strip()
+            if source:
+                name = filename.strip() or Path(local_path).name if local_path else (filename.strip() or source.rsplit("/", 1)[-1].split("?", 1)[0])
+                guessed = mimetypes.guess_type(name or source)[0] or ""
+                if not guessed:
+                    guessed = "video/*" if is_video else "image/*"
+                entry = {"source": source, "name": name, "mimeType": guessed}
+                if local_path and source == local_path:
+                    try:
+                        entry["sizeBytes"] = Path(local_path).stat().st_size
+                    except OSError:
+                        pass
+                if entry not in items:
+                    items.append(entry)
+        return items
+
+    def _merge_tool_media(self, update, old=None):
+        items = []
+        if "content" in update:
+            for res in self.media(update["content"]):
+                if res not in items:
+                    items.append(res)
+        if "rawOutput" in update:
+            tool_hint = str(
+                update.get("kind")
+                or update.get("title")
+                or (old.get("toolKind") if isinstance(old, dict) else "")
+                or (old.get("toolName") if isinstance(old, dict) else "")
+                or ""
+            )
+            for res in self._grok_raw_media(update["rawOutput"], tool_hint=tool_hint):
+                if res not in items:
+                    items.append(res)
+        return items
+
     def event(self, frame):
         params = frame.get("params", {})
         method = frame.get("method", "").removeprefix("_")
@@ -1085,11 +1158,12 @@ class GrokSession(AcpSession):
                     self.receipt(prompt, "accepted")
                     self.consumed(prompt)
             if kind in ("tool_call", "tool_call_update"):
-                tool_media = self.media(update["content"]) if "content" in update else None
+                ident = "tool-" + update["toolCallId"]
+                old_hint = self.rows.get(ident)
+                tool_media = self._merge_tool_media(update, old_hint) if ("content" in update or "rawOutput" in update) else None
                 with self.lock:
                     self.finish_chunk()
                     self.chunk_id = self.chunk_kind = self.chunk_prompt = None
-                    ident = "tool-" + update["toolCallId"]
                     old = self.rows.get(ident, item(ident, "tool", tr("工具", "Tool"), kind="tool"))
                     fields = {"turnId": prompt} if prompt else {}
                     for source, target in (("title", "text"), ("kind", "toolKind"), ("status", "status")):
@@ -1100,8 +1174,8 @@ class GrokSession(AcpSession):
                     if "content" in update or "rawOutput" in update:
                         has_content = "content" in update
                         has_raw = "rawOutput" in update
-                        if has_content:
-                            fields["media"] = tool_media
+                        if tool_media or has_content:
+                            fields["media"] = tool_media or []
                         if has_content and has_raw:
                             fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
                         elif has_content:
@@ -1391,6 +1465,9 @@ class GrokSession(AcpSession):
         if "content" in update or "rawOutput" in update:
             has_content = "content" in update
             has_raw = "rawOutput" in update
+            child_media = self._merge_tool_media(update, old)
+            if child_media or has_content:
+                fields["media"] = child_media
             if has_content and has_raw:
                 fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
             elif has_content:

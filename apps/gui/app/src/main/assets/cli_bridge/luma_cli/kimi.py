@@ -228,6 +228,7 @@ class KimiSession(AcpSession):
         kind = u.get("sessionUpdate")
         call_id = u.get("toolCallId")
         if kind in ("tool_call", "tool_call_update") and isinstance(call_id, str) and call_id:
+            self._resolve_tool_media(call_id, u)
             self._on_tool_event(call_id)
             self._handle_todo_tool_event(call_id, u)
 
@@ -346,6 +347,87 @@ class KimiSession(AcpSession):
         if detail:
             fields["detail"] = detail
         self.subagent(agent_id, **fields)
+
+    def _resolve_kimi_media_path(self, source, fallback_paths=()):
+        if not isinstance(source, str) or not source.startswith("kimi-file://"):
+            return None
+        file_id = source[len("kimi-file://"):].strip().lstrip("/")
+        if file_id and re.fullmatch(r"[A-Za-z0-9._-]+", file_id) and ".." not in file_id:
+            sdir = self._resolve_session_dir()
+            if sdir is not None:
+                media_root = sdir / "media"
+                if media_root.is_dir():
+                    try:
+                        resolved_root = media_root.resolve()
+                    except OSError:
+                        resolved_root = None
+                    if resolved_root is not None:
+                        candidates = [media_root / file_id, *sorted(media_root.glob(file_id + ".*"))]
+                        for cand in candidates:
+                            if cand.is_symlink():
+                                continue
+                            try:
+                                resolved = cand.resolve(strict=True)
+                                resolved.relative_to(resolved_root)
+                            except (OSError, ValueError):
+                                continue
+                            if resolved.is_file():
+                                return resolved
+        cwd = Path(self.config.get("cwd") or ".")
+        for raw in fallback_paths:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            cand = Path(raw.strip())
+            if not cand.is_absolute():
+                cand = cwd / cand
+            try:
+                if cand.is_file():
+                    return cand.resolve()
+            except OSError:
+                continue
+        return None
+
+    def _resolve_tool_media(self, call_id, u):
+        row_id = "tool-" + call_id
+        with self.lock:
+            row = dict(self.rows.get(row_id, {}))
+        media = row.get("media")
+        if not isinstance(media, list) or not media:
+            return
+        if not any(isinstance(entry, dict) and isinstance(entry.get("source"), str) and entry["source"].startswith("kimi-file://") for entry in media):
+            return
+        fallbacks = []
+        for loc in u.get("locations") or []:
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                fallbacks.append(loc["path"])
+        args = _parse_json_dict(row.get("input"))
+        for key in ("path", "file_path", "filePath"):
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                fallbacks.append(val)
+        resolved_media = []
+        changed = False
+        for entry in media:
+            if not isinstance(entry, dict):
+                continue
+            src = entry.get("source", "")
+            if isinstance(src, str) and src.startswith("kimi-file://"):
+                changed = True
+                target = self._resolve_kimi_media_path(src, fallbacks)
+                if target is None:
+                    continue
+                nxt = {**entry, "source": str(target), "name": entry.get("name") or target.name}
+                try:
+                    nxt["sizeBytes"] = target.stat().st_size
+                except OSError:
+                    pass
+                if nxt not in resolved_media:
+                    resolved_media.append(nxt)
+            else:
+                if entry not in resolved_media:
+                    resolved_media.append(entry)
+        if changed:
+            self.row({**row, "media": resolved_media})
 
     def _handle_todo_tool_event(self, call_id, u):
         row_id = "tool-" + call_id

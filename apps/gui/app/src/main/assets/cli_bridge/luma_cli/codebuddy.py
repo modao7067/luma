@@ -19,6 +19,46 @@ def request_id():
     value = (int(time.time() * 1000) << 80) | (7 << 76) | (secrets.randbits(12) << 64) | (2 << 62) | secrets.randbits(62)
     return f"{value:032x}"
 
+def _format_plan_body(plan_text, plan_path=""):
+    parts = []
+    if isinstance(plan_path, str) and plan_path.strip():
+        parts.append(f"`{plan_path.strip()}`")
+    if isinstance(plan_text, str) and plan_text.strip():
+        parts.append(plan_text)
+    return "\n\n".join(parts)
+
+def _format_checkpoint(params):
+    cp = params.get("checkpoint") if isinstance(params.get("checkpoint"), dict) else params
+    if not isinstance(cp, dict):
+        return None
+    cp_id = str(cp.get("id") or cp.get("checkpointId") or cp.get("createdAt") or "").strip()
+    label = str(cp.get("label") or cp.get("title") or "").strip()
+    fc = cp.get("fileChanges") if isinstance(cp.get("fileChanges"), dict) else {}
+    files = fc.get("files") if isinstance(fc.get("files"), list) else []
+    adds = fc.get("totalAdditions")
+    dels = fc.get("totalDeletions")
+    lines = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        uri = str(f.get("uri") or f.get("path") or "").strip()
+        if not uri:
+            continue
+        if uri.startswith("file://"):
+            uri = uri[7:]
+        ctype = str(f.get("changeType") or f.get("status") or "").strip()
+        f_add = f.get("additions")
+        f_del = f.get("deletions")
+        stat = ""
+        if isinstance(f_add, int) or isinstance(f_del, int):
+            stat = f" (+{f_add or 0}/-{f_del or 0})"
+        lines.append(f"{ctype} {uri}{stat}".strip())
+    if not label and not lines:
+        return None
+    stats = f" (+{adds or 0}/-{dels or 0})" if (isinstance(adds, int) or isinstance(dels, int)) and ((adds or 0) or (dels or 0)) else ""
+    summary = (label or tr("检查点", "Checkpoint")) + (f" · {len(lines)} {tr('个文件', 'files')}" if lines else "") + stats
+    return (cp_id or str(len(lines)), summary, "\n".join(lines), bool(lines))
+
 class CodeBuddyProjection(AcpSession):
     correlated_delivery = True
     input_evidence_protocol = 1
@@ -185,6 +225,40 @@ class CodeBuddyProjection(AcpSession):
             self.request(str(frame["id"]),raw,"Answer","",[{"id":"submit","label":tr("提交", "Submit")},{"id":"cancel","label":tr("取消", "Cancel")}],
                 [{"id":q["id"],"header":q.get("header",""),"prompt":q.get("question",""),"options":[v["label"] for v in q.get("options",[]) if isinstance(v,dict) and "label" in v],"multiple":bool(q.get("multiSelect"))} for q in questions],submit_choice="submit",skip_choice="cancel")
             return
+        if frame.get("method")=="_codebuddy.ai/checkpoint":
+            parsed = _format_checkpoint(params)
+            if parsed:
+                cp_id, summary, detail, has_files = parsed
+                ident = "codebuddy:checkpoint:" + cp_id
+                self.row(item(ident, "tool", summary, detail=detail,
+                              kind="tool" if has_files else "notice",
+                              toolName="Checkpoint" if has_files else "",
+                              toolKind="edit" if has_files else "",
+                              status="completed"))
+            return
+        if frame.get("method")=="_codebuddy.ai/artifact":
+            artifact = params.get("artifact") if isinstance(params.get("artifact"), dict) else params
+            if isinstance(artifact, dict) and artifact.get("type") == "tasks":
+                raw_tasks = None
+                for key in ("tasks", "items", "todos"):
+                    if artifact.get(key) is not None:
+                        raw_tasks = artifact[key]
+                        break
+                if raw_tasks is None and "data" in artifact:
+                    data = artifact.get("data")
+                    if isinstance(data, dict):
+                        for key in ("tasks", "items", "todos"):
+                            if data.get(key) is not None:
+                                raw_tasks = data[key]
+                                break
+                        else:
+                            raw_tasks = data
+                    else:
+                        raw_tasks = data
+                ok_todo, todo_entries = parse_todo_write({"todos": raw_tasks} if isinstance(raw_tasks, list) else raw_tasks, allow_description=True)
+                if ok_todo:
+                    self.set_task_plan(build_task_plan("codebuddyTodo", todo_entries, self.current_user_turn_ordinal()))
+            return
         if frame.get("method")=="session/request_permission" and "id" in frame:
             tool_id=params.get("toolCall",{}).get("toolCallId")
             if tool_id in getattr(self,"resolved_interruption_tools",set()):
@@ -194,14 +268,27 @@ class CodeBuddyProjection(AcpSession):
                 observed["_rpcId"]=frame["id"];return
             super().event(frame)
             tool=params.get("toolCall",{})
+            tool_meta=tool.get("_meta") if isinstance(tool.get("_meta"),dict) else {}
             questions=tool.get("rawInput",{}).get("questions",[])
-            if tool.get("_meta",{}).get("codebuddy.ai/toolName")=="AskUserQuestion" and questions:
+            if tool_meta.get("codebuddy.ai/toolName")=="AskUserQuestion" and questions:
                 key=str(frame["id"]);raw=self.pending_requests[key];raw["_codebuddyAskPermission"]=True
                 existing=next(v for v in self.data["requests"] if v["id"]==key)
                 submit=next((v["optionId"] for v in params.get("options",[]) if v.get("kind")=="allow_once"),None)
                 self.request(key,raw,"Answer","",existing["choices"],
                     [{"id":q.get("id") or f"q_{i}","header":q.get("header",""),"prompt":q.get("question",""),"options":[v["label"] for v in q.get("options",[])],"multiple":bool(q.get("multiSelect"))} for i,q in enumerate(questions)],
                     submit_choice=submit,skip_choice=raw["_cancelChoice"])
+                return
+            plan_text=tool_meta.get("codebuddy.ai/plan") or tool_meta.get("codebuddy.ai/planContent") or ""
+            plan_path=tool_meta.get("codebuddy.ai/planFilePath") or ""
+            if not plan_text and (tool_meta.get("codebuddy.ai/toolName")=="ExitPlanMode" or tool.get("title")=="ExitPlanMode") and isinstance(tool_id,str) and tool_id:
+                plan_text=self.rows.get("tool-"+tool_id,{}).get("outcome","")
+            plan_body=_format_plan_body(plan_text,plan_path)
+            if plan_body:
+                key=str(frame["id"]);raw=self.pending_requests.get(key)
+                existing=next((v for v in self.data["requests"] if v["id"]==key),None)
+                if raw is not None and existing is not None:
+                    self.request(key,raw,existing.get("title") or tr("计划审阅 (Plan Review)","Plan Review"),plan_body,existing["choices"],
+                        existing.get("questions"),submit_choice=existing.get("submitChoice"),skip_choice=existing.get("skipChoice"))
             return
         if frame.get("method") != "session/update": return super().event(frame)
         update=params.get("update",{}); kind=update.get("sessionUpdate");meta=update.get("_meta",{})
@@ -216,7 +303,12 @@ class CodeBuddyProjection(AcpSession):
                 tool={"toolCallId":tool_id,"rawInput":interruption.get("toolInput") or {},"_meta":{"codebuddy.ai/toolName":interruption.get("toolName")}}
                 raw={"_codebuddyInterruption":True,"_cancelChoice":"cancel","params":{"toolCall":tool,"options":options}}
                 questions=tool["rawInput"].get("questions",[]) if interruption.get("toolName")=="AskUserQuestion" else []
-                self.request(ident,raw,interruption.get("toolTitle",tr("工具授权","Tool permission")),json.dumps(tool["rawInput"],ensure_ascii=False),
+                plan_text=interruption.get("plan") or ""
+                if not plan_text and interruption.get("toolName")=="ExitPlanMode":
+                    plan_text=self.rows.get("tool-"+tool_id,{}).get("outcome","")
+                plan_body=_format_plan_body(plan_text,interruption.get("planFilePath") or "")
+                req_body=plan_body or json.dumps(tool["rawInput"],ensure_ascii=False)
+                self.request(ident,raw,interruption.get("toolTitle",tr("工具授权","Tool permission")),req_body,
                     [{"id":v["optionId"],"label":v["name"]} for v in options]+[{"id":"cancel","label":tr("取消","Cancel")}],
                     [{"id":q.get("id") or f"q_{i}","header":q.get("header",""),"prompt":q.get("question",""),"options":[v["label"] for v in q.get("options",[])],"multiple":bool(q.get("multiSelect"))} for i,q in enumerate(questions)],
                     submit_choice="allow" if questions and "allow" in interruption.get("options",[]) else None,skip_choice="cancel")
@@ -300,8 +392,14 @@ class CodeBuddyProjection(AcpSession):
             if isinstance(tc_id,str) and tc_id:
                 tool_ident="tool-"+tc_id
                 tool_name=meta.get("codebuddy.ai/toolName") or update.get("toolName")
-                if tool_name and tool_ident in self.rows:
-                    self.row({**self.rows[tool_ident],"toolName":tool_name})
+                plan_content=meta.get("codebuddy.ai/planContent") or meta.get("codebuddy.ai/plan")
+                if tool_ident in self.rows:
+                    row_updates={}
+                    if tool_name: row_updates["toolName"]=tool_name
+                    if isinstance(plan_content,str) and plan_content.strip() and not self.rows[tool_ident].get("outcome"):
+                        row_updates["outcome"]=plan_content
+                    if row_updates:
+                        self.row({**self.rows[tool_ident],**row_updates})
                 row_cur=self.rows.get(tool_ident,{})
                 eff_name=tool_name or row_cur.get("toolName") or update.get("title") or ""
                 if eff_name in ("TodoWrite","todo_write","todowrite") and row_cur:

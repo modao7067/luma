@@ -1231,8 +1231,15 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             if tool_name == "AskUserQuestion" and tool_use_id and tool_use_id in self._handled_question_tools:
                 return {}
             req_id = f"pty-perm-{tool_use_id or uuid.uuid4().hex}"
+            suggestions = payload.get("permission_suggestions") if isinstance(payload.get("permission_suggestions"), list) else []
+            allow_auto = bool(
+                payload.get("can_enter_auto_mode")
+                or payload.get("canEnterAutoMode")
+                or payload.get("offerAutoMode")
+                or any(isinstance(s, dict) and s.get("type") == "setMode" and s.get("mode") == "auto" for s in suggestions)
+            )
             title, body, choices, questions, submit_choice, skip_choice = self._permission_request_spec(
-                tool_name, tool_input,
+                tool_name, tool_input, allow_auto_mode=allow_auto,
             )
             raw = {"hookEvent": "PermissionRequest", "toolName": tool_name, "input": tool_input, "toolUseId": tool_use_id}
             return self.wait_hook_decision(
@@ -1451,7 +1458,15 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                     }
                 }
         else:
-            if choice == "allow":
+            if tool_name == "ExitPlanMode":
+                behavior, reason, updated_perms = self._resolve_plan_review_answer(p)
+                if behavior == "allow":
+                    decision = {"behavior": "allow"}
+                    if updated_perms:
+                        decision["updatedPermissions"] = updated_perms
+                else:
+                    decision = {"behavior": "deny", "message": reason}
+            elif choice == "allow":
                 decision = {"behavior": "allow"}
                 if tool_name == "AskUserQuestion":
                     decision["updatedInput"] = self._resolve_question_answers(args, p)

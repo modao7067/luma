@@ -12,6 +12,29 @@ from .i18n import tr
 from .task_plan import build_task_plan, parse_todo_write
 from .transport import Rejected
 
+def _presented_basename(path):
+    at = max(path.rfind('/'), path.rfind('\\'))
+    return path if at == -1 else path[at + 1:]
+
+def _merge_presented_media(previous, files):
+    media = [dict(entry) for entry in (previous or []) if isinstance(entry, dict)]
+    indexes = {entry.get('source'): index for index, entry in enumerate(media)}
+    for entry in files:
+        if not isinstance(entry, dict): continue
+        path = entry.get('path')
+        description = entry.get('description')
+        if not isinstance(path, str) or not path.strip(): continue
+        if description is not None and not isinstance(description, str): continue
+        desc = description.strip() if isinstance(description, str) else ''
+        resource = {'source': path, 'name': _presented_basename(path), 'mimeType': '', **({'description': desc} if desc else {})}
+        existing = indexes.get(path)
+        if existing is not None:
+            media[existing] = resource
+        else:
+            indexes[path] = len(media)
+            media.append(resource)
+    return media
+
 class DshSession(AcpSession):
     defer_connected = True
     balance_rows = ()
@@ -101,6 +124,8 @@ class DshSession(AcpSession):
     def start(self, argv):
         self.permission_protocol = False
         self.permission_revision = 0
+        self.preset_protocol = False
+        self.preset_revision = 0
         if not getattr(self, '_disable_patch', False):
             self.permission_unavailable = tr('当前 DSH 版本未提供已验证的权限扩展；保留官方 ACP。', 'Current DSH version lacks verified permission extensions; keeping official ACP.')
         self.permission_patch = None
@@ -113,6 +138,8 @@ class DshSession(AcpSession):
         self.question_requests = {}
         self.steered_submissions = set()
         self.native_todos = False
+        self.active_turn = ''
+        self.pending_deliverables = {}
         executable = shutil.which(argv[0])
         manifest = pathlib.Path(executable).resolve().parent.parent / 'package.json' if executable else None
         try:
@@ -228,7 +255,7 @@ class DshSession(AcpSession):
                 self.permission_unavailable = str(exc); available = False; self.update(permission='', permissions=[], planModeSupported=False, planMode=False)
         else:
             self.permission_unavailable = capability.get('reason', self.permission_unavailable)
-        self._sync_extensions(meta)
+        self._sync_extensions(meta, restoring=restoring)
         if not available:
             unavail = tr('DSH 官方 ACP 不提供会话模式切换；权限扩展不可用：',
                          'Official DSH ACP does not support mode switching; permission extension unavailable: ') + self.permission_unavailable
@@ -236,7 +263,7 @@ class DshSession(AcpSession):
         self.update(connected=True)
         self._refresh_balances_async()
 
-    def _sync_extensions(self, meta):
+    def _sync_extensions(self, meta, restoring=False):
         if not isinstance(meta, dict): return
         commands_cap = meta.get('lumaCommands', {})
         if isinstance(commands_cap, dict) and commands_cap.get('available'):
@@ -258,6 +285,24 @@ class DshSession(AcpSession):
                 skills = []
         steer_ok = bool(isinstance(meta.get('lumaSteer'), dict) and meta['lumaSteer'].get('available'))
         rename_ok = bool(isinstance(meta.get('lumaRename'), dict) and meta['lumaRename'].get('available'))
+        presets_cap = meta.get('lumaPresets', {})
+        self.preset_protocol = isinstance(presets_cap, dict) and presets_cap.get('protocol') == 1 and presets_cap.get('available') is True
+        if self.preset_protocol:
+            try:
+                self.refresh_presets()
+                if not restoring and self.data.get('presetChangeable'):
+                    desired = str(self.config.get('preset') or '').strip()
+                    if desired and desired != self.data.get('preset') and desired in {p['id'] for p in self.data.get('presets', [])}:
+                        try:
+                            actual = self.call('luma/presets/set', {'sessionId': self.data['nativeId'], 'preset': desired}, timeout=8)
+                            self.apply_presets(actual)
+                        except Exception:
+                            pass
+            except Exception:
+                self.preset_protocol = False
+                self.update(preset='', presets=[], presetChangeable=False)
+        else:
+            self.update(preset='', presets=[], presetChangeable=False)
         if steer_ok or rename_ok or skills or getattr(self, 'commands', ()):
             caps = {
                 **self.data['capabilities'],
@@ -300,6 +345,8 @@ class DshSession(AcpSession):
                 row['id'] = admissions[row['nativeMessageId']]
         with self.lock:
             if self.data['running']: raise Rejected(tr('会话已开始运行，不能覆盖实时输出', 'Session is already running; cannot overwrite live output'))
+            self.pending_deliverables = {}
+            self.active_turn = ''
             user_ordinal = 0
             user_ordinals_by_seq = []
             latest_plan = None
@@ -356,11 +403,34 @@ class DshSession(AcpSession):
         plan_supported = bool(value.get('planAvailable', False))
         plan_active = bool(value.get('planActive', False)) if plan_supported else False
         self.permission_revision += 1
-        self.update(permission=current, permissions=rows, planModeSupported=plan_supported, planMode=plan_active, permissionNotice=None)
+        extra = {}
+        if getattr(self, 'preset_protocol', False):
+            if isinstance(value.get('preset'), str) and value['preset']:
+                extra['preset'] = value['preset']
+            if isinstance(value.get('presetChangeable'), bool):
+                extra['presetChangeable'] = value['presetChangeable']
+        self.update(permission=current, permissions=rows, planModeSupported=plan_supported, planMode=plan_active, permissionNotice=None, **extra)
 
     def refresh_permissions(self):
         if not self.permission_protocol: raise Rejected(tr('当前 DSH ACP 未提供可用的会话权限切换', 'Current DSH ACP does not support session permission switching'))
         self.apply_permissions(self.call('luma/permissions/read', {'sessionId': self.data['nativeId']}))
+
+    def apply_presets(self, value):
+        if not isinstance(value, dict): raise Rejected(tr('DSH 原生 Agent 预设状态不兼容', 'Incompatible native DSH agent preset state'))
+        if value.get('sessionId') != self.data['nativeId']: raise Rejected(tr('DSH Agent 预设状态返回了不同会话身份', 'DSH agent preset state returned a different session identity'))
+        current = value.get('currentPreset')
+        options = value.get('presets')
+        if not isinstance(current, str) or not isinstance(options, list): raise Rejected(tr('DSH 原生 Agent 预设状态不兼容', 'Incompatible native DSH agent preset state'))
+        rows = []
+        for option in options:
+            if not isinstance(option, dict) or not isinstance(option.get('id'), str) or not option['id']: raise Rejected(tr('DSH 原生 Agent 预设选项不兼容', 'Incompatible native DSH agent preset option'))
+            rows.append({'id': option['id'], 'label': option.get('name') or option['id'], 'description': option.get('description', '')})
+        self.preset_revision = getattr(self, 'preset_revision', 0) + 1
+        self.update(preset=current, presets=rows, presetChangeable=bool(value.get('changeable', False)))
+
+    def refresh_presets(self):
+        if not getattr(self, 'preset_protocol', False): raise Rejected(tr('当前 DSH ACP 未提供可用的 Agent 预设切换', 'Current DSH ACP does not support agent preset switching'))
+        self.apply_presets(self.call('luma/presets/read', {'sessionId': self.data['nativeId']}, timeout=8))
 
     def _handle_stream_frame(self, value):
         frame = value.get('frame')
@@ -402,9 +472,11 @@ class DshSession(AcpSession):
         if body:
             thought = kind == 'reasoning'
             self.live_streamed.add('agent_thought_chunk' if thought else 'agent_message_chunk')
+            turn_id = (old or {}).get('turnId') or getattr(self, 'active_turn', '')
             self.row(item(ident, 'reasoning' if thought else 'assistant', body,
                           kind='reasoning' if thought else '', timestampMs=block['start'],
-                          status='completed' if final else 'running', completedAtMs=ts if final and thought else None))
+                          status='completed' if final else 'running', completedAtMs=ts if final and thought else None,
+                          **({'turnId': turn_id} if turn_id else {})))
         elif final and old:
             self.finish_chunk(end_ms=ts, chunk_id=ident)
         if final: self.stream_blocks.pop(index)
@@ -513,8 +585,85 @@ class DshSession(AcpSession):
         self.answered(req_id)
         return {}
 
+    def _emit_deliverables_row(self, turn, entry):
+        media = entry.get('media')
+        if not media:
+            return
+        ident = f'dsh-deliverables-{turn}'
+        with self.lock:
+            if ident in self.rows:
+                self.rows.pop(ident, None)
+        seq = entry.get('seq')
+        ts = entry.get('time')
+        extra = {'eventSeq': seq} if type(seq) is int else {}
+        if type(ts) is int:
+            extra['time'] = ts
+            if ts > 0:
+                extra['timestampMs'] = ts
+        self.row(item(ident, 'assistant', '', media=media, status='completed', turnId=str(turn), **extra))
+
+    def _flush_deliverables(self, turn=None):
+        pending = getattr(self, 'pending_deliverables', None)
+        if not pending:
+            return
+        with self.lock:
+            if turn is not None:
+                entry = pending.pop(turn, None)
+                ready = [(turn, entry)] if entry else []
+            else:
+                ready = list(pending.items())
+                pending.clear()
+        for t, entry in ready:
+            self._emit_deliverables_row(t, entry)
+
     def event(self, frame):
         method = frame.get('method')
+        if method == 'luma/turn/start':
+            value = frame.get('params', {})
+            if isinstance(value, dict) and value.get('sessionId') == self.data['nativeId']:
+                turn = value.get('turn')
+                if type(turn) is int and turn >= 1:
+                    prev_turn = getattr(self, 'active_turn', '')
+                    if prev_turn and prev_turn != str(turn):
+                        try:
+                            self._flush_deliverables(int(prev_turn))
+                        except ValueError:
+                            self._flush_deliverables()
+                    self.active_turn = str(turn)
+            return
+        if method == 'luma/turn/end':
+            value = frame.get('params', {})
+            if isinstance(value, dict) and value.get('sessionId') == self.data['nativeId']:
+                self.finish_chunk()
+                turn = value.get('turn')
+                if type(turn) is int and turn >= 1:
+                    self._flush_deliverables(turn)
+                    if getattr(self, 'active_turn', '') == str(turn):
+                        self.active_turn = ''
+                else:
+                    self._flush_deliverables()
+                    self.active_turn = ''
+            return
+        if method == 'luma/deliverables/presented':
+            value = frame.get('params', {})
+            if isinstance(value, dict) and value.get('sessionId') == self.data['nativeId']:
+                turn = value.get('turn')
+                call_id = value.get('callId')
+                raw_files = value.get('files')
+                if type(turn) is int and turn >= 1 and isinstance(call_id, str) and call_id and isinstance(raw_files, list):
+                    if not hasattr(self, 'pending_deliverables'):
+                        self.pending_deliverables = {}
+                    ident = f'dsh-deliverables-{turn}'
+                    base_media = (self.pending_deliverables.get(turn) or {}).get('media') or (self.rows.get(ident) or {}).get('media')
+                    media = _merge_presented_media(base_media, raw_files)
+                    if media:
+                        entry = {'media': media, 'seq': value.get('seq'), 'time': value.get('time')}
+                        if self.data.get('running'):
+                            self.pending_deliverables[turn] = entry
+                        else:
+                            self.pending_deliverables.pop(turn, None)
+                            self._emit_deliverables_row(turn, entry)
+            return
         if method == 'luma/usage/cache':
             value = frame.get('params', {})
             if value.get('sessionId') == self.data['nativeId']:
@@ -648,9 +797,17 @@ class DshSession(AcpSession):
         if method == 'session/update':
             update = frame.get('params', {}).get('update', {})
             kind = update.get('sessionUpdate')
+            active_turn = getattr(self, 'active_turn', '')
+            if active_turn and kind in ('agent_message_chunk', 'agent_thought_chunk') and self.chunk_id:
+                chunk_row = self.rows.get(self.chunk_id)
+                if chunk_row and not chunk_row.get('turnId'):
+                    self.row({**chunk_row, 'turnId': active_turn})
             if kind in ('tool_call', 'tool_call_update') and update.get('toolCallId'):
                 ident = 'tool-' + update['toolCallId']
                 row = self.rows.get(ident, {})
+                if active_turn and row and not row.get('turnId'):
+                    row = {**row, 'turnId': active_turn}
+                    self.row(row)
                 tname = row.get('toolName') or update.get('name') or update.get('title') or ''
                 if tname == 'todo_write' and row.get('status') == 'completed':
                     ok_todo, todo_entries = parse_todo_write(row.get('input'))
@@ -791,7 +948,11 @@ class DshSession(AcpSession):
         self.live_streamed = set()
         self.steered_echo_queue = []
         self.steered_submissions = set()
-        return super().prompt(p)
+        try:
+            return super().prompt(p)
+        finally:
+            self.finish_chunk()
+            self._flush_deliverables()
 
     def compact(self):
         if 'compact' not in getattr(self, 'commands', set()):
@@ -811,13 +972,18 @@ class DshSession(AcpSession):
     def configure(self, values):
         has_perm = 'permission' in values
         has_plan = 'planMode' in values
-        if not has_perm and not has_plan: return super().configure(values)
+        has_preset = 'preset' in values
+        if not has_perm and not has_plan and not has_preset: return super().configure(values)
         if self.data['running']: raise Rejected(tr('请等待回合结束再更改设置', 'Wait for the current turn to finish before changing settings'))
-        if not self.permission_protocol: raise Rejected(tr('当前 DSH ACP 未提供可用的会话权限切换', 'Current DSH ACP does not support session permission switching'))
+        if (has_perm or has_plan) and not self.permission_protocol: raise Rejected(tr('当前 DSH ACP 未提供可用的会话权限切换', 'Current DSH ACP does not support session permission switching'))
         if has_perm and values['permission'] not in {p['id'] for p in self.data['permissions']}: raise Rejected(tr('权限预设不在 DSH 原生目录中', 'Permission preset is not in the native DSH catalog'))
         if has_plan and (not isinstance(values['planMode'], bool) or not self.data.get('planModeSupported')):
             raise Rejected(tr('当前 DSH 会话未提供独立规划模式切换', 'Independent Plan mode switching is unavailable in this DSH session'))
-        other = {k: v for k, v in values.items() if k not in ('permission', 'planMode')}
+        if has_preset:
+            if not getattr(self, 'preset_protocol', False): raise Rejected(tr('当前 DSH ACP 未提供可用的 Agent 预设切换', 'Current DSH ACP does not support agent preset switching'))
+            if not self.data.get('presetChangeable'): raise Rejected(tr('任务开始后已锁定 Agent 预设；请新建会话切换', 'Agent preset is locked after the task starts; start a new session to switch'))
+            if values['preset'] not in {p['id'] for p in self.data.get('presets', [])}: raise Rejected(tr('Agent 预设不在 DSH 原生目录中', 'Agent preset is not in the native DSH catalog'))
+        other = {k: v for k, v in values.items() if k not in ('permission', 'planMode', 'preset')}
         if other: super().configure(other)
         if has_perm:
             selected = values['permission']
@@ -847,9 +1013,26 @@ class DshSession(AcpSession):
             except Exception:
                 if self.permission_revision == revision: self.update(planMode=False)
                 raise
+        if has_preset:
+            selected = values['preset']
+            revision = getattr(self, 'preset_revision', 0)
+            try:
+                actual = self.call('luma/presets/set', {'sessionId': self.data['nativeId'], 'preset': selected})
+                self.apply_presets(actual)
+                if self.data['preset'] != selected: raise Rejected(tr('DSH 尚未确认所选 Agent 预设', 'DSH has not confirmed the selected agent preset'))
+            except Rejected:
+                try: self.refresh_presets()
+                except Exception: self.update(preset='', presets=[], presetChangeable=False)
+                raise
+            except Exception:
+                if getattr(self, 'preset_revision', 0) == revision: self.update(preset='')
+                raise
         return {}
 
     def refresh(self):
         if self.permission_protocol: self.refresh_permissions()
+        if getattr(self, 'preset_protocol', False):
+            try: self.refresh_presets()
+            except Exception: pass
         self.refresh_balances()
         return {}
