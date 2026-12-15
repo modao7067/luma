@@ -476,4 +476,38 @@ class CodeHighlightTest {
         assertTrue(jsxChecks > 0)
         assertEquals(unclosedJsx, jsxHighlighted.text)
     }
+
+    @Test fun `palette span styles reuse immutable instances and chunkSpanFingerprint tracks streaming prefix stability`() {
+        for (palette in listOf(LightCodePalette, DarkCodePalette)) {
+            assertSame(palette.spanStyle(CodeTokens.KEYWORD), palette.spanStyle(CodeTokens.KEYWORD))
+            assertEquals(palette.keyword, palette.spanStyle(CodeTokens.KEYWORD)?.color)
+            assertEquals(palette.string, palette.spanStyle(CodeTokens.STRING)?.color)
+            assertEquals(palette.comment, palette.spanStyle(CodeTokens.COMMENT)?.color)
+            assertEquals(palette.escape, palette.spanStyle(CodeTokens.ESCAPE)?.color)
+            assertNull(palette.spanStyle(0))
+            assertNull(palette.spanStyle(99))
+        }
+
+        val plainIndex = codeTokenIndex("just words", "text")
+        assertNotEquals(NO_TOKEN_INDEX_FINGERPRINT, plainIndex.chunkSpanFingerprint(0, 10))
+
+        val prefix = "fun stable(a: Int): Int {\n    return a + 1\n}\n"
+        val stream1 = prefix + "val x = 1\n"
+        val stream2 = prefix + "val x = 1\nval y = 2\n"
+        clearCodeHighlightCaches()
+        val idx1 = codeTokenIndex(stream1, "kotlin", cacheResult = false)
+        assertNull(cachedCodeTokenIndex(stream1, "kotlin"))
+        val idx2 = codeTokenIndex(stream2, "kotlin", cacheResult = false)
+        assertEquals(
+            idx1.chunkSpanFingerprint(0, prefix.length),
+            idx2.chunkSpanFingerprint(0, prefix.length),
+        )
+
+        val commented = "/* start\n" + prefix + "end */\n"
+        val idxCommented = codeTokenIndex(commented, "kotlin", cacheResult = false)
+        assertNotEquals(
+            idx1.chunkSpanFingerprint(0, prefix.length),
+            idxCommented.chunkSpanFingerprint(9, 9 + prefix.length),
+        )
+    }
 }

@@ -495,7 +495,11 @@ class AgentRuntime(context: Context) {
         val (size, mime) = mediaMetadata(environment, resource.source, resource.cwd ?: throw IOException(tr("资源缺少所属工作目录", "Resource is missing working directory")))
         resource.copy(sizeBytes = size, mimeType = resource.mimeType.takeUnless { it.isBlank() || it.endsWith("/*") } ?: mime)
     }
-    private val mediaResolver by lazy { SessionMediaResolver(app, this) }
+    @Volatile private var mediaResolverInitialized = false
+    private val mediaResolver by lazy {
+        mediaResolverInitialized = true
+        SessionMediaResolver(app, this)
+    }
     suspend fun resolveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, forceRefresh: Boolean = false) =
         withContext(Dispatchers.IO) { mediaResolver.resolve(environment, resource, forceRefresh) }
     internal suspend fun readBoundedTextPreview(
@@ -543,7 +547,13 @@ class AgentRuntime(context: Context) {
     suspend fun openMediaExternally(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, chooseApp: Boolean = false) = mediaResolver.open(environment, resource, chooseApp)
     suspend fun saveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource): String = mediaResolver.save(environment, resource)
     fun onAppForegrounded() {
-        mediaResolver.cleanOpenCache(maxAgeMs = SessionMediaResolver.FOREGROUND_CLEAN_GRACE_MS)
+        if (!mediaResolverInitialized &&
+            !File(app.cacheDir, ExternalOpenTempStore.OPEN_DIR_NAME).isDirectory &&
+            !File(app.cacheDir, "session-export").isDirectory
+        ) {
+            return
+        }
+        mediaResolver.cleanOpenCacheAsync(maxAgeMs = SessionMediaResolver.FOREGROUND_CLEAN_GRACE_MS)
         mediaResolver.scheduleOpenCacheCleanup(SessionMediaResolver.FOREGROUND_CLEAN_GRACE_MS)
     }
 

@@ -44,11 +44,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -67,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -85,6 +88,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.packInts
+import androidx.compose.ui.util.unpackInt1
+import androidx.compose.ui.util.unpackInt2
 import io.github.modao7067.luma.gui.i18n.tr
 import io.github.modao7067.luma.gui.session.CockpitActions
 import io.github.modao7067.luma.gui.session.FilePreview
@@ -112,6 +118,7 @@ private const val VIEWER_LAZY_CHUNK_LINES = 24
 private const val VIEWER_CHUNK_IMMEDIATE_HIGHLIGHT_LIMIT = 6_000
 private const val FULL_FILE_DIFF_LOCAL_WINDOW = 120
 private const val FULL_FILE_DIFF_PARTIAL_WINDOW = 80
+private const val FULL_FILE_MERGE_SYNC_CHAR_LIMIT = 32_768
 private val fullFileHunkHeaderRegex = Regex("""^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@""")
 private val viewerAccentBlue = Color(0xFF2A78D6)
 private val viewerAccentBlueDark = Color(0xFF6DA7EC)
@@ -1762,10 +1769,13 @@ private fun LazyCodeFileViewer(
                         if (chunk.startChar >= chunk.endChar) "" else code.substring(chunk.startChar, chunk.endChar)
                     }
                     val annotated = rememberChunkHighlightedCode(chunkText, language, dark)
-                    var chunkLayout by remember(chunk.index, chunkText, fontSizeSp, wrapLines) {
+                    val chunkLayoutState = remember(chunk.index, chunkText, fontSizeSp, wrapLines) {
                         mutableStateOf<TextLayoutResult?>(null)
                     }
-                    val chunkHeightPx = chunkLayout?.size?.height ?: (chunk.lineCount * metrics.lineStepPx)
+                    val expectedHeightPx = expectedNoWrapChunkHeightPx(chunk.lineCount, metrics)
+                    var chunkHeightPx by remember(chunk.index, chunkText, fontSizeSp, wrapLines) {
+                        mutableIntStateOf(expectedHeightPx)
+                    }
                     val chunkHeightDp = with(density) { clampSafeLayoutHeightPx(chunkHeightPx).toDp() }
 
                     Row(Modifier.fillMaxWidth()) {
@@ -1780,7 +1790,7 @@ private fun LazyCodeFileViewer(
                                     val endPad = 5.dp.toPx()
                                     val barW = 2.dp.toPx()
                                     val fallbackH = metrics.lineStepPx.toFloat()
-                                    val layout = chunkLayout
+                                    val layout = chunkLayoutState.value
                                     val hasLayout = layout != null && layout.lineCount > 0
                                     val chunkLen = (chunk.endChar - chunk.startChar).coerceAtLeast(0)
                                     for (g in chunk.startLine until chunk.endLineExclusive) {
@@ -1835,7 +1845,7 @@ private fun LazyCodeFileViewer(
                         val focusBgModifier = if (focusLineRange != null) {
                             Modifier.drawBehind {
                                 val fallbackH = metrics.lineStepPx.toFloat()
-                                val layout = chunkLayout
+                                val layout = chunkLayoutState.value
                                 val hasLayout = layout != null && layout.lineCount > 0
                                 val chunkLen = (chunk.endChar - chunk.startChar).coerceAtLeast(0)
                                 for (g in chunk.startLine until chunk.endLineExclusive) {
@@ -1877,7 +1887,12 @@ private fun LazyCodeFileViewer(
                                     fontFamily = codeStyle.fontFamily,
                                     style = codeStyle,
                                     softWrap = true,
-                                    onTextLayout = { chunkLayout = it },
+                                    onTextLayout = { layout ->
+                                        chunkLayoutState.value = layout
+                                        if (layout.size.height != chunkHeightPx) {
+                                            chunkHeightPx = layout.size.height
+                                        }
+                                    },
                                 )
                             }
                         } else {
@@ -1898,7 +1913,10 @@ private fun LazyCodeFileViewer(
                                         style = codeStyle,
                                         softWrap = false,
                                         onTextLayout = { layout ->
-                                            chunkLayout = layout
+                                            chunkLayoutState.value = layout
+                                            if (layout.size.height != chunkHeightPx) {
+                                                chunkHeightPx = layout.size.height
+                                            }
                                             if (layout.size.width > widestMeasuredPx) {
                                                 widestMeasuredPx = layout.size.width
                                             }
@@ -1971,7 +1989,7 @@ private fun rememberFullFileDiffWidestWidthPx(
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val fontFamilyResolver = LocalFontFamilyResolver.current
-    return remember(lines, style, density, layoutDirection, fontFamilyResolver) {
+    val widestIndices = remember(lines) {
         var widest1 = -1
         var cols1 = -1
         var widest2 = -1
@@ -1989,12 +2007,17 @@ private fun rememberFullFileDiffWidestWidthPx(
                 widest2 = i
             }
         }
+        packInts(widest1, widest2)
+    }
+    return remember(lines, widestIndices, style, density, layoutDirection, fontFamilyResolver) {
+        val widest1 = unpackInt1(widestIndices)
+        val widest2 = unpackInt2(widestIndices)
         val measurer = TextMeasurer(fontFamilyResolver, density, layoutDirection, cacheSize = 4)
         var maxWidth = 0
-        if (widest1 >= 0) {
+        if (widest1 in lines.indices) {
             maxWidth = maxOf(maxWidth, measurer.measure(lines[widest1].text, style = style, softWrap = false, maxLines = 1).size.width)
         }
-        if (widest2 >= 0 && widest2 != widest1) {
+        if (widest2 in lines.indices && widest2 != widest1) {
             maxWidth = maxOf(maxWidth, measurer.measure(lines[widest2].text, style = style, softWrap = false, maxLines = 1).size.width)
         }
         maxWidth
@@ -2019,11 +2042,33 @@ internal fun FullFileInlineDiffView(
     val dark = codePaletteDark(colors)
     val diffPalette = codePalette(dark)
     val density = LocalDensity.current
+    val inspection = LocalInspectionMode.current
     val safeStartLine = startLineNumber.coerceAtLeast(1)
-    val mergedLines = remember(fullText, rawDiff, safeStartLine) {
-        mergeFullFileWithUnifiedDiff(fullText, rawDiff, safeStartLine)
+    val immediateMerged = remember(fullText, rawDiff, safeStartLine, inspection) {
+        if (inspection || fullText.length + rawDiff.length <= FULL_FILE_MERGE_SYNC_CHAR_LIMIT) {
+            mergeFullFileWithUnifiedDiff(fullText, rawDiff, safeStartLine)
+        } else {
+            null
+        }
     }
-    val mergedIntraline = remember(mergedLines) { computeFullFileIntralineDiff(mergedLines) }
+    val mergedLinesOrNull by produceState<List<FullFileDiffLine>?>(
+        initialValue = immediateMerged,
+        fullText,
+        rawDiff,
+        safeStartLine,
+        immediateMerged,
+    ) {
+        if (immediateMerged != null) {
+            value = immediateMerged
+            return@produceState
+        }
+        value = null
+        value = withContext(Dispatchers.Default) {
+            mergeFullFileWithUnifiedDiff(fullText, rawDiff, safeStartLine)
+        }
+    }
+    val mergedLines = mergedLinesOrNull ?: emptyList()
+    val mergedIntraline = rememberFullFileIntralineDiff(mergedLines)
     val chunks = remember(mergedLines) { buildFullFileDiffChunks(mergedLines) }
     val maxLineNumber = remember(mergedLines) {
         mergedLines.maxOfOrNull { maxOf(it.oldLine ?: 0, it.newLine ?: 0) } ?: 1
@@ -2066,6 +2111,12 @@ internal fun FullFileInlineDiffView(
     }
     val metrics = rememberCodeTextMetrics(codeStyle)
     val gutterMeasurer = rememberTextMeasurer(cacheSize = 256)
+    val addSignLayout = remember(gutterMeasurer, addSignStyle) {
+        gutterMeasurer.measure("+", style = addSignStyle, softWrap = false, maxLines = 1)
+    }
+    val delSignLayout = remember(gutterMeasurer, delSignStyle) {
+        gutterMeasurer.measure("-", style = delSignStyle, softWrap = false, maxLines = 1)
+    }
     val lazyListState = key(scrollKey) { rememberLazyListState() }
     val sharedHScroll = key(scrollKey) { rememberScrollState() }
     val widestEstimatedPx = if (!wrapLines) rememberFullFileDiffWidestWidthPx(mergedLines, codeStyle) else 0
@@ -2096,8 +2147,8 @@ internal fun FullFileInlineDiffView(
         )
         val sharedContentWidthDp = with(density) { sharedContentWidthPx.toDp() }
 
-        LaunchedEffect(scrollKey, focusLineRange, safeStartLine, wrapLines, viewportHeightPx, chunks.size) {
-            if (didAutoScroll || chunks.isEmpty() || viewportHeightPx <= 1f) return@LaunchedEffect
+        LaunchedEffect(scrollKey, focusLineRange, safeStartLine, wrapLines, viewportHeightPx, mergedLinesOrNull, chunks.size) {
+            if (didAutoScroll || mergedLinesOrNull == null || chunks.isEmpty() || viewportHeightPx <= 1f) return@LaunchedEffect
             val firstChangeIdx = mergedLines.indexOfFirst { it.kind != FullFileDiffLineKind.CONTEXT }
             val focusIdx = if (focusLineRange != null) {
                 mergedLines.indexOfFirst { line ->
@@ -2145,7 +2196,7 @@ internal fun FullFileInlineDiffView(
                         }
                     }
                 }
-                if (chunks.isEmpty()) {
+                if (mergedLinesOrNull != null && chunks.isEmpty()) {
                     item(key = "full-diff-empty") {
                         DisableSelection {
                             Box(
@@ -2169,11 +2220,15 @@ internal fun FullFileInlineDiffView(
                 ) { chunkPos ->
                     val chunk = chunks[chunkPos]
                     val annotated = rememberChunkHighlightedCode(chunk.text, language, dark)
-                    var chunkLayout by remember(chunk.index, chunk.text, fontSizeSp, wrapLines) {
+                    val chunkLayoutState = remember(chunk.index, chunk.text, fontSizeSp, wrapLines) {
                         mutableStateOf<TextLayoutResult?>(null)
                     }
+                    val rectCache = remember { IntralineRectCache() }
                     val lineCountInChunk = chunk.endLineExclusive - chunk.startLine
-                    val chunkHeightPx = chunkLayout?.size?.height ?: (lineCountInChunk * metrics.lineStepPx)
+                    val expectedHeightPx = expectedNoWrapChunkHeightPx(lineCountInChunk, metrics)
+                    var chunkHeightPx by remember(chunk.index, chunk.text, fontSizeSp, wrapLines) {
+                        mutableIntStateOf(expectedHeightPx)
+                    }
                     val chunkHeightDp = with(density) { clampSafeLayoutHeightPx(chunkHeightPx).toDp() }
 
                     Row(Modifier.fillMaxWidth()) {
@@ -2189,7 +2244,7 @@ internal fun FullFileInlineDiffView(
                                     val signSlotW = (11f * (fontSizeSp.coerceIn(8, 24) / 14f)).coerceAtLeast(9f).dp.toPx()
                                     val numRightEdge = (gutterW - signSlotW - 3.dp.toPx()).coerceAtLeast(startPad + 4f)
                                     val fallbackH = metrics.lineStepPx.toFloat()
-                                    val layout = chunkLayout
+                                    val layout = chunkLayoutState.value
                                     val hasLayout = layout != null && layout.lineCount > 0
                                     val textLen = chunk.text.length
                                     for (localIdx in 0 until lineCountInChunk) {
@@ -2255,14 +2310,12 @@ internal fun FullFileInlineDiffView(
                                             val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
                                             drawText(m, topLeft = Offset(x, y))
                                         }
-                                        val marker = when (dLine.kind) {
-                                            FullFileDiffLineKind.ADDED -> "+"
-                                            FullFileDiffLineKind.REMOVED -> "-"
+                                        val sm = when (dLine.kind) {
+                                            FullFileDiffLineKind.ADDED -> addSignLayout
+                                            FullFileDiffLineKind.REMOVED -> delSignLayout
                                             FullFileDiffLineKind.CONTEXT -> null
                                         }
-                                        if (marker != null) {
-                                            val signStyle = if (dLine.kind == FullFileDiffLineKind.ADDED) addSignStyle else delSignStyle
-                                            val sm = gutterMeasurer.measure(marker, style = signStyle, softWrap = false, maxLines = 1)
+                                        if (sm != null) {
                                             val sx = (gutterW - 3.dp.toPx() - sm.size.width).coerceAtLeast(numRightEdge + 2f)
                                             val sy = if (baselineY != null) baselineY - sm.firstBaseline else top + (rowH - sm.size.height) / 2f
                                             drawText(sm, topLeft = Offset(sx, sy))
@@ -2275,7 +2328,7 @@ internal fun FullFileInlineDiffView(
                             val padStartPx = 8.dp.toPx()
                             val cornerPx = 3.dp.toPx()
                             val fallbackH = metrics.lineStepPx.toFloat()
-                            val layout = chunkLayout
+                            val layout = chunkLayoutState.value
                             val hasLayout = layout != null && layout.lineCount > 0
                             val textLen = chunk.text.length
                             for (localIdx in 0 until lineCountInChunk) {
@@ -2320,6 +2373,7 @@ internal fun FullFileInlineDiffView(
                                         padStartPx = padStartPx,
                                         padTopPx = 0f,
                                         cornerRadiusPx = cornerPx,
+                                        rectCache = rectCache,
                                     )
                                 }
                             }
@@ -2337,7 +2391,12 @@ internal fun FullFileInlineDiffView(
                                     fontFamily = codeStyle.fontFamily,
                                     style = codeStyle,
                                     softWrap = true,
-                                    onTextLayout = { chunkLayout = it },
+                                    onTextLayout = { layout ->
+                                        chunkLayoutState.value = layout
+                                        if (layout.size.height != chunkHeightPx) {
+                                            chunkHeightPx = layout.size.height
+                                        }
+                                    },
                                 )
                             }
                         } else {
@@ -2358,7 +2417,10 @@ internal fun FullFileInlineDiffView(
                                         style = codeStyle,
                                         softWrap = false,
                                         onTextLayout = { layout ->
-                                            chunkLayout = layout
+                                            chunkLayoutState.value = layout
+                                            if (layout.size.height != chunkHeightPx) {
+                                                chunkHeightPx = layout.size.height
+                                            }
                                             if (layout.size.width > widestMeasuredPx) {
                                                 widestMeasuredPx = layout.size.width
                                             }
@@ -2383,9 +2445,8 @@ private sealed class LazyDiffRow(val key: String) {
         val chunkIdx: Int,
         val language: String,
         val lines: List<DiffLine>,
-        val intraline: IntralineDiffIndex,
+        val hunkLines: List<DiffLine>,
         val lineOffsetInHunk: Int,
-        val gutterWidthDp: Dp,
         val isFirstInHunk: Boolean,
         val isLastInHunk: Boolean,
     ) : LazyDiffRow("diff-chunk-$fileIdx-$hunkIdx-$chunkIdx")
@@ -2444,7 +2505,19 @@ private fun LazyDiffDocumentView(
     val gutterMeasurer = rememberTextMeasurer(cacheSize = 256)
     val lazyListState = key(scrollKey) { rememberLazyListState() }
 
-    val rows = remember(parsed, rawDiff, fontSizeSp, isSingleFile) {
+    val fileMaxLineNumbers = remember(parsed) {
+        IntArray(parsed.files.size) { fileIdx ->
+            parsed.files[fileIdx].hunks.maxOfOrNull { h ->
+                h.diffLines.maxOfOrNull { l -> maxOf(l.oldLine ?: 0, l.newLine ?: 0) } ?: 1
+            } ?: 1
+        }
+    }
+    val fileGutterWidthsDp = remember(fileMaxLineNumbers, fontSizeSp) {
+        Array(fileMaxLineNumbers.size) { fileIdx ->
+            diffGutterWidthDp(fileMaxLineNumbers[fileIdx], fontSizeSp)
+        }
+    }
+    val rows = remember(parsed, rawDiff, isSingleFile) {
         buildList {
             if (parsed.files.isEmpty()) {
                 val message = parsed.notes.joinToString("\n").ifBlank { rawDiff.trim() }
@@ -2454,10 +2527,6 @@ private fun LazyDiffDocumentView(
                 return@buildList
             }
             parsed.files.forEachIndexed { fileIdx, file ->
-                val maxLineNumber = file.hunks.maxOfOrNull { h ->
-                    h.diffLines.maxOfOrNull { l -> maxOf(l.oldLine ?: 0, l.newLine ?: 0) } ?: 1
-                } ?: 1
-                val gutterWidthDp = diffGutterWidthDp(maxLineNumber, fontSizeSp)
                 if (!isSingleFile) {
                     add(LazyDiffRow.FileHeader(fileIdx, file))
                 }
@@ -2465,7 +2534,6 @@ private fun LazyDiffDocumentView(
                     if (hunkIdx > 0) {
                         add(LazyDiffRow.HunkHeader(fileIdx, hunkIdx, hunk.headerLabel))
                     }
-                    val hunkIntraline = computeIntralineDiff(hunk.diffLines)
                     val total = hunk.diffLines.size
                     var start = 0
                     var chunkIdx = 0
@@ -2478,9 +2546,8 @@ private fun LazyDiffDocumentView(
                                 chunkIdx = chunkIdx,
                                 language = file.language,
                                 lines = hunk.diffLines.subList(start, end),
-                                intraline = hunkIntraline,
+                                hunkLines = hunk.diffLines,
                                 lineOffsetInHunk = start,
-                                gutterWidthDp = gutterWidthDp,
                                 isFirstInHunk = start == 0,
                                 isLastInHunk = end >= total,
                             ),
@@ -2495,36 +2562,45 @@ private fun LazyDiffDocumentView(
             }
         }
     }
+    val inspection = LocalInspectionMode.current
+    val intralineScope = rememberCoroutineScope()
+    val hunkIntralineStates = remember(parsed) { HashMap<Long, MutableState<IntralineDiffIndex>>() }
+    val hunkIntralineStarted = remember(parsed) { HashSet<Long>() }
 
     val fileScrollStates = remember(parsed, scrollKey) {
         HashMap<Int, ScrollState>(parsed.files.size.coerceAtLeast(1))
     }
     val layoutDirection = LocalLayoutDirection.current
     val fontFamilyResolver = LocalFontFamilyResolver.current
-    val fileWidestPxMap = remember(parsed, codeStyle, wrapLines, density, layoutDirection, fontFamilyResolver) {
-        if (wrapLines) {
-            emptyMap()
-        } else {
-            val measurer = TextMeasurer(fontFamilyResolver, density, layoutDirection, cacheSize = 8)
-            parsed.files.mapIndexed { fileIdx, file ->
-                var widestText = ""
-                var widestCols = -1
-                for (hunk in file.hunks) {
-                    for (line in hunk.diffLines) {
-                        val cols = estimateVisualColumns(line.text, 0, line.text.length)
-                        if (cols > widestCols) {
-                            widestCols = cols
-                            widestText = "+ ${line.text}"
-                        }
+    val fileWidestTexts = remember(parsed) {
+        Array(parsed.files.size) { fileIdx ->
+            var widestText = ""
+            var widestCols = -1
+            for (hunk in parsed.files[fileIdx].hunks) {
+                for (line in hunk.diffLines) {
+                    val cols = estimateVisualColumns(line.text, 0, line.text.length)
+                    if (cols > widestCols) {
+                        widestCols = cols
+                        widestText = "+ ${line.text}"
                     }
                 }
-                val width = if (widestText.isNotEmpty()) {
+            }
+            widestText
+        }
+    }
+    val fileWidestPxMap = remember(fileWidestTexts, codeStyle, wrapLines, density, layoutDirection, fontFamilyResolver) {
+        if (wrapLines) {
+            IntArray(0)
+        } else {
+            val measurer = TextMeasurer(fontFamilyResolver, density, layoutDirection, cacheSize = 8)
+            IntArray(fileWidestTexts.size) { fileIdx ->
+                val widestText = fileWidestTexts[fileIdx]
+                if (widestText.isNotEmpty()) {
                     measurer.measure(widestText, style = codeStyle, softWrap = false, maxLines = 1).size.width
                 } else {
                     0
                 }
-                fileIdx to width
-            }.toMap()
+            }
         }
     }
     val dividerDp = 0.5.dp
@@ -2709,21 +2785,53 @@ private fun LazyDiffDocumentView(
                             val chunkLines = row.lines
                             val annotated = rememberChunkHighlightedDiff(chunkLines, row.language, dark)
                             val (starts, ends) = remember(chunkLines) { computeDiffChunkLineOffsets(chunkLines) }
-                            var chunkLayout by remember(row.key, fontSizeSp, wrapLines) {
+                            val hunkKey = packInts(row.fileIdx, row.hunkIdx)
+                            val hunkIntralineState = remember(parsed, hunkKey, inspection) {
+                                hunkIntralineStates.getOrPut(hunkKey) {
+                                    val immediate = cachedIntralineDiff(row.hunkLines)
+                                        ?: if (inspection || row.hunkLines.size <= INTRALINE_SYNC_LINE_LIMIT) {
+                                            computeIntralineDiff(row.hunkLines)
+                                        } else {
+                                            null
+                                        }
+                                    mutableStateOf(immediate ?: IntralineDiffIndex.EMPTY)
+                                }
+                            }
+                            LaunchedEffect(parsed, hunkKey, inspection) {
+                                if (hunkIntralineStarted.add(hunkKey) &&
+                                    cachedIntralineDiff(row.hunkLines) == null &&
+                                    !inspection &&
+                                    row.hunkLines.size > INTRALINE_SYNC_LINE_LIMIT
+                                ) {
+                                    intralineScope.launch(Dispatchers.Default) {
+                                        val computed = computeIntralineDiff(row.hunkLines)
+                                        withContext(Dispatchers.Main.immediate) {
+                                            if (hunkIntralineStates[hunkKey] === hunkIntralineState) {
+                                                hunkIntralineState.value = computed
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val chunkLayoutState = remember(row.key, fontSizeSp, wrapLines) {
                                 mutableStateOf<TextLayoutResult?>(null)
                             }
+                            val rectCache = remember { IntralineRectCache() }
                             val topPadDp = if (row.isFirstInHunk) 6.dp else 0.dp
                             val bottomPadDp = if (row.isLastInHunk) 6.dp else 0.dp
                             val topPadPx = with(density) { topPadDp.roundToPx() }
                             val bottomPadPx = with(density) { bottomPadDp.roundToPx() }
-                            val textHeightPx = chunkLayout?.size?.height ?: (chunkLines.size * metrics.lineStepPx)
+                            val expectedTextHeightPx = expectedNoWrapChunkHeightPx(chunkLines.size, metrics)
+                            var textHeightPx by remember(row.key, fontSizeSp, wrapLines) {
+                                mutableIntStateOf(expectedTextHeightPx)
+                            }
                             val chunkHeightDp = with(density) {
                                 clampSafeLayoutHeightPx(textHeightPx + topPadPx + bottomPadPx).toDp()
                             }
-                            val gutterW = row.gutterWidthDp
+                            val gutterW = fileGutterWidthsDp.getOrElse(row.fileIdx) { diffGutterWidthDp(1, fontSizeSp) }
                             val gutterWidthPx = with(density) { gutterW.roundToPx() }
                             val codeAreaWidthPx = (viewportWidthPx - gutterWidthPx - dividerPx).coerceAtLeast(1)
-                            val fileWidestPx = fileWidestPxMap[row.fileIdx] ?: 0
+                            val fileWidestPx = fileWidestPxMap.getOrElse(row.fileIdx) { 0 }
                             val sharedContentWidthPx = clampSafeLayoutWidthPx(
                                 maxOf(codeAreaWidthPx, fileWidestPx + codeStartPadPx + codeEndPadPx),
                             )
@@ -2743,7 +2851,7 @@ private fun LazyDiffDocumentView(
                                             val colPad = 4.dp.toPx()
                                             val padTopF = topPadDp.toPx()
                                             val fallbackH = metrics.lineStepPx.toFloat()
-                                            val layout = chunkLayout
+                                            val layout = chunkLayoutState.value
                                             val hasLayout = layout != null && layout.lineCount > 0
                                             val textLen = annotated.length
                                             for (localIdx in chunkLines.indices) {
@@ -2808,7 +2916,8 @@ private fun LazyDiffDocumentView(
                                     val padStartPx = 8.dp.toPx()
                                     val cornerPx = 3.dp.toPx()
                                     val fallbackH = metrics.lineStepPx.toFloat()
-                                    val layout = chunkLayout
+                                    val layout = chunkLayoutState.value
+                                    val hunkIntraline = hunkIntralineState.value
                                     val hasLayout = layout != null && layout.lineCount > 0
                                     val textLen = annotated.length
                                     for (localIdx in chunkLines.indices) {
@@ -2844,11 +2953,11 @@ private fun LazyDiffDocumentView(
                                         if (focused && dLine.kind != DiffLineKind.CONTEXT) {
                                             drawRect(focusHighlightColor, Offset(0f, top), Size(size.width, rowH))
                                         }
-                                        if (hasLayout && dLine.kind != DiffLineKind.CONTEXT && row.intraline.hasRanges(hunkLineIdx)) {
+                                        if (hasLayout && dLine.kind != DiffLineKind.CONTEXT && hunkIntraline.hasRanges(hunkLineIdx)) {
                                             val emphasis = if (dLine.kind == DiffLineKind.ADDITION) addEmphasisBg else delEmphasisBg
                                             drawIntralineEmphasis(
                                                 layout = layout!!,
-                                                intraline = row.intraline,
+                                                intraline = hunkIntraline,
                                                 globalLineIdx = hunkLineIdx,
                                                 lineStartInText = starts[localIdx],
                                                 lineEndInText = ends[localIdx],
@@ -2857,6 +2966,7 @@ private fun LazyDiffDocumentView(
                                                 padStartPx = padStartPx,
                                                 padTopPx = padTopF,
                                                 cornerRadiusPx = cornerPx,
+                                                rectCache = rectCache,
                                             )
                                         }
                                     }
@@ -2874,7 +2984,12 @@ private fun LazyDiffDocumentView(
                                             fontFamily = codeStyle.fontFamily,
                                             style = codeStyle,
                                             softWrap = true,
-                                            onTextLayout = { chunkLayout = it },
+                                            onTextLayout = { layout ->
+                                                chunkLayoutState.value = layout
+                                                if (layout.size.height != textHeightPx) {
+                                                    textHeightPx = layout.size.height
+                                                }
+                                            },
                                         )
                                     }
                                 } else {
@@ -2894,7 +3009,12 @@ private fun LazyDiffDocumentView(
                                                 fontFamily = codeStyle.fontFamily,
                                                 style = codeStyle,
                                                 softWrap = false,
-                                                onTextLayout = { chunkLayout = it },
+                                                onTextLayout = { layout ->
+                                                    chunkLayoutState.value = layout
+                                                    if (layout.size.height != textHeightPx) {
+                                                        textHeightPx = layout.size.height
+                                                    }
+                                                },
                                             )
                                         }
                                     }

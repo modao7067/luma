@@ -264,4 +264,54 @@ class SessionMediaResolverTempFileTest {
         assertFalse(f1 == fOther)
         assertTrue(SessionMediaResolver.REMOTE_DISK_TTL_MS >= 7L * 24L * 60L * 60L * 1000L)
     }
+
+    @Test
+    fun asyncCleanupCoalescerDeduplicatesWithinWindowWithoutSuppressingStricterOrSeparateInstances() {
+        var now = 10_000L
+        val first = AsyncCleanupCoalescer(clockMs = { now }, windowMs = 5_000L)
+        val second = AsyncCleanupCoalescer(clockMs = { now }, windowMs = 5_000L)
+
+        assertTrue(first.shouldSchedule(maxAgeMs = 86_400_000L))
+        assertFalse(first.shouldSchedule(maxAgeMs = 86_400_000L))
+        assertTrue(second.shouldSchedule(maxAgeMs = 86_400_000L))
+
+        now += 1_000L
+        assertTrue(first.shouldSchedule(maxAgeMs = 60_000L))
+        assertFalse(first.shouldSchedule(maxAgeMs = 120_000L))
+        assertTrue(first.shouldSchedule(maxAgeMs = 0L))
+        assertTrue(first.shouldSchedule(maxAgeMs = 0L))
+
+        now += 5_000L
+        assertTrue(first.shouldSchedule(maxAgeMs = 86_400_000L))
+    }
+
+    @Test
+    fun keyCharBoundedCacheMaintainsExactCharBudgetAcrossEvictionsTouchesAndTrimRemovals() {
+        val cache = KeyCharBoundedCache<String>(maxEntries = 3, maxKeyChars = 10L)
+        val k1 = listOf("env", "aaaa")
+        val k2 = listOf("env", "bbbb")
+        val k3 = listOf("env", "cccc")
+
+        cache.putAndEvict(k1, "v1")
+        assertEquals(4L, cache.totalKeyChars)
+        cache.putAndEvict(k2, "v2")
+        assertEquals(8L, cache.totalKeyChars)
+        cache.touch(k1, "v1")
+        cache.putAndEvict(k3, "v3")
+        assertEquals(2, cache.size)
+        assertEquals(8L, cache.totalKeyChars)
+        assertEquals("v1", cache[k1])
+        assertEquals(null, cache[k2])
+        assertEquals("v3", cache[k3])
+
+        cache.putAndEvict(k1, "v1-updated")
+        assertEquals(8L, cache.totalKeyChars)
+        assertTrue(cache.removeIfSame(k1, "v1-updated"))
+        assertEquals(4L, cache.totalKeyChars)
+
+        val removed = cache.removeMatching { it == "v3" }
+        assertEquals(1, removed)
+        assertEquals(0, cache.size)
+        assertEquals(0L, cache.totalKeyChars)
+    }
 }

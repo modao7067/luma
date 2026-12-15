@@ -3783,7 +3783,7 @@ private fun StreamingDiffViewer(
         color = cardColors.mutedText,
         fontFeatureSettings = "tnum",
     )
-    val textMeasurer = rememberTextMeasurer(cacheSize = 512)
+    val textMeasurer = rememberTextMeasurer(cacheSize = 64)
     val totalRows = remember(hunks) { hunks.sumOf { it.diffLines.size } }
     val isFoldable = totalRows > PROCESS_FOLD_DEFAULT_LINES
     var expandedAll by rememberSaveable(merged.id) { mutableStateOf(false) }

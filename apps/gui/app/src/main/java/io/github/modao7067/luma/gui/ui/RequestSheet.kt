@@ -16,7 +16,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -36,7 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -1233,20 +1232,24 @@ private fun ApprovalBodyBlock(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clipToBounds()
-                                .drawWithContent {
-                                    drawContent()
-                                    if (fadeAlpha > 0.01f) {
-                                        val fadeH = minOf(22.dp.toPx(), size.height * 0.45f)
-                                        val startY = (size.height - fadeH).coerceAtLeast(0f)
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(Color.Transparent, palette.insetBg.copy(alpha = fadeAlpha)),
-                                                startY = startY,
-                                                endY = size.height,
-                                            ),
-                                            topLeft = Offset(0f, startY),
-                                            size = Size(size.width, fadeH),
-                                        )
+                                .drawWithCache {
+                                    val fadeH = minOf(22.dp.toPx(), size.height * 0.45f)
+                                    val startY = (size.height - fadeH).coerceAtLeast(0f)
+                                    val fadeBrush = Brush.verticalGradient(
+                                        colors = listOf(Color.Transparent, palette.insetBg),
+                                        startY = startY,
+                                        endY = size.height,
+                                    )
+                                    onDrawWithContent {
+                                        drawContent()
+                                        if (fadeAlpha > 0.01f) {
+                                            drawRect(
+                                                brush = fadeBrush,
+                                                topLeft = Offset(0f, startY),
+                                                size = Size(size.width, fadeH),
+                                                alpha = fadeAlpha,
+                                            )
+                                        }
                                     }
                                 },
                             content = {
@@ -2128,58 +2131,75 @@ private fun SelectionGlyph(
     accentCheck: Color,
     muted: Color,
 ) {
-    Canvas(Modifier.size(18.dp)) {
-        val strokePx = 1.5.dp.toPx()
-        if (multiple) {
-            val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
-            if (selected) {
-                drawRoundRect(color = accent, cornerRadius = radius)
-                val path = Path().apply {
+    Spacer(
+        Modifier
+            .size(18.dp)
+            .drawWithCache {
+                val strokePx = 1.5.dp.toPx()
+                val stroke = Stroke(width = strokePx)
+                val checkStroke = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                val inset = strokePx / 2f
+                val rectSize = Size(size.width - strokePx, size.height - strokePx)
+                val checkPath = Path().apply {
                     moveTo(size.width * 0.27f, size.height * 0.52f)
                     lineTo(size.width * 0.44f, size.height * 0.69f)
                     lineTo(size.width * 0.75f, size.height * 0.34f)
                 }
-                drawPath(
-                    path = path,
-                    color = accentCheck,
-                    style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-            } else {
-                val inset = strokePx / 2f
-                drawRoundRect(
-                    color = muted.copy(alpha = 0.7f),
-                    topLeft = Offset(inset, inset),
-                    size = Size(size.width - strokePx, size.height - strokePx),
-                    cornerRadius = radius,
-                    style = Stroke(width = strokePx),
-                )
-            }
-        } else {
-            val r = (size.minDimension - strokePx) / 2f
-            drawCircle(
-                color = if (selected) accent else muted.copy(alpha = 0.7f),
-                radius = r,
-                style = Stroke(width = strokePx),
-            )
-            if (selected) {
-                drawCircle(color = accent, radius = size.minDimension * 0.26f)
-            }
-        }
-    }
+                val outerRadius = (size.minDimension - strokePx) / 2f
+                val innerRadius = size.minDimension * 0.26f
+                onDrawBehind {
+                    if (multiple) {
+                        if (selected) {
+                            drawRoundRect(color = accent, cornerRadius = radius)
+                            drawPath(
+                                path = checkPath,
+                                color = accentCheck,
+                                style = checkStroke,
+                            )
+                        } else {
+                            drawRoundRect(
+                                color = muted.copy(alpha = 0.7f),
+                                topLeft = Offset(inset, inset),
+                                size = rectSize,
+                                cornerRadius = radius,
+                                style = stroke,
+                            )
+                        }
+                    } else {
+                        drawCircle(
+                            color = if (selected) accent else muted.copy(alpha = 0.7f),
+                            radius = outerRadius,
+                            style = stroke,
+                        )
+                        if (selected) {
+                            drawCircle(color = accent, radius = innerRadius)
+                        }
+                    }
+                }
+            },
+    )
 }
 
 @Composable
 private fun ChevronRightGlyph(color: Color) {
-    Canvas(Modifier.size(14.dp)) {
-        val path = Path().apply {
-            moveTo(size.width * 0.36f, size.height * 0.22f)
-            lineTo(size.width * 0.66f, size.height * 0.50f)
-            lineTo(size.width * 0.36f, size.height * 0.78f)
-        }
-        drawPath(
-            path = path,
-            color = color,
-            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-        )
-    }
+    Spacer(
+        Modifier
+            .size(14.dp)
+            .drawWithCache {
+                val path = Path().apply {
+                    moveTo(size.width * 0.36f, size.height * 0.22f)
+                    lineTo(size.width * 0.66f, size.height * 0.50f)
+                    lineTo(size.width * 0.36f, size.height * 0.78f)
+                }
+                val stroke = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                onDrawBehind {
+                    drawPath(
+                        path = path,
+                        color = color,
+                        style = stroke,
+                    )
+                }
+            },
+    )
 }

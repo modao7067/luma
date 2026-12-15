@@ -2272,8 +2272,6 @@ internal fun processItemViewableFile(item: ConversationItem, cli: String): Proce
     val fileName = normalizedSlashes.substringAfterLast('/')
     if (fileName.isBlank() || fileName == "." || fileName == "..") return null
     if (category == ProcessCategory.Search && !looksLikeFileName(fileName)) return null
-    val existingFile = runCatching { File(cleanPath) }.getOrNull()
-    if (existingFile != null && existingFile.isDirectory) return null
     val normalizedEnd = endLine?.takeIf { startLine == null || it >= startLine }
     return ProcessFileTarget(
         path = cleanPath,

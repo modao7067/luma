@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import io.github.modao7067.luma.gui.session.BoundedTextPreview
 import io.github.modao7067.luma.gui.session.MAX_FILE_PREVIEW_BYTES
 import io.github.modao7067.luma.gui.session.MediaResource
@@ -263,6 +264,88 @@ internal object ExternalOpenTempStore {
     }
 }
 
+internal class AsyncCleanupCoalescer(
+    private val clockMs: () -> Long,
+    private val windowMs: Long = SessionMediaResolver.ASYNC_CLEAN_COALESCE_MS,
+) {
+    private val lock = Any()
+    private var lastSubmittedAtMs = Long.MIN_VALUE
+    private var lastMaxAgeMs = Long.MAX_VALUE
+
+    fun shouldSchedule(maxAgeMs: Long): Boolean {
+        val now = clockMs()
+        return synchronized(lock) {
+            val withinWindow = lastSubmittedAtMs != Long.MIN_VALUE &&
+                now >= lastSubmittedAtMs &&
+                now - lastSubmittedAtMs < windowMs
+            if (maxAgeMs > 0L && withinWindow && maxAgeMs >= lastMaxAgeMs) {
+                false
+            } else {
+                lastSubmittedAtMs = now
+                lastMaxAgeMs = maxAgeMs
+                true
+            }
+        }
+    }
+}
+
+internal class KeyCharBoundedCache<V>(
+    private val maxEntries: Int,
+    private val maxKeyChars: Long,
+) {
+    private val map = linkedMapOf<List<String>, V>()
+    var totalKeyChars: Long = 0L
+        private set
+
+    val size: Int get() = map.size
+
+    private fun keyChars(key: List<String>): Long = key.lastOrNull()?.length?.toLong() ?: 0L
+
+    operator fun get(key: List<String>): V? = map[key]
+
+    fun touch(key: List<String>, expected: V) {
+        if (map[key] === expected) {
+            map.remove(key)
+            map[key] = expected
+        }
+    }
+
+    fun putAndEvict(key: List<String>, value: V) {
+        val existing = map.remove(key)
+        if (existing != null) {
+            totalKeyChars = (totalKeyChars - keyChars(key)).coerceAtLeast(0L)
+        }
+        map[key] = value
+        totalKeyChars += keyChars(key)
+        while (map.size > maxEntries || totalKeyChars > maxKeyChars) {
+            val oldest = map.keys.first()
+            map.remove(oldest)
+            totalKeyChars = (totalKeyChars - keyChars(oldest)).coerceAtLeast(0L)
+        }
+    }
+
+    fun removeIfSame(key: List<String>, expected: V): Boolean {
+        if (map[key] !== expected) return false
+        map.remove(key)
+        totalKeyChars = (totalKeyChars - keyChars(key)).coerceAtLeast(0L)
+        return true
+    }
+
+    fun removeMatching(predicate: (V) -> Boolean): Int {
+        var removed = 0
+        val iterator = map.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (predicate(entry.value)) {
+                iterator.remove()
+                totalKeyChars = (totalKeyChars - keyChars(entry.key)).coerceAtLeast(0L)
+                removed++
+            }
+        }
+        return removed
+    }
+}
+
 internal class SessionMediaResolver(
     private val context: Context,
     private val runtime: AgentRuntime,
@@ -277,6 +360,7 @@ internal class SessionMediaResolver(
         val sourceLength: Long?,
         val sourceLastModified: Long?,
         val generation: Long,
+        @Volatile var lastTouchedMs: Long = cachedAtMs,
     )
 
     private class InFlightTask(
@@ -288,17 +372,22 @@ internal class SessionMediaResolver(
     )
 
     private val stateLock = Any()
+    private val asyncCleanCoalescer = AsyncCleanupCoalescer(clockMs)
     private val openLock = Mutex()
     private val remoteFetchPermits = Semaphore(REMOTE_FETCH_CONCURRENCY)
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cached = linkedMapOf<List<String>, CachedEntry>()
+    private val cached = KeyCharBoundedCache<CachedEntry>(MEMORY_ENTRY_LIMIT, MAX_CACHED_KEY_CHARS)
     private val inFlight = hashMapOf<List<String>, InFlightTask>()
     private val writingFiles = hashSetOf<String>()
+    private val pendingTrimKeepPaths = hashSetOf<String>()
+    private var writesSinceLastTrim = 0
+    private var lastTrimAtMs = Long.MIN_VALUE
+    private var trimScheduled = false
     private var nextGeneration = 0L
     private val directory get() = File(context.cacheDir, "session-media").apply { mkdirs() }
 
     init {
-        cleanOpenCache(maxAgeMs = OPEN_TEMP_TTL_MS)
+        cleanOpenCacheAsync(maxAgeMs = OPEN_TEMP_TTL_MS)
     }
 
     fun cleanOpenCache(maxAgeMs: Long = 0L) {
@@ -311,6 +400,17 @@ internal class SessionMediaResolver(
         File(context.cacheDir, "session-export").listFiles().orEmpty()
             .filter { it.name.startsWith("export-") && (maxAgeMs <= 0L || now - it.lastModified() >= maxAgeMs) }
             .forEach { it.delete() }
+    }
+
+    private fun hasOpenCacheDirs(): Boolean =
+        File(context.cacheDir, ExternalOpenTempStore.OPEN_DIR_NAME).isDirectory ||
+            File(context.cacheDir, "session-export").isDirectory
+
+    fun cleanOpenCacheAsync(maxAgeMs: Long = OPEN_TEMP_TTL_MS) {
+        if (!hasOpenCacheDirs()) return
+        if (asyncCleanCoalescer.shouldSchedule(maxAgeMs)) {
+            cleanupExecutor.execute { runCatching { cleanOpenCache(maxAgeMs = maxAgeMs) } }
+        }
     }
 
     fun scheduleOpenCacheCleanup(delayMs: Long = AUTO_CLEAN_DELAY_MS) {
@@ -346,11 +446,7 @@ internal class SessionMediaResolver(
     ) {
         val current = cached[key]
         if (current == null || current.generation <= created.generation) {
-            cached.remove(key)
-            cached[key] = CachedEntry(media, file, now, sourceLength, sourceLastModified, created.generation)
-            while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
-                cached.remove(cached.keys.first())
-            }
+            cached.putAndEvict(key, CachedEntry(media, file, now, sourceLength, sourceLastModified, created.generation))
         }
         if (inFlight[key] === created) inFlight.remove(key)
     }
@@ -613,21 +709,33 @@ internal class SessionMediaResolver(
         val effectiveSource = MediaSourcePolicy.relativeHttp(resource.source, resource.cwd)
         val isRemote = isRemoteHttpSource(effectiveSource)
         val key = resolveCacheKey(environment, resource, effectiveSource)
+        if (!forceRefresh) {
+            val candidate = synchronized(stateLock) { cached[key] }
+            if (candidate != null) {
+                val fresh = withContext(Dispatchers.IO) {
+                    isCacheEntryFresh(environment, effectiveSource, candidate)
+                }
+                if (fresh) {
+                    synchronized(stateLock) {
+                        cached.touch(key, candidate)
+                    }
+                    val now = clockMs()
+                    if (now - candidate.lastTouchedMs >= TOUCH_THROTTLE_MS) {
+                        candidate.lastTouchedMs = now
+                        withContext(Dispatchers.IO) {
+                            runCatching { candidate.file.setLastModified(now) }
+                        }
+                    }
+                    return candidate.media
+                }
+                synchronized(stateLock) {
+                    cached.removeIfSame(key, candidate)
+                }
+            }
+        }
         var taskToStart: Job? = null
         val task: InFlightTask
         synchronized(stateLock) {
-            if (!forceRefresh) {
-                val entry = cached[key]
-                if (entry != null) {
-                    if (isCacheEntryFresh(environment, effectiveSource, entry)) {
-                        cached.remove(key)
-                        cached[key] = entry
-                        runCatching { entry.file.setLastModified(clockMs()) }
-                        return entry.media
-                    }
-                    cached.remove(key)
-                }
-            }
             val existing = inFlight[key]
             if (existing != null && (!forceRefresh || existing.forceRefresh)) {
                 existing.waiters++
@@ -669,7 +777,7 @@ internal class SessionMediaResolver(
                                 if (file.length() == 0L) throw IOException(tr("附件为空", "Attachment is empty"))
                                 var finalMedia = if (result.mimeType.startsWith("image/") && result.mimeType != "image/svg+xml") {
                                     val header = file.inputStream().use { input -> ByteArray(4096).let { bytes -> val count = input.read(bytes); bytes.copyOf(count.coerceAtLeast(0)) } }
-                                    if (result.mimeType in setOf("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp") &&
+                                    if (result.mimeType in SNIFFABLE_IMAGE_MIMES &&
                                         MediaSourcePolicy.sniff(header, "application/octet-stream") == "application/octet-stream") throw IOException(tr("图片数据损坏", "Corrupted image data"))
                                     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                     BitmapFactory.decodeFile(file.absolutePath, options)
@@ -692,7 +800,7 @@ internal class SessionMediaResolver(
                         synchronized(stateLock) {
                             cacheResolvedEntryLocked(key, created, finalMedia, publishedFile, now, stamp.first, stamp.second)
                         }
-                        trim(publishedFile)
+                        scheduleBackgroundTrim(publishedFile)
                         created.deferred.complete(finalMedia)
                     } catch (error: Throwable) {
                         file.delete()
@@ -1090,16 +1198,58 @@ internal class SessionMediaResolver(
             if (!launched) stagedDir?.deleteRecursively()
         }
     }
-    internal fun trim(keep: File? = null) {
+    private fun scheduleBackgroundTrim(keep: File) {
+        val keepPath = canonicalOrAbsolute(keep)
+        val delayMs: Long? = synchronized(stateLock) {
+            pendingTrimKeepPaths.add(keepPath)
+            writesSinceLastTrim++
+            if (trimScheduled) {
+                null
+            } else {
+                val now = clockMs()
+                val elapsed = if (lastTrimAtMs == Long.MIN_VALUE) Long.MAX_VALUE else (now - lastTrimAtMs).coerceAtLeast(0L)
+                trimScheduled = true
+                if (writesSinceLastTrim >= TRIM_BATCH_WRITES || elapsed >= TRIM_MIN_INTERVAL_MS) {
+                    0L
+                } else {
+                    (TRIM_MIN_INTERVAL_MS - elapsed).coerceAtLeast(1L)
+                }
+            }
+        }
+        if (delayMs == 0L) {
+            cleanupExecutor.execute { runBackgroundTrim() }
+        } else if (delayMs != null) {
+            cleanupExecutor.schedule({ runBackgroundTrim() }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun runBackgroundTrim() {
+        val extraKeep = synchronized(stateLock) {
+            trimScheduled = false
+            writesSinceLastTrim = 0
+            lastTrimAtMs = clockMs()
+            pendingTrimKeepPaths.toSet().also { pendingTrimKeepPaths.clear() }
+        }
+        runCatching { trim(keep = null, extraKeepPaths = extraKeep) }
+    }
+
+    internal fun trim(keep: File? = null, extraKeepPaths: Set<String> = emptySet()) {
         val keepPath = keep?.let(::canonicalOrAbsolute)
-        val activeWrites = synchronized(stateLock) { writingFiles.toSet() }
+        val (activeWrites, pendingKeeps) = synchronized(stateLock) {
+            writingFiles.toSet() to pendingTrimKeepPaths.toSet()
+        }
         val allFiles = directory.listFiles().orEmpty().sortedBy { it.lastModified() }
         var bytes = allFiles.sumOf { it.length() }
         val now = clockMs()
         val deletedPaths = hashSetOf<String>()
         for (file in allFiles) {
             val filePath = canonicalOrAbsolute(file)
-            if (filePath == keepPath || filePath in activeWrites || isPinned(file)) continue
+            if (filePath == keepPath ||
+                filePath in extraKeepPaths ||
+                filePath in pendingKeeps ||
+                filePath in activeWrites ||
+                isPinned(file)
+            ) continue
             val maxAgeMs = if (file.name.startsWith(REMOTE_FILE_PREFIX)) REMOTE_DISK_TTL_MS else 24 * 60 * 60_000L
             if (bytes > MediaSourcePolicy.CACHE_BYTES || now - file.lastModified() > maxAgeMs) {
                 val size = file.length()
@@ -1111,11 +1261,7 @@ internal class SessionMediaResolver(
         }
         if (deletedPaths.isNotEmpty()) {
             synchronized(stateLock) {
-                val iterator = cached.entries.iterator()
-                while (iterator.hasNext()) {
-                    val entryPath = canonicalOrAbsolute(iterator.next().value.file)
-                    if (entryPath in deletedPaths) iterator.remove()
-                }
+                cached.removeMatching { canonicalOrAbsolute(it.file) in deletedPaths }
             }
         }
     }
@@ -1125,6 +1271,12 @@ internal class SessionMediaResolver(
         internal const val REMOTE_DISK_TTL_MS = 7L * 24L * 60L * 60L * 1000L
         internal const val REMOTE_FETCH_CONCURRENCY = 4
         internal const val MEMORY_ENTRY_LIMIT = 512
+        internal const val MAX_CACHED_KEY_CHARS = 4L * 1024 * 1024
+        internal const val ASYNC_CLEAN_COALESCE_MS = 5_000L
+        internal const val TOUCH_THROTTLE_MS = 60_000L
+        internal const val TRIM_BATCH_WRITES = 16
+        internal const val TRIM_MIN_INTERVAL_MS = 15_000L
+        private val SNIFFABLE_IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp")
         internal const val REMOTE_FILE_PREFIX = "remote-"
         internal const val OPEN_MAX_BYTES = 512L * 1024 * 1024
         internal const val MIN_FREE_RESERVE_BYTES = 256L * 1024 * 1024
@@ -1156,8 +1308,10 @@ internal class SessionMediaResolver(
             }
             return File(directory, REMOTE_FILE_PREFIX + hex.toString())
         }
-        private val cleanupExecutor = Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "LumaOpenCacheCleaner").apply { isDaemon = true }
+        private val cleanupExecutor by lazy {
+            Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "LumaOpenCacheCleaner").apply { isDaemon = true }
+            }
         }
         private val activePinLock = Any()
         private val activePins = hashMapOf<String, Int>()

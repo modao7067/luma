@@ -1,10 +1,17 @@
 package io.github.modao7067.luma.gui.ui
 
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class MediaCardLayoutTest {
     @Test fun smallBadgesAndIconsKeepIntrinsicSizeWithoutCropping() {
@@ -76,5 +83,122 @@ class MediaCardLayoutTest {
         cache.recordDimensions(r1, 800, 538)
         assertEquals(IntSize(800, 538), cache.dimensions(r2))
         assertEquals(IntSize(800, 538), cache.dimensions(r2.copy(maxDimension = MEDIA_GRID_DIMENSION)))
+    }
+
+    @Test fun inFlightCoalescerDeduplicatesConcurrentCallsAndSurvivesSingleWaiterCancel() = runBlocking {
+        val coalescer = InFlightCoalescer<String, String>()
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val runs = AtomicInteger(0)
+
+        val callerA = async {
+            coalescer.getOrRun(
+                key = "k1",
+                checkCached = { null },
+                onCompleted = { _, _ -> },
+                work = {
+                    runs.incrementAndGet()
+                    started.complete(Unit)
+                    gate.await()
+                    "frame-1"
+                },
+            )
+        }
+        started.await()
+        val callerB = async {
+            coalescer.getOrRun(
+                key = "k1",
+                checkCached = { null },
+                onCompleted = { _, _ -> },
+                work = {
+                    runs.incrementAndGet()
+                    "duplicate"
+                },
+            )
+        }
+        val callerC = async {
+            coalescer.getOrRun(
+                key = "k1",
+                checkCached = { null },
+                onCompleted = { _, _ -> },
+                work = {
+                    runs.incrementAndGet()
+                    "duplicate-2"
+                },
+            )
+        }
+        callerA.cancelAndJoin()
+        gate.complete(Unit)
+        assertEquals(listOf("frame-1", "frame-1"), awaitAll(callerB, callerC))
+        assertEquals(1, runs.get())
+        assertEquals(0, coalescer.activeCount())
+    }
+
+    @Test fun inFlightCoalescerCancelsWhenAllWaitersCancelCleansUpOnErrorAndRespectsGenerationBump() = runBlocking {
+        val coalescer = InFlightCoalescer<String, String>()
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val job = async {
+            coalescer.getOrRun(
+                key = "k-cancel",
+                checkCached = { null },
+                onCompleted = { _, _ -> },
+                work = {
+                    started.complete(Unit)
+                    try {
+                        CompletableDeferred<String>().await()
+                    } catch (e: CancellationException) {
+                        cancelled.complete(Unit)
+                        throw e
+                    }
+                },
+            )
+        }
+        started.await()
+        job.cancelAndJoin()
+        cancelled.await()
+        assertEquals(0, coalescer.activeCount())
+
+        var failed = false
+        try {
+            coalescer.getOrRun(
+                key = "k-err",
+                checkCached = { null },
+                onCompleted = { _, _ -> },
+                work = { error("decode boom") },
+            )
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(0, coalescer.activeCount())
+        val retried = coalescer.getOrRun(
+            key = "k-err",
+            checkCached = { null },
+            onCompleted = { _, _ -> },
+            work = { "recovered" },
+        )
+        assertEquals("recovered", retried)
+
+        val genStarted = CompletableDeferred<Unit>()
+        val genGate = CompletableDeferred<Unit>()
+        var wasFresh = true
+        val genCaller = async {
+            coalescer.getOrRun(
+                key = "k-gen",
+                checkCached = { null },
+                onCompleted = { _, fresh -> wasFresh = fresh },
+                work = {
+                    genStarted.complete(Unit)
+                    genGate.await()
+                    "stale-result"
+                },
+            )
+        }
+        genStarted.await()
+        coalescer.bumpGeneration()
+        genGate.complete(Unit)
+        assertEquals("stale-result", genCaller.await())
+        assertFalse(wasFresh)
     }
 }

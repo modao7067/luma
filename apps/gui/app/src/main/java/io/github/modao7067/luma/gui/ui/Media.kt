@@ -70,8 +70,10 @@ internal fun MediaResource.inContext(context: MediaContext) = copy(
 internal fun mediaTitle(resource: MediaResource): String = resource.name.ifBlank {
     if (resource.source.startsWith("data:")) tr("图片", "Image") else Uri.decode(resource.source.substringBefore('?').trimEnd('/').substringAfterLast('/')).ifBlank { tr("附件", "Attachment") }
 }
+private val MEDIA_IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif", "svg")
+
 internal fun mediaIsImage(resource: MediaResource) = resource.mimeType.startsWith("image/") ||
-    resource.source.startsWith("data:image/") || resource.source.substringBefore('?').substringAfterLast('.').lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "heif", "svg")
+    resource.source.startsWith("data:image/") || resource.source.substringBefore('?').substringAfterLast('.').lowercase() in MEDIA_IMAGE_EXTENSIONS
 internal fun mediaIsPdf(resource: MediaResource) = resource.mimeType == "application/pdf" || resource.source.substringBefore('?').endsWith(".pdf", true)
 internal fun mediaIsDirectory(resource: MediaResource) = resource.mimeType == "inode/directory" || resource.mimeType == "application/x-directory" ||
     (resource.mimeType.isBlank() && mediaSourceNamesDirectory(resource.source))
@@ -289,7 +291,7 @@ internal fun MediaImageCard(
     val open = LocalOpenMedia.current
     val haptic = LocalHapticFeedback.current
     val interactive = LocalSessionInteractive.current
-    var origin by remember { mutableStateOf<Offset?>(null) }
+    val originRef = remember { arrayOfNulls<Offset>(1) }
     val cardLayout = state.frame?.let { frame ->
         mediaImageCardLayout(frame.intrinsicWidth, frame.intrinsicHeight)
     } ?: state.knownSize?.let { known ->
@@ -306,12 +308,12 @@ internal fun MediaImageCard(
     }
     Surface(shape = LumaCardShape(corner), color = contentBlockColors(MaterialTheme.colorScheme).surface,
         modifier = modifier.then(sizeModifier)
-            .onGloballyPositioned { origin = it.positionInRoot() + Offset(it.size.width / 2f, it.size.height / 2f) }
+            .onGloballyPositioned { originRef[0] = it.positionInRoot() + Offset(it.size.width / 2f, it.size.height / 2f) }
             .clip(LumaCardShape(corner))
             .blockHorizontalPageSwipe(enabled = blockHorizontalSwipe && open != null && interactive && !busy, allowVerticalScroll = true)
             .clickable(enabled = open != null && interactive && !busy) {
                 haptic.tick()
-                open?.invoke(bound, origin)
+                open?.invoke(bound, originRef[0])
             }
             .semantics { contentDescription = tr("查看图片：${mediaTitle(bound)}", "View image: ${mediaTitle(bound)}") }.testTag(mediaCardTag(resource))) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -341,19 +343,19 @@ private fun MediaLoadFailedCard(
     val open = LocalOpenMedia.current
     val interactive = LocalSessionInteractive.current
     val haptic = LocalHapticFeedback.current
-    var origin by remember { mutableStateOf<Offset?>(null) }
+    val originRef = remember { arrayOfNulls<Offset>(1) }
     val colors = MaterialTheme.colorScheme
     val title = mediaTitle(resource)
     val status = if (retrying) tr("正在重试…", "Retrying…")
         else listOfNotNull(tr("无法加载", "Failed to load"), error?.takeIf { it.isNotBlank() }).joinToString(" · ")
     Surface(shape = LumaCardShape(12.dp), color = contentBlockColors(colors).surface, border = contentBlockBorder(colors),
         modifier = mediaCardWidth(matchReplyWidth)
-            .onGloballyPositioned { origin = it.positionInRoot() + Offset(it.size.width / 2f, it.size.height / 2f) }
+            .onGloballyPositioned { originRef[0] = it.positionInRoot() + Offset(it.size.width / 2f, it.size.height / 2f) }
             .clip(LumaCardShape(12.dp))
             .blockHorizontalPageSwipe(enabled = open != null && interactive, allowVerticalScroll = true)
             .clickable(enabled = open != null && interactive) {
                 haptic.tick()
-                open?.invoke(resource, origin)
+                open?.invoke(resource, originRef[0])
             }
             .semantics { contentDescription = tr("图片无法加载：$title", "Image failed to load: $title") }
             .testTag(testTag)) {
@@ -505,11 +507,11 @@ internal fun MediaFileCard(
         MediaImageCard(metadata, collapseOnFailure = collapseOnFailure, onLoadFailed = onLoadFailed, failureCard = failureCard, matchReplyWidth = matchReplyWidth)
         return
     }
-    var origin by remember { mutableStateOf<Offset?>(null) }
+    val originRef = remember { arrayOfNulls<Offset>(1) }
     val haptic = LocalHapticFeedback.current
     val isDir = mediaIsDirectory(metadata)
     Surface(shape = LumaCardShape(12.dp), color = contentBlockColors(MaterialTheme.colorScheme).surface, border = contentBlockBorder(MaterialTheme.colorScheme),
-        modifier = mediaCardWidth(matchReplyWidth).onGloballyPositioned { origin = it.positionInRoot() }
+        modifier = mediaCardWidth(matchReplyWidth).onGloballyPositioned { originRef[0] = it.positionInRoot() }
             .clip(LumaCardShape(12.dp))
             .blockHorizontalPageSwipe(enabled = (isDir || open != null) && interactive, allowVerticalScroll = true)
             .clickable(enabled = (isDir || open != null) && interactive) {
@@ -517,7 +519,7 @@ internal fun MediaFileCard(
                 if (isDir) {
                     val targetPath = try { io.github.modao7067.luma.gui.runtime.MediaSourcePolicy.guestPath(metadata.source, metadata.cwd ?: "/workspace") } catch (_: Exception) { metadata.source }
                     actions?.browseFiles(targetPath)
-                } else if (mediaIsPdf(metadata)) open?.invoke(metadata, origin)
+                } else if (mediaIsPdf(metadata)) open?.invoke(metadata, originRef[0])
                 else actions?.previewResource(metadata)
             }
             .testTag(mediaCardTag(resource))) {

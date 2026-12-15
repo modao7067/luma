@@ -177,4 +177,31 @@ class ViewportCodeRendererTest {
         assertEquals(0, unpackInt1(topRange))
         assertTrue(unpackInt2(topRange) < table.chunks.lastIndex)
     }
+
+    @Test fun `countRevealedLines matches substring lineTable across every offset and layout registry isolates releases`() {
+        val sample = "first\n\nthird line\nfourth\n"
+        val table = buildCodeLineTable(sample)
+        for (end in 0..sample.length) {
+            val expected = buildCodeLineTable(sample.substring(0, end)).lineCount
+            assertEquals("mismatch at visibleEnd=$end", expected, countRevealedLines(table, end))
+        }
+        assertEquals(table.lineCount, countRevealedLines(table, sample.length + 50))
+        assertEquals(1, countRevealedLines(table, -5))
+
+        val metrics = CodeTextMetrics(oneLinePx = 22, lineStepPx = 20, charWidthPx = 8f)
+        assertEquals(0, expectedNoWrapChunkHeightPx(0, metrics))
+        assertEquals(22, expectedNoWrapChunkHeightPx(1, metrics))
+        assertEquals(202, expectedNoWrapChunkHeightPx(10, metrics))
+
+        val registry = ChunkLayoutRegistry()
+        val slot0 = registry.slot(0)
+        val slot1 = registry.slot(1)
+        assertEquals(slot0, registry.slot(0))
+        registry.release(0, slot0)
+        val remounted0 = registry.slot(0)
+        assertTrue(remounted0 !== slot0)
+        registry.release(0, slot0)
+        assertEquals(remounted0, registry.slot(0))
+        assertEquals(slot1, registry.slot(1))
+    }
 }

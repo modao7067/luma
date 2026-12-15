@@ -25,7 +25,33 @@ internal data class CodePalette(
     val added: Color,
     val removed: Color,
     val hunk: Color,
-)
+) {
+    private val tokenSpanStyles: Array<SpanStyle?> = arrayOfNulls<SpanStyle>(18).also { styles ->
+        styles[CodeTokens.STRING] = SpanStyle(color = string)
+        styles[CodeTokens.COMMENT] = SpanStyle(color = comment)
+        styles[CodeTokens.NUMBER] = SpanStyle(color = number)
+        styles[CodeTokens.KEYWORD] = SpanStyle(color = keyword)
+        styles[CodeTokens.ADDED] = SpanStyle(color = added)
+        styles[CodeTokens.REMOVED] = SpanStyle(color = removed)
+        styles[CodeTokens.HUNK] = SpanStyle(color = hunk)
+        styles[CodeTokens.JSON_KEY] = SpanStyle(color = annotation)
+        styles[CodeTokens.COMMAND] = SpanStyle(color = command)
+        styles[CodeTokens.FLAG] = SpanStyle(color = annotation)
+        styles[CodeTokens.VARIABLE] = SpanStyle(color = variable)
+        styles[CodeTokens.OPERATOR] = SpanStyle(color = operator)
+        styles[CodeTokens.FUNCTION] = SpanStyle(color = function)
+        styles[CodeTokens.TYPE] = SpanStyle(color = type)
+        styles[CodeTokens.PROPERTY] = SpanStyle(color = property)
+        styles[CodeTokens.ANNOTATION] = SpanStyle(color = annotation)
+        styles[CodeTokens.ESCAPE] = SpanStyle(color = escape)
+    }
+
+    internal val addedPrefixStyle: SpanStyle = SpanStyle(color = added)
+    internal val removedPrefixStyle: SpanStyle = SpanStyle(color = removed)
+
+    internal fun spanStyle(kind: Int): SpanStyle? =
+        if (kind in tokenSpanStyles.indices) tokenSpanStyles[kind] else null
+}
 
 internal val LightCodePalette = CodePalette(
     keyword = Color(0xFF1E754F),
@@ -72,6 +98,10 @@ internal const val IMMEDIATE_HIGHLIGHT_LIMIT = 2_000
 
 private val plainLanguages = setOf("text", "txt", "plain", "plaintext", "log")
 private val jsonLanguages = setOf("json", "jsonc", "json5")
+private val jsonContainerLanguages = setOf("params", "参数", "output")
+private val diffPatchLanguages = setOf("diff", "patch")
+private val bashDotfiles = setOf(".bashrc", ".bash_profile", ".bash_aliases", ".zshrc", ".zprofile", ".profile")
+private val ignoreDotfiles = setOf(".gitignore", ".gitattributes", ".dockerignore")
 private val shellLanguages = setOf(
     "sh", "bash", "zsh", "shell", "fish", "ksh", "console", "shellsession",
     "bashrc", "zshrc", "profile", "env", "dotenv", "dockerfile", "makefile", "mk",
@@ -91,9 +121,9 @@ internal fun resolveFileCodeLanguage(filePath: String, content: String = ""): St
         lowerName == "makefile" || lowerName == "gnumakefile" -> return "makefile"
         lowerName == "cmakelists.txt" -> return "cmake"
         lowerName == "gradlew" -> return "sh"
-        lowerName in setOf(".bashrc", ".bash_profile", ".bash_aliases", ".zshrc", ".zprofile", ".profile") -> return "bash"
+        lowerName in bashDotfiles -> return "bash"
         lowerName == ".env" || lowerName.startsWith(".env.") -> return "env"
-        lowerName in setOf(".gitignore", ".gitattributes", ".dockerignore") -> return "gitignore"
+        lowerName in ignoreDotfiles -> return "gitignore"
         lowerName.endsWith(".gradle.kts") -> return "kts"
     }
     if (name.contains('.') && !name.startsWith('.')) {
@@ -221,6 +251,8 @@ internal fun isPlainCodeLanguage(code: String, language: String): Boolean {
     return false
 }
 
+internal const val NO_TOKEN_INDEX_FINGERPRINT = 0L
+
 internal class CodeTokenIndex(
     val code: String,
     val language: String,
@@ -231,6 +263,37 @@ internal class CodeTokenIndex(
     val tokenCount: Int,
     val isPlain: Boolean,
 ) {
+    fun chunkSpanFingerprint(startChar: Int, endChar: Int): Long {
+        if (isPlain || tokenCount == 0 || startChar >= endChar || startChar >= code.length) {
+            return 1L
+        }
+        val safeStart = startChar.coerceIn(0, code.length)
+        val limitEnd = endChar.coerceIn(safeStart, code.length)
+        if (safeStart >= limitEnd) return 1L
+        val firstCandidate = findFirstTokenCandidate(maxEndPrefix, tokenCount, safeStart)
+        if (firstCandidate >= tokenCount || tokenStarts[firstCandidate] >= limitEnd) {
+            return 1L
+        }
+        var hash = -3750763034362895579L
+        var i = firstCandidate
+        while (i < tokenCount) {
+            val tStart = tokenStarts[i]
+            if (tStart >= limitEnd) break
+            val tEnd = tokenEnds[i]
+            if (tEnd > safeStart) {
+                val localStart = maxOf(tStart, safeStart) - safeStart
+                val localEnd = minOf(tEnd, limitEnd) - safeStart
+                if (localEnd > localStart) {
+                    hash = (hash xor localStart.toLong()) * 1099511628211L
+                    hash = (hash xor localEnd.toLong()) * 1099511628211L
+                    hash = (hash xor tokenKinds[i].toLong()) * 1099511628211L
+                }
+            }
+            i++
+        }
+        return hash or 1L
+    }
+
     fun slice(
         targetCode: String,
         startChar: Int,
@@ -262,7 +325,7 @@ internal class CodeTokenIndex(
                 val localStart = maxOf(tStart, safeStart) - safeStart
                 val localEnd = minOf(tEnd, limitEnd) - safeStart
                 if (localEnd > localStart) {
-                    addTokenSpan(builder, localStart, localEnd, tokenColor(tokenKinds[i], palette))
+                    addTokenSpan(builder, localStart, localEnd, palette.spanStyle(tokenKinds[i]))
                 }
             }
             i++
@@ -304,14 +367,14 @@ internal class DiffTokenIndex(
         val builder = AnnotatedString.Builder(chunkCode)
         for (localIdx in 0 until count) {
             val line = lines[safeStart + localIdx]
-            val prefixColor = when (line.kind) {
-                DiffLineKind.ADDITION -> palette.added
-                DiffLineKind.DELETION -> palette.removed
+            val prefixStyle = when (line.kind) {
+                DiffLineKind.ADDITION -> palette.addedPrefixStyle
+                DiffLineKind.DELETION -> palette.removedPrefixStyle
                 DiffLineKind.CONTEXT -> null
             }
-            if (prefixColor != null) {
+            if (prefixStyle != null) {
                 val hStart = chunkLineStarts[localIdx]
-                addTokenSpan(builder, hStart, hStart + 1, prefixColor)
+                builder.addStyle(prefixStyle, hStart, hStart + 1)
             }
         }
         if (!cleanIndex.isPlain && cleanIndex.tokenCount > 0) {
@@ -326,8 +389,8 @@ internal class DiffTokenIndex(
                     if (tStart >= cleanRangeEnd) break
                     val tEnd = cleanIndex.tokenEnds[ti]
                     if (tEnd > cleanRangeStart) {
-                        val color = tokenColor(cleanIndex.tokenKinds[ti], palette)
-                        if (color != null) {
+                        val style = palette.spanStyle(cleanIndex.tokenKinds[ti])
+                        if (style != null) {
                             val spanStart = maxOf(tStart, cleanRangeStart)
                             val spanEnd = minOf(tEnd, cleanRangeEnd)
                             var lineIdx = findLineForCleanOffset(cleanLineStarts, safeStart, safeEnd, spanStart)
@@ -341,7 +404,7 @@ internal class DiffTokenIndex(
                                     val localLine = lineIdx - safeStart
                                     val targetStart = chunkLineStarts[localLine] + 2 + (segStart - lineStart)
                                     val targetEnd = chunkLineStarts[localLine] + 2 + (segEnd - lineStart)
-                                    addTokenSpan(builder, targetStart, targetEnd, color)
+                                    builder.addStyle(style, targetStart, targetEnd)
                                 }
                                 lineIdx++
                             }
@@ -489,7 +552,7 @@ private fun dispatchCodeScan(
             CodeTokens.scanMarkdown(code, spanLimit, sink, checkpoint)
             true
         }
-        normalized in setOf("diff", "patch") -> {
+        normalized in diffPatchLanguages -> {
             CodeTokens.scan(code, true, spanLimit, sink, checkpoint)
             true
         }
@@ -507,11 +570,12 @@ private fun dispatchCodeScan(
 internal fun codeTokenIndex(
     code: String,
     language: String,
+    cacheResult: Boolean = true,
     checkpoint: () -> Unit = {},
 ): CodeTokenIndex {
     val normalized = normalizeCodeLanguage(language)
     if (normalized in plainLanguages) return plainCodeTokenIndex(code, normalized)
-    val json = normalized in jsonLanguages || (normalized in setOf("params", "参数", "output") && jsonContainer(code))
+    val json = normalized in jsonLanguages || (normalized in jsonContainerLanguages && jsonContainer(code))
     if (normalized == "output" && !json) return plainCodeTokenIndex(code, normalized)
     val key = TokenIndexKey(code, normalized)
     tokenIndexCache.get(key)?.let { return it }
@@ -528,7 +592,7 @@ internal fun codeTokenIndex(
         checkpoint = checkpoint,
     )
     val result = if (valid) collector.build(code, normalized, false) else plainCodeTokenIndex(code, normalized)
-    if (code.length <= MAX_CACHED_TOKEN_INDEX_CHARS) {
+    if (cacheResult && code.length <= MAX_CACHED_TOKEN_INDEX_CHARS) {
         tokenIndexCache.put(key, result, code.length)
     }
     return result
@@ -556,7 +620,7 @@ internal fun diffTokenIndex(
         cleanBuilder.append(line.text)
     }
     val cleanCode = cleanBuilder.toString()
-    val base = codeTokenIndex(cleanCode, normalized, checkpoint)
+    val base = codeTokenIndex(cleanCode, normalized, checkpoint = checkpoint)
     val cleanIndex = if (normalized in jsonLanguages && base.tokenCount == 0 && cleanCode.isNotBlank()) {
         val limit = if (cleanCode.length <= INDEX_LIBRARY_HIGHLIGHT_LIMIT) INDEX_RICH_SPAN_LIMIT else INDEX_DISPLAY_SPAN_LIMIT
         val collector = TokenCollector((cleanCode.length / 10).coerceIn(32, 2048))
@@ -601,7 +665,7 @@ internal fun highlightedCode(
 ): AnnotatedString {
     val normalized = language.trim().substringBefore(' ').lowercase()
     if (normalized in plainLanguages) return AnnotatedString(code)
-    val json = normalized in jsonLanguages || (normalized in setOf("params", "参数", "output") && jsonContainer(code))
+    val json = normalized in jsonLanguages || (normalized in jsonContainerLanguages && jsonContainer(code))
     if (normalized == "output" && !json) return AnnotatedString(code)
     cachedHighlight(code, language, dark)?.let { return it }
     val palette = codePalette(dark)
@@ -613,7 +677,7 @@ internal fun highlightedCode(
         libraryLimit = LIBRARY_HIGHLIGHT_LIMIT,
         richSpanLimit = CodeTokens.RICH_SPAN_LIMIT,
         displaySpanLimit = CodeTokens.DISPLAY_SPAN_LIMIT,
-        sink = { start, end, kind -> addTokenSpan(builder, start, end, tokenColor(kind, palette)) },
+        sink = { start, end, kind -> addTokenSpan(builder, start, end, palette.spanStyle(kind)) },
         checkpoint = checkpoint,
     )
     val result = if (valid) builder.toAnnotatedString() else AnnotatedString(code)
@@ -670,14 +734,14 @@ internal fun highlightedDiffHunk(
     }
     val builder = AnnotatedString.Builder(hunkCode)
     lines.forEachIndexed { idx, line ->
-        val prefixColor = when (line.kind) {
-            DiffLineKind.ADDITION -> palette.added
-            DiffLineKind.DELETION -> palette.removed
+        val prefixStyle = when (line.kind) {
+            DiffLineKind.ADDITION -> palette.addedPrefixStyle
+            DiffLineKind.DELETION -> palette.removedPrefixStyle
             DiffLineKind.CONTEXT -> null
         }
-        if (prefixColor != null) {
+        if (prefixStyle != null) {
             val hStart = hunkLineStarts[idx]
-            addTokenSpan(builder, hStart, hStart + 1, prefixColor)
+            builder.addStyle(prefixStyle, hStart, hStart + 1)
         }
     }
     for (span in cleanHighlighted.spanStyles) {
@@ -706,36 +770,15 @@ internal fun highlightedDiffHunk(
     return result
 }
 
-private fun tokenColor(kind: Int, palette: CodePalette): Color? = when (kind) {
-    CodeTokens.STRING -> palette.string
-    CodeTokens.COMMENT -> palette.comment
-    CodeTokens.NUMBER -> palette.number
-    CodeTokens.KEYWORD -> palette.keyword
-    CodeTokens.ADDED -> palette.added
-    CodeTokens.REMOVED -> palette.removed
-    CodeTokens.HUNK -> palette.hunk
-    CodeTokens.JSON_KEY -> palette.annotation
-    CodeTokens.COMMAND -> palette.command
-    CodeTokens.FLAG -> palette.annotation
-    CodeTokens.VARIABLE -> palette.variable
-    CodeTokens.OPERATOR -> palette.operator
-    CodeTokens.FUNCTION -> palette.function
-    CodeTokens.TYPE -> palette.type
-    CodeTokens.PROPERTY -> palette.property
-    CodeTokens.ANNOTATION -> palette.annotation
-    CodeTokens.ESCAPE -> palette.escape
-    else -> null
-}
-
-private fun addTokenSpan(builder: AnnotatedString.Builder, start: Int, end: Int, color: Color?) {
-    if (color != null && end > start) {
-        builder.addStyle(SpanStyle(color = color), start, end)
+private fun addTokenSpan(builder: AnnotatedString.Builder, start: Int, end: Int, style: SpanStyle?) {
+    if (style != null && end > start) {
+        builder.addStyle(style, start, end)
     }
 }
 
 private fun jsonFragmentHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
     append(code)
     CodeTokens.scanJsonFragment(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
+        addTokenSpan(this, start, end, palette.spanStyle(kind))
     }, checkpoint)
 }

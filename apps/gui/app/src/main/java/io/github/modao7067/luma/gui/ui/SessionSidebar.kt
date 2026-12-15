@@ -24,7 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
@@ -148,47 +150,73 @@ internal fun SessionSidebar(
                 onClick = onSwitchEnvironment,
             )
         }
+        val needsEdgeFade by remember(listState) {
+            derivedStateOf { listState.canScrollBackward || listState.canScrollForward }
+        }
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = bottomNavPadding + 16.dp),
             modifier = Modifier
                 .weight(1f)
                 .testTag("session-sidebar-list")
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
+                .graphicsLayer {
+                    compositingStrategy = if (needsEdgeFade) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                }
+                .drawWithCache {
+                    if (!needsEdgeFade) {
+                        return@drawWithCache onDrawWithContent { drawContent() }
+                    }
                     val maxFadePx = 12.dp.toPx()
-                    val topFadePx = when {
-                        !listState.canScrollBackward -> 0f
-                        listState.firstVisibleItemIndex > 0 -> maxFadePx
-                        else -> listState.firstVisibleItemScrollOffset.toFloat().coerceIn(0f, maxFadePx)
-                    }
-                    if (topFadePx > 0.5f) {
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                1f to Color.Black,
-                                startY = 0f,
-                                endY = topFadePx,
-                            ),
-                            topLeft = Offset.Zero,
-                            size = Size(size.width, topFadePx),
-                            blendMode = BlendMode.DstIn,
-                        )
-                    }
-                    if (listState.canScrollForward) {
-                        val bottomStart = (size.height - maxFadePx).coerceAtLeast(0f)
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0f to Color.Black,
-                                1f to Color.Transparent,
-                                startY = bottomStart,
-                                endY = size.height,
-                            ),
-                            topLeft = Offset(0f, bottomStart),
-                            size = Size(size.width, size.height - bottomStart),
-                            blendMode = BlendMode.DstIn,
-                        )
+                    val topBrush = Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        1f to Color.Black,
+                        startY = 0f,
+                        endY = maxFadePx,
+                    )
+                    val bottomStart = (size.height - maxFadePx).coerceAtLeast(0f)
+                    val bottomBrush = Brush.verticalGradient(
+                        0f to Color.Black,
+                        1f to Color.Transparent,
+                        startY = bottomStart,
+                        endY = size.height,
+                    )
+                    onDrawWithContent {
+                        drawContent()
+                        if (!needsEdgeFade) return@onDrawWithContent
+                        val topFadePx = when {
+                            !listState.canScrollBackward -> 0f
+                            listState.firstVisibleItemIndex > 0 -> maxFadePx
+                            else -> listState.firstVisibleItemScrollOffset.toFloat().coerceIn(0f, maxFadePx)
+                        }
+                        if (topFadePx > 0.5f) {
+                            if (topFadePx >= maxFadePx - 0.5f) {
+                                drawRect(
+                                    brush = topBrush,
+                                    topLeft = Offset.Zero,
+                                    size = Size(size.width, maxFadePx),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            } else {
+                                clipRect(left = 0f, top = 0f, right = size.width, bottom = topFadePx) {
+                                    translate(top = topFadePx - maxFadePx) {
+                                        drawRect(
+                                            brush = topBrush,
+                                            topLeft = Offset.Zero,
+                                            size = Size(size.width, maxFadePx),
+                                            blendMode = BlendMode.DstIn,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (listState.canScrollForward) {
+                            drawRect(
+                                brush = bottomBrush,
+                                topLeft = Offset(0f, bottomStart),
+                                size = Size(size.width, size.height - bottomStart),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
                     }
                 },
         ) {

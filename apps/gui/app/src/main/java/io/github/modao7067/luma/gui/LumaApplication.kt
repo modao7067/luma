@@ -38,6 +38,7 @@ class LumaApplication : Application() {
         io.github.modao7067.luma.gui.ui.clearTypesetCache()
         io.github.modao7067.luma.gui.ui.clearEditPreviewCache()
         io.github.modao7067.luma.gui.ui.clearCodeHighlightCaches()
+        io.github.modao7067.luma.gui.ui.clearIntralineCache()
     }
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {

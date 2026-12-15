@@ -342,6 +342,8 @@ internal fun resolvePluginAuthUrl(links: List<String>, catalogId: String): Pair<
     } ?: verified.firstOrNull()
 }
 
+private val GDRIVE_CATALOG_IDS = setOf("gdrive", "google-drive")
+
 @Composable
 private fun MarkdownPluginCard(catalogId: String, links: List<String>) {
     val colors = MaterialTheme.colorScheme
@@ -357,7 +359,7 @@ private fun MarkdownPluginCard(catalogId: String, links: List<String>) {
         else -> catalogId.trim().replace('-', ' ').replaceFirstChar { it.uppercase() }
     }
     val subtitle = when {
-        authHost != null && idLower in setOf("gdrive", "google-drive") -> tr("云盘插件授权 · $authHost", "Cloud Drive auth · $authHost")
+        authHost != null && idLower in GDRIVE_CATALOG_IDS -> tr("云盘插件授权 · $authHost", "Cloud Drive auth · $authHost")
         authHost != null -> tr("插件账号授权 · $authHost", "Plugin account auth · $authHost")
         else -> tr("插件连接 · 请点击下方授权链接登录", "Plugin connection · Tap the link below to sign in")
     }
@@ -1519,11 +1521,17 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
             row.children.filter { it.kind == MarkdownKind.TABLE_CELL }
         }
     }
-    var available = budget
-    val visibleRows = rows.takeWhile { cells ->
-        val show = available > 0
-        available = (available - cells.sumOf { it.revealUnits }).coerceAtLeast(0)
-        show
+    val visibleRows = if (budget == Int.MAX_VALUE) {
+        rows
+    } else {
+        remember(rows, budget) {
+            var available = budget
+            rows.takeWhile { cells ->
+                val show = available > 0
+                available = (available - cells.sumOf { it.revealUnits }).coerceAtLeast(0)
+                show
+            }
+        }
     }
     val columnCount = remember(rows) { rows.maxOfOrNull { it.size } ?: 0 }
     if (rows.isEmpty() || columnCount == 0) return

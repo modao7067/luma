@@ -1,15 +1,24 @@
 package io.github.modao7067.luma.gui.ui
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.packInts
 import androidx.compose.ui.util.unpackInt1
 import androidx.compose.ui.util.unpackInt2
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 private const val INTRALINE_MAX_LINE_CHARS = 1024
@@ -19,6 +28,7 @@ private const val INTRALINE_MAX_EQUAL_BLOCK = 64
 private const val INTRALINE_MAX_CACHE_CHARS = 512_000
 private const val INTRALINE_CACHE_BUDGET_CHARS = 1_500_000
 private const val INTRALINE_CACHE_MAX_ENTRIES = 64
+internal const val INTRALINE_SYNC_LINE_LIMIT = 128
 
 internal fun diffDisplayLineNumber(line: DiffLine): Int? = when (line.kind) {
     DiffLineKind.DELETION -> line.oldLine ?: line.newLine
@@ -82,6 +92,52 @@ private fun getCachedIntraline(key: IntralineCacheKey): IntralineDiffIndex? = in
 
 private fun putCachedIntraline(key: IntralineCacheKey, index: IntralineDiffIndex, chars: Int) {
     intralineCache.put(key, index, chars)
+}
+
+internal fun clearIntralineCache() {
+    intralineCache.clear()
+}
+
+internal fun cachedIntralineDiff(lines: List<DiffLine>): IntralineDiffIndex? =
+    if (lines.isEmpty()) IntralineDiffIndex.EMPTY else getCachedIntraline(IntralineCacheKey(lines))
+
+internal fun cachedFullFileIntralineDiff(lines: List<FullFileDiffLine>): IntralineDiffIndex? =
+    if (lines.isEmpty()) IntralineDiffIndex.EMPTY else getCachedIntraline(IntralineCacheKey(lines))
+
+@Composable
+internal fun rememberIntralineDiff(lines: List<DiffLine>): IntralineDiffIndex {
+    val inspection = LocalInspectionMode.current
+    val immediate = remember(lines, inspection) {
+        cachedIntralineDiff(lines)
+            ?: if (inspection || lines.size <= INTRALINE_SYNC_LINE_LIMIT) computeIntralineDiff(lines) else null
+    }
+    var computed by remember(lines) { mutableStateOf(immediate ?: IntralineDiffIndex.EMPTY) }
+    LaunchedEffect(lines, immediate) {
+        if (immediate != null) {
+            if (computed !== immediate) computed = immediate
+            return@LaunchedEffect
+        }
+        computed = withContext(Dispatchers.Default) { computeIntralineDiff(lines) }
+    }
+    return immediate ?: computed
+}
+
+@Composable
+internal fun rememberFullFileIntralineDiff(lines: List<FullFileDiffLine>): IntralineDiffIndex {
+    val inspection = LocalInspectionMode.current
+    val immediate = remember(lines, inspection) {
+        cachedFullFileIntralineDiff(lines)
+            ?: if (inspection || lines.size <= INTRALINE_SYNC_LINE_LIMIT) computeFullFileIntralineDiff(lines) else null
+    }
+    var computed by remember(lines) { mutableStateOf(immediate ?: IntralineDiffIndex.EMPTY) }
+    LaunchedEffect(lines, immediate) {
+        if (immediate != null) {
+            if (computed !== immediate) computed = immediate
+            return@LaunchedEffect
+        }
+        computed = withContext(Dispatchers.Default) { computeFullFileIntralineDiff(lines) }
+    }
+    return immediate ?: computed
 }
 
 internal fun computeIntralineDiff(lines: List<DiffLine>): IntralineDiffIndex {
@@ -194,11 +250,12 @@ private inline fun pairUnequalBlock(
     perLine: Array<LongArray?>,
 ): Boolean {
     val scores = FloatArray(delCount * addCount)
+    val scratch = IntArray(96)
     for (di in 0 until delCount) {
         val dt = textAt(delStart + di)
         for (ai in 0 until addCount) {
             val at = textAt(addStart + ai)
-            val sim = fastLineSimilarity(dt, at)
+            val sim = fastLineSimilarity(dt, at, scratch)
             scores[di * addCount + ai] = if (sim >= 0.68f) sim else 0f
         }
     }
@@ -240,7 +297,7 @@ private inline fun pairUnequalBlock(
     return hasAny
 }
 
-private fun fastLineSimilarity(a: String, b: String): Float {
+private fun fastLineSimilarity(a: String, b: String, counts: IntArray = IntArray(96)): Float {
     if (a.length > INTRALINE_MAX_LINE_CHARS || b.length > INTRALINE_MAX_LINE_CHARS) return 0f
     var aStart = 0
     var aEnd = a.length
@@ -265,7 +322,7 @@ private fun fastLineSimilarity(a: String, b: String): Float {
     if (edgeMatch * 2 >= maxLen) {
         return (edgeMatch.toFloat() / maxLen.toFloat()).coerceAtMost(1f)
     }
-    val counts = IntArray(96)
+    counts.fill(0)
     var aNonWs = 0
     for (idx in aStart + p until aEnd - s) {
         val ch = a[idx]
@@ -531,29 +588,91 @@ private fun isAllWhitespace(text: String, start: Int, end: Int): Boolean {
     return true
 }
 
-internal fun DrawScope.drawIntralineEmphasis(
+internal class IntralineRectCache {
+    private var cachedLayout: TextLayoutResult? = null
+    private var cachedIntraline: IntralineDiffIndex? = null
+    private var cachedPadStartPx: Float = Float.NaN
+    private var cachedPadTopPx: Float = Float.NaN
+    private var cachedDensity: Float = Float.NaN
+    private var cachedPrefixChars: Int = -1
+    private val lineRects = HashMap<Long, FloatArray>()
+
+    internal fun getOrCompute(
+        layout: TextLayoutResult,
+        intraline: IntralineDiffIndex,
+        globalLineIdx: Int,
+        lineStartInText: Int,
+        lineEndInText: Int,
+        prefixChars: Int,
+        padStartPx: Float,
+        padTopPx: Float,
+        vInset: Float,
+        hPad: Float,
+        density: Float,
+    ): FloatArray {
+        if (cachedLayout !== layout ||
+            cachedIntraline !== intraline ||
+            cachedPadStartPx != padStartPx ||
+            cachedPadTopPx != padTopPx ||
+            cachedDensity != density ||
+            cachedPrefixChars != prefixChars
+        ) {
+            cachedLayout = layout
+            cachedIntraline = intraline
+            cachedPadStartPx = padStartPx
+            cachedPadTopPx = padTopPx
+            cachedDensity = density
+            cachedPrefixChars = prefixChars
+            lineRects.clear()
+        }
+        val lineKey = packInts(globalLineIdx, lineStartInText)
+        lineRects[lineKey]?.let { return it }
+        val computed = computeUnclampedIntralineRects(
+            layout = layout,
+            intraline = intraline,
+            globalLineIdx = globalLineIdx,
+            lineStartInText = lineStartInText,
+            lineEndInText = lineEndInText,
+            prefixChars = prefixChars,
+            padStartPx = padStartPx,
+            padTopPx = padTopPx,
+            vInset = vInset,
+            hPad = hPad,
+        )
+        lineRects[lineKey] = computed
+        return computed
+    }
+}
+
+private val EMPTY_INTRALINE_RECTS = FloatArray(0)
+
+internal fun clampIntralineRectWidth(drawLeft: Float, unclampedWidth: Float, viewportWidth: Float): Float {
+    val maxW = (viewportWidth - drawLeft).coerceAtLeast(0f)
+    return unclampedWidth.coerceAtMost(maxW)
+}
+
+private fun computeUnclampedIntralineRects(
     layout: TextLayoutResult,
     intraline: IntralineDiffIndex,
     globalLineIdx: Int,
     lineStartInText: Int,
     lineEndInText: Int,
     prefixChars: Int,
-    emphasisColor: Color,
     padStartPx: Float,
     padTopPx: Float,
-    cornerRadiusPx: Float,
-) {
+    vInset: Float,
+    hPad: Float,
+): FloatArray {
     val rStart = intraline.rangeStart(globalLineIdx)
     val rEnd = intraline.rangeEnd(globalLineIdx)
-    if (rStart >= rEnd) return
+    if (rStart >= rEnd) return EMPTY_INTRALINE_RECTS
     val textLen = layout.layoutInput.text.length
-    if (textLen <= 0 || layout.lineCount <= 0) return
+    if (textLen <= 0 || layout.lineCount <= 0) return EMPTY_INTRALINE_RECTS
     val codeStart = lineStartInText + prefixChars
     val safeLineEnd = lineEndInText.coerceIn(codeStart.coerceAtMost(textLen), textLen)
-    if (safeLineEnd <= codeStart) return
-    val vInset = 0.5.dp.toPx()
-    val hPad = 0.75.dp.toPx()
-    val corner = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+    if (safeLineEnd <= codeStart) return EMPTY_INTRALINE_RECTS
+    var buf = FloatArray(((rEnd - rStart).coerceAtLeast(1)) * 4)
+    var count = 0
     for (slot in rStart until rEnd) {
         val packed = intraline.packedRange(slot)
         val absStart = (codeStart + unpackInt1(packed)).coerceIn(codeStart, safeLineEnd)
@@ -574,17 +693,89 @@ internal fun DrawScope.drawIntralineEmphasis(
             if (x1 <= x0) continue
             val top = padTopPx + layout.getLineTop(vl) + vInset
             val bottom = padTopPx + layout.getLineBottom(vl) - vInset
+            if (bottom <= top) continue
             val drawLeft = (x0 - hPad).coerceAtLeast(0f)
-            val maxW = (size.width - drawLeft).coerceAtLeast(0f)
-            val drawWidth = (x1 - x0 + hPad * 2f).coerceAtLeast(2f).coerceAtMost(maxW)
-            if (drawWidth > 0f && bottom > top) {
-                drawRoundRect(
-                    color = emphasisColor,
-                    topLeft = Offset(drawLeft, top),
-                    size = Size(drawWidth, bottom - top),
-                    cornerRadius = corner,
-                )
+            val unclampedWidth = (x1 - x0 + hPad * 2f).coerceAtLeast(2f)
+            if (count + 4 > buf.size) {
+                buf = buf.copyOf(buf.size * 2)
             }
+            buf[count] = drawLeft
+            buf[count + 1] = top
+            buf[count + 2] = unclampedWidth
+            buf[count + 3] = bottom - top
+            count += 4
         }
+    }
+    return when {
+        count == 0 -> EMPTY_INTRALINE_RECTS
+        count == buf.size -> buf
+        else -> buf.copyOf(count)
+    }
+}
+
+internal fun DrawScope.drawIntralineEmphasis(
+    layout: TextLayoutResult,
+    intraline: IntralineDiffIndex,
+    globalLineIdx: Int,
+    lineStartInText: Int,
+    lineEndInText: Int,
+    prefixChars: Int,
+    emphasisColor: Color,
+    padStartPx: Float,
+    padTopPx: Float,
+    cornerRadiusPx: Float,
+    rectCache: IntralineRectCache? = null,
+) {
+    val rStart = intraline.rangeStart(globalLineIdx)
+    val rEnd = intraline.rangeEnd(globalLineIdx)
+    if (rStart >= rEnd) return
+    val vInset = 0.5.dp.toPx()
+    val hPad = 0.75.dp.toPx()
+    val rects = if (rectCache != null) {
+        rectCache.getOrCompute(
+            layout = layout,
+            intraline = intraline,
+            globalLineIdx = globalLineIdx,
+            lineStartInText = lineStartInText,
+            lineEndInText = lineEndInText,
+            prefixChars = prefixChars,
+            padStartPx = padStartPx,
+            padTopPx = padTopPx,
+            vInset = vInset,
+            hPad = hPad,
+            density = density,
+        )
+    } else {
+        computeUnclampedIntralineRects(
+            layout = layout,
+            intraline = intraline,
+            globalLineIdx = globalLineIdx,
+            lineStartInText = lineStartInText,
+            lineEndInText = lineEndInText,
+            prefixChars = prefixChars,
+            padStartPx = padStartPx,
+            padTopPx = padTopPx,
+            vInset = vInset,
+            hPad = hPad,
+        )
+    }
+    if (rects.isEmpty()) return
+    val corner = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+    val viewportW = size.width
+    var i = 0
+    while (i + 3 < rects.size) {
+        val drawLeft = rects[i]
+        val top = rects[i + 1]
+        val drawWidth = clampIntralineRectWidth(drawLeft, rects[i + 2], viewportW)
+        val height = rects[i + 3]
+        if (drawWidth > 0f && height > 0f) {
+            drawRoundRect(
+                color = emphasisColor,
+                topLeft = Offset(drawLeft, top),
+                size = Size(drawWidth, height),
+                cornerRadius = corner,
+            )
+        }
+        i += 4
     }
 }

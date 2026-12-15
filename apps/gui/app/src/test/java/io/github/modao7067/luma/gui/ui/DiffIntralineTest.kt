@@ -1,6 +1,8 @@
 package io.github.modao7067.luma.gui.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -131,5 +133,44 @@ class DiffIntralineTest {
             assertTrue(diffRowBgColor(base, dark).alpha < diffGutterBgColor(base, dark).alpha)
             assertTrue(diffGutterBgColor(base, dark).alpha < diffEmphasisBgColor(base, dark).alpha)
         }
+    }
+
+    @Test fun `reusable scratch unequal pairing stays deterministic across multiple blocks and cache clears cleanly`() {
+        val lines = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "val firstTimeoutMs = 1500"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "val unrelatedBanner = computeBanner()"),
+            DiffLine(DiffLineKind.ADDITION, null, 2, "val firstTimeoutMs = 3000"),
+            DiffLine(DiffLineKind.CONTEXT, 2, 3, "val divider = true"),
+            DiffLine(DiffLineKind.DELETION, 3, null, "val secondRetryCount = 2"),
+            DiffLine(DiffLineKind.DELETION, 4, null, "val secondBackoffMs = 250"),
+            DiffLine(DiffLineKind.ADDITION, null, 4, "val secondRetryCount = 6"),
+            DiffLine(DiffLineKind.ADDITION, null, 5, "val extraFlag = false"),
+            DiffLine(DiffLineKind.ADDITION, null, 6, "val secondBackoffMs = 500"),
+        )
+        clearIntralineCache()
+        assertNull(cachedIntralineDiff(lines))
+        val first = computeIntralineDiff(lines)
+        assertSame(first, cachedIntralineDiff(lines))
+        assertEquals(listOf("1500"), extractSegments(lines[0].text, first.rangesOf(0)))
+        assertTrue(first.rangesOf(1).isEmpty())
+        assertEquals(listOf("3000"), extractSegments(lines[2].text, first.rangesOf(2)))
+        assertEquals(listOf("2"), extractSegments(lines[4].text, first.rangesOf(4)))
+        assertEquals(listOf("250"), extractSegments(lines[5].text, first.rangesOf(5)))
+        assertEquals(listOf("6"), extractSegments(lines[6].text, first.rangesOf(6)))
+        assertTrue(first.rangesOf(7).isEmpty())
+        assertEquals(listOf("500"), extractSegments(lines[8].text, first.rangesOf(8)))
+
+        clearIntralineCache()
+        assertNull(cachedIntralineDiff(lines))
+        val recomputed = computeIntralineDiff(lines)
+        for (i in lines.indices) {
+            assertEquals(first.rangesOf(i), recomputed.rangesOf(i))
+        }
+    }
+
+    @Test fun `intraline rect width clamping applies viewport width dynamically`() {
+        assertEquals(80f, clampIntralineRectWidth(drawLeft = 20f, unclampedWidth = 80f, viewportWidth = 200f), 0.001f)
+        assertEquals(40f, clampIntralineRectWidth(drawLeft = 20f, unclampedWidth = 80f, viewportWidth = 60f), 0.001f)
+        assertEquals(0f, clampIntralineRectWidth(drawLeft = 80f, unclampedWidth = 40f, viewportWidth = 60f), 0.001f)
     }
 }

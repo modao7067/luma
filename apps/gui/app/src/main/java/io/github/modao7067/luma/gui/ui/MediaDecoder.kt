@@ -12,7 +12,13 @@ import androidx.compose.ui.unit.IntSize
 import com.caverock.androidsvg.SVG
 import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
 import io.github.modao7067.luma.gui.session.ResolvedMedia
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -57,11 +63,90 @@ internal const val MEDIA_GRID_DIMENSION = 256
 internal const val MEDIA_CARD_DIMENSION = 768
 internal const val MEDIA_VIEWER_DIMENSION = 2048
 
+internal class InFlightCoalescer<K : Any, V>(
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
+    private class Task<V>(
+        val generation: Long,
+        val deferred: CompletableDeferred<V> = CompletableDeferred(),
+        var waiters: Int = 1,
+        @Volatile var workerJob: Job? = null,
+    )
+
+    private val lock = Any()
+    private val active = HashMap<K, Task<V>>()
+    private var generation = 0L
+
+    fun currentGeneration(): Long = synchronized(lock) { generation }
+
+    fun bumpGeneration() {
+        synchronized(lock) { generation++ }
+    }
+
+    fun activeCount(): Int = synchronized(lock) { active.size }
+
+    suspend fun getOrRun(
+        key: K,
+        checkCached: () -> V?,
+        onCompleted: (V, Boolean) -> Unit,
+        work: suspend () -> V,
+    ): V {
+        checkCached()?.let { return it }
+        var taskToStart: Job? = null
+        val task: Task<V>
+        synchronized(lock) {
+            checkCached()?.let { return it }
+            val existing = active[key]
+            if (existing != null) {
+                existing.waiters++
+                task = existing
+            } else {
+                val created = Task<V>(generation = generation)
+                active[key] = created
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        val value = work()
+                        val freshGen = synchronized(lock) {
+                            if (active[key] === created) active.remove(key)
+                            created.generation == generation
+                        }
+                        onCompleted(value, freshGen)
+                        created.deferred.complete(value)
+                    } catch (error: Throwable) {
+                        synchronized(lock) {
+                            if (active[key] === created) active.remove(key)
+                        }
+                        created.deferred.completeExceptionally(error)
+                    }
+                }
+                created.workerJob = job
+                taskToStart = job
+                task = created
+            }
+        }
+        taskToStart?.start()
+        return try {
+            task.deferred.await()
+        } finally {
+            var jobToCancel: Job? = null
+            synchronized(lock) {
+                task.waiters--
+                if (task.waiters <= 0 && !task.deferred.isCompleted) {
+                    if (active[key] === task) active.remove(key)
+                    jobToCancel = task.workerJob
+                }
+            }
+            jobToCancel?.cancel()
+        }
+    }
+}
+
 internal class BoundedMediaFrameCache(
     thumbnailBudgetBytes: Int = THUMBNAIL_BUDGET_BYTES,
     fullscreenBudgetBytes: Int = FULLSCREEN_BUDGET_BYTES,
 ) {
     private data class Entry(val resolvedUri: String, val frame: MediaFrame)
+    private data class InFlightKey(val frameKey: MediaFrameKey, val resolvedUri: String)
 
     private fun createCache(budgetBytes: Int) =
         object : LruCache<MediaFrameKey, Entry>(budgetBytes.coerceAtLeast(1)) {
@@ -71,6 +156,7 @@ internal class BoundedMediaFrameCache(
 
     private val thumbnailPool = createCache(thumbnailBudgetBytes)
     private val fullscreenPool = createCache(fullscreenBudgetBytes)
+    private val coalescer = InFlightCoalescer<InFlightKey, MediaFrame>()
     private val dimensionsLock = Any()
     private val dimensionsMap = object : LinkedHashMap<String, IntSize>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, IntSize>?): Boolean =
@@ -111,16 +197,26 @@ internal class BoundedMediaFrameCache(
         forceDecode: Boolean = false,
         decode: () -> MediaFrame,
     ): MediaFrame {
-        if (!forceDecode) {
-            val cached = entry(key)
-            if (cached?.resolvedUri == media.uri) return cached.frame
+        if (forceDecode) {
+            val gen = coalescer.currentGeneration()
+            return withContext(Dispatchers.IO) {
+                decode().also { frame ->
+                    if (coalescer.currentGeneration() == gen) {
+                        put(key, media.uri, frame)
+                    }
+                }
+            }
         }
-        return withContext(Dispatchers.IO) {
-            decode().also { put(key, media.uri, it) }
-        }
+        return coalescer.getOrRun(
+            key = InFlightKey(key, media.uri),
+            checkCached = { entry(key)?.takeIf { it.resolvedUri == media.uri }?.frame },
+            onCompleted = { frame, freshGen -> if (freshGen) put(key, media.uri, frame) },
+            work = { decode() },
+        )
     }
 
     fun clear() {
+        coalescer.bumpGeneration()
         thumbnailPool.evictAll()
         fullscreenPool.evictAll()
     }
