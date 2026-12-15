@@ -453,7 +453,7 @@ internal object MediaByteReader {
         }
     }
     private fun limitMessage(limit: Long) = tr("附件超过 ${limit / (1024 * 1024)} MiB", "Attachment exceeds ${limit / (1024 * 1024)} MiB")
-    private class DataInput(private val source: String, private var index: Int, private val base64: Boolean) : InputStream() {
+    internal class DataInput(private val source: String, private var index: Int, private val base64: Boolean) : InputStream() {
         private var encoded = byteArrayOf(); private var next = 0
         override fun read(): Int {
             if (next < encoded.size) return encoded[next++].toInt() and 255

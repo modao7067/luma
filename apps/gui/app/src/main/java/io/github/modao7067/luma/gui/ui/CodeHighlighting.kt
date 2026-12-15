@@ -147,12 +147,14 @@ internal const val INDEX_LIBRARY_HIGHLIGHT_LIMIT = 64_000
 internal const val INDEX_RICH_SPAN_LIMIT = 16_384
 internal const val INDEX_DISPLAY_SPAN_LIMIT = 8_192
 
-private class CharBudgetLruCache<K, V>(
+internal class CharBudgetLruCache<K, V>(
     private val maxEntries: Int,
     private val maxChars: Int,
+    private val maxEntryChars: Int = maxChars,
+    private val minWeight: Int = 0,
 ) {
     private class Entry<V>(val value: V, val chars: Int)
-    private val map = LinkedHashMap<K, Entry<V>>(32, 0.75f, true)
+    private val map = LinkedHashMap<K, Entry<V>>(maxEntries.coerceAtMost(64), 0.75f, true)
     private var totalChars = 0
 
     @Synchronized
@@ -160,10 +162,11 @@ private class CharBudgetLruCache<K, V>(
 
     @Synchronized
     fun put(key: K, value: V, chars: Int) {
-        if (chars > maxChars) return
+        if (chars > maxEntryChars || chars > maxChars) return
+        val weight = if (minWeight > 0) chars.coerceAtLeast(minWeight) else chars
         map.remove(key)?.let { totalChars -= it.chars }
-        map[key] = Entry(value, chars)
-        totalChars += chars
+        map[key] = Entry(value, weight)
+        totalChars += weight
         val it = map.entries.iterator()
         while ((map.size > maxEntries || totalChars > maxChars) && it.hasNext()) {
             val eldest = it.next()
@@ -453,6 +456,54 @@ internal fun cachedCodeTokenIndex(code: String, language: String): CodeTokenInde
     return tokenIndexCache.get(TokenIndexKey(code, normalized))
 }
 
+private fun dispatchCodeScan(
+    code: String,
+    normalized: String,
+    json: Boolean,
+    libraryLimit: Int,
+    richSpanLimit: Int,
+    displaySpanLimit: Int,
+    sink: CodeTokens.Sink,
+    checkpoint: () -> Unit,
+): Boolean {
+    val spanLimit = if (code.length <= libraryLimit) richSpanLimit else displaySpanLimit
+    return when {
+        json -> CodeTokens.scanJson(code, normalized == "jsonc" || normalized == "json5", spanLimit, sink, checkpoint)
+        normalized in shellLanguages -> {
+            CodeTokens.scanShell(code, spanLimit, sink, checkpoint)
+            true
+        }
+        normalized in configLanguages -> {
+            CodeTokens.scanConfig(code, spanLimit, sink, checkpoint)
+            true
+        }
+        normalized in markupLanguages -> {
+            CodeTokens.scanMarkup(code, spanLimit, sink, checkpoint)
+            true
+        }
+        normalized in styleLanguages -> {
+            CodeTokens.scanStyle(code, normalized != "css", spanLimit, sink, checkpoint)
+            true
+        }
+        normalized in markdownLanguages && code.length <= libraryLimit -> {
+            CodeTokens.scanMarkdown(code, spanLimit, sink, checkpoint)
+            true
+        }
+        normalized in setOf("diff", "patch") -> {
+            CodeTokens.scan(code, true, spanLimit, sink, checkpoint)
+            true
+        }
+        code.length <= libraryLimit -> {
+            CodeTokens.scanCode(code, codeLanguageFamily(normalized), richSpanLimit, sink, checkpoint)
+            true
+        }
+        else -> {
+            CodeTokens.scan(code, false, displaySpanLimit, sink, checkpoint)
+            true
+        }
+    }
+}
+
 internal fun codeTokenIndex(
     code: String,
     language: String,
@@ -464,47 +515,19 @@ internal fun codeTokenIndex(
     if (normalized == "output" && !json) return plainCodeTokenIndex(code, normalized)
     val key = TokenIndexKey(code, normalized)
     tokenIndexCache.get(key)?.let { return it }
-    val spanLimit = if (code.length <= INDEX_LIBRARY_HIGHLIGHT_LIMIT) INDEX_RICH_SPAN_LIMIT else INDEX_DISPLAY_SPAN_LIMIT
     val collector = TokenCollector((code.length / 10).coerceIn(32, 2048))
     val sink = CodeTokens.Sink { start, end, kind -> collector.add(start, end, kind) }
-    val result = when {
-        json -> {
-            val valid = CodeTokens.scanJson(code, normalized == "jsonc" || normalized == "json5", spanLimit, sink, checkpoint)
-            if (valid) collector.build(code, normalized, false) else plainCodeTokenIndex(code, normalized)
-        }
-        normalized in shellLanguages -> {
-            CodeTokens.scanShell(code, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        normalized in configLanguages -> {
-            CodeTokens.scanConfig(code, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        normalized in markupLanguages -> {
-            CodeTokens.scanMarkup(code, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        normalized in styleLanguages -> {
-            CodeTokens.scanStyle(code, normalized != "css", spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        normalized in markdownLanguages && code.length <= INDEX_LIBRARY_HIGHLIGHT_LIMIT -> {
-            CodeTokens.scanMarkdown(code, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        normalized in setOf("diff", "patch") -> {
-            CodeTokens.scan(code, true, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        code.length <= INDEX_LIBRARY_HIGHLIGHT_LIMIT -> {
-            CodeTokens.scanCode(code, codeLanguageFamily(normalized), spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-        else -> {
-            CodeTokens.scan(code, false, spanLimit, sink, checkpoint)
-            collector.build(code, normalized, false)
-        }
-    }
+    val valid = dispatchCodeScan(
+        code = code,
+        normalized = normalized,
+        json = json,
+        libraryLimit = INDEX_LIBRARY_HIGHLIGHT_LIMIT,
+        richSpanLimit = INDEX_RICH_SPAN_LIMIT,
+        displaySpanLimit = INDEX_DISPLAY_SPAN_LIMIT,
+        sink = sink,
+        checkpoint = checkpoint,
+    )
+    val result = if (valid) collector.build(code, normalized, false) else plainCodeTokenIndex(code, normalized)
     if (code.length <= MAX_CACHED_TOKEN_INDEX_CHARS) {
         tokenIndexCache.put(key, result, code.length)
     }
@@ -582,18 +605,18 @@ internal fun highlightedCode(
     if (normalized == "output" && !json) return AnnotatedString(code)
     cachedHighlight(code, language, dark)?.let { return it }
     val palette = codePalette(dark)
-    val spanLimit = if (code.length <= LIBRARY_HIGHLIGHT_LIMIT) CodeTokens.RICH_SPAN_LIMIT else CodeTokens.DISPLAY_SPAN_LIMIT
-    val result = when {
-        json -> jsonHighlight(code, normalized == "jsonc" || normalized == "json5", spanLimit, palette, checkpoint)
-        normalized in shellLanguages -> shellHighlight(code, spanLimit, palette, checkpoint)
-        normalized in configLanguages -> configHighlight(code, spanLimit, palette, checkpoint)
-        normalized in markupLanguages -> markupHighlight(code, spanLimit, palette, checkpoint)
-        normalized in styleLanguages -> styleHighlight(code, normalized != "css", spanLimit, palette, checkpoint)
-        normalized in markdownLanguages && code.length <= LIBRARY_HIGHLIGHT_LIMIT -> markdownHighlight(code, spanLimit, palette, checkpoint)
-        normalized in setOf("diff", "patch") -> scannerHighlight(code, true, spanLimit, palette, checkpoint)
-        code.length <= LIBRARY_HIGHLIGHT_LIMIT -> codeHighlight(code, codeLanguageFamily(normalized), CodeTokens.RICH_SPAN_LIMIT, palette, checkpoint)
-        else -> scannerHighlight(code, false, CodeTokens.DISPLAY_SPAN_LIMIT, palette, checkpoint)
-    }
+    val builder = AnnotatedString.Builder(code)
+    val valid = dispatchCodeScan(
+        code = code,
+        normalized = normalized,
+        json = json,
+        libraryLimit = LIBRARY_HIGHLIGHT_LIMIT,
+        richSpanLimit = CodeTokens.RICH_SPAN_LIMIT,
+        displaySpanLimit = CodeTokens.DISPLAY_SPAN_LIMIT,
+        sink = { start, end, kind -> addTokenSpan(builder, start, end, tokenColor(kind, palette)) },
+        checkpoint = checkpoint,
+    )
+    val result = if (valid) builder.toAnnotatedString() else AnnotatedString(code)
     if (code.length <= MAX_CACHED_CODE_CHARS) {
         highlightCache.put(HighlightKey(code, language, dark), result, code.length)
     }
@@ -710,66 +733,9 @@ private fun addTokenSpan(builder: AnnotatedString.Builder, start: Int, end: Int,
     }
 }
 
-private fun jsonHighlight(code: String, extensions: Boolean, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString {
-    val builder = AnnotatedString.Builder(code)
-    val valid = CodeTokens.scanJson(code, extensions, limit, { start, end, kind ->
-        addTokenSpan(builder, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-    return if (valid) builder.toAnnotatedString() else AnnotatedString(code)
-}
-
 private fun jsonFragmentHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
     append(code)
     CodeTokens.scanJsonFragment(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun shellHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanShell(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun configHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanConfig(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun markupHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanMarkup(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun styleHighlight(code: String, scss: Boolean, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanStyle(code, scss, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun markdownHighlight(code: String, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanMarkdown(code, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun codeHighlight(code: String, lang: Int, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scanCode(code, lang, limit, { start, end, kind ->
-        addTokenSpan(this, start, end, tokenColor(kind, palette))
-    }, checkpoint)
-}
-
-private fun scannerHighlight(code: String, diff: Boolean, limit: Int, palette: CodePalette, checkpoint: () -> Unit): AnnotatedString = buildAnnotatedString {
-    append(code)
-    CodeTokens.scan(code, diff, limit, { start, end, kind ->
         addTokenSpan(this, start, end, tokenColor(kind, palette))
     }, checkpoint)
 }

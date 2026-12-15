@@ -913,23 +913,6 @@ private fun resolvedProviderColor(cli: String, colors: ColorScheme): Color = whe
 
 private fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = TABULAR_NUMS_FEATURE)
 
-@Composable
-internal fun GlobalUsageDialog(
-    environment: String = io.github.modao7067.luma.gui.GuiProduct.environment,
-    onDismiss: () -> Unit,
-    suppliedSummary: GlobalUsageSummary? = null,
-    suppliedLimits: GlobalUsageLimits? = null,
-) {
-    GuiPageDialog(onDismissRequest = onDismiss) {
-        GlobalUsageScreen(
-            environment = environment,
-            onDismiss = onDismiss,
-            suppliedSummary = suppliedSummary,
-            suppliedLimits = suppliedLimits,
-        )
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun GlobalUsageScreen(

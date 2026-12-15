@@ -529,7 +529,6 @@ private fun SidebarEnvironmentHeader(
 }
 
 internal fun subAgentIdentityKey(parentSessionId: String, agentId: String) = "agent:${parentSessionId.length}:$parentSessionId:$agentId"
-internal fun sidebarAgentKey(sessionId: String, agentId: String) = subAgentIdentityKey(sessionId, agentId)
 internal fun parseSubAgentIdentityKey(key: String, parentSessionId: String): String? {
     val prefix = "agent:${parentSessionId.length}:$parentSessionId:"
     return if (key.startsWith(prefix)) key.removePrefix(prefix).takeIf { it.isNotEmpty() } else null

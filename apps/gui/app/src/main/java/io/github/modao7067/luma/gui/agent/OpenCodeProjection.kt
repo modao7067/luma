@@ -153,9 +153,12 @@ object OpenCodeProjection {
                             outcome = when (status) { "completed" -> "succeeded"; "error" -> "failed"; else -> "running" },
                             timestampMs = tStart, completedAtMs = tEnd)
                     }
-                    else -> ConversationItem(key, "assistant", "", media = MediaProjection.blocks(part),
-                        detail = if (MediaProjection.blocks(part).isEmpty()) MediaProjection.display(part) else "", kind = "attachment",
-                        timestampMs = pTime.epochMs("start", "created").let { if (it > 0L) it else mCreated })
+                    else -> {
+                        val blocks = MediaProjection.blocks(part)
+                        ConversationItem(key, "assistant", "", media = blocks,
+                            detail = if (blocks.isEmpty()) MediaProjection.display(part) else "", kind = "attachment",
+                            timestampMs = pTime.epochMs("start", "created").let { if (it > 0L) it else mCreated })
+                    }
                 }
             } + listOfNotNull(m.optJSONObject("error")?.let {
                 ConversationItem("$id:error", "tool", tr("执行失败", "Execution failed"), it.optString("message", it.toString()), outcome = "failed",

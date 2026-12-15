@@ -99,7 +99,7 @@ private val qoderToolCategories = mapOf(
 )
 private val antigravitySwarmTools = setOf("swarm", "post_message", "read_board", "swarm_wait")
 
-private fun JSONObject.safeTrimmedString(key: String): String {
+internal fun JSONObject.safeTrimmedString(key: String): String {
     val value = opt(key)
     return if (value == null || value == JSONObject.NULL) "" else value.toString().trim()
 }

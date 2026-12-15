@@ -979,16 +979,6 @@ internal fun ProcessFoldHeightContainer(
     }
 }
 
-internal fun processEntryHasAutoBody(item: ConversationItem): Boolean {
-    if (!processEntryRetained(item)) return false
-    if (item.kind == "subAgent") return false
-    return if (item.kind == "reasoning") {
-        item.detail.isNotBlank()
-    } else {
-        sanitizeProcessToolDetail(item.detail).isNotBlank()
-    }
-}
-
 internal fun detectProcessArgumentLanguage(key: String, value: String, fileLanguageHint: String = ""): String {
     val trimmed = value.trim()
     if (trimmed.isEmpty()) return "text"

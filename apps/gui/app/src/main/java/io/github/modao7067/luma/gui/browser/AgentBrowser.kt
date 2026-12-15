@@ -534,26 +534,10 @@ class AgentBrowser internal constructor(
         }
     }
 
-    private fun readRequestLine(socket: java.net.Socket, maxBytes: Int = 262144, timeoutMs: Long = 3_000L): String {
-        val input = socket.getInputStream()
-        val bytes = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(4096)
-        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
-        while (true) {
-            val remainingNs = deadlineNs - System.nanoTime()
-            if (remainingNs <= 0L) throw java.net.SocketTimeoutException(tr("请求读取超时", "Request read timed out"))
-            val remainingMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            socket.soTimeout = remainingMs
-            val read = input.read(buffer)
-            if (read < 0) throw IllegalArgumentException(tr("请求未完成", "Incomplete request"))
-            for (i in 0 until read) {
-                val value = buffer[i].toInt() and 0xFF
-                if (value == 10) return bytes.toString("UTF-8")
-                require(bytes.size() < maxBytes) { tr("请求过大", "Request payload too large") }
-                bytes.write(value)
-            }
+    private fun readRequestLine(socket: java.net.Socket, maxBytes: Int = 262144, timeoutMs: Long = 3_000L): String =
+        io.github.modao7067.luma.gui.session.readBoundedSocketLine(socket, maxBytes, timeoutMs) {
+            tr("请求过大", "Request payload too large")
         }
-    }
 
     private suspend fun serve(socket: java.net.Socket) {
         serveBrowserSocket(

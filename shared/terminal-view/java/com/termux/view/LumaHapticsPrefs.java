@@ -4,7 +4,6 @@ import android.content.Context;
 import android.view.View;
 
 import java.io.File;
-import java.io.IOException;
 
 public final class LumaHapticsPrefs {
     private static final String DISABLED_MARKER = "luma-haptics.disabled";
@@ -20,7 +19,7 @@ public final class LumaHapticsPrefs {
     }
 
     public static boolean isEnabled(File filesDir) {
-        return filesDir == null || !markerFile(filesDir).isFile();
+        return DisabledMarkerPrefs.isEnabled(filesDir, DISABLED_MARKER);
     }
 
     public static void setEnabled(Context context, boolean enabled) {
@@ -29,24 +28,7 @@ public final class LumaHapticsPrefs {
     }
 
     public static void setEnabled(File filesDir, boolean enabled) {
-        if (filesDir == null) return;
-        File marker = markerFile(filesDir);
-        if (enabled) {
-            if (marker.exists()) {
-                marker.delete();
-            }
-            return;
-        }
-        if (!marker.exists()) {
-            try {
-                File parent = marker.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs();
-                }
-                marker.createNewFile();
-            } catch (IOException ignored) {
-            }
-        }
+        DisabledMarkerPrefs.setEnabled(filesDir, DISABLED_MARKER, enabled);
     }
 
     public static boolean performIfEnabled(View view, int feedbackConstant) {
@@ -59,9 +41,5 @@ public final class LumaHapticsPrefs {
     public static boolean performIfEnabled(File filesDir, int feedbackConstant, Performer performer) {
         if (performer == null || !isEnabled(filesDir)) return false;
         return performer.perform(feedbackConstant);
-    }
-
-    private static File markerFile(File filesDir) {
-        return new File(filesDir, DISABLED_MARKER);
     }
 }

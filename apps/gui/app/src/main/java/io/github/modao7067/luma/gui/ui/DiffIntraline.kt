@@ -71,28 +71,17 @@ internal class IntralineDiffIndex(
 
 private data class IntralineCacheKey(val lines: List<Any>)
 
-private val intralineCacheLock = Any()
-private val intralineCache = LinkedHashMap<IntralineCacheKey, Pair<IntralineDiffIndex, Int>>(INTRALINE_CACHE_MAX_ENTRIES, 0.75f, true)
-private var intralineCacheChars = 0
+private val intralineCache = CharBudgetLruCache<IntralineCacheKey, IntralineDiffIndex>(
+    maxEntries = INTRALINE_CACHE_MAX_ENTRIES,
+    maxChars = INTRALINE_CACHE_BUDGET_CHARS,
+    maxEntryChars = INTRALINE_MAX_CACHE_CHARS,
+    minWeight = 1,
+)
 
-private fun getCachedIntraline(key: IntralineCacheKey): IntralineDiffIndex? = synchronized(intralineCacheLock) {
-    intralineCache[key]?.first
-}
+private fun getCachedIntraline(key: IntralineCacheKey): IntralineDiffIndex? = intralineCache.get(key)
 
 private fun putCachedIntraline(key: IntralineCacheKey, index: IntralineDiffIndex, chars: Int) {
-    if (chars > INTRALINE_MAX_CACHE_CHARS) return
-    val weight = chars.coerceAtLeast(1)
-    synchronized(intralineCacheLock) {
-        intralineCache.remove(key)?.let { intralineCacheChars -= it.second }
-        intralineCache[key] = index to weight
-        intralineCacheChars += weight
-        val iter = intralineCache.entries.iterator()
-        while (iter.hasNext() && (intralineCacheChars > INTRALINE_CACHE_BUDGET_CHARS || intralineCache.size > INTRALINE_CACHE_MAX_ENTRIES)) {
-            val eldest = iter.next()
-            intralineCacheChars -= eldest.value.second
-            iter.remove()
-        }
-    }
+    intralineCache.put(key, index, chars)
 }
 
 internal fun computeIntralineDiff(lines: List<DiffLine>): IntralineDiffIndex {

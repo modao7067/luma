@@ -285,8 +285,6 @@ internal fun rubberBand(overshoot: Float, limit: Float): Float {
     return limit * pull * sign(overshoot)
 }
 
-internal fun lerpFloat(a: Float, b: Float, t: Float) = a + (b - a) * t
-
 private val pulseUp = SpringCurve.durationBounce(292, 0.5f)
 private val pulseDownAcross = SpringCurve.durationBounce(416, 0.5f)
 private val pulseDownDown = SpringCurve.durationBounce(416, 0.416f)

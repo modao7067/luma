@@ -328,38 +328,42 @@ internal class SessionMediaResolver(
         }
     }
 
-    private class InlineDataInput(
-        private val source: String,
-        private var index: Int,
-        private val base64: Boolean,
-    ) : InputStream() {
-        private var encoded = byteArrayOf()
-        private var next = 0
-
-        override fun read(): Int {
-            if (next < encoded.size) return encoded[next++].toInt() and 255
-            if (base64) {
-                while (index < source.length && source[index].isWhitespace()) index++
-                if (index == source.length) return -1
-                val char = source[index++]
-                if (char.code > 127) throw IOException(tr("内嵌资源编码损坏", "Corrupted inline resource encoding"))
-                return char.code
-            }
-            if (index == source.length) return -1
-            if (source[index] == '%') {
-                if (index + 2 >= source.length) throw IOException(tr("内嵌资源编码损坏", "Corrupted inline resource encoding"))
-                val value = source.substring(index + 1, index + 3).toIntOrNull(16)
-                    ?: throw IOException(tr("内嵌资源编码损坏", "Corrupted inline resource encoding"))
-                index += 3
-                return value
-            }
-            val size = Character.charCount(source.codePointAt(index))
-            encoded = source.substring(index, index + size).toByteArray(Charsets.UTF_8)
-            index += size
-            next = 1
-            return encoded[0].toInt() and 255
-        }
+    private fun resolveMediaNameAndMime(resource: MediaResource, effectiveSource: String = resource.source): Pair<String, String> {
+        val name = resource.name.ifBlank { MediaSourcePolicy.name(effectiveSource) }
+        val mime = resource.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+            .takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+        return name to mime
     }
+
+    private fun cacheResolvedEntryLocked(
+        key: List<String>,
+        created: InFlightTask,
+        media: ResolvedMedia,
+        file: File,
+        now: Long,
+        sourceLength: Long?,
+        sourceLastModified: Long?,
+    ) {
+        val current = cached[key]
+        if (current == null || current.generation <= created.generation) {
+            cached.remove(key)
+            cached[key] = CachedEntry(media, file, now, sourceLength, sourceLastModified, created.generation)
+            while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
+                cached.remove(cached.keys.first())
+            }
+        }
+        if (inFlight[key] === created) inFlight.remove(key)
+    }
+
+    private fun isSizeLimitExceededError(error: IOException, budget: Long): Boolean =
+        error.message in setOf(
+            "附件超过 ${budget / (1024 * 1024)} MiB",
+            "Attachment exceeds ${budget / (1024 * 1024)} MiB",
+            "文件超过预览大小限制",
+            "File exceeds preview size limit",
+            "文件过大",
+            "File is too large",
+        )
 
     private fun readLocalFileBoundedTextPreview(
         file: File,
@@ -391,9 +395,7 @@ internal class SessionMediaResolver(
         focusEndLine: Int? = null,
     ): BoundedTextPreview {
         val effectiveSource = MediaSourcePolicy.relativeHttp(resource.source, resource.cwd)
-        var name = resource.name.ifBlank { MediaSourcePolicy.name(effectiveSource) }
-        var mime = resource.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
-            .takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+        var (name, mime) = resolveMediaNameAndMime(resource, effectiveSource)
         return when {
             effectiveSource.startsWith("content:") -> runInterruptible(Dispatchers.IO) {
                 val uri = Uri.parse(effectiveSource)
@@ -434,7 +436,7 @@ internal class SessionMediaResolver(
                 val descriptor = effectiveSource.substring(5, comma)
                 mime = descriptor.substringBefore(';').ifBlank { mime }
                 val base64 = descriptor.split(';').any { it.equals("base64", true) }
-                val raw = InlineDataInput(effectiveSource, comma + 1, base64)
+                val raw = MediaByteReader.DataInput(effectiveSource, comma + 1, base64)
                 val sample = if (base64) {
                     try {
                         Base64.getDecoder().wrap(raw).use { decoded ->
@@ -531,8 +533,7 @@ internal class SessionMediaResolver(
     }
 
     private fun readOriginal(environment: String, resource: MediaResource, file: File, limit: Long): ResolvedMedia {
-        var name = resource.name.ifBlank { MediaSourcePolicy.name(resource.source) }
-        var mime = resource.mimeType.substringBefore(';').trim().lowercase(java.util.Locale.ROOT).takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+        var (name, mime) = resolveMediaNameAndMime(resource)
         if (resource.source.startsWith("content:")) {
             val uri = Uri.parse(resource.source)
             verifyExternalContentUri(uri)
@@ -643,15 +644,7 @@ internal class SessionMediaResolver(
                             val (diskFile, diskMedia) = diskHit
                             val now = clockMs()
                             synchronized(stateLock) {
-                                val current = cached[key]
-                                if (current == null || current.generation <= created.generation) {
-                                    cached.remove(key)
-                                    cached[key] = CachedEntry(diskMedia, diskFile, now, null, null, created.generation)
-                                    while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
-                                        cached.remove(cached.keys.first())
-                                    }
-                                }
-                                if (inFlight[key] === created) inFlight.remove(key)
+                                cacheResolvedEntryLocked(key, created, diskMedia, diskFile, now, null, null)
                             }
                             created.deferred.complete(diskMedia)
                             return@launch
@@ -697,15 +690,7 @@ internal class SessionMediaResolver(
                         val resolvedTuple = if (isRemote) remoteFetchPermits.withPermit { fetchAction() } else fetchAction()
                         val (finalMedia, stamp, now) = resolvedTuple
                         synchronized(stateLock) {
-                            val current = cached[key]
-                            if (current == null || current.generation <= created.generation) {
-                                cached.remove(key)
-                                cached[key] = CachedEntry(finalMedia, publishedFile, now, stamp.first, stamp.second, created.generation)
-                                while (cached.size > MEMORY_ENTRY_LIMIT || cached.keys.sumOf { it.last().length.toLong() } > 4L * 1024 * 1024) {
-                                    cached.remove(cached.keys.first())
-                                }
-                            }
-                            if (inFlight[key] === created) inFlight.remove(key)
+                            cacheResolvedEntryLocked(key, created, finalMedia, publishedFile, now, stamp.first, stamp.second)
                         }
                         trim(publishedFile)
                         created.deferred.complete(finalMedia)
@@ -888,9 +873,7 @@ internal class SessionMediaResolver(
         cancellation: DirectSaveCancellation,
     ): String {
         cancellation.throwIfCancelled()
-        var name = resource.name.ifBlank { MediaSourcePolicy.name(resource.source) }
-        var mime = resource.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
-            .takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+        var (name, mime) = resolveMediaNameAndMime(resource)
         val uri = Uri.parse(resource.source)
         verifyExternalContentUri(uri)
         context.contentResolver.getType(uri)
@@ -945,9 +928,7 @@ internal class SessionMediaResolver(
         cancellation.throwIfCancelled()
         if (!file.isFile) throw IOException(tr("原始文件已不可读", "Source file is no longer readable"))
         if (file.length() > maxBytes) throw IOException(MediaDownloads.limitMessage(maxBytes))
-        val name = resource.name.ifBlank { MediaSourcePolicy.name(resource.source) }
-        val mime = resource.mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
-            .takeIf { it.isNotBlank() && !it.endsWith("/*") } ?: MediaSourcePolicy.mime(name)
+        val (name, mime) = resolveMediaNameAndMime(resource)
         return file.inputStream().use { stream ->
             try {
                 cancellation.registerStream(stream)
@@ -992,7 +973,7 @@ internal class SessionMediaResolver(
                                 val original = try {
                                     readOriginal(environment, resource, file, budget)
                                 } catch (error: IOException) {
-                                    if (error.message in setOf("附件超过 ${budget / (1024 * 1024)} MiB", "Attachment exceeds ${budget / (1024 * 1024)} MiB", "文件超过预览大小限制", "File exceeds preview size limit", "文件过大", "File is too large")) {
+                                    if (isSizeLimitExceededError(error, budget)) {
                                         val msg = if (available < maxBytes) tr("可用缓存空间不足，无法保存文件", "Insufficient cache space to save file")
                                         else MediaDownloads.limitMessage(maxBytes)
                                         throw IOException(msg, error)
@@ -1049,7 +1030,7 @@ internal class SessionMediaResolver(
                     val resolved = try {
                         readOriginal(environment, resource, stagingFile, budget)
                     } catch (error: IOException) {
-                        if (error.message in setOf("附件超过 ${budget / (1024 * 1024)} MiB", "Attachment exceeds ${budget / (1024 * 1024)} MiB", "文件超过预览大小限制", "File exceeds preview size limit", "文件过大", "File is too large")) {
+                        if (isSizeLimitExceededError(error, budget)) {
                             val msg = if (freeBudget < OPEN_MAX_BYTES) tr("可用缓存空间不足", "Insufficient cache space") else tr("外部打开文件超过 512 MiB，请先保存到下载处理", "File exceeds 512 MiB for external open; save to Downloads first")
                             throw IOException(msg, error)
                         }

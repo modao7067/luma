@@ -238,8 +238,8 @@ internal object DebianRootMode {
         NoRootRuntime.stageForRoot(app)
 
         onProgress(tr("正在检查环境…", "Verifying environment…"))
-        val preflight = "export LUMA_LANG=${quote(LumaI18n.langCode())}\n" +
-            buildPreflightScript(layout.rootfs) + "\nexec " + quote(layout.enter.absolutePath) +
+        val preflight = "export LUMA_LANG=${shellQuote(LumaI18n.langCode())}\n" +
+            buildPreflightScript(layout.rootfs) + "\nexec " + shellQuote(layout.enter.absolutePath) +
             " /usr/bin/python3 -I -c 'import os; print(os.getuid())'"
         val verify = runSu(preflight, 60_000L)
         if (!verify.isRootUid) {
@@ -275,10 +275,10 @@ internal object DebianRootMode {
         result.output.trim().lineSequence().lastOrNull { it.isNotBlank() }?.trim()
 
     private fun buildOwnershipScript(layout: Layout): String {
-        val r = quote(layout.rootfs.absolutePath)
-        val w = quote(File(layout.files, "workspace").absolutePath)
-        val notInstalled = quote(tr("内置 Debian 尚未安装", "Built-in Debian is not installed yet"))
-        val chownFailed = quote(tr("调整文件权限失败", "Failed to update file ownership"))
+        val r = shellQuote(layout.rootfs.absolutePath)
+        val w = shellQuote(File(layout.files, "workspace").absolutePath)
+        val notInstalled = shellQuote(tr("内置 Debian 尚未安装", "Built-in Debian is not installed yet"))
+        val chownFailed = shellQuote(tr("调整文件权限失败", "Failed to update file ownership"))
         return """
             tb() { if [ -x /system/bin/toybox ]; then /system/bin/toybox "${'$'}@"; else "${'$'}@"; fi; }
             ROOTFS=$r
@@ -309,11 +309,9 @@ internal object DebianRootMode {
         }
     }
 
-    private fun quote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
-
     private fun buildPreflightScript(rootfs: File): String {
-        val r = quote(rootfs.absolutePath)
-        val notReady = quote(tr("内置 Debian 环境尚未就绪", "Built-in Debian environment is not ready yet"))
+        val r = shellQuote(rootfs.absolutePath)
+        val notReady = shellQuote(tr("内置 Debian 环境尚未就绪", "Built-in Debian environment is not ready yet"))
         return """
             tb() { if [ -x /system/bin/toybox ]; then /system/bin/toybox "${'$'}@"; else "${'$'}@"; fi; }
             ROOTFS=$r
@@ -342,10 +340,10 @@ internal object DebianRootMode {
     }
 
     private fun buildSetupNsScript(filesDir: File, cacheDir: File, rootfs: File, stateDir: File, uid: Int): String {
-        val fDir = quote(filesDir.absolutePath)
-        val cDir = quote(cacheDir.absolutePath)
-        val rDir = quote(rootfs.absolutePath)
-        val sDir = quote(stateDir.absolutePath)
+        val fDir = shellQuote(filesDir.absolutePath)
+        val cDir = shellQuote(cacheDir.absolutePath)
+        val rDir = shellQuote(rootfs.absolutePath)
+        val sDir = shellQuote(stateDir.absolutePath)
         return """
             #!/system/bin/sh
             set -eu
@@ -424,9 +422,9 @@ internal object DebianRootMode {
     }
 
     private fun buildEnterScript(filesDir: File, rootfs: File, stateDir: File): String {
-        val fDir = quote(filesDir.absolutePath)
-        val rDir = quote(rootfs.absolutePath)
-        val sDir = quote(stateDir.absolutePath)
+        val fDir = shellQuote(filesDir.absolutePath)
+        val rDir = shellQuote(rootfs.absolutePath)
+        val sDir = shellQuote(stateDir.absolutePath)
         return """
             #!/system/bin/sh
             set -eu
@@ -509,10 +507,10 @@ internal object DebianRootMode {
     }
 
     private fun buildRollbackScript(filesDir: File, cacheDir: File, rootfs: File, stateDir: File, uid: Int): String {
-        val fDir = quote(filesDir.absolutePath)
-        val cDir = quote(cacheDir.absolutePath)
-        val rDir = quote(rootfs.absolutePath)
-        val sDir = quote(stateDir.absolutePath)
+        val fDir = shellQuote(filesDir.absolutePath)
+        val cDir = shellQuote(cacheDir.absolutePath)
+        val rDir = shellQuote(rootfs.absolutePath)
+        val sDir = shellQuote(stateDir.absolutePath)
         return """
             tb() { if [ -x /system/bin/toybox ]; then /system/bin/toybox "${'$'}@"; else "${'$'}@"; fi; }
             proc_stamp() {

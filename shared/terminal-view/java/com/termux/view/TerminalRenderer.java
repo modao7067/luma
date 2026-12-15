@@ -174,7 +174,6 @@ public final class TerminalRenderer {
     private int mCachedImageLayerWidth, mCachedImageLayerHeight, mCachedImageLayerColumns;
     private float mCachedImageLayerBottom;
     private TerminalBuffer mCachedScreen;
-    private final Rect mImageSource = new Rect();
     private final RectF mImageDestination = new RectF();
     private final Paint mKittyPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private boolean mForceBlockCursor;

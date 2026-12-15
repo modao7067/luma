@@ -42,7 +42,6 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 internal val NativeDetailTopBarHeight = 52.dp
 internal val NativeDetailTopBarButtonSize = 44.dp
-internal val NativeDetailTopBarMuted = Color(0xFF898781)
 
 @Composable
 internal fun nativeDetailTopBarSurfaceColor(

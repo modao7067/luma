@@ -121,17 +121,17 @@ internal fun codeLineHeightSp(fontSizeSp: Int): TextUnit =
 internal fun codeGutterFontSizeSp(fontSizeSp: Int): TextUnit =
     (fontSizeSp * 0.84f).coerceAtLeast(8f).sp
 
-internal fun codeGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
+private fun lineNumberGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int, padBase: Float, padMin: Float): Dp {
     val digits = maxLineNumber.coerceAtLeast(1).toString().length.coerceAtLeast(2)
     val scale = fontSizeSp.coerceIn(8, 24) / 14f
-    return (digits * 6.8f * scale + (10f * scale).coerceAtLeast(8f)).dp
+    return (digits * 6.8f * scale + (padBase * scale).coerceAtLeast(padMin)).dp
 }
 
-internal fun diffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
-    val digits = maxLineNumber.coerceAtLeast(1).toString().length.coerceAtLeast(2)
-    val scale = fontSizeSp.coerceIn(8, 24) / 14f
-    return (digits * 6.8f * scale + (12f * scale).coerceAtLeast(10f)).dp
-}
+internal fun codeGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp =
+    lineNumberGutterWidthDp(maxLineNumber, fontSizeSp, padBase = 10f, padMin = 8f)
+
+internal fun diffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp =
+    lineNumberGutterWidthDp(maxLineNumber, fontSizeSp, padBase = 12f, padMin = 10f)
 
 internal fun fullFileDiffGutterWidthDp(maxLineNumber: Int, fontSizeSp: Int = 14): Dp {
     val scale = fontSizeSp.coerceIn(8, 24) / 14f
@@ -473,6 +473,49 @@ internal fun rememberDiffTokenIndex(
     return state.value
 }
 
+private fun prefixTopsVisibleRange(
+    prefixTops: IntArray,
+    maxChunk: Int,
+    totalHeightPx: Float,
+    visTop: Float,
+    visBottom: Float,
+    lastChunkBottomOverride: Int = -1,
+): Long {
+    if (maxChunk < 0 || visBottom <= 0f || visTop >= totalHeightPx) return EMPTY_CHUNK_RANGE
+    val clampedTop = visTop.coerceAtLeast(0f)
+    val clampedBottom = visBottom.coerceAtMost(totalHeightPx)
+    var lo = 0
+    var hi = maxChunk
+    var first = maxChunk
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        val chunkBottom = if (mid == maxChunk && lastChunkBottomOverride >= 0) {
+            lastChunkBottomOverride
+        } else {
+            prefixTops[mid + 1]
+        }
+        if (chunkBottom > clampedTop) {
+            first = mid
+            hi = mid - 1
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo = first
+    hi = maxChunk
+    var last = first
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        if (prefixTops[mid] < clampedBottom) {
+            last = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return packInts(first, last)
+}
+
 internal class WrappedChunkLayoutState(
     val lineTable: CodeLineTable,
     val colsPerLine: Int,
@@ -606,39 +649,12 @@ internal class WrappedChunkLayoutState(
         val maxChunk = maxRevealedChunk(visibleEnd)
         if (maxChunk < 0) return EMPTY_CHUNK_RANGE
         val totalH = totalRevealedHeightPx(visibleEnd).toFloat()
-        if (visBottom <= 0f || visTop >= totalH) return EMPTY_CHUNK_RANGE
-        val clampedTop = visTop.coerceAtLeast(0f)
-        val clampedBottom = visBottom.coerceAtMost(totalH)
-        var lo = 0
-        var hi = maxChunk
-        var first = maxChunk
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            val chunkBottom = if (mid == maxChunk && partialTailIndex == maxChunk && partialTailHeight > 0 && visibleEnd < lineTable.chunks[mid].endChar) {
-                prefixTops[mid] + partialTailHeight
-            } else {
-                prefixTops[mid + 1]
-            }
-            if (chunkBottom > clampedTop) {
-                first = mid
-                hi = mid - 1
-            } else {
-                lo = mid + 1
-            }
+        val lastBottomOverride = if (partialTailIndex == maxChunk && partialTailHeight > 0 && visibleEnd < lineTable.chunks[maxChunk].endChar) {
+            prefixTops[maxChunk] + partialTailHeight
+        } else {
+            -1
         }
-        lo = first
-        hi = maxChunk
-        var last = first
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (prefixTops[mid] < clampedBottom) {
-                last = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
-        }
-        return packInts(first, last)
+        return prefixTopsVisibleRange(prefixTops, maxChunk, totalH, visTop, visBottom, lastBottomOverride)
     }
 }
 
@@ -987,35 +1003,7 @@ private class UniformChunkLayoutState(
     fun visibleRange(visTop: Float, visBottom: Float): Long {
         layoutVersion
         if (chunkCount <= 0) return EMPTY_CHUNK_RANGE
-        val totalH = prefixTops[chunkCount].toFloat()
-        if (visBottom <= 0f || visTop >= totalH) return EMPTY_CHUNK_RANGE
-        val clampedTop = visTop.coerceAtLeast(0f)
-        val clampedBottom = visBottom.coerceAtMost(totalH)
-        var lo = 0
-        var hi = chunkCount - 1
-        var first = chunkCount - 1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (prefixTops[mid + 1] > clampedTop) {
-                first = mid
-                hi = mid - 1
-            } else {
-                lo = mid + 1
-            }
-        }
-        lo = first
-        hi = chunkCount - 1
-        var last = first
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (prefixTops[mid] < clampedBottom) {
-                last = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
-        }
-        return packInts(first, last)
+        return prefixTopsVisibleRange(prefixTops, chunkCount - 1, prefixTops[chunkCount].toFloat(), visTop, visBottom)
     }
 }
 
@@ -1426,10 +1414,10 @@ private fun isDiffLineFocused(line: DiffLine, focusLineRange: IntRange?): Boolea
     return target in focusLineRange
 }
 
-private fun computeDiffChunkLineOffsets(
+internal fun computeDiffChunkLineOffsets(
     diffLines: List<DiffLine>,
-    startLine: Int,
-    endLine: Int,
+    startLine: Int = 0,
+    endLine: Int = diffLines.size,
 ): Pair<IntArray, IntArray> {
     val count = (endLine - startLine).coerceAtLeast(0)
     val starts = IntArray(count)
@@ -1505,35 +1493,55 @@ private class WrappedDiffChunkLayoutState(
     fun visibleRange(visTop: Float, visBottom: Float): Long {
         layoutVersion
         if (chunkCount <= 0) return EMPTY_CHUNK_RANGE
-        val totalH = prefixTops[chunkCount].toFloat()
-        if (visBottom <= 0f || visTop >= totalH) return EMPTY_CHUNK_RANGE
-        val clampedTop = visTop.coerceAtLeast(0f)
-        val clampedBottom = visBottom.coerceAtMost(totalH)
-        var lo = 0
-        var hi = chunkCount - 1
-        var first = chunkCount - 1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (prefixTops[mid + 1] > clampedTop) {
-                first = mid
-                hi = mid - 1
-            } else {
-                lo = mid + 1
-            }
+        return prefixTopsVisibleRange(prefixTops, chunkCount - 1, prefixTops[chunkCount].toFloat(), visTop, visBottom)
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDiffGutterLine(
+    dLine: DiffLine,
+    top: Float,
+    rowH: Float,
+    baselineY: Float?,
+    gutterW: Float,
+    barW: Float,
+    colPad: Float,
+    addGutterBg: Color,
+    addBarColor: Color,
+    delGutterBg: Color,
+    delBarColor: Color,
+    focusLineRange: IntRange?,
+    focusHighlightColor: Color,
+    focusBarColor: Color,
+    gutterNumStyle: TextStyle,
+    addGutterStyle: TextStyle,
+    delGutterStyle: TextStyle,
+    gutterMeasurer: TextMeasurer,
+) {
+    when (dLine.kind) {
+        DiffLineKind.ADDITION -> {
+            drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
+            drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
         }
-        lo = first
-        hi = chunkCount - 1
-        var last = first
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (prefixTops[mid] < clampedBottom) {
-                last = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
+        DiffLineKind.DELETION -> {
+            drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
+            drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
         }
-        return packInts(first, last)
+        DiffLineKind.CONTEXT -> Unit
+    }
+    if (isDiffLineFocused(dLine, focusLineRange)) {
+        drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
+        drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
+    }
+    diffDisplayLineNumber(dLine)?.let { lineNum ->
+        val numStyle = when (dLine.kind) {
+            DiffLineKind.DELETION -> delGutterStyle
+            DiffLineKind.ADDITION -> addGutterStyle
+            DiffLineKind.CONTEXT -> gutterNumStyle
+        }
+        val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
+        val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
+        val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
+        drawText(m, topLeft = Offset(x, y))
     }
 }
 
@@ -1662,32 +1670,26 @@ internal fun ViewportDiffHunkView(
                             val bottom = if (layout != null && idx < layout.lineCount) padPx + layout.getLineBottom(idx) else top + fallbackH
                             val rowH = (bottom - top).coerceAtLeast(1f)
                             val baselineY = if (layout != null && idx < layout.lineCount) padPx + layout.getLineBaseline(idx) else null
-                            when (dLine.kind) {
-                                DiffLineKind.ADDITION -> {
-                                    drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                    drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
-                                }
-                                DiffLineKind.DELETION -> {
-                                    drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                    drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
-                                }
-                                DiffLineKind.CONTEXT -> Unit
-                            }
-                            if (isDiffLineFocused(dLine, focusLineRange)) {
-                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
-                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
-                            }
-                            diffDisplayLineNumber(dLine)?.let { lineNum ->
-                                val numStyle = when (dLine.kind) {
-                                    DiffLineKind.DELETION -> delGutterStyle
-                                    DiffLineKind.ADDITION -> addGutterStyle
-                                    DiffLineKind.CONTEXT -> effectiveGutterStyle
-                                }
-                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
-                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
-                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                drawText(m, topLeft = Offset(x, y))
-                            }
+                            drawDiffGutterLine(
+                                dLine = dLine,
+                                top = top,
+                                rowH = rowH,
+                                baselineY = baselineY,
+                                gutterW = gutterW,
+                                barW = barW,
+                                colPad = colPad,
+                                addGutterBg = addGutterBg,
+                                addBarColor = addBarColor,
+                                delGutterBg = delGutterBg,
+                                delBarColor = delBarColor,
+                                focusLineRange = focusLineRange,
+                                focusHighlightColor = focusHighlightColor,
+                                focusBarColor = focusBarColor,
+                                gutterNumStyle = effectiveGutterStyle,
+                                addGutterStyle = addGutterStyle,
+                                delGutterStyle = delGutterStyle,
+                                gutterMeasurer = gutterMeasurer,
+                            )
                         }
                         drawRect(borderColor, Offset(gutterW, 0f), Size(dividerW, size.height))
                     },
@@ -1801,32 +1803,26 @@ internal fun ViewportDiffHunkView(
                                             val bottom = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineBottom(localIdx) else top + fallbackH
                                             val rowH = (bottom - top).coerceAtLeast(1f)
                                             val baselineY = if (chunkLayout != null && localIdx < chunkLayout.lineCount) chunkLayout.getLineBaseline(localIdx) else null
-                                            when (dLine.kind) {
-                                                DiffLineKind.ADDITION -> {
-                                                    drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                                    drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
-                                                }
-                                                DiffLineKind.DELETION -> {
-                                                    drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                                    drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
-                                                }
-                                                DiffLineKind.CONTEXT -> Unit
-                                            }
-                                            if (isDiffLineFocused(dLine, focusLineRange)) {
-                                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
-                                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
-                                            }
-                                            diffDisplayLineNumber(dLine)?.let { lineNum ->
-                                                val numStyle = when (dLine.kind) {
-                                                    DiffLineKind.DELETION -> delGutterStyle
-                                                    DiffLineKind.ADDITION -> addGutterStyle
-                                                    DiffLineKind.CONTEXT -> effectiveGutterStyle
-                                                }
-                                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
-                                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
-                                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                                drawText(m, topLeft = Offset(x, y))
-                                            }
+                                            drawDiffGutterLine(
+                                                dLine = dLine,
+                                                top = top,
+                                                rowH = rowH,
+                                                baselineY = baselineY,
+                                                gutterW = gutterW,
+                                                barW = barW,
+                                                colPad = colPad,
+                                                addGutterBg = addGutterBg,
+                                                addBarColor = addBarColor,
+                                                delGutterBg = delGutterBg,
+                                                delBarColor = delBarColor,
+                                                focusLineRange = focusLineRange,
+                                                focusHighlightColor = focusHighlightColor,
+                                                focusBarColor = focusBarColor,
+                                                gutterNumStyle = effectiveGutterStyle,
+                                                addGutterStyle = addGutterStyle,
+                                                delGutterStyle = delGutterStyle,
+                                                gutterMeasurer = gutterMeasurer,
+                                            )
                                         }
                                     },
                             )
@@ -2043,32 +2039,26 @@ private fun ViewportWrappedDiffHunkView(
                             val bottom = if (hasLayout) padPx + layout!!.getLineBottom(lastVL) else top + fallbackH
                             val rowH = (bottom - top).coerceAtLeast(1f)
                             val baselineY = if (hasLayout) padPx + layout!!.getLineBaseline(firstVL) else null
-                            when (dLine.kind) {
-                                DiffLineKind.ADDITION -> {
-                                    drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                    drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
-                                }
-                                DiffLineKind.DELETION -> {
-                                    drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                    drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
-                                }
-                                DiffLineKind.CONTEXT -> Unit
-                            }
-                            if (isDiffLineFocused(dLine, focusLineRange)) {
-                                drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
-                                drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
-                            }
-                            diffDisplayLineNumber(dLine)?.let { lineNum ->
-                                val numStyle = when (dLine.kind) {
-                                    DiffLineKind.DELETION -> delGutterStyle
-                                    DiffLineKind.ADDITION -> addGutterStyle
-                                    DiffLineKind.CONTEXT -> gutterNumStyle
-                                }
-                                val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
-                                val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
-                                val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                drawText(m, topLeft = Offset(x, y))
-                            }
+                            drawDiffGutterLine(
+                                dLine = dLine,
+                                top = top,
+                                rowH = rowH,
+                                baselineY = baselineY,
+                                gutterW = gutterW,
+                                barW = barW,
+                                colPad = colPad,
+                                addGutterBg = addGutterBg,
+                                addBarColor = addBarColor,
+                                delGutterBg = delGutterBg,
+                                delBarColor = delBarColor,
+                                focusLineRange = focusLineRange,
+                                focusHighlightColor = focusHighlightColor,
+                                focusBarColor = focusBarColor,
+                                gutterNumStyle = gutterNumStyle,
+                                addGutterStyle = addGutterStyle,
+                                delGutterStyle = delGutterStyle,
+                                gutterMeasurer = gutterMeasurer,
+                            )
                         }
                         drawRect(borderColor, Offset(gutterW, 0f), Size(dividerW, size.height))
                     },
@@ -2193,32 +2183,26 @@ private fun ViewportWrappedDiffHunkView(
                                     val bottom = chunkTop + if (hasLayout) layout!!.getLineBottom(lastVL) else (localIdx + 1) * fallbackH
                                     val rowH = (bottom - top).coerceAtLeast(1f)
                                     val baselineY = if (hasLayout) chunkTop + layout!!.getLineBaseline(firstVL) else null
-                                    when (dLine.kind) {
-                                        DiffLineKind.ADDITION -> {
-                                            drawRect(addGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                            drawRect(addBarColor, Offset(0f, top), Size(barW, rowH))
-                                        }
-                                        DiffLineKind.DELETION -> {
-                                            drawRect(delGutterBg, Offset(0f, top), Size(gutterW, rowH))
-                                            drawRect(delBarColor, Offset(0f, top), Size(barW, rowH))
-                                        }
-                                        DiffLineKind.CONTEXT -> Unit
-                                    }
-                                    if (isDiffLineFocused(dLine, focusLineRange)) {
-                                        drawRect(focusHighlightColor, Offset(0f, top), Size(gutterW, rowH))
-                                        drawRect(focusBarColor, Offset(0f, top), Size(barW, rowH))
-                                    }
-                                    diffDisplayLineNumber(dLine)?.let { lineNum ->
-                                        val numStyle = when (dLine.kind) {
-                                            DiffLineKind.DELETION -> delGutterStyle
-                                            DiffLineKind.ADDITION -> addGutterStyle
-                                            DiffLineKind.CONTEXT -> gutterNumStyle
-                                        }
-                                        val m = gutterMeasurer.measure(lineNum.toString(), style = numStyle, softWrap = false, maxLines = 1)
-                                        val x = (gutterW - colPad - m.size.width).coerceAtLeast(barW + 2f)
-                                        val y = if (baselineY != null) baselineY - m.firstBaseline else top + (rowH - m.size.height) / 2f
-                                        drawText(m, topLeft = Offset(x, y))
-                                    }
+                                    drawDiffGutterLine(
+                                        dLine = dLine,
+                                        top = top,
+                                        rowH = rowH,
+                                        baselineY = baselineY,
+                                        gutterW = gutterW,
+                                        barW = barW,
+                                        colPad = colPad,
+                                        addGutterBg = addGutterBg,
+                                        addBarColor = addBarColor,
+                                        delGutterBg = delGutterBg,
+                                        delBarColor = delBarColor,
+                                        focusLineRange = focusLineRange,
+                                        focusHighlightColor = focusHighlightColor,
+                                        focusBarColor = focusBarColor,
+                                        gutterNumStyle = gutterNumStyle,
+                                        addGutterStyle = addGutterStyle,
+                                        delGutterStyle = delGutterStyle,
+                                        gutterMeasurer = gutterMeasurer,
+                                    )
                                 }
                             }
                         }

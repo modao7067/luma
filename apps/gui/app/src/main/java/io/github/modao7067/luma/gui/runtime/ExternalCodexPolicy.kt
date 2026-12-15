@@ -2,6 +2,8 @@ package io.github.modao7067.luma.gui.runtime
 
 import io.github.modao7067.luma.gui.i18n.tr
 
+internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
 object ExternalCodexPolicy {
     fun validateSocket(socket: String) {
         require(socket.startsWith('/') && socket.toByteArray(Charsets.UTF_8).size <= 107 && socket.none { it.isISOControl() }) {
@@ -17,7 +19,7 @@ object ExternalCodexPolicy {
         validateSocket(socket)
         require(threadId.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) { tr("原生会话标识无效", "Invalid native session ID") }
         require(cwd.startsWith('/') && cwd.none { it.isISOControl() }) { tr("请输入绝对路径", "Enter an absolute path") }
-        return "cd ${quote(cwd)} && exec codex resume ${quote(threadId)} --remote ${quote("unix://$socket")}"
+        return "cd ${shellQuote(cwd)} && exec codex resume ${shellQuote(threadId)} --remote ${shellQuote("unix://$socket")}"
     }
     fun proxyCommand(socket: String): List<String> =
         proxyCommand(socket, "/system/bin/su", "/data/local/linux/bin/ubuntu")
@@ -26,7 +28,6 @@ object ExternalCodexPolicy {
     fun proxyCommand(socket: String, suBinary: String, launcher: String): List<String> {
         validateSocket(socket)
         return listOf(suBinary, "-c", "exec " +
-            listOf(launcher, "codex", "app-server", "proxy", "--sock", socket).joinToString(" ", transform = ::quote))
+            listOf(launcher, "codex", "app-server", "proxy", "--sock", socket).joinToString(" ", transform = ::shellQuote))
     }
-    private fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
 }

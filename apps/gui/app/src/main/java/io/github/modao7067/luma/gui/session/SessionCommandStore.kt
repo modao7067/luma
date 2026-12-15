@@ -10,20 +10,19 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.IOException
 
 internal class SessionCommandStore internal constructor(
     private val baseFile: File,
     private val reader: (File) -> ByteArray? = ::defaultReadAtomic,
-    private val writer: (File, ByteArray) -> Unit = ::defaultWriteAtomic,
+    private val writer: (File, ByteArray) -> Unit = CoalescingAtomicFileWriter.Companion::defaultWriteAtomic,
 ) {
-    constructor(file: File) : this(file, ::defaultReadAtomic, ::defaultWriteAtomic)
+    constructor(file: File) : this(file, ::defaultReadAtomic, CoalescingAtomicFileWriter.Companion::defaultWriteAtomic)
     data class Entry(val requestId: String, val payload: String, val sessionId: String, val submissionId: String?,
                      var state: String = "reserved", var error: String? = null)
     val entries = linkedMapOf<String, Entry>()
     var error: String? = null; private set
     init {
-        drainWrites(baseFile.absolutePath, rethrowError = false)
+        fileWriter.drainWrites(baseFile.absolutePath, rethrowError = false)
         try {
             val bytes = reader(baseFile)
             if (bytes != null) {
@@ -70,7 +69,7 @@ internal class SessionCommandStore internal constructor(
             throw e
         }
         try {
-            withContext(dispatcher) { awaitBatch(batch) }
+            withContext(dispatcher) { fileWriter.awaitBatch(batch) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -115,7 +114,7 @@ internal class SessionCommandStore internal constructor(
             throw e
         }
         try {
-            withContext(dispatcher) { awaitBatch(batch) }
+            withContext(dispatcher) { fileWriter.awaitBatch(batch) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -125,135 +124,38 @@ internal class SessionCommandStore internal constructor(
             throw e
         }
     }
-    fun flush() = drainWrites(baseFile.absolutePath, rethrowError = true)
-    private fun verifyWritableTarget() {
-        val parent = baseFile.parentFile
-        if (baseFile.isDirectory || (parent != null && (parent.isFile || (!parent.exists() && !parent.mkdirs()) || !parent.canWrite()))) {
-            throw IOException(tr("命令账本路径不可写: ${baseFile.path}", "Command store path is not writable: ${baseFile.path}"))
-        }
-    }
-    private fun enqueueSnapshot(trackForFlush: Boolean): BatchState {
-        verifyWritableTarget()
-        return enqueueWrite(baseFile, entries.values.map { it.copy() }, writer, trackForFlush)
+    fun flush() = fileWriter.drainWrites(baseFile.absolutePath, rethrowError = true)
+    private fun enqueueSnapshot(trackForFlush: Boolean): CoalescingAtomicFileWriter.BatchState {
+        fileWriter.verifyWritableTarget(baseFile)
+        return fileWriter.enqueueWrite(
+            target = baseFile,
+            payload = entries.values.map { it.copy() },
+            writer = writer,
+            trackForFlush = trackForFlush,
+        )
     }
     private fun saveDurable() {
         val batch = enqueueSnapshot(trackForFlush = false)
-        awaitBatch(batch)
+        fileWriter.awaitBatch(batch)
     }
-    private class BatchState {
-        var done = false
-        var failure: Throwable? = null
-    }
-    private data class PendingWrite(
-        val target: File,
-        val entries: List<Entry>,
-        val writer: (File, ByteArray) -> Unit,
-        val batch: BatchState,
-    )
     private companion object {
-        private val writeLock = Object()
-        private val pendingWrites = LinkedHashMap<String, PendingWrite>()
-        private val activeByKey = HashMap<String, Int>()
-        private val lastAsyncBatch = HashMap<String, BatchState>()
-        private var workerStarted = false
+        private val fileWriter = CoalescingAtomicFileWriter<List<Entry>>(
+            threadName = "LumaCommandStore",
+            pathNotWritableMessage = { file -> tr("命令账本路径不可写: ${file.path}", "Command store path is not writable: ${file.path}") },
+            writeFailedFallback = { tr("无法写入命令账本", "Failed to write command store") },
+            verifyInWorker = false,
+            serialize = { items ->
+                val root = JSONObject().put("version", 1).put("commands", JSONArray(items.map { entry ->
+                    JSONObject().put("requestId", entry.requestId).put("payload", entry.payload).put("sessionId", entry.sessionId)
+                        .put("submissionId", entry.submissionId ?: JSONObject.NULL).put("state", entry.state).put("error", entry.error ?: JSONObject.NULL)
+                }))
+                root.toString().toByteArray(Charsets.UTF_8)
+            },
+        )
         private fun defaultReadAtomic(target: File): ByteArray? {
             if (!target.exists() && !File("${target.path}.bak").exists()) return null
             val atomic = AtomicFile(target)
             return atomic.readFully()
-        }
-        private fun defaultWriteAtomic(target: File, bytes: ByteArray) {
-            val atomic = AtomicFile(target)
-            val out = atomic.startWrite()
-            try {
-                out.write(bytes)
-                atomic.finishWrite(out)
-            } catch (failure: Throwable) {
-                atomic.failWrite(out)
-                throw failure
-            }
-        }
-        private fun asIoException(failure: Throwable): IOException =
-            failure as? IOException ?: IOException(failure.message ?: tr("无法写入命令账本", "Failed to write command store"), failure)
-        private fun ensureWorkerLocked() {
-            if (workerStarted) return
-            workerStarted = true
-            Thread({
-                while (true) {
-                    val (key, next) = synchronized(writeLock) {
-                        while (pendingWrites.isEmpty()) {
-                            writeLock.wait()
-                        }
-                        val firstKey = pendingWrites.keys.first()
-                        activeByKey[firstKey] = (activeByKey[firstKey] ?: 0) + 1
-                        firstKey to pendingWrites.remove(firstKey)!!
-                    }
-                    var writeFailure: Throwable? = null
-                    try {
-                        writeDisk(next)
-                    } catch (failure: Throwable) {
-                        writeFailure = failure
-                    } finally {
-                        synchronized(writeLock) {
-                            next.batch.failure = writeFailure
-                            next.batch.done = true
-                            if (writeFailure == null) {
-                                val tracked = lastAsyncBatch[key]
-                                if (tracked != null && tracked.done) {
-                                    lastAsyncBatch.remove(key)
-                                }
-                            }
-                            val rem = (activeByKey[key] ?: 1) - 1
-                            if (rem <= 0) activeByKey.remove(key) else activeByKey[key] = rem
-                            writeLock.notifyAll()
-                        }
-                    }
-                }
-            }, "LumaCommandStore").apply {
-                isDaemon = true
-                start()
-            }
-        }
-        private fun enqueueWrite(
-            target: File,
-            entries: List<Entry>,
-            writer: (File, ByteArray) -> Unit,
-            trackForFlush: Boolean,
-        ): BatchState = synchronized(writeLock) {
-            ensureWorkerLocked()
-            val key = target.absolutePath
-            val batch = pendingWrites[key]?.batch ?: BatchState()
-            pendingWrites[key] = PendingWrite(target, entries, writer, batch)
-            if (trackForFlush) {
-                lastAsyncBatch[key] = batch
-            }
-            writeLock.notifyAll()
-            batch
-        }
-        private fun awaitBatch(batch: BatchState) {
-            synchronized(writeLock) {
-                while (!batch.done) {
-                    writeLock.wait()
-                }
-                batch.failure?.let { throw asIoException(it) }
-            }
-        }
-        private fun drainWrites(key: String, rethrowError: Boolean) {
-            synchronized(writeLock) {
-                while (pendingWrites.containsKey(key) || (activeByKey[key] ?: 0) > 0) {
-                    writeLock.wait()
-                }
-                val batch = lastAsyncBatch.remove(key)
-                if (rethrowError && batch?.failure != null) {
-                    throw asIoException(batch.failure!!)
-                }
-            }
-        }
-        private fun writeDisk(item: PendingWrite) {
-            val root = JSONObject().put("version", 1).put("commands", JSONArray(item.entries.map { entry ->
-                JSONObject().put("requestId", entry.requestId).put("payload", entry.payload).put("sessionId", entry.sessionId)
-                    .put("submissionId", entry.submissionId ?: JSONObject.NULL).put("state", entry.state).put("error", entry.error ?: JSONObject.NULL)
-            }))
-            item.writer(item.target, root.toString().toByteArray(Charsets.UTF_8))
         }
     }
 }

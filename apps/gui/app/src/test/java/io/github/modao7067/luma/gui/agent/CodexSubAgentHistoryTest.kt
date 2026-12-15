@@ -29,7 +29,7 @@ class CodexSubAgentHistoryTest {
                 }
                 else -> error("Mutation or unsupported call: $method")
             }
-        }, { it })
+        })
         val snapshot = history.refresh()
         assertEquals("AB", snapshot.messages.first().text)
         assertEquals("Native thought", snapshot.messages.last().detail)
@@ -54,7 +54,7 @@ class CodexSubAgentHistoryTest {
                 obj("type" to "reasoning", "id" to "reason", "summary" to JSONArray().put("Summary"), "content" to JSONArray().put("Native visible content"))))))
             obj("thread" to thread)
             }
-        }, { it })
+        })
         val snapshot = history.refresh()
         assertEquals(listOf("thread/read", "thread/turns/list", "thread/read"), calls)
         assertEquals("Summary\nNative visible content", snapshot.messages.single().detail)
@@ -62,7 +62,7 @@ class CodexSubAgentHistoryTest {
     }
     @Test fun wrongNativeParentStopsBeforeReadingMessages() = runBlocking {
         val calls = mutableListOf<String>()
-        val history = CodexSubAgentHistory("parent", "child", { method, _ -> calls += method; obj("thread" to metadata(parent = "another-parent")) }, { it })
+        val history = CodexSubAgentHistory("parent", "child", { method, _ -> calls += method; obj("thread" to metadata(parent = "another-parent")) })
         try { history.refresh(); fail("Mismatched parent was accepted") } catch (_: IllegalStateException) {}
         assertEquals(listOf("thread/read"), calls); assertTrue(history.messages.isEmpty())
     }
@@ -72,7 +72,7 @@ class CodexSubAgentHistoryTest {
             "thread/items/list" -> obj("data" to JSONArray().put(obj("turnId" to "turn", "item" to message("stored"))))
             "thread/turns/list" -> obj("data" to JSONArray())
             else -> error(method)
-        } }, { it })
+        } })
         history.refresh()
         history.event(event("item/agentMessage/delta", "child", "itemId" to "output", "delta" to " LIVE"))
         history.refresh()
@@ -94,7 +94,7 @@ class CodexSubAgentHistoryTest {
                     else { assertEquals("official-tail", params.getString("cursor")); obj("data" to JSONArray().put(obj("id" to "turn", "status" to if (final) "completed" else "inProgress", "items" to JSONArray().put(message(if (final) "final native output" else "first"))))) }
                 else -> error(method)
             }
-        }, { it })
+        })
         history.refresh()
         history.event(event("item/agentMessage/delta", "child", "itemId" to "output", "delta" to " partial"))
         history.refresh()
@@ -125,7 +125,7 @@ class CodexSubAgentHistoryTest {
                 }
                 else -> error(method)
             }
-        }, { it })
+        })
         val first = history.refresh()
         assertEquals("Hello world0", first.messages.last().text)
         history.event(event("item/agentMessage/delta", "child", "itemId" to "output", "delta" to "0"))
@@ -163,7 +163,7 @@ class CodexSubAgentHistoryTest {
                 }
                 else -> error(method)
             }
-        }, { it })
+        })
         history.refresh()
         assertEquals(2, itemPages)
         history.refresh()

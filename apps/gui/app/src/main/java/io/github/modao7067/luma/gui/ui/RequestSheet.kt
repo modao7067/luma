@@ -423,9 +423,6 @@ private fun parseJsonObjectWithTrailing(trimmed: String): Pair<JSONObject, Strin
     return null
 }
 
-private fun JSONObject.safeTrimmedString(key: String): String =
-    if (isNull(key)) "" else optString(key).trim()
-
 internal fun parseStructuredApprovalBody(title: String, rawBody: String): Pair<String, StructuredApprovalBody> {
     val cleanTitle = title.trim()
     val trimmed = rawBody.trim()

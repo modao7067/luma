@@ -50,11 +50,6 @@ internal fun fileReferenceText(paths: Collection<String>): String = paths
     }
     .joinToString(" ")
 
-@Composable
-internal fun FileBrowserDialog(browser: FileBrowser, actions: CockpitActions) {
-    GuiPageDialog(onDismissRequest = actions::closeFiles) { FileBrowserScreen(browser, actions) }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {

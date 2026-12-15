@@ -1277,10 +1277,6 @@ class SessionController(private val context: Context) : CockpitActions {
         if (wasManagedCodex) syncCodexDaemonIdleTimer()
     }
 
-    private fun persistDelivery(s: Live) {
-        try { persist() }
-        catch (failure: Exception) { s.view = s.view.copy(error = tr("无法保存发送状态，输入已保留：${failure.message}", "Failed to save send state (input preserved): ${failure.message}")) }
-    }
     private fun current() = sessions[selected]
     private fun asyncQuestions(s: Live): List<UserRequest> {
         if (!s.items.hasAnyAsyncQuestions()) return emptyList()
@@ -1682,8 +1678,7 @@ class SessionController(private val context: Context) : CockpitActions {
         if (parent.record.cli == "OpenCode" && parent.openCode == null) return
         observation.started = true
         observation.detail = observation.detail.copy(loading = true)
-        if (parent.record.cli == "Codex" && observation.history == null) observation.history = CodexSubAgentHistory(checkNotNull(parent.record.threadId), observation.childId, rpc!!::request,
-            { runtime.imagePreviewUri(parent.record.environment, it) })
+        if (parent.record.cli == "Codex" && observation.history == null) observation.history = CodexSubAgentHistory(checkNotNull(parent.record.threadId), observation.childId, rpc!!::request)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 while (foreground && ownsChildObservation(observation, parent) && parent.view.connected) {
@@ -1845,10 +1840,6 @@ class SessionController(private val context: Context) : CockpitActions {
         rootWatcherArmed = true
         lastArmedRootSessions = watched
         RootBackgroundNotifications.armInBackground(context, scope, watched, spawnLauncher = shouldSpawn && GuiProduct.usesRootExecution(context))
-    }
-
-    internal fun onBackgroundWake(sessionId: String, kind: SessionNotificationKind, onComplete: () -> Unit) {
-        onBackgroundWakeBatch(listOf(sessionId to kind), onComplete)
     }
 
     internal fun onBackgroundWakeBatch(

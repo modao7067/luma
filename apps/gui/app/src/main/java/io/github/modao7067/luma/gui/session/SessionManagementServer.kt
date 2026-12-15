@@ -9,6 +9,32 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Semaphore
 
+internal fun readBoundedSocketLine(
+    socket: Socket,
+    maxBytes: Int,
+    timeoutMs: Long = 3_000L,
+    tooLargeMessage: () -> String,
+): String {
+    val input = socket.getInputStream()
+    val raw = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(4096)
+    val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+    while (true) {
+        val remainingNs = deadlineNs - System.nanoTime()
+        if (remainingNs <= 0L) throw java.net.SocketTimeoutException(tr("请求读取超时", "Request read timed out"))
+        val remainingMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        socket.soTimeout = remainingMs
+        val read = input.read(buffer)
+        if (read < 0) throw IllegalArgumentException(tr("请求未完成", "Incomplete request"))
+        for (i in 0 until read) {
+            val byte = buffer[i].toInt() and 0xFF
+            if (byte == 10) return raw.toString("UTF-8")
+            require(raw.size() < maxBytes, tooLargeMessage)
+            raw.write(byte)
+        }
+    }
+}
+
 internal class SessionManagementServer(
     private val token: String,
     private val execute: suspend (JSONObject) -> JSONObject,
@@ -40,26 +66,8 @@ internal class SessionManagementServer(
             }
         }
     }
-    private fun readRequestLine(socket: Socket, maxBytes: Int = 131072, timeoutMs: Long = 3_000L): String {
-        val input = socket.getInputStream()
-        val raw = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(4096)
-        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
-        while (true) {
-            val remainingNs = deadlineNs - System.nanoTime()
-            if (remainingNs <= 0L) throw java.net.SocketTimeoutException(tr("请求读取超时", "Request read timed out"))
-            val remainingMs = ((remainingNs + 999_999L) / 1_000_000L).coerceAtLeast(1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            socket.soTimeout = remainingMs
-            val read = input.read(buffer)
-            if (read < 0) throw IllegalArgumentException(tr("请求未完成", "Incomplete request"))
-            for (i in 0 until read) {
-                val byte = buffer[i].toInt() and 0xFF
-                if (byte == 10) return raw.toString("UTF-8")
-                require(raw.size() < maxBytes) { tr("请求超过 128 KiB", "Request exceeds 128 KiB") }
-                raw.write(byte)
-            }
-        }
-    }
+    private fun readRequestLine(socket: Socket, maxBytes: Int = 131072, timeoutMs: Long = 3_000L): String =
+        readBoundedSocketLine(socket, maxBytes, timeoutMs) { tr("请求超过 128 KiB", "Request exceeds 128 KiB") }
     private suspend fun serve(socket: Socket) = socket.use {
         val result = try {
             val line = readRequestLine(socket)

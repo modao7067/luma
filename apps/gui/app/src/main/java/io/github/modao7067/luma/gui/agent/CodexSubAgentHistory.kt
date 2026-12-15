@@ -9,7 +9,6 @@ internal class CodexSubAgentHistory(
     private val parentThreadId: String,
     private val childThreadId: String,
     private val request: suspend (String, JSONObject) -> JSONObject,
-    private val imageUri: (String) -> String?,
 ) {
     data class Snapshot(val thread: JSONObject, val lastTurn: JSONObject?, val messages: List<ConversationItem>, val model: String, val effort: String, val statusFresh: Boolean)
     private val items = linkedMapOf<String, ConversationItem>()

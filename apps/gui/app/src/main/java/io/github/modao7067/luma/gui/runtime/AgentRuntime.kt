@@ -754,7 +754,7 @@ class AgentRuntime(context: Context) {
         val command: String
         if (shell) {
             key = UUID.randomUUID().toString().replace("-", "")
-            command = "cd ${quote(cwd)} && exec /bin/bash --login"
+            command = "cd ${shellQuote(cwd)} && exec /bin/bash --login"
         } else if (nativeTerminal != null) {
             require(cli in io.github.modao7067.luma.gui.session.CliCatalog.bridged) { tr("未知原生终端协议", "Unknown native terminal protocol") }
             require(nativeTerminal.getString("nativeId") == threadId.orEmpty()) { tr("原生会话身份不符", "Native session identity mismatch") }
@@ -764,7 +764,7 @@ class AgentRuntime(context: Context) {
             require(argv.length() in 1..32) { tr("原生终端命令无效", "Invalid native terminal command") }
             val arguments = (0 until argv.length()).map { argv.getString(it).also { arg -> require('\u0000' !in arg) } }
             key = TerminalLaunchPolicy.sessionWindowId(environment, cli, instance)
-            command = "cd ${quote(cwd)} && exec " + arguments.joinToString(" ", transform = ::quote)
+            command = "cd ${shellQuote(cwd)} && exec " + arguments.joinToString(" ", transform = ::shellQuote)
         } else if (cli == "OpenCode") {
             val server = endpoint ?: throw IOException(tr("请先连接 OpenCode 会话", "Connect the OpenCode session first"))
             require(server.environment == environment)
@@ -772,7 +772,7 @@ class AgentRuntime(context: Context) {
             require(server.url.matches(Regex("http://127\\.0\\.0\\.1:[0-9]{1,5}")))
             val password = runtimePath(environment, "opencode-password")
             key = TerminalLaunchPolicy.sessionWindowId(environment, cli, threadId)
-            command = "cd ${quote(cwd)} && if ! command -v opencode >/dev/null 2>&1; then export PATH=\"\$PATH:\$HOME/.opencode/bin\"; fi && export OPENCODE_PASSWORD=\"\$(cat ${quote(password)})\" && exec opencode --server ${quote(server.url)} --session ${quote(threadId)}"
+            command = "cd ${shellQuote(cwd)} && if ! command -v opencode >/dev/null 2>&1; then export PATH=\"\$PATH:\$HOME/.opencode/bin\"; fi && export OPENCODE_PASSWORD=\"\$(cat ${shellQuote(password)})\" && exec opencode --server ${shellQuote(server.url)} --session ${shellQuote(threadId)}"
         } else {
             require(cli == "Codex") { tr("此 CLI 不支持同一执行进程的实时 TUI 接管，请使用普通终端", "Live TUI takeover is not supported for this CLI; use a regular terminal") }
             val server = endpoint ?: throw IOException(tr("请先连接会话，再打开官方 TUI", "Connect the session before opening the official TUI"))
@@ -784,7 +784,7 @@ class AgentRuntime(context: Context) {
                 else if (environment == "noroot" || io.github.modao7067.luma.gui.GuiProduct.isRoot) TerminalLaunchPolicy.sessionWindowId(environment, cli, threadId)
                 else UUID.nameUUIDFromBytes((server.url + ":" + threadId).toByteArray()).toString().replace("-", "")
             command = server.externalSocket?.let { ExternalCodexPolicy.remoteCommand(it, threadId, cwd) }
-                ?: "cd ${quote(cwd)} && export LUMA_CODEX_REMOTE_TOKEN=\"\$(cat ${quote(checkNotNull(token))})\" && exec codex resume ${quote(threadId)} --remote ${quote(server.url)} --remote-auth-token-env LUMA_CODEX_REMOTE_TOKEN"
+                ?: "cd ${shellQuote(cwd)} && export LUMA_CODEX_REMOTE_TOKEN=\"\$(cat ${shellQuote(checkNotNull(token))})\" && exec codex resume ${shellQuote(threadId)} --remote ${shellQuote(server.url)} --remote-auth-token-env LUMA_CODEX_REMOTE_TOKEN"
         }
         val ticketId = randomToken()
         val directory = File(app.filesDir, "agent-terminal-requests").apply { mkdirs(); Os.chmod(absolutePath, 0x1C0) }
@@ -793,7 +793,7 @@ class AgentRuntime(context: Context) {
         val ticketEnv = if (rootTerminal) "root" else environment
         val ticket = JSONObject().put("environment", ticketEnv).put("windowId", key).put("cwd", cwd)
             .put("title", if (shell) "Shell · ${File(cwd).name.ifEmpty { "/" }}" else "$cli · ${threadId?.takeLast(8) ?: tr("启动", "launch")}")
-            .put("script", "/bin/bash --login -c ${quote(command)}")
+            .put("script", "/bin/bash --login -c ${shellQuote(command)}")
         if (!shell && !sessionId.isNullOrBlank()) ticket.put("sessionId", sessionId)
         if (!shell && nativeTerminal != null) nativeTerminal.optString("instanceId").takeIf { it.isNotBlank() }?.let { ticket.put("instanceId", it) }
         TerminalLaunchPolicy.mode(ticketEnv, shell, io.github.modao7067.luma.gui.GuiProduct.isRoot || rootTerminal)?.let { ticket.put("terminalMode", it) }
@@ -858,9 +858,9 @@ class AgentRuntime(context: Context) {
         if (builtinChroot) runCatching { NoRootRuntime.syncGuestDns(app) }
         val launcher = DebianRootMode.rootLauncher(app)
         val lang = LumaI18n.langCode()
-        val line = listOf(launcher).plus(withLumaLang(command)).joinToString(" ", transform = ::quote)
+        val line = listOf(launcher).plus(withLumaLang(command)).joinToString(" ", transform = ::shellQuote)
         val process = try {
-            ProcessBuilder(DebianRootMode.suExecutable(), "-c", "export LUMA_LANG=${quote(lang)}; exec $line").redirectErrorStream(true).start()
+            ProcessBuilder(DebianRootMode.suExecutable(), "-c", "export LUMA_LANG=${shellQuote(lang)}; exec $line").redirectErrorStream(true).start()
         } catch (error: IOException) {
             if (builtinChroot) throw IOException(tr("没拿到 Root 权限。用临时 Root 的话，重新激活后再试", "Root access unavailable. If using temporary root, re-activate it and try again"), error)
             throw error
@@ -1514,7 +1514,6 @@ finally:
             source: String,
             usesRootExecution: Boolean = environment == "root",
         ): String? = resolveManagedRootProtectedTarget(filesDir, environment, source, usesRootExecution)?.guestPath
-        private fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
         private fun randomToken(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
         private fun writePrivate(file: File, text: String) {
             file.writeText(text); Os.chmod(file.absolutePath, 0x180)

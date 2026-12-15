@@ -29,22 +29,6 @@ internal fun isSoftWrappedVisualLine(layout: TextLayoutResult, lineIndex: Int): 
     return isSoftWrappedLineStart(layout.layoutInput.text, lineIndex, layout.getLineStart(lineIndex))
 }
 
-internal fun softWrappedVisualLines(
-    layout: TextLayoutResult,
-    visibleTopPx: Float = 0f,
-    visibleBottomPx: Float = layout.size.height.toFloat(),
-): IntArray {
-    if (layout.lineCount <= 1 || visibleBottomPx <= visibleTopPx) return IntArray(0)
-    val first = layout.getLineForVerticalPosition(visibleTopPx.coerceAtLeast(0f)).coerceAtLeast(1)
-    val last = layout.getLineForVerticalPosition(visibleBottomPx.coerceAtLeast(0f)).coerceAtMost(layout.lineCount - 1)
-    if (first > last) return IntArray(0)
-    val matches = ArrayList<Int>()
-    for (line in first..last) {
-        if (isSoftWrappedVisualLine(layout, line)) matches += line
-    }
-    return matches.toIntArray()
-}
-
 internal fun DrawScope.drawSoftWrapIndicators(
     layout: TextLayoutResult?,
     color: Color,

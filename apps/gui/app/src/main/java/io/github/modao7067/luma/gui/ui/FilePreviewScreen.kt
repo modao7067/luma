@@ -112,7 +112,6 @@ private const val VIEWER_LAZY_CHUNK_LINES = 24
 private const val VIEWER_CHUNK_IMMEDIATE_HIGHLIGHT_LIMIT = 6_000
 private const val FULL_FILE_DIFF_LOCAL_WINDOW = 120
 private const val FULL_FILE_DIFF_PARTIAL_WINDOW = 80
-private val viewerUnifiedHunkRegex = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
 private val fullFileHunkHeaderRegex = Regex("""^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@""")
 private val viewerAccentBlue = Color(0xFF2A78D6)
 private val viewerAccentBlueDark = Color(0xFF6DA7EC)
@@ -668,10 +667,10 @@ internal fun parseUnifiedDiffDocument(raw: String, fallbackPath: String = ""): P
             }
             line.startsWith("@@") -> {
                 flushHunk()
-                val m = viewerUnifiedHunkRegex.find(line)
+                val m = fullFileHunkHeaderRegex.find(line)
                 if (m != null) {
                     oldLine = m.groupValues[1].toIntOrNull() ?: oldLine
-                    newLine = m.groupValues[2].toIntOrNull() ?: newLine
+                    newLine = m.groupValues[3].toIntOrNull() ?: newLine
                 }
                 currentHunkLabel = line.trim()
                 inHunk = true
@@ -2394,19 +2393,6 @@ private sealed class LazyDiffRow(val key: String) {
     class EmptyMessage(val text: String) : LazyDiffRow("diff-empty")
 }
 
-private fun computeChunkDiffOffsets(lines: List<DiffLine>): Pair<IntArray, IntArray> {
-    val starts = IntArray(lines.size)
-    val ends = IntArray(lines.size)
-    var pos = 0
-    for (i in lines.indices) {
-        if (i > 0) pos++
-        starts[i] = pos
-        pos += 2 + lines[i].text.length
-        ends[i] = pos
-    }
-    return starts to ends
-}
-
 @Composable
 private fun LazyDiffDocumentView(
     rawDiff: String,
@@ -2722,7 +2708,7 @@ private fun LazyDiffDocumentView(
                         is LazyDiffRow.DiffChunk -> {
                             val chunkLines = row.lines
                             val annotated = rememberChunkHighlightedDiff(chunkLines, row.language, dark)
-                            val (starts, ends) = remember(chunkLines) { computeChunkDiffOffsets(chunkLines) }
+                            val (starts, ends) = remember(chunkLines) { computeDiffChunkLineOffsets(chunkLines) }
                             var chunkLayout by remember(row.key, fontSizeSp, wrapLines) {
                                 mutableStateOf<TextLayoutResult?>(null)
                             }

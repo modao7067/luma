@@ -2245,38 +2245,6 @@ internal fun rememberHighlightedCode(
     return result.value ?: remember(code) { AnnotatedString(code) }
 }
 
-@Composable
-internal fun rememberHighlightedDiffHunk(
-    lines: List<DiffLine>,
-    language: String,
-    colors: ColorScheme,
-): AnnotatedString {
-    val dark = codePaletteDark(colors)
-    val totalChars = remember(lines) { lines.sumOf { it.text.length + 3 } }
-    val immediate = remember(lines, language, dark) {
-        cachedDiffHighlight(lines, language, dark)
-            ?: if (totalChars <= IMMEDIATE_HIGHLIGHT_LIMIT) highlightedDiffHunk(lines, language, dark) else null
-    }
-    val result = remember(lines, language, dark) { mutableStateOf(immediate) }
-    LaunchedEffect(result) {
-        if (result.value != null) return@LaunchedEffect
-        result.value = withContext(Dispatchers.Default) {
-            val context = coroutineContext
-            highlightedDiffHunk(lines, language, dark) { context.ensureActive() }
-        }
-    }
-    return result.value ?: remember(lines) {
-        AnnotatedString(lines.joinToString("\n") { line ->
-            val prefix = when (line.kind) {
-                DiffLineKind.ADDITION -> "+ "
-                DiffLineKind.DELETION -> "- "
-                DiffLineKind.CONTEXT -> "  "
-            }
-            prefix + line.text
-        })
-    }
-}
-
 private sealed interface FormulaBlockState {
     data object Loading : FormulaBlockState
     data class Ready(val formula: RenderedFormula) : FormulaBlockState
