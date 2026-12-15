@@ -362,45 +362,32 @@ class PiSession(Session):
                 batch_methods.append("get_commands")
             batch = self._call_batch(batch_methods)
             levels = batch["get_available_thinking_levels"].get("levels", [])
-            models = []
-            for m in batch["get_available_models"].get("models", []):
-                ident = m["provider"] + "/" + m["id"]
-                models.append({"id": ident, "label": m.get("name", ident),
-                               "efforts": _pi_model_efforts(m, levels, ident == key),
-                               "supportsImages": "image" in m.get("input", [])})
-            self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
-                        models=models)
+            raw_models = batch["get_available_models"].get("models", [])
             messages = batch["get_messages"].get("messages", [])
-            with self.lock:
-                if getattr(self, "message_revision", 0) == msg_rev:
-                    self._apply_messages_snapshot(messages)
-            if "queuedMessages" in state:
-                self.project_queue(state["queuedMessages"])
-            elif state.get("pendingMessageCount", 0) == 0:
-                self.update(queue=[])
             stats = batch["get_session_stats"]
             if want_commands:
                 self._prefetched_commands = batch["get_commands"]
         else:
             levels = self.call("get_available_thinking_levels").get("levels", [])
-            models = []
-            for m in self.call("get_available_models").get("models", []):
-                ident = m["provider"] + "/" + m["id"]
-                models.append({"id": ident, "label": m.get("name", ident),
-                               "efforts": _pi_model_efforts(m, levels, ident == key),
-                               "supportsImages": "image" in m.get("input", [])})
-            self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
-                        models=models)
+            raw_models = self.call("get_available_models").get("models", [])
             msg_rev = getattr(self, "message_revision", 0)
             messages = self.call("get_messages").get("messages", [])
-            with self.lock:
-                if getattr(self, "message_revision", 0) == msg_rev:
-                    self._apply_messages_snapshot(messages)
-            if "queuedMessages" in state:
-                self.project_queue(state["queuedMessages"])
-            elif state.get("pendingMessageCount", 0) == 0:
-                self.update(queue=[])
             stats = self.call("get_session_stats")
+        models = []
+        for m in raw_models:
+            ident = m["provider"] + "/" + m["id"]
+            models.append({"id": ident, "label": m.get("name", ident),
+                           "efforts": _pi_model_efforts(m, levels, ident == key),
+                           "supportsImages": "image" in m.get("input", [])})
+        self.update(nativeId=native, title=state.get("sessionName", ""), model=key, effort=state.get("thinkingLevel", ""),
+                    models=models)
+        with self.lock:
+            if getattr(self, "message_revision", 0) == msg_rev:
+                self._apply_messages_snapshot(messages)
+        if "queuedMessages" in state:
+            self.project_queue(state["queuedMessages"])
+        elif state.get("pendingMessageCount", 0) == 0:
+            self.update(queue=[])
         metrics = pi_usage(stats, state)
         self.update(metrics=metrics, capabilities={**self.data["capabilities"], "images": self.supports_images})
         return {}

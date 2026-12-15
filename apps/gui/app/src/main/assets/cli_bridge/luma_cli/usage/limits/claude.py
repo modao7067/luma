@@ -12,6 +12,7 @@ from .. import common
 from ..common import _parse_ts_ms, _read_response_bytes, _safe_float, _tr
 from .store import (
     _format_cooldown_wait,
+    _limit_result,
     _make_window,
     _quota_cooldown_record,
     _quota_cooldown_remaining,
@@ -60,43 +61,31 @@ def _probe_claude_limits(home: Path) -> dict[str, Any]:
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     extracted = _extract_claude_oauth(home)
     if extracted is None:
-        return {
-            "cli": "Claude Code",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未配置 Claude.ai OAuth 凭证（API Key 模式无订阅窗口限额）", "Claude.ai OAuth credentials not configured (API key mode has no subscription window limits)"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未配置 Claude.ai OAuth 凭证（API Key 模式无订阅窗口限额）", "Claude.ai OAuth credentials not configured (API key mode has no subscription window limits)"),
+        )
     token = str(extracted.get("token") or "").strip()
     sub_type = extracted.get("subscriptionType")
     exp_at = _safe_float(extracted.get("expiresAt"))
     if not token or (exp_at is not None and exp_at > 0 and exp_at <= now_sec):
-        return {
-            "cli": "Claude Code",
-            "planType": sub_type or "Claude OAuth",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr("Claude OAuth 令牌已过期，请在 Claude Code 中重新登录", "Claude OAuth token expired; sign in again in Claude Code"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            plan_type=sub_type or "Claude OAuth",
+            message=_tr("Claude OAuth 令牌已过期，请在 Claude Code 中重新登录", "Claude OAuth token expired; sign in again in Claude Code"),
+        )
 
     cooldown_wait = _quota_cooldown_remaining("claude", token, now_sec)
     if cooldown_wait > 0:
-        return {
-            "cli": "Claude Code",
-            "planType": str(sub_type) if sub_type else "Claude OAuth",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _format_cooldown_wait(cooldown_wait),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            plan_type=str(sub_type) if sub_type else "Claude OAuth",
+            message=_format_cooldown_wait(cooldown_wait),
+        )
 
     try:
         req = urllib.request.Request(
@@ -173,16 +162,15 @@ def _probe_claude_limits(home: Path) -> dict[str, Any]:
                     "remaining": round(max(0.0, (limit_c - used_c) / 100.0), 2) if limit_c else None,
                     "unit": "USD",
                 }
-        return {
-            "cli": "Claude Code",
-            "planType": str(sub_type) if sub_type else "Claude OAuth",
-            "updatedAt": now_iso,
-            "source": "live",
-            "status": "ok",
-            "message": None,
-            "windows": windows,
-            "credits": credits,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            plan_type=str(sub_type) if sub_type else "Claude OAuth",
+            source="live",
+            status="ok",
+            windows=windows,
+            credits=credits,
+        )
     except urllib.error.HTTPError as he:
         code = he.code
         hdrs = he.headers
@@ -197,27 +185,19 @@ def _probe_claude_limits(home: Path) -> dict[str, Any]:
             msg = _tr("Claude OAuth 令牌已失效或无权限，请在 Claude Code 中重新登录", "Claude OAuth token expired or unauthorized; sign in again in Claude Code")
         else:
             msg = _tr(f"读取限额失败：HTTP {code}", f"Failed to read limits: HTTP {code}")
-        return {
-            "cli": "Claude Code",
-            "planType": str(sub_type) if sub_type else "Claude OAuth",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": msg,
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            plan_type=str(sub_type) if sub_type else "Claude OAuth",
+            message=msg,
+        )
     except Exception as exc:
-        return {
-            "cli": "Claude Code",
-            "planType": str(sub_type) if sub_type else None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr(f"读取限额失败：{type(exc).__name__}", f"Failed to read limits: {type(exc).__name__}"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Claude Code",
+            now_iso,
+            plan_type=str(sub_type) if sub_type else None,
+            message=_tr(f"读取限额失败：{type(exc).__name__}", f"Failed to read limits: {type(exc).__name__}"),
+        )
 
 
 def _has_claude_oauth(home: Path) -> bool:

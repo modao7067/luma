@@ -14,7 +14,8 @@ import urllib.parse
 from .agy_stream import AgyPeer
 from .base import Session, item, parse_ts_ms
 from .i18n import lang_code, tr
-from .media import display_tool_output
+from .media import display_tool_output, merge_media_entries
+from .task_plan import parse_json_object
 from .transport import Rejected
 
 PROTOCOL = "antigravity-cli-stream-json"
@@ -50,28 +51,7 @@ def truncate_tool_text(value, limit):
     return value[:limit]
 
 def _merge_media_entries(existing, incoming):
-    merged = []
-    index_by_source = {}
-    for seq in (existing or (), incoming or ()):
-        if not isinstance(seq, list):
-            continue
-        for entry in seq:
-            if not isinstance(entry, dict):
-                continue
-            source = entry.get("source")
-            if not isinstance(source, str) or not source:
-                continue
-            idx = index_by_source.get(source)
-            if idx is None:
-                index_by_source[source] = len(merged)
-                merged.append(dict(entry))
-            else:
-                cur = merged[idx]
-                if entry.get("description") and not cur.get("description"):
-                    cur["description"] = entry["description"]
-                if entry.get("mimeType") and cur.get("mimeType") in ("", "application/octet-stream"):
-                    cur["mimeType"] = entry["mimeType"]
-    return merged
+    return merge_media_entries(existing, incoming, upgrade_mime=True)
 
 def _transcript_media_entries(raw_media):
     if not isinstance(raw_media, list) or not raw_media:
@@ -154,11 +134,11 @@ def _line_unique_step_index(line):
         return int(matches[0])
     return None
 
-def _probe_agy_cli_version(argv, cwd, env):
-    binary = shutil.which(argv[0])
+def _probe_agy_version_cached(argv, cwd, env, *, which_fn, run_fn, orig_which, orig_run, cache_lock, cache):
+    binary = which_fn(argv[0])
     if not binary:
         return False, None
-    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN and shutil.which is _ORIG_SHUTIL_WHICH
+    use_cache = run_fn is orig_run and which_fn is orig_which
     cache_key = None
     if use_cache:
         try:
@@ -168,21 +148,29 @@ def _probe_agy_cli_version(argv, cwd, env):
         except OSError:
             cache_key = None
         if cache_key is not None:
-            with _AGY_VERSION_CACHE_LOCK:
-                cached = _AGY_VERSION_CACHE.get(cache_key)
+            with cache_lock:
+                cached = cache.get(cache_key)
             if cached is not None:
                 return True, cached
-    version = subprocess.run([*argv, "--version"], env=env, cwd=cwd, capture_output=True, timeout=10, check=False)
+    version = run_fn([*argv, "--version"], env=env, cwd=cwd, capture_output=True, timeout=10, check=False)
     match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
     if version.returncode or not match:
         return True, None
     parsed = tuple(map(int, match.groups()))
     if cache_key is not None:
-        with _AGY_VERSION_CACHE_LOCK:
-            if len(_AGY_VERSION_CACHE) >= 16:
-                _AGY_VERSION_CACHE.clear()
-            _AGY_VERSION_CACHE[cache_key] = parsed
+        with cache_lock:
+            if len(cache) >= 16:
+                cache.clear()
+            cache[cache_key] = parsed
     return True, parsed
+
+def _probe_agy_cli_version(argv, cwd, env):
+    return _probe_agy_version_cached(
+        argv, cwd, env,
+        which_fn=shutil.which, run_fn=subprocess.run,
+        orig_which=_ORIG_SHUTIL_WHICH, orig_run=_ORIG_SUBPROCESS_RUN,
+        cache_lock=_AGY_VERSION_CACHE_LOCK, cache=_AGY_VERSION_CACHE,
+    )
 
 def native_error(value):
     message = value if isinstance(value, str) else tr("agy 返回了错误", "agy returned an error")
@@ -218,15 +206,139 @@ def _iter_json_dicts(output):
         yield from json_values(output)
 
 def _parse_json_dict(raw):
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw:
+    parsed = parse_json_object(raw)
+    return parsed if parsed is not None else {}
+
+def _apply_manage_task(
+    params,
+    raw_output,
+    bg_tasks,
+    settle_fn,
+    *,
+    require_done=False,
+    state="",
+    check_kill_errors=False,
+    fallback_task_id=False,
+):
+    if not isinstance(params, dict):
+        return
+    action = params.get("Action")
+    task_id = params.get("TaskId") if isinstance(params.get("TaskId"), str) else ""
+    lower_out = (raw_output or "").lower()
+    if action == "kill" and task_id:
+        allowed = (
+            (not any(err in lower_out for err in ("invalid", "failed", "error")))
+            if check_kill_errors
+            else (state == "DONE" or "not running" in lower_out or "not found" in lower_out)
+        )
+        if allowed:
+            targets = _matching_bg_task_ids(task_id, bg_tasks)
+            if fallback_task_id and not targets:
+                targets = [task_id]
+            for matched in targets:
+                settle_fn(matched, "cancelled")
+    elif action == "status" and task_id and (not require_done or state == "DONE"):
+        if any(term in lower_out for term in ("completed", "finished", "exited", "not running", "not found", "cancelled", "canceled", "killed")):
+            t_state = "cancelled" if ("cancel" in lower_out or "killed" in lower_out) else "completed"
+            targets = _matching_bg_task_ids(task_id, bg_tasks)
+            if fallback_task_id and not targets:
+                targets = [task_id]
+            for matched in targets:
+                settle_fn(matched, t_state)
+    elif action == "list" and (not require_done or state == "DONE"):
+        if "no running" in lower_out or "no background" in lower_out:
+            for tid in list(bg_tasks):
+                settle_fn(tid, "completed")
+            return
         try:
-            value = json.loads(raw)
+            parsed = json.loads(raw_output or "")
         except (ValueError, TypeError):
-            return {}
-        return value if isinstance(value, dict) else {}
-    return {}
+            return
+        if isinstance(parsed, list):
+            live = {
+                str(entry.get("taskId") or entry.get("TaskId") or entry.get("id") or "")
+                for entry in parsed
+                if isinstance(entry, dict)
+            }
+            live.discard("")
+            for tid in list(bg_tasks):
+                if tid not in live and not any(tid.endswith("/" + l) or l.endswith("/" + tid) for l in live):
+                    settle_fn(tid, "completed")
+
+class _FullStepCursor:
+    def __init__(self, owner, full_path):
+        self.owner = owner
+        self.full_path = full_path
+        self.handle = None
+        self.eof = False
+        self.peek = None
+
+    def next(self, target_index):
+        if type(target_index) is not int:
+            return None
+        if self.peek is not None:
+            pidx = self.peek.get("step_index")
+            if pidx == target_index:
+                res = self.peek
+                self.peek = None
+                self.owner.parent_full_last_index = pidx
+                return res
+            if type(pidx) is int and pidx > target_index:
+                return read_full_step(self.full_path, target_index)
+            self.peek = None
+        if self.handle is None and not self.eof:
+            try:
+                self.handle = open(self.full_path, "rb")
+                fsize = os.fstat(self.handle.fileno()).st_size
+                if fsize < self.owner.parent_full_offset or target_index <= self.owner.parent_full_last_index:
+                    self.owner.parent_full_offset = 0
+                    self.owner.parent_full_last_index = -1
+                self.handle.seek(self.owner.parent_full_offset)
+            except OSError:
+                self.eof = True
+                return None
+        if self.handle is not None and not self.eof:
+            while True:
+                line_pos = self.handle.tell()
+                fline = self.handle.readline()
+                if not fline or not fline.endswith(b"\n"):
+                    self.eof = True
+                    break
+                next_pos = self.handle.tell()
+                unique_idx = _line_unique_step_index(fline)
+                if unique_idx is not None and unique_idx < target_index:
+                    self.owner.parent_full_offset = next_pos
+                    self.owner.parent_full_last_index = unique_idx
+                    continue
+                try:
+                    fstep = json.loads(fline)
+                except ValueError:
+                    self.owner.parent_full_offset = next_pos
+                    continue
+                if not isinstance(fstep, dict):
+                    self.owner.parent_full_offset = next_pos
+                    continue
+                fidx = fstep.get("step_index")
+                if fidx == target_index:
+                    self.owner.parent_full_offset = next_pos
+                    self.owner.parent_full_last_index = fidx
+                    return fstep
+                if type(fidx) is int and fidx > target_index:
+                    self.peek = fstep
+                    self.owner.parent_full_offset = line_pos
+                    return read_full_step(self.full_path, target_index)
+                self.owner.parent_full_offset = next_pos
+                if type(fidx) is int:
+                    self.owner.parent_full_last_index = fidx
+        return read_full_step(self.full_path, target_index)
+
+    def close(self):
+        if self.handle is not None:
+            try:
+                self.handle.close()
+            except OSError:
+                pass
+            self.handle = None
 
 def _swarm_role(params):
     ws = params.get("workspace") if isinstance(params, dict) and isinstance(params.get("workspace"), str) else ""
@@ -760,39 +872,13 @@ class _ChildTranscriptProjector:
                 self.messages[msg_idx] = {**cur, **updates}
 
     def _handle_manage_task(self, params, raw_output, settled_at_ms=0):
-        if not isinstance(params, dict):
-            return
-        action = params.get("Action")
-        task_id = params.get("TaskId") if isinstance(params.get("TaskId"), str) else ""
-        lower_out = (raw_output or "").lower()
-        if action == "kill" and task_id:
-            if not any(err in lower_out for err in ("invalid", "failed", "error")):
-                for matched in _matching_bg_task_ids(task_id, self.bg_tasks):
-                    self._settle_bg(matched, "cancelled", settled_at_ms=settled_at_ms)
-        elif action == "status" and task_id:
-            if any(term in lower_out for term in ("completed", "finished", "exited", "not running", "not found", "cancelled", "canceled", "killed")):
-                t_state = "cancelled" if ("cancel" in lower_out or "killed" in lower_out) else "completed"
-                for matched in _matching_bg_task_ids(task_id, self.bg_tasks):
-                    self._settle_bg(matched, t_state, settled_at_ms=settled_at_ms)
-        elif action == "list":
-            if "no running" in lower_out or "no background" in lower_out:
-                for tid in list(self.bg_tasks):
-                    self._settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
-                return
-            try:
-                parsed = json.loads(raw_output or "")
-            except (ValueError, TypeError):
-                return
-            if isinstance(parsed, list):
-                live = {
-                    str(entry.get("taskId") or entry.get("TaskId") or entry.get("id") or "")
-                    for entry in parsed
-                    if isinstance(entry, dict)
-                }
-                live.discard("")
-                for tid in list(self.bg_tasks):
-                    if tid not in live and not any(tid.endswith("/" + l) or l.endswith("/" + tid) for l in live):
-                        self._settle_bg(tid, "completed", settled_at_ms=settled_at_ms)
+        _apply_manage_task(
+            params,
+            raw_output,
+            self.bg_tasks,
+            lambda tid, st: self._settle_bg(tid, st, settled_at_ms=settled_at_ms),
+            check_kill_errors=True,
+        )
 
     def feed_step(self, step):
         if not isinstance(step, dict):
@@ -1705,69 +1791,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
             if not path: return
             full_path = str(pathlib.Path(path).with_name("transcript_full.jsonl"))
             changed = False
-            full_handle = None
-            full_eof = False
-            full_peek = None
-
-            def _next_full_step(target_index):
-                nonlocal full_handle, full_eof, full_peek
-                if type(target_index) is not int:
-                    return None
-                if full_peek is not None:
-                    pidx = full_peek.get("step_index")
-                    if pidx == target_index:
-                        res = full_peek
-                        full_peek = None
-                        self.parent_full_last_index = pidx
-                        return res
-                    if type(pidx) is int and pidx > target_index:
-                        return read_full_step(full_path, target_index)
-                    full_peek = None
-                if full_handle is None and not full_eof:
-                    try:
-                        full_handle = open(full_path, "rb")
-                        fsize = os.fstat(full_handle.fileno()).st_size
-                        if fsize < self.parent_full_offset or target_index <= self.parent_full_last_index:
-                            self.parent_full_offset = 0
-                            self.parent_full_last_index = -1
-                        full_handle.seek(self.parent_full_offset)
-                    except OSError:
-                        full_eof = True
-                        return None
-                if full_handle is not None and not full_eof:
-                    while True:
-                        line_pos = full_handle.tell()
-                        fline = full_handle.readline()
-                        if not fline or not fline.endswith(b"\n"):
-                            full_eof = True
-                            break
-                        next_pos = full_handle.tell()
-                        unique_idx = _line_unique_step_index(fline)
-                        if unique_idx is not None and unique_idx < target_index:
-                            self.parent_full_offset = next_pos
-                            self.parent_full_last_index = unique_idx
-                            continue
-                        try:
-                            fstep = json.loads(fline)
-                        except ValueError:
-                            self.parent_full_offset = next_pos
-                            continue
-                        if not isinstance(fstep, dict):
-                            self.parent_full_offset = next_pos
-                            continue
-                        fidx = fstep.get("step_index")
-                        if fidx == target_index:
-                            self.parent_full_offset = next_pos
-                            self.parent_full_last_index = fidx
-                            return fstep
-                        if type(fidx) is int and fidx > target_index:
-                            full_peek = fstep
-                            self.parent_full_offset = line_pos
-                            return read_full_step(full_path, target_index)
-                        self.parent_full_offset = next_pos
-                        if type(fidx) is int:
-                            self.parent_full_last_index = fidx
-                return read_full_step(full_path, target_index)
+            full_cursor = _FullStepCursor(self, full_path)
 
             try:
                 with open(path, "rb") as source:
@@ -1784,7 +1808,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                         except ValueError: continue
                         if not isinstance(step, dict): continue
                         if step.get("truncated_fields"):
-                            step = _next_full_step(step.get("step_index")) or step
+                            step = full_cursor.next(step.get("step_index")) or step
                         self.note_transcript_step(step)
                         if step.get("type") == "PLANNER_RESPONSE":
                             raw_calls = step.get("tool_calls")
@@ -1823,11 +1847,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                                     changed = True
             except OSError: return
             finally:
-                if full_handle is not None:
-                    try:
-                        full_handle.close()
-                    except OSError:
-                        pass
+                full_cursor.close()
             if self.close_pending or self.released: return
             if self.backfill_held_steps(): changed = True
             self._reanchor_all_cli_swarm()
@@ -2045,9 +2065,6 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                 return tr("原生回合尚未结算", "Native turn has not settled")
             return None
 
-    def release_blocker(self):
-        return super().release_blocker()
-
     def _clear_cli_runtime_caches(self):
         with self.lock:
             self.turn_steps.clear()
@@ -2067,7 +2084,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
             self.child_step_highs.clear()
             self.swarm_child_steps.clear()
 
-    def destroy_resources(self):
+    def _teardown_cli_runtime(self):
         tail_stop = getattr(self, "tail_stop", None)
         if tail_stop is not None:
             tail_stop.set()
@@ -2081,20 +2098,11 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
         if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
             tail_thread.join(timeout=2.0)
         self._clear_cli_runtime_caches()
+
+    def destroy_resources(self):
+        self._teardown_cli_runtime()
         super().destroy_resources()
 
     def finish_observer_close(self):
-        tail_stop = getattr(self, "tail_stop", None)
-        if tail_stop is not None:
-            tail_stop.set()
-        with self.lock:
-            self.checkpoint_generation = getattr(self, "checkpoint_generation", 0) + 1
-            timer = getattr(self, "checkpoint_timer", None)
-            if timer is not None:
-                timer.cancel()
-                self.checkpoint_timer = None
-            tail_thread = getattr(self, "tail_thread", None)
-        if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
-            tail_thread.join(timeout=2.0)
-        self._clear_cli_runtime_caches()
+        self._teardown_cli_runtime()
         super().finish_observer_close()

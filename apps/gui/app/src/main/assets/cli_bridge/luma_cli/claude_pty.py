@@ -27,7 +27,6 @@ from .transport import Rejected
 CLAUDE_PTY_PROTOCOL = "claude-tui-pty-v1"
 CLAUDE_STREAM_PROTOCOL = "claude-stream-json"
 
-_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE = {}
 _CATALOG_TTL_SEC = 300.0
@@ -259,16 +258,27 @@ def _interrupt_marker_count(text_snapshot):
 def _pane_shows_new_interrupt(pane, baseline):
     return _interrupt_marker_count(pane) > _interrupt_marker_count(baseline)
 
+def _last_divider_index(lines):
+    divider_idx = -1
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if len(stripped) >= 8 and set(stripped) <= {"─", "━", "-", "="}:
+            divider_idx = idx
+    return divider_idx
+
+def _extract_tool_response_text(resp):
+    if isinstance(resp, dict):
+        val = resp.get("stdout") or resp.get("output") or resp.get("text") or ""
+        return val if isinstance(val, str) else ""
+    return resp if isinstance(resp, str) else ""
+
 def _parse_pane_permission_mode(pane_text):
     if not pane_text:
         return None
     lines = [line.strip() for line in pane_text.splitlines() if line.strip()]
     if not lines:
         return None
-    divider_idx = -1
-    for idx, line in enumerate(lines):
-        if len(line) >= 8 and set(line) <= {"─", "━", "-", "="}:
-            divider_idx = idx
+    divider_idx = _last_divider_index(lines)
     footer = lines[divider_idx + 1 :] if divider_idx >= 0 else lines[-5:]
     joined = "\n".join(footer).lower()
     if "bypass permissions on" in joined:
@@ -289,11 +299,7 @@ def _extract_tui_confirm_dialog(pane_text):
     if not pane_text:
         return None, False
     raw_lines = pane_text.splitlines()
-    divider_idx = -1
-    for idx, line in enumerate(raw_lines):
-        stripped = line.strip()
-        if len(stripped) >= 8 and set(stripped) <= {"─", "━", "-", "="}:
-            divider_idx = idx
+    divider_idx = _last_divider_index(raw_lines)
     if divider_idx < 0:
         return None, False
     below = [line.strip() for line in raw_lines[divider_idx + 1 :]]
@@ -509,16 +515,13 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
 
     def fast_release_blocker(self):
         with self.lock:
-            blocker = super().fast_release_blocker()
-            if blocker in ("工具状态尚未确认结束", "Tool status has not been confirmed finished") and (
-                self.background_tasks or self._stop_background_tasks
-            ):
-                return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
+            has_bg = bool(self.background_tasks or self._stop_background_tasks)
+            blocker = self._override_tool_blocker_for_bg(super().fast_release_blocker(), has_bg)
             if blocker is not None:
                 return blocker
             if self.session_crons:
                 return tr("会话定时唤醒任务仍在运行", "Session scheduled wakeup task is still active")
-            if self.background_tasks or self._stop_background_tasks:
+            if has_bg:
                 return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
             return None
 
@@ -810,19 +813,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             raise Rejected(reason)
         self._binary = binary
 
-        native = self.config.get("nativeId")
-        if native and not _UUID_RE.fullmatch(native):
-            raise Rejected(tr("Claude Code 会话 ID 必须是原生 UUID", "Claude Code session ID must be a native UUID"))
-        if not native:
-            native = str(uuid.uuid4())
-            self.update(nativeId=native)
-
-        path = self.history_path()
-        if not path.exists() and self.config.get("hasNativeHistory"):
-            raise Rejected(tr(
-                "Claude Code 原生会话文件缺失，无法恢复；请在终端核对，不能自动建立替代会话",
-                "Claude Code native session file is missing and cannot be resumed; check in terminal instead of creating a replacement session",
-            ))
+        native, path = self._ensure_claude_session_identity()
 
         self.detect_permissions()
         selected_permission = self.config.get("selectedPermission")
@@ -1019,18 +1010,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 mcp_info = catalog.get("mcp") or {}
                 self.commands = {c["name"] for c in info.get("commands", []) if isinstance(c, dict) and c.get("name")}
                 self.native_models = info.get("models", []) if isinstance(info.get("models"), list) else []
-                models = [
-                    {
-                        "id": m["value"],
-                        "label": m.get("displayName", m["value"]),
-                        "supportsImages": False,
-                        "efforts": list(dict.fromkeys(e for e in m.get("supportedEffortLevels", []) if isinstance(e, str)))
-                        if m.get("supportsEffort") is not False
-                        else [],
-                    }
-                    for m in self.native_models
-                    if isinstance(m, dict) and m.get("value")
-                ]
+                models = self._project_native_models(self.native_models, include_efforts=True)
                 skills = [
                     {"id": c["name"], "name": c["name"], "path": ""}
                     for c in info.get("commands", [])
@@ -1049,7 +1029,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                         **self.data["capabilities"],
                         "skills": True,
                         "maxSkills": 1,
-                        "compact": "compact" in self.commands or True,
+                        "compact": True,
                     }
                 servers = mcp_info.get("mcpServers")
                 if isinstance(servers, list):
@@ -1231,13 +1211,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             if tool_name == "AskUserQuestion" and tool_use_id and tool_use_id in self._handled_question_tools:
                 return {}
             req_id = f"pty-perm-{tool_use_id or uuid.uuid4().hex}"
-            suggestions = payload.get("permission_suggestions") if isinstance(payload.get("permission_suggestions"), list) else []
-            allow_auto = bool(
-                payload.get("can_enter_auto_mode")
-                or payload.get("canEnterAutoMode")
-                or payload.get("offerAutoMode")
-                or any(isinstance(s, dict) and s.get("type") == "setMode" and s.get("mode") == "auto" for s in suggestions)
-            )
+            allow_auto = self._allows_auto_mode_suggestion(payload)
             title, body, choices, questions, submit_choice, skip_choice = self._permission_request_spec(
                 tool_name, tool_input, allow_auto_mode=allow_auto,
             )
@@ -1263,17 +1237,12 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 if tool_use_id and sub_agent_id in self.subagents:
                     tkey = "tool-" + tool_use_id
                     next_status = "cancelled" if is_interrupt else ("failed" if event_name == "PostToolUseFailure" else "completed")
-                    resp = payload.get("tool_response")
-                    out_txt = ""
-                    if isinstance(resp, dict):
-                        out_txt = resp.get("stdout") or resp.get("output") or resp.get("text") or ""
-                    elif isinstance(resp, str):
-                        out_txt = resp
+                    out_txt = _extract_tool_response_text(payload.get("tool_response"))
                     with self.lock:
                         bucket = self._subagent_hook_tools.get(sub_agent_id)
                         if bucket and tkey in bucket:
                             updates = {"status": next_status, "completedAtMs": int(time.time() * 1000)}
-                            if isinstance(out_txt, str) and out_txt and not bucket[tkey].get("outcome"):
+                            if out_txt and not bucket[tkey].get("outcome"):
                                 updates["outcome"] = out_txt
                             bucket[tkey] = {**bucket[tkey], **updates}
                     self._sync_subagent_transcripts()
@@ -1288,13 +1257,8 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                     if next_status == "failed" and old.get("kind") == "task_plan":
                         updates["kind"] = "tool"
                     self.row({**old, **updates})
-                resp = payload.get("tool_response")
-                out_txt = ""
-                if isinstance(resp, dict):
-                    out_txt = resp.get("stdout") or resp.get("output") or resp.get("text") or ""
-                elif isinstance(resp, str):
-                    out_txt = resp
-                self._handle_claude_plan_result(key, tool_use_id, out_txt if isinstance(out_txt, str) else "", event_name == "PostToolUseFailure")
+                out_txt = _extract_tool_response_text(payload.get("tool_response"))
+                self._handle_claude_plan_result(key, tool_use_id, out_txt, event_name == "PostToolUseFailure")
             if event_name == "PostToolUse" and tool_name in ("Agent", "Task") and tool_use_id:
                 resp = payload.get("tool_response")
                 linked_id = (resp.get("agentId") or resp.get("agent_id")) if isinstance(resp, dict) else None
@@ -1482,18 +1446,6 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             raise Rejected(tr("审批不存在或已过期", "Approval request does not exist or has expired"))
         self.answered(req_id)
         return {}
-
-    def validate_prompt(self, p):
-        super().validate_prompt(p)
-        if len(p.get("skills", [])) > 1:
-            raise Rejected(tr("Claude Code 每条消息最多选择一个 Skill", "Claude Code allows at most one skill per message"))
-        if any(k not in {s["id"] for s in self.data["skills"]} for k in p.get("skills", [])):
-            raise Rejected(tr("Skill 不在原生目录中", "Skill is not in the native catalog"))
-        if not p.get("skills") and p.get("text", "").lstrip().split(maxsplit=1)[0] in ("/clear", "/reset", "/new"):
-            raise Rejected(tr(
-                "此原生命令会更换会话 ID；请使用 GUI 新建会话，保留当前会话的身份与历史",
-                "This native command replaces the session ID; start a new session in GUI to preserve current identity and history",
-            ))
 
     def prompt(self, p):
         body = p["text"]

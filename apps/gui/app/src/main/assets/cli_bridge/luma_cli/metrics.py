@@ -111,7 +111,7 @@ def percentage(part, whole):
     value = (Decimal(str(part)) * 100 / Decimal(str(whole))).quantize(Decimal('.1'), rounding=ROUND_HALF_UP)
     return format(value, 'f')
 
-def _clean_model_name(model: Any) -> str:
+def _unwrap_model_string(model: Any) -> str:
     if isinstance(model, (list, tuple)) and model:
         model = model[-1]
     if not isinstance(model, str):
@@ -125,6 +125,12 @@ def _clean_model_name(model: Any) -> str:
                 m = parsed[-1].strip()
         except Exception:
             pass
+    return m
+
+def _clean_model_name(model: Any) -> str:
+    m = _unwrap_model_string(model)
+    if not m:
+        return ''
     if '/' in m:
         m = m.split('/')[-1].strip()
     if m.lower().endswith(':free'):
@@ -134,19 +140,9 @@ def _clean_model_name(model: Any) -> str:
     return m
 
 def _is_explicit_free_model(model: Any) -> bool:
-    if isinstance(model, (list, tuple)) and model:
-        model = model[-1]
-    if not isinstance(model, str):
+    m = _unwrap_model_string(model)
+    if not m:
         return False
-    m = model.strip()
-    if m.startswith('[') and m.endswith(']'):
-        try:
-            import json as _json
-            parsed = _json.loads(m)
-            if isinstance(parsed, list) and parsed and isinstance(parsed[-1], str):
-                m = parsed[-1].strip()
-        except Exception:
-            pass
     low = m.lower()
     return low.endswith(':free') or low.endswith('-free')
 
@@ -250,9 +246,6 @@ def disjoint_cache(usage, keys, label=None):
     label = label or tr('缓存命中', 'Cache hit')
     values = [number(usage.get(k)) for k in keys]
     return [] if any(v is None for v in values) else cache_ratio(values[1], sum(values), label)
-
-def fields(usage, names):
-    return [row(label, count(usage[key])) for key, label in names if number(usage.get(key)) is not None]
 
 def acp_usage(update, model=None):
     resolved_model = model or update.get('model')

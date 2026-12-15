@@ -81,22 +81,14 @@ def _grok_usage_record(
 
 
 def _grok_session_model_from_dir(session_dir: Path) -> str:
-    sig_path = session_dir / "signals.json"
-    if sig_path.is_file():
+    for fname in ("signals.json", "summary.json"):
+        meta_path = session_dir / fname
+        if not meta_path.is_file():
+            continue
         try:
-            sig = json.loads(sig_path.read_text("utf-8"))
-            if isinstance(sig, dict):
-                m = str(sig.get("modelId") or sig.get("model") or sig.get("primaryModelId") or "").strip()
-                if m:
-                    return _normalize_model_id(m)
-        except Exception:
-            pass
-    sum_path = session_dir / "summary.json"
-    if sum_path.is_file():
-        try:
-            sm = json.loads(sum_path.read_text("utf-8"))
-            if isinstance(sm, dict):
-                m = str(sm.get("modelId") or sm.get("model") or sm.get("primaryModelId") or "").strip()
+            obj = json.loads(meta_path.read_text("utf-8"))
+            if isinstance(obj, dict):
+                m = str(obj.get("modelId") or obj.get("model") or obj.get("primaryModelId") or "").strip()
                 if m:
                     return _normalize_model_id(m)
         except Exception:

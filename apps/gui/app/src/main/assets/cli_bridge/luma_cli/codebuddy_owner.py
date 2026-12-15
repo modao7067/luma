@@ -1,14 +1,14 @@
+import json
 import os
 import re
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import time
 from .codebuddy_http import CodeBuddyHttpPeer
 from .i18n import tr
-from .native_owner import NativeOwner, process_start
+from .native_owner import NativeOwner, _terminate_pid, process_start
 from .transport import Rejected, spawn_process
 
 class CodeBuddyOwner(NativeOwner):
@@ -33,7 +33,7 @@ class CodeBuddyOwner(NativeOwner):
         controls=self.session.config.get("codebuddyControls",{})
         if controls.get("permission"):argv += ["--permission-mode",controls["permission"]]
         if controls.get("effort") in ("enabled","disabled"):
-            argv += ["--settings",__import__("json").dumps({"alwaysThinkingEnabled":controls["effort"]=="enabled"})]
+            argv += ["--settings",json.dumps({"alwaysThinkingEnabled":controls["effort"]=="enabled"})]
         elif controls.get("effort"):argv += ["--effort",controls["effort"]]
         env={**os.environ,**(overrides or {}),"CODEBUDDY_GATEWAY_AUTH":"password","CODEBUDDY_GATEWAY_PASSWORD":password,"SERVER__HOST":"127.0.0.1","DISABLE_AUTOUPDATER":"1"}
         if self.session.config.get("browserConfig"):env["LUMA_BROWSER_CONFIG"]=self.session.config["browserConfig"]
@@ -62,16 +62,8 @@ class CodeBuddyOwner(NativeOwner):
             return True
         pid=self.handle.get("pid");start=self.handle.get("processStart")
         if pid and process_start(pid)==start:
-            try: os.kill(pid,signal.SIGTERM)
-            except ProcessLookupError: pass
-            until=time.monotonic()+5
-            while process_start(pid)==start and time.monotonic()<until:time.sleep(.05)
-            if force and process_start(pid)==start:
-                try: os.kill(pid,signal.SIGKILL)
-                except ProcessLookupError: pass
-                until=time.monotonic()+1
-                while process_start(pid)==start and time.monotonic()<until:time.sleep(.05)
-            if not force and process_start(pid)==start:raise OSError(tr("CodeBuddy 原生进程尚未退出", "CodeBuddy native process has not exited"))
+            still_alive=_terminate_pid(pid,start,sigterm_timeout=5,force=force,wait_sigkill=True)
+            if not force and still_alive:raise OSError(tr("CodeBuddy 原生进程尚未退出", "CodeBuddy native process has not exited"))
             proc=getattr(self,"proc",None)
             if proc is not None:
                 try: proc.wait(timeout=1)

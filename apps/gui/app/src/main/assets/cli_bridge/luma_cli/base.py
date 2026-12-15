@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from .i18n import lang_code, tr
 from .transport import Peer, Rejected, Conflict
-from .media import media_blocks, display_content
+from .media import media_blocks
 from .native_owner import non_mcp_background_child_alive
 from .task_plan import copy_task_plan
 
@@ -1127,14 +1127,54 @@ class Session:
         if owner is not None:
             try: owner.stop(force=True)
             except Exception: pass
+        self._unlink_permission_module()
+        self._finalize_closed_state(set_released_attr=False)
+
+    def _owner_bg_release_blocker(self, probe_tag, child_alive_fn=non_mcp_background_child_alive):
+        with self.lock:
+            owner = getattr(self, "owner", None)
+            cand = owner.handle.get("pid") if owner else None
+            pid = cand if isinstance(cand, int) and cand > 0 else None
+        if pid is None:
+            return None
+        return self.cached_snapshot_probe(
+            (probe_tag, pid),
+            lambda: tr("后台子进程仍在运行", "Background subprocess is still running")
+            if child_alive_fn(pid) else None,
+            pending_value=tr("正在确认后台子进程状态", "Checking background subprocess status"),
+        )
+
+    def _rollback_launched_owner(self, launched=True, proc=None, save=True):
+        owner = getattr(self, "owner", None)
+        if not launched or owner is None or self.config.get("creationUnknown"):
+            return False
+        try:
+            owner.stop(force=True)
+            if save:
+                self.save()
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        return True
+
+    def _unlink_permission_module(self):
         temp_mod = getattr(self, "permission_module", None)
         if temp_mod is not None:
             try: temp_mod.unlink(missing_ok=True)
             except OSError: pass
             self.permission_module = None
+
+    def _finalize_closed_state(self, set_released_attr=False):
         with self._probe_lock:
             self._probe_cache.clear()
         with self.lock:
+            if set_released_attr:
+                self.released = True
+                self.peer = None
             self.close_pending = False
             self.close_error = None
             self.pending_requests.clear()
@@ -1160,29 +1200,14 @@ class Session:
             owner = getattr(self, "owner", None)
             if getattr(self, "terminate_on_close", False) and owner is not None:
                 owner.stop()
-            temp_mod = getattr(self, "permission_module", None)
-            if temp_mod is not None:
-                try: temp_mod.unlink(missing_ok=True)
-                except OSError: pass
-                self.permission_module = None
+            self._unlink_permission_module()
         except Exception as exc:
             with self.lock:
                 self.close_error = tr("会话资源释放未完成，请重试释放或使用原记录重新连接完成清理", "Session resource release incomplete; retry release or reconnect with original record to finish cleanup")
                 self.seq += 1
             self.diagnostic("observer-close-failed", exc)
             raise OSError(self.close_error) from exc
-        with self._probe_lock:
-            self._probe_cache.clear()
-        with self.lock:
-            self.released = True
-            self.close_pending = False
-            self.close_error = None
-            self.peer = None
-            self.pending_requests.clear()
-            self.rows.clear(); self.subagents.clear(); self.media_files.clear()
-            self.data.update(connected=False, released=True, models=[], skills=[], mcp=[], metrics=[], taskPlan=None)
-            self.seq += 1
-        reclaim_memory()
+        self._finalize_closed_state(set_released_attr=True)
 
     def event(self, frame): pass
     def refresh(self): return {}

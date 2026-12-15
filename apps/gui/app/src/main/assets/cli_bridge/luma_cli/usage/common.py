@@ -160,7 +160,6 @@ def _normalize_model_id(raw: Any) -> str:
         return "unknown"
     low = m.lower()
     if low.startswith("claude-"):
-        import re
         low = re.sub(r"^claude-([4-9](?:\.\d+)?)-(sonnet|opus|haiku)(.*)$", r"claude-\2-\1\3", low)
         low = re.sub(r"^(claude-(?:sonnet|opus|haiku)-\d+)\.(\d+)(.*)$", r"\1-\2\3", low)
         return low
@@ -168,7 +167,6 @@ def _normalize_model_id(raw: Any) -> str:
 
 
 def _is_variant_endpoint(model_id: str) -> bool:
-    import re
     m = model_id.lower().strip()
     if not m or m in ("unknown", "antigravity-unknown", "gemini-default"):
         return False
@@ -314,7 +312,25 @@ _ACTIVE_PROBE_PROCS: dict[int, subprocess.Popen[Any]] = {}
 _PROBE_RUN_PROCS = threading.local()
 
 
-def _kill_probe_proc(pid: int, proc: subprocess.Popen[Any]) -> None:
+def _kill_probe_proc(
+    pid: int,
+    proc: subprocess.Popen[Any],
+    graceful_timeout: float = 0.0,
+    wait_timeout: float = 0.5,
+) -> None:
+    if graceful_timeout > 0.0:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=graceful_timeout)
+            return
+        except Exception:
+            pass
     try:
         os.killpg(pid, signal.SIGKILL)
     except Exception:
@@ -323,9 +339,53 @@ def _kill_probe_proc(pid: int, proc: subprocess.Popen[Any]) -> None:
         except Exception:
             pass
     try:
-        proc.wait(timeout=0.5)
+        proc.wait(timeout=wait_timeout)
     except Exception:
         pass
+
+
+def _resolve_cli_binary(
+    name: str,
+    home: Path,
+    env_keys: tuple[str, ...] = (),
+    search_paths: tuple[Path, ...] = (),
+) -> str | None:
+    for env_key in env_keys:
+        override = (os.environ.get(env_key) or "").strip()
+        if override:
+            cand = Path(override).expanduser()
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+            return None
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in search_paths:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _collect_recent_files(roots: list[Path] | tuple[Path, ...], pattern: str, cutoff_ms: int) -> set[str]:
+    files: set[str] = set()
+    min_ms = cutoff_ms - 86_400_000
+    for root in roots:
+        if root.is_dir():
+            for path in root.rglob(pattern):
+                try:
+                    if path.stat().st_mtime_ns // 1_000_000 >= min_ms:
+                        files.add(str(path))
+                except OSError:
+                    pass
+    return files
+
+
+def _stringify_record_id(raw: Any, fallback: str) -> str:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return str(raw)
+    return fallback
 
 
 def _register_probe_proc(proc: subprocess.Popen[Any]) -> None:

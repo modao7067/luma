@@ -15,6 +15,7 @@ from ..common import _parse_ts_ms, _read_response_bytes, _safe_float, _safe_int,
 from .store import (
     _format_cooldown_wait,
     _iso_from_epoch_sec,
+    _limit_result,
     _make_window,
     _quota_cooldown_record,
     _quota_cooldown_remaining,
@@ -112,55 +113,39 @@ def _probe_kimi_limits(home: Path) -> dict[str, Any]:
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     auth = _extract_kimi_oauth(home)
     if auth is None:
-        return {
-            "cli": "Kimi Code",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未检测到 Kimi Code 登录凭证", "Kimi Code credentials not detected"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未检测到 Kimi Code 登录凭证", "Kimi Code credentials not detected"),
+        )
     token = str(auth.get("accessToken") or "").strip()
     exp_at = _safe_float(auth.get("expiresAt"))
     if not token or (exp_at is not None and exp_at > 0 and exp_at <= now_sec):
-        return {
-            "cli": "Kimi Code",
-            "planType": "Kimi Code",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr("Kimi Code OAuth 令牌已过期，请在 Kimi Code 中重新登录", "Kimi Code OAuth token expired; sign in again in Kimi Code"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            plan_type="Kimi Code",
+            message=_tr("Kimi Code OAuth 令牌已过期，请在 Kimi Code 中重新登录", "Kimi Code OAuth token expired; sign in again in Kimi Code"),
+        )
 
     cooldown_wait = _quota_cooldown_remaining("kimi", token, now_sec)
     if cooldown_wait > 0:
-        return {
-            "cli": "Kimi Code",
-            "planType": "Kimi Code",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _format_cooldown_wait(cooldown_wait),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            plan_type="Kimi Code",
+            message=_format_cooldown_wait(cooldown_wait),
+        )
 
     safe_base = _validate_http_url(auth.get("baseUrl") or "https://api.kimi.com/coding/v1")
     if safe_base is None:
-        return {
-            "cli": "Kimi Code",
-            "planType": "Kimi Code",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr("Kimi Code 接口地址无效", "Invalid Kimi Code base URL"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            plan_type="Kimi Code",
+            message=_tr("Kimi Code 接口地址无效", "Invalid Kimi Code base URL"),
+        )
     base_url = safe_base.rstrip("/")
     try:
         req = urllib.request.Request(
@@ -307,16 +292,14 @@ def _probe_kimi_limits(home: Path) -> dict[str, Any]:
                         )
                     )
 
-        return {
-            "cli": "Kimi Code",
-            "planType": plan_label,
-            "updatedAt": now_iso,
-            "source": "live",
-            "status": "ok",
-            "message": None,
-            "windows": windows,
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            plan_type=plan_label,
+            source="live",
+            status="ok",
+            windows=windows,
+        )
     except urllib.error.HTTPError as he:
         code = he.code
         hdrs = he.headers
@@ -331,27 +314,14 @@ def _probe_kimi_limits(home: Path) -> dict[str, Any]:
             msg = _tr("Kimi Code OAuth 令牌已失效，请在 Kimi Code 中重新登录", "Kimi Code OAuth token expired; sign in again in Kimi Code")
         else:
             msg = _tr(f"读取 Kimi Code 限额失败：HTTP {code}", f"Failed to read Kimi Code limits: HTTP {code}")
-        return {
-            "cli": "Kimi Code",
-            "planType": "Kimi Code",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": msg,
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result("Kimi Code", now_iso, plan_type="Kimi Code", message=msg)
     except Exception as exc:
-        return {
-            "cli": "Kimi Code",
-            "planType": "Kimi Code",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr(f"读取 Kimi Code 限额失败：{type(exc).__name__}", f"Failed to read Kimi Code limits: {type(exc).__name__}"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Kimi Code",
+            now_iso,
+            plan_type="Kimi Code",
+            message=_tr(f"读取 Kimi Code 限额失败：{type(exc).__name__}", f"Failed to read Kimi Code limits: {type(exc).__name__}"),
+        )
 
 
 def _has_kimi_oauth(home: Path) -> bool:

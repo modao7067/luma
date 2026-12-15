@@ -15,6 +15,7 @@ from ..common import _read_response_bytes, _safe_float, _tr
 from .store import (
     QUOTA_COOLDOWN_DEFAULT_SECONDS,
     _format_cooldown_wait,
+    _limit_result,
     _make_window,
     _quota_cooldown_record,
     _quota_cooldown_remaining,
@@ -116,16 +117,7 @@ def _probe_opencode_limits(home: Path, tokens: list[str] | None = None) -> dict[
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     resolved = tokens if tokens is not None else _read_opencode_go_tokens(home)
     if not resolved:
-        return {
-            "cli": "OpenCode",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": None,
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result("OpenCode", now_iso, status="unconfigured")
 
     try:
         body: Any = None
@@ -138,16 +130,12 @@ def _probe_opencode_limits(home: Path, tokens: list[str] | None = None) -> dict[
             else:
                 candidates.append(tok)
         if not candidates:
-            return {
-                "cli": "OpenCode",
-                "planType": "Go",
-                "updatedAt": now_iso,
-                "source": "unavailable",
-                "status": "error",
-                "message": _format_cooldown_wait(min_cooldown or QUOTA_COOLDOWN_DEFAULT_SECONDS),
-                "windows": [],
-                "credits": None,
-            }
+            return _limit_result(
+                "OpenCode",
+                now_iso,
+                plan_type="Go",
+                message=_format_cooldown_wait(min_cooldown or QUOTA_COOLDOWN_DEFAULT_SECONDS),
+            )
 
         for idx, tok in enumerate(candidates):
             req = urllib.request.Request(
@@ -171,42 +159,20 @@ def _probe_opencode_limits(home: Path, tokens: list[str] | None = None) -> dict[
                     pass
                 if status_code == 429:
                     wait_sec = _quota_cooldown_record("opencode", tok, hdrs, now_sec)
-                    return {
-                        "cli": "OpenCode",
-                        "planType": "Go",
-                        "updatedAt": now_iso,
-                        "source": "unavailable",
-                        "status": "error",
-                        "message": _format_cooldown_wait(wait_sec),
-                        "windows": [],
-                        "credits": None,
-                    }
+                    return _limit_result("OpenCode", now_iso, plan_type="Go", message=_format_cooldown_wait(wait_sec))
                 if status_code in (401, 403) and idx + 1 < len(candidates):
                     continue
                 if status_code == 403:
-                    return {
-                        "cli": "OpenCode",
-                        "planType": None,
-                        "updatedAt": now_iso,
-                        "source": "unavailable",
-                        "status": "unconfigured",
-                        "message": None,
-                        "windows": [],
-                        "credits": None,
-                    }
-                return {
-                    "cli": "OpenCode",
-                    "planType": "Go",
-                    "updatedAt": now_iso,
-                    "source": "unavailable",
-                    "status": "error",
-                    "message": _tr(
+                    return _limit_result("OpenCode", now_iso, status="unconfigured")
+                return _limit_result(
+                    "OpenCode",
+                    now_iso,
+                    plan_type="Go",
+                    message=_tr(
                         f"读取 OpenCode Go 限额失败：HTTP {status_code}",
                         f"Failed to read OpenCode Go limits: HTTP {status_code}",
                     ),
-                    "windows": [],
-                    "credits": None,
-                }
+                )
 
         usage = body.get("usage") if isinstance(body, dict) else None
         if not isinstance(usage, dict):
@@ -231,30 +197,17 @@ def _probe_opencode_limits(home: Path, tokens: list[str] | None = None) -> dict[
         if not windows:
             raise ValueError("No OpenCode Go usage windows")
 
-        return {
-            "cli": "OpenCode",
-            "planType": "Go",
-            "updatedAt": now_iso,
-            "source": "live",
-            "status": "ok",
-            "message": None,
-            "windows": windows,
-            "credits": None,
-        }
+        return _limit_result("OpenCode", now_iso, plan_type="Go", source="live", status="ok", windows=windows)
     except Exception as exc:
-        return {
-            "cli": "OpenCode",
-            "planType": "Go",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr(
+        return _limit_result(
+            "OpenCode",
+            now_iso,
+            plan_type="Go",
+            message=_tr(
                 f"读取 OpenCode Go 限额失败：{type(exc).__name__}",
                 f"Failed to read OpenCode Go limits: {type(exc).__name__}",
             ),
-            "windows": [],
-            "credits": None,
-        }
+        )
 
 
 def _has_opencode_go_auth(home: Path) -> bool:

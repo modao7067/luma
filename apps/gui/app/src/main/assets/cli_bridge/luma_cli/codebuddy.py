@@ -7,7 +7,7 @@ from .acp import AcpSession
 from .base import item, text, image_blocks
 from .i18n import tr
 
-from .transport import Rejected, Conflict
+from .transport import Rejected
 from .metrics import acp_usage, cache_ratio, estimate_cost, number
 from .native_owner import non_mcp_background_child_alive
 from .task_plan import build_task_plan, parse_todo_write
@@ -59,6 +59,18 @@ def _format_checkpoint(params):
     summary = (label or tr("检查点", "Checkpoint")) + (f" · {len(lines)} {tr('个文件', 'files')}" if lines else "") + stats
     return (cp_id or str(len(lines)), summary, "\n".join(lines), bool(lines))
 
+def _validate_question_answers(questions, payload_answers, indexed_fallback=False):
+    answers = {}
+    for index, question in enumerate(questions):
+        ident = (question.get("id") or f"q_{index}") if indexed_fallback else question["id"]
+        values = payload_answers.get(ident, [])
+        if not values or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise Rejected(tr("请回答：", "Please answer: ") + question.get("question", ""))
+        if not question.get("multiSelect") and len(values) != 1:
+            raise Rejected(tr("此问题只能提交一个答案", "Only one answer can be submitted for this question"))
+        answers[ident] = values
+    return answers
+
 class CodeBuddyProjection(AcpSession):
     correlated_delivery = True
     input_evidence_protocol = 1
@@ -100,12 +112,7 @@ class CodeBuddyProjection(AcpSession):
                 allowed=option and option.get("kind") in ("allow_once","allow_always")
                 answers={}
                 if allowed:
-                    for index,question in enumerate(raw["params"]["toolCall"].get("rawInput",{}).get("questions",[])):
-                        ident=question.get("id") or f"q_{index}"
-                        values=payload.get("answers",{}).get(ident,[])
-                        if not values or any(not isinstance(v,str) or not v.strip() for v in values):raise Rejected(tr("请回答：", "Please answer: ")+question.get("question",""))
-                        if not question.get("multiSelect") and len(values)!=1:raise Rejected(tr("此问题只能提交一个答案", "Only one answer can be submitted for this question"))
-                        answers[ident]=values
+                    answers=_validate_question_answers(raw["params"]["toolCall"].get("rawInput",{}).get("questions",[]),payload.get("answers",{}),indexed_fallback=True)
                 elif not option and payload["choice"]!=raw.get("_cancelChoice"):raise Rejected(tr("无效 CodeBuddy 答复选项", "Invalid CodeBuddy answer choice"))
                 raw["_answerDispatched"]=True
                 native_id=self.data["nativeId"]
@@ -118,12 +125,7 @@ class CodeBuddyProjection(AcpSession):
         choice=payload["choice"]
         if choice=="cancel":result={"outcome":"cancelled"}
         elif choice=="submit":
-            answers={}
-            for question in raw["params"]["schema"]["questions"]:
-                values=payload.get("answers",{}).get(question["id"],[])
-                if not values or any(not isinstance(v,str) or not v.strip() for v in values):raise Rejected(tr("请回答：", "Please answer: ")+question.get("question",""))
-                if not question.get("multiSelect") and len(values)!=1:raise Rejected(tr("此问题只能提交一个答案", "Only one answer can be submitted for this question"))
-                answers[question["id"]]=values
+            answers=_validate_question_answers(raw["params"]["schema"]["questions"],payload.get("answers",{}),indexed_fallback=False)
             result={"outcome":"submitted","answers":answers}
         else:raise Rejected(tr("无效 CodeBuddy 答复选项", "Invalid CodeBuddy answer choice"))
         self.peer.send({"jsonrpc":"2.0","id":raw["id"],"result":result});self.answered(payload["id"]);return {}
@@ -450,12 +452,7 @@ class CodeBuddySession(CodeBuddyProjection):
             self.update_model_capabilities()
             self.refresh()
         except Exception:
-            if self._launched_owner and hasattr(self,"owner") and not self.config.get("creationUnknown"):
-                try:
-                    self.owner.stop(force=True)
-                    self.save()
-                except Exception:
-                    pass
+            self._rollback_launched_owner(self._launched_owner)
             raise
         finally:
             self._launched_owner = False
@@ -469,12 +466,7 @@ class CodeBuddySession(CodeBuddyProjection):
             self.peer=self.owner.connect_http(self.event,self.exited,lambda:bool(self.pending_requests))
             self.peer.start_read()
         except Exception:
-            if launched and not self.config.get("creationUnknown"):
-                try:
-                    self.owner.stop(force=True)
-                    self.save()
-                except Exception:
-                    pass
+            if self._rollback_launched_owner(launched):
                 self._launched_owner=False
             raise
 
@@ -522,18 +514,7 @@ class CodeBuddySession(CodeBuddyProjection):
         blocker = super().release_blocker()
         if blocker is not None:
             return blocker
-        with self.lock:
-            owner = getattr(self, "owner", None)
-            cand = owner.handle.get("pid") if owner else None
-            pid = cand if isinstance(cand, int) and cand > 0 else None
-        if pid is None:
-            return None
-        return self.cached_snapshot_probe(
-            ("codebuddy-owner-bg", pid),
-            lambda: tr("后台子进程仍在运行", "Background subprocess is still running")
-            if non_mcp_background_child_alive(pid) else None,
-            pending_value=tr("正在确认后台子进程状态", "Checking background subprocess status"),
-        )
+        return self._owner_bg_release_blocker("codebuddy-owner-bg", non_mcp_background_child_alive)
     def refresh(self):
         result=self.call("_codebuddy.ai/goalControl",{"sessionId":self.data["nativeId"],"action":"snapshot"})
         if result.get("ok") is not True or result.get("applied")!="snapshot" or not isinstance(result.get("runInFlight"),bool):

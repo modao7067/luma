@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import _read_jsonl_incremental
-from ..common import _fnv1a64, _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
+from ..common import _collect_recent_files, _fnv1a64, _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int, _stringify_record_id
 
 def _extract_qoder_usage_buckets(usage: dict[str, Any]) -> tuple[int, int, int, int, int] | None:
     if "promptTokenCount" in usage or "candidatesTokenCount" in usage:
@@ -112,12 +112,7 @@ def _scan_qoder(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list
                     continue
                 seg_dir = sid_dir / "segments"
                 target_dir = seg_dir if seg_dir.is_dir() else sid_dir
-                for path in target_dir.rglob("*.jsonl"):
-                    try:
-                        if path.stat().st_mtime_ns // 1_000_000 >= cutoff_ms - 86_400_000:
-                            files.append(str(path))
-                    except OSError:
-                        pass
+                files.extend(_collect_recent_files((target_dir,), "*.jsonl", cutoff_ms))
 
     cur_fp_id = ""
 
@@ -152,12 +147,7 @@ def _scan_qoder(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list
             uncached, c_read, c_write, out_tok, reason = buckets
             model = _normalize_model_id(raw_model)
             raw_rid = obj.get("request_id") or data.get("request_id")
-            if isinstance(raw_rid, str) and raw_rid.strip():
-                req_id = raw_rid.strip()
-            elif isinstance(raw_rid, (int, float)) and not isinstance(raw_rid, bool):
-                req_id = str(raw_rid)
-            else:
-                req_id = f"{cur_fp_id}:{_safe_int(state.get('_line_offset'))}:{ts}:{model}"
+            req_id = _stringify_record_id(raw_rid, f"{cur_fp_id}:{_safe_int(state.get('_line_offset'))}:{ts}:{model}")
             return {
                 "cli": "Qoder CLI",
                 "model": model,
@@ -189,12 +179,7 @@ def _scan_qoder(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list
         uncached, c_read, c_write, out_tok, reason = buckets
         model = _normalize_model_id(raw_model)
         raw_mid = msg.get("id") or obj.get("requestId") or obj.get("uuid")
-        if isinstance(raw_mid, str) and raw_mid.strip():
-            msg_id = raw_mid.strip()
-        elif isinstance(raw_mid, (int, float)) and not isinstance(raw_mid, bool):
-            msg_id = str(raw_mid)
-        else:
-            msg_id = f"{cur_fp_id}:{_safe_int(state.get('_line_offset'))}:{ts}:{model}"
+        msg_id = _stringify_record_id(raw_mid, f"{cur_fp_id}:{_safe_int(state.get('_line_offset'))}:{ts}:{model}")
         return {
             "cli": "Qoder CLI",
             "model": model,

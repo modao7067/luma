@@ -7,28 +7,27 @@ from .base import Session, item, text, image_blocks, parse_ts_ms
 from .i18n import tr
 from .transport import Rejected
 from .metrics import acp_usage
-from .media import display_content, display_object, display_tool_output, format_diff_block, is_json_fallback_output
-from .task_plan import build_task_plan, parse_acp_plan
+from .media import format_diff_block, resolve_tool_outcome
+from .task_plan import build_task_plan, parse_acp_plan, parse_json_object
 
 def _now_ms():
     return int(time.time() * 1000)
 
 def _single_line_json_dict(value):
-    if isinstance(value, dict):
-        return json.dumps(value, ensure_ascii=False), dict(value)
-    if isinstance(value, str):
-        s = value.strip()
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                return json.dumps(parsed, ensure_ascii=False), parsed
-    return "", None
+    parsed = parse_json_object(value)
+    if parsed is None:
+        return "", None
+    return json.dumps(parsed, ensure_ascii=False), dict(parsed)
 
-def _format_permission_diff(block):
-    return format_diff_block(block)
+def _coerce_form_value(kind, items, allow_bool_literals=False):
+    if kind == "array": return items
+    if kind == "boolean":
+        allowed = ("true", "false", True, False) if allow_bool_literals else ("true", "false")
+        if items[0] not in allowed: raise ValueError()
+        return items[0] in ("true", True) if allow_bool_literals else items[0] == "true"
+    if kind == "integer": return int(items[0])
+    if kind == "number": return float(items[0])
+    return items[0]
 
 class AcpSession(Session):
     input_evidence_protocol = 1
@@ -67,24 +66,19 @@ class AcpSession(Session):
         preauth = self._take_preauthenticated_acp()
         if preauth is not None:
             info = preauth
-            self.initialize_info = info
-            if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
-            caps = info.get("agentCapabilities", {})
-            meta = info.get("_meta", {})
-            self.native_caps = caps
-            self.commands = meta.get("availableCommands", [])
         else:
             self.start(self.argv)
             client_caps = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
             if self.supports_forms: client_caps["elicitation"] = {"form": {}}
             info = self.call("initialize", {"protocolVersion": 1, "clientInfo": {"name": "luma", "version": "1"},
                                             "clientCapabilities": client_caps})
-            self.initialize_info = info
-            if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
-            caps = info.get("agentCapabilities", {})
-            meta = info.get("_meta", {})
-            self.native_caps = caps
-            self.commands = meta.get("availableCommands", [])
+        self.initialize_info = info
+        if info.get("protocolVersion") != 1: raise Rejected(tr("不兼容的 ACP 版本", "Incompatible ACP version"))
+        caps = info.get("agentCapabilities", {})
+        meta = info.get("_meta", {})
+        self.native_caps = caps
+        self.commands = meta.get("availableCommands", [])
+        if preauth is None:
             self.authenticate(info)
         args = {"cwd": self.config["cwd"], "mcpServers": []}
         native = self.config.get("nativeId")
@@ -331,15 +325,9 @@ class AcpSession(Session):
                                 media_items.append(res)
                     if media_items or has_content:
                         changes["media"] = media_items
-                    if has_content and has_raw:
-                        changes["outcome"] = display_tool_output(u["content"], u["rawOutput"])
-                    elif has_content:
-                        changes["outcome"] = display_tool_output(u["content"], None)
-                    else:
-                        raw_text = display_tool_output(None, u["rawOutput"])
-                        prev_out = old.get("outcome", "")
-                        if raw_text and (not prev_out or not is_json_fallback_output(u["rawOutput"], raw_text)):
-                            changes["outcome"] = raw_text
+                    outcome = resolve_tool_outcome(u, old.get("outcome", ""))
+                    if outcome is not None:
+                        changes["outcome"] = outcome
                 self.row({**old, **changes})
             elif kind == "config_option_update": self.apply_options(u.get("configOptions", []))
             elif kind == "current_mode_update":
@@ -416,7 +404,7 @@ class AcpSession(Session):
                         has_diff = True
                         if not first_diff_path and isinstance(c.get("path"), str):
                             first_diff_path = c["path"].strip()
-                        formatted = _format_permission_diff(c)
+                        formatted = format_diff_block(c)
                         if formatted:
                             parts.append(formatted)
                     elif isinstance(c, dict) and c.get("type") == "content":
@@ -628,13 +616,7 @@ class AcpSession(Session):
                             continue
                         if matched:
                             try:
-                                if kind == "array": values[key] = matched
-                                elif kind == "boolean":
-                                    if matched[0] not in ("true", "false", True, False): raise ValueError()
-                                    values[key] = matched[0] in ("true", True)
-                                elif kind == "integer": values[key] = int(matched[0])
-                                elif kind == "number": value = float(matched[0]); values[key] = value
-                                else: values[key] = matched[0]
+                                values[key] = _coerce_form_value(kind, matched, allow_bool_literals=True)
                             except ValueError:
                                 raise Rejected(tr("回答格式无效：", "Invalid answer format: ") + spec.get("title", key)) from None
                         if free_text:
@@ -644,13 +626,7 @@ class AcpSession(Session):
                             if key in required_keys: raise Rejected(tr("请回答：", "Please answer: ") + spec.get("title", key))
                             continue
                         try:
-                            if kind == "array": value = entries
-                            elif kind == "boolean":
-                                if entries[0] not in ("true", "false"): raise ValueError()
-                                value = entries[0] == "true"
-                            elif kind == "integer": value = int(entries[0])
-                            elif kind == "number": value = float(entries[0])
-                            else: value = entries[0]
+                            value = _coerce_form_value(kind, entries, allow_bool_literals=False)
                         except ValueError:
                             raise Rejected(tr("回答格式无效：", "Invalid answer format: ") + spec.get("title", key)) from None
                         values[key] = value

@@ -49,31 +49,34 @@ class KimiWebHttp:
                 None if body is None else json.dumps(body, ensure_ascii=False).encode(),
                 headers)
             response = connection.getresponse()
-            raw = response.read(MAX_RESPONSE + 1)
-            if len(raw) > MAX_RESPONSE:
-                raise ValueError(tr("Kimi Web 响应过大", "Kimi Web response too large"))
-            if binary and response.status == 200:
-                return raw, response.getheader("Content-Type", "application/octet-stream")
-            if response.status == 204 and not raw:
-                return {}
-            if response.status >= 500:
-                raise ConnectionError(tr("Kimi Web 服务错误，结果需同步", "Kimi Web server error; resync required"))
-            try:
-                result = json.loads(raw)
-            except ValueError as error:
-                if not 200 <= response.status < 300:
-                    detail = raw.decode("utf-8", errors="replace").strip()
-                    raise KimiWebRejected(response.status, detail or ("Kimi Web HTTP " + str(response.status)), status=response.status) from error
-                raise
-            if not isinstance(result, dict):
-                if not 200 <= response.status < 300:
-                    raise KimiWebRejected(response.status, "Kimi Web HTTP " + str(response.status), status=response.status)
-                raise ValueError(tr("Kimi Web 响应格式无效", "Invalid Kimi Web response format"))
-            if not 200 <= response.status < 300 or result.get("code") != 0:
-                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)), status=response.status)
-            return result["data"]
+            return self._parse_response(response, binary=binary, allow_no_content=True)
         finally:
             connection.close()
+
+    def _parse_response(self, response, binary=False, allow_no_content=False):
+        raw = response.read(MAX_RESPONSE + 1)
+        if len(raw) > MAX_RESPONSE:
+            raise ValueError(tr("Kimi Web 响应过大", "Kimi Web response too large"))
+        if binary and response.status == 200:
+            return raw, response.getheader("Content-Type", "application/octet-stream")
+        if allow_no_content and response.status == 204 and not raw:
+            return {}
+        if response.status >= 500:
+            raise ConnectionError(tr("Kimi Web 服务错误，结果需同步", "Kimi Web server error; resync required"))
+        try:
+            result = json.loads(raw)
+        except ValueError as error:
+            if not 200 <= response.status < 300:
+                detail = raw.decode("utf-8", errors="replace").strip()
+                raise KimiWebRejected(response.status, detail or ("Kimi Web HTTP " + str(response.status)), status=response.status) from error
+            raise
+        if not isinstance(result, dict):
+            if not 200 <= response.status < 300:
+                raise KimiWebRejected(response.status, "Kimi Web HTTP " + str(response.status), status=response.status)
+            raise ValueError(tr("Kimi Web 响应格式无效", "Invalid Kimi Web response format"))
+        if not 200 <= response.status < 300 or result.get("code") != 0:
+            raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)), status=response.status)
+        return result["data"]
 
     def upload_file(self, filename, mime_type, content):
         safe_name = re.sub(r'[\r\n"\\]', "_", filename or "") or "image"
@@ -89,25 +92,7 @@ class KimiWebHttp:
             connection.request("POST", "/api/v1/files", head + content + tail,
                 {"Authorization": "Bearer " + self.token, "Content-Type": f"multipart/form-data; boundary={boundary}"})
             response = connection.getresponse()
-            raw = response.read(MAX_RESPONSE + 1)
-            if len(raw) > MAX_RESPONSE:
-                raise ValueError(tr("Kimi Web 响应过大", "Kimi Web response too large"))
-            if response.status >= 500:
-                raise ConnectionError(tr("Kimi Web 服务错误，结果需同步", "Kimi Web server error; resync required"))
-            try:
-                result = json.loads(raw)
-            except ValueError as error:
-                if not 200 <= response.status < 300:
-                    detail = raw.decode("utf-8", errors="replace").strip()
-                    raise KimiWebRejected(response.status, detail or ("Kimi Web HTTP " + str(response.status)), status=response.status) from error
-                raise
-            if not isinstance(result, dict):
-                if not 200 <= response.status < 300:
-                    raise KimiWebRejected(response.status, "Kimi Web HTTP " + str(response.status), status=response.status)
-                raise ValueError(tr("Kimi Web 响应格式无效", "Invalid Kimi Web response format"))
-            if not 200 <= response.status < 300 or result.get("code") != 0:
-                raise KimiWebRejected(result.get("code", response.status), result.get("msg", "Kimi Web HTTP " + str(response.status)), status=response.status)
-            return result["data"]
+            return self._parse_response(response)
         finally:
             connection.close()
 

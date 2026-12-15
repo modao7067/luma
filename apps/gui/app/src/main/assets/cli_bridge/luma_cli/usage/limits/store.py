@@ -48,6 +48,29 @@ def _make_window(
     }
 
 
+def _limit_result(
+    cli: str,
+    updated_at: str,
+    *,
+    plan_type: str | None = None,
+    source: str = "unavailable",
+    status: str = "error",
+    message: str | None = None,
+    windows: list[dict[str, Any]] | None = None,
+    credits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "cli": cli,
+        "planType": plan_type,
+        "updatedAt": updated_at,
+        "source": source,
+        "status": status,
+        "message": message,
+        "windows": list(windows) if windows else [],
+        "credits": credits,
+    }
+
+
 QUOTA_COOLDOWN_DEFAULT_SECONDS = 300
 
 

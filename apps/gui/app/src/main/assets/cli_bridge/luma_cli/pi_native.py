@@ -126,12 +126,7 @@ class PiNativeSession(PiSession):
             self.peer = self.owner.connect(self.event, self.exited)
             self.peer.start_read()
         except Exception:
-            if launched_owner and not self.config.get("creationUnknown"):
-                try:
-                    self.owner.stop(force=True)
-                    self.save()
-                except Exception:
-                    pass
+            if self._rollback_launched_owner(launched_owner):
                 self._launched_owner = False
             raise
 
@@ -143,12 +138,7 @@ class PiNativeSession(PiSession):
         try:
             super().connect()
         except Exception:
-            if self._launched_owner and hasattr(self, "owner") and not self.config.get("creationUnknown"):
-                try:
-                    self.owner.stop(force=True)
-                    self.save()
-                except Exception:
-                    pass
+            self._rollback_launched_owner(self._launched_owner)
             raise
         finally:
             self._launched_owner = False

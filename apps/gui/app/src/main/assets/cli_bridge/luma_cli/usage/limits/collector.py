@@ -28,6 +28,7 @@ from .store import (
     LIMITS_CACHE_TTL_SECONDS,
     _build_historical_limit_result,
     _has_limit_snapshot_data,
+    _limit_result,
     _load_limit_snapshots_archive,
     _lookup_limit_snapshot,
     _normalize_limit_snapshot_entry,
@@ -111,32 +112,22 @@ def collect_limits(fresh: bool = False, probe_timeout: float = 20.0) -> dict[str
         for name, _ in active_probes:
             if name not in task_res:
                 timed_out = True
-                results_map[name] = {
-                    "cli": name,
-                    "planType": None,
-                    "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "source": "unavailable",
-                    "status": "error",
-                    "message": _tr("实时限额探测超时，请检查网络后刷新重试", "Live limit probe timed out; check network and refresh"),
-                    "windows": [],
-                    "credits": None,
-                }
+                results_map[name] = _limit_result(
+                    name,
+                    dt.datetime.now(dt.timezone.utc).isoformat(),
+                    message=_tr("实时限额探测超时，请检查网络后刷新重试", "Live limit probe timed out; check network and refresh"),
+                )
             else:
                 ok, val = task_res[name]
                 if ok:
                     results_map[name] = val
                 else:
                     exc_name = str(val or "Exception")
-                    results_map[name] = {
-                        "cli": name,
-                        "planType": None,
-                        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-                        "source": "unavailable",
-                        "status": "error",
-                        "message": _tr(f"探测异常：{exc_name}", f"Probe error: {exc_name}"),
-                        "windows": [],
-                        "credits": None,
-                    }
+                    results_map[name] = _limit_result(
+                        name,
+                        dt.datetime.now(dt.timezone.utc).isoformat(),
+                        message=_tr(f"探测异常：{exc_name}", f"Probe error: {exc_name}"),
+                    )
         if timed_out:
             with common._PROBE_PGIDS_LOCK:
                 run_state["cancelled"] = True

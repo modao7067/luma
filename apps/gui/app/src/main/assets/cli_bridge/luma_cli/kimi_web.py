@@ -270,16 +270,20 @@ class KimiWebSession(Session):
             query["before_ordinal"] = first_ord
         return {"turns": turns}
 
+    @staticmethod
+    def _enable_peer_turns_api(peer):
+        enable = getattr(peer, "enable_turns_api", None)
+        if callable(enable):
+            enable()
+        elif hasattr(peer, "uses_turns_api"):
+            peer.uses_turns_api = True
+
     def fetch_snapshot(self, agent="main"):
         gateway = getattr(self, "gateway", None)
         peer = getattr(self, "peer", None)
         if getattr(gateway, "uses_turns_api", False) is True:
             if peer is not None and getattr(peer, "uses_turns_api", None) is False:
-                enable = getattr(peer, "enable_turns_api", None)
-                if callable(enable):
-                    enable()
-                elif hasattr(peer, "uses_turns_api"):
-                    peer.uses_turns_api = True
+                self._enable_peer_turns_api(peer)
             return self.turns_transcript(agent)
         try:
             return self.transcript(agent)
@@ -289,11 +293,7 @@ class KimiWebSession(Session):
             if gateway is not None:
                 gateway.uses_turns_api = True
             if peer is not None:
-                enable = getattr(peer, "enable_turns_api", None)
-                if callable(enable):
-                    enable()
-                elif hasattr(peer, "uses_turns_api"):
-                    peer.uses_turns_api = True
+                self._enable_peer_turns_api(peer)
             return self.turns_transcript(agent)
 
     def _resolve_turn_attachment(self, att):
@@ -470,27 +470,9 @@ class KimiWebSession(Session):
                         inp = raw_input if isinstance(raw_input, dict) else {}
                         disp = frame.get("display")
                         out_text = display_content(frame.get("output"))
-                        row_kind = "tool"
-                        if not prefix and tname == "TodoList" and state == "completed":
-                            ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input if raw_input is not None else frame.get("inputText"))
-                            if ok_todo:
-                                row_kind = "task_plan"
-                                if not is_read:
-                                    latest_plan = build_task_plan(
-                                        "kimiTodo",
-                                        todo_entries,
-                                        user_ordinal,
-                                        turn_id=turn_id,
-                                        source_item_id=ident,
-                                    )
-                                elif todo_entries and latest_plan is None:
-                                    latest_plan = build_task_plan(
-                                        "kimiTodo",
-                                        todo_entries,
-                                        user_ordinal,
-                                        turn_id=turn_id,
-                                        source_item_id=ident,
-                                    )
+                        row_kind, latest_plan = self._maybe_project_todo_plan(
+                            prefix, tname, state, disp, raw_input, frame.get("inputText"), user_ordinal, turn_id, ident, latest_plan
+                        )
                         rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind=row_kind,
                             toolName=tname, toolKind=_web_tool_kind(tname, disp),
                             input=json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else frame.get("inputText", ""),
@@ -500,18 +482,7 @@ class KimiWebSession(Session):
                             tc_id = frame.get("toolCallId") or ""
                             if tc_id:
                                 tool_frames[tc_id] = {"itemId": ident, "turnId": turn_id, "input": inp}
-                            out_meta = _parse_agent_output(out_text) if tname in ("Agent", "Task", "AgentSwarm") and out_text else {}
-                            ref_ids = [r["agentId"] for r in (frame.get("agentRefs") or []) if isinstance(r, dict) and r.get("agentId")]
-                            if out_meta.get("agent_id") and out_meta["agent_id"] not in ref_ids:
-                                ref_ids.append(out_meta["agent_id"])
-                            for aid in ref_ids:
-                                agent_anchors[aid] = {
-                                    "itemId": ident,
-                                    "turnId": turn_id,
-                                    "role": out_meta.get("actual_subagent_type") or inp.get("subagent_type", ""),
-                                    "task": inp.get("description") or inp.get("prompt", ""),
-                                    "detail": out_meta.get("summary", ""),
-                                }
+                            self._record_agent_anchors(agent_anchors, tname, inp, out_text, frame.get("agentRefs"), ident, turn_id)
                     elif kind == "notice":
                         rows[ident] = item(ident, "tool", frame["message"], kind="notice", status="completed", turnId=turn_id)
             if turn.get("error"):
@@ -522,6 +493,44 @@ class KimiWebSession(Session):
             self._last_agent_anchors = agent_anchors
             self._last_task_plan = latest_plan
         return rows
+
+    @staticmethod
+    def _maybe_project_todo_plan(prefix, tname, state, disp, raw_input, input_text, user_ordinal, turn_id, ident, latest_plan):
+        if prefix or tname != "TodoList" or state != "completed":
+            return "tool", latest_plan
+        ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input if raw_input is not None else input_text)
+        if not ok_todo:
+            return "tool", latest_plan
+        if not is_read or (todo_entries and latest_plan is None):
+            latest_plan = build_task_plan(
+                "kimiTodo",
+                todo_entries,
+                user_ordinal,
+                turn_id=turn_id,
+                source_item_id=ident,
+            )
+        return "task_plan", latest_plan
+
+    @staticmethod
+    def _record_agent_anchors(agent_anchors, tname, inp, out_text, raw_refs, ident, turn_id):
+        out_meta = _parse_agent_output(out_text) if tname in ("Agent", "Task", "AgentSwarm") and out_text else {}
+        ref_ids = [
+            aid
+            for r in (raw_refs or [])
+            if isinstance(r, dict)
+            for aid in (r.get("agent_id") or r.get("agentId"),)
+            if aid
+        ]
+        if out_meta.get("agent_id") and out_meta["agent_id"] not in ref_ids:
+            ref_ids.append(out_meta["agent_id"])
+        for aid in ref_ids:
+            agent_anchors[aid] = {
+                "itemId": ident,
+                "turnId": turn_id,
+                "role": out_meta.get("actual_subagent_type") or inp.get("subagent_type", ""),
+                "task": inp.get("description") or inp.get("prompt", ""),
+                "detail": out_meta.get("summary", ""),
+            }
 
     @staticmethod
     def _turn_state(turn):
@@ -598,27 +607,9 @@ class KimiWebSession(Session):
                     inp = raw_input if isinstance(raw_input, dict) else {}
                     disp = it.get("display")
                     out_text = display_content(it.get("output"))
-                    row_kind = "tool"
-                    if not prefix and tname == "TodoList" and state == "completed":
-                        ok_todo, todo_entries, is_read = parse_kimi_todo(disp, raw_input if raw_input is not None else it.get("input_text"))
-                        if ok_todo:
-                            row_kind = "task_plan"
-                            if not is_read:
-                                latest_plan = build_task_plan(
-                                    "kimiTodo",
-                                    todo_entries,
-                                    user_ordinal,
-                                    turn_id=turn_id,
-                                    source_item_id=ident,
-                                )
-                            elif todo_entries and latest_plan is None:
-                                latest_plan = build_task_plan(
-                                    "kimiTodo",
-                                    todo_entries,
-                                    user_ordinal,
-                                    turn_id=turn_id,
-                                    source_item_id=ident,
-                                )
+                    row_kind, latest_plan = self._maybe_project_todo_plan(
+                        prefix, tname, state, disp, raw_input, it.get("input_text"), user_ordinal, turn_id, ident, latest_plan
+                    )
                     tool_media = self._resolve_tool_media(it.get("media"))
                     rows[ident] = item(ident, "tool", _web_tool_label(tname, inp, disp), kind=row_kind,
                         toolName=tname, toolKind=_web_tool_kind(tname, disp),
@@ -628,22 +619,7 @@ class KimiWebSession(Session):
                         status=state, turnId=turn_id, timestampMs=it_start, completedAtMs=done_ms)
                     if not prefix:
                         tool_frames[it["item_id"]] = {"itemId": ident, "turnId": turn_id, "input": inp, "display": disp}
-                        out_meta = _parse_agent_output(out_text) if tname in ("Agent", "Task", "AgentSwarm") and out_text else {}
-                        ref_ids = [
-                            r.get("agent_id") or r.get("agentId")
-                            for r in (it.get("agent_refs") or [])
-                            if isinstance(r, dict) and (r.get("agent_id") or r.get("agentId"))
-                        ]
-                        if out_meta.get("agent_id") and out_meta["agent_id"] not in ref_ids:
-                            ref_ids.append(out_meta["agent_id"])
-                        for aid in ref_ids:
-                            agent_anchors[aid] = {
-                                "itemId": ident,
-                                "turnId": turn_id,
-                                "role": out_meta.get("actual_subagent_type") or inp.get("subagent_type", ""),
-                                "task": inp.get("description") or inp.get("prompt", ""),
-                                "detail": out_meta.get("summary", ""),
-                            }
+                        self._record_agent_anchors(agent_anchors, tname, inp, out_text, it.get("agent_refs"), ident, turn_id)
                 elif itype == "notification":
                     msg = "\n".join(p for p in (it.get("title", ""), it.get("body", "")) if p).strip()
                     if msg:

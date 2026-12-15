@@ -13,9 +13,21 @@ from pathlib import Path
 
 try:
     from .i18n import tr
+    from .usage.common import (
+        _SameOriginRedirectHandler,
+        _is_trusted_deepseek_origin,
+        _url_origin,
+    )
 except ImportError:
-    def tr(zh: str, en: str) -> str:
-        return zh if os.environ.get("LUMA_LANG", "zh").strip().lower().startswith("zh") else en
+    _pkg_root = str(Path(__file__).absolute().parents[1])
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+    from luma_cli.i18n import tr
+    from luma_cli.usage.common import (
+        _SameOriginRedirectHandler,
+        _is_trusted_deepseek_origin,
+        _url_origin,
+    )
 
 TIMEOUT = 4
 MAX_RESPONSE_BYTES = 1_048_576
@@ -58,27 +70,6 @@ def _account_token(text: str) -> tuple[str, str]:
             issuer = origin.group(1).strip("'\"").rstrip("/")
     return token, issuer or "https://platform.deepseek.com"
 
-def _url_origin(url: str) -> tuple[str, str, int] | None:
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return None
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        return None
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return None
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return (scheme, host, port)
-
 def _validate_url(url: str) -> str:
     if not isinstance(url, str):
         raise ValueError("Invalid URL scheme")
@@ -99,47 +90,6 @@ def _validate_url(url: str) -> str:
     if scheme == "http" and origin[1] not in LOOPBACK_HOSTS:
         raise ValueError("Invalid URL scheme")
     return cleaned
-
-def _is_trusted_deepseek_origin(url: str) -> bool:
-    if not isinstance(url, str):
-        return False
-    cleaned = url.strip()
-    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
-        return False
-    try:
-        parsed = urllib.parse.urlparse(cleaned)
-    except Exception:
-        return False
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        return False
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return False
-    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
-        return False
-    try:
-        port = parsed.port
-    except ValueError:
-        return False
-    if port not in (None, 443):
-        return False
-    host = (parsed.hostname or "").lower()
-    if host == "platform.deepseek.com":
-        return True
-    return host.endswith(".deepseek.com") and len(host) > len(".deepseek.com") and not host.startswith(".") and ".." not in host
-
-class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        src_origin = _url_origin(req.full_url)
-        dst_origin = _url_origin(newurl)
-        if src_origin is None or dst_origin is None or src_origin != dst_origin:
-            raise urllib.error.HTTPError(
-                req.full_url,
-                code,
-                f"Blocked cross-origin redirect ({code})",
-                headers,
-                fp,
-            )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def _open_url(request: urllib.request.Request, timeout: float = TIMEOUT):
     opener = urllib.request.build_opener(_SameOriginRedirectHandler())
@@ -237,23 +187,20 @@ def _account(text: str) -> dict:
 def money(currency: str, value: str) -> str:
     return _money(currency, value)
 
-def official_rows(official: dict) -> list[dict]:
-    base_label = tr("API Key 余额", "API key balance")
-    if official.get("status") != "ready":
+def _balance_rows(result: dict, base_label: str) -> list[dict]:
+    if result.get("status") != "ready":
         return [{"label": base_label, "value": tr("不可用", "Unavailable")}]
-    wallets = official.get("wallets") or []
+    wallets = result.get("wallets") or []
     if not wallets:
         return [{"label": base_label, "value": tr("无钱包", "No wallet")}]
     return [{"label": f"{base_label} · {w.get('currency') or ''}", "value": money(w.get("currency") or "", w.get("total"))}
             for w in wallets]
 
+def official_rows(official: dict) -> list[dict]:
+    return _balance_rows(official, tr("API Key 余额", "API key balance"))
+
 def account_rows(account: dict) -> list[dict]:
-    base_label = tr("账户余额", "Account balance")
-    if account.get("status") != "ready":
-        return [{"label": base_label, "value": tr("不可用", "Unavailable")}]
-    rows = [{"label": f"{base_label} · {w.get('currency') or ''}", "value": money(w.get("currency") or "", w.get("total"))}
-            for w in account.get("wallets") or []]
-    return rows or [{"label": base_label, "value": tr("无钱包", "No wallet")}]
+    return _balance_rows(account, tr("账户余额", "Account balance"))
 
 def rows(official: dict, account: dict) -> list[dict]:
     if account.get("status") == "ready" and account.get("wallets"):
@@ -269,7 +216,8 @@ def account_result() -> dict:
     return _account(_read(_home() / ".credentials.yaml"))
 
 def collect() -> dict:
-    official, account = official_result(), account_result()
+    text = _read(_home() / ".credentials.yaml")
+    official, account = _official(text), _account(text)
     return {"official": official, "account": account, "rows": rows(official, account)}
 
 def main() -> None:

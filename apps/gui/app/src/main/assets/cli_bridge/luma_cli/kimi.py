@@ -10,7 +10,7 @@ from .acp import AcpSession
 from .i18n import tr
 from .kimi_web_transport import resolve_kimi_binary
 from .media import display_content, display_tool_output
-from .task_plan import build_task_plan, parse_kimi_store_todos, parse_kimi_todo
+from .task_plan import build_task_plan, parse_json_object, parse_kimi_store_todos, parse_kimi_todo
 from .transport import Rejected
 
 _TERMINAL_AGENT_STATUSES = {"succeeded", "completed", "failed", "cancelled", "closed", "aborted"}
@@ -64,18 +64,8 @@ def _parse_agent_output(raw):
     return meta
 
 def _parse_json_dict(raw):
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                return {}
-            if isinstance(parsed, dict):
-                return parsed
-    return {}
+    parsed = parse_json_object(raw)
+    return parsed if parsed is not None else {}
 
 def _map_subagent_status(native_status, fallback_tool_status=""):
     raw = (native_status or "").strip().lower()

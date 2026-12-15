@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import os
 import re
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from ..common import (
     _tr,
     _validate_http_url,
 )
+from .store import _limit_result
 
 def _extract_deepseek_auth(home: Path) -> dict[str, str] | None:
     api_key = (os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_KEY") or "").strip()
@@ -64,20 +64,47 @@ def _extract_deepseek_auth(home: Path) -> dict[str, str] | None:
     }
 
 
+def _deepseek_balance_result(
+    items: list[dict[str, Any]],
+    amount_key: str,
+    plan_type: str,
+    now_iso: str,
+) -> dict[str, Any] | None:
+    chosen = (
+        next((x for x in items if (_safe_float(x.get(amount_key)) or 0.0) > 0), None)
+        or next((x for x in items if str(x.get("currency") or "").upper() == "CNY"), None)
+        or (items[0] if items else None)
+    )
+    if chosen is None:
+        return None
+    bal = _safe_float(chosen.get(amount_key)) or 0.0
+    unit = str(chosen.get("currency") or "CNY").upper()
+    return _limit_result(
+        "DeepSeek Harness",
+        now_iso,
+        plan_type=plan_type,
+        source="live",
+        status="ok",
+        credits={
+            "label": _tr("账户余额", "Account balance"),
+            "used": 0.0,
+            "limit": None,
+            "remaining": round(bal, 2),
+            "unit": unit,
+        },
+    )
+
+
 def _probe_deepseek_limits(home: Path) -> dict[str, Any]:
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     auth = _extract_deepseek_auth(home)
     if auth is None:
-        return {
-            "cli": "DeepSeek Harness",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未检测到 DeepSeek 登录凭证", "DeepSeek credentials not detected"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "DeepSeek Harness",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未检测到 DeepSeek 登录凭证", "DeepSeek credentials not detected"),
+        )
 
     last_exc: Exception | None = None
     api_key = auth.get("apiKey") or ""
@@ -94,30 +121,9 @@ def _probe_deepseek_limits(home: Path) -> dict[str, Any]:
             with common._urlopen_auth(req, timeout=4.0) as resp:
                 payload = json.loads(_read_response_bytes(resp).decode("utf-8"))
             infos = [x for x in (payload.get("balance_infos") or []) if isinstance(x, dict)]
-            chosen = (
-                next((x for x in infos if (_safe_float(x.get("total_balance")) or 0.0) > 0), None)
-                or next((x for x in infos if str(x.get("currency") or "").upper() == "CNY"), None)
-                or (infos[0] if infos else None)
-            )
-            if chosen is not None:
-                bal = _safe_float(chosen.get("total_balance")) or 0.0
-                unit = str(chosen.get("currency") or "CNY").upper()
-                return {
-                    "cli": "DeepSeek Harness",
-                    "planType": "API Balance",
-                    "updatedAt": now_iso,
-                    "source": "live",
-                    "status": "ok",
-                    "message": None,
-                    "windows": [],
-                    "credits": {
-                        "label": _tr("账户余额", "Account balance"),
-                        "used": 0.0,
-                        "limit": None,
-                        "remaining": round(bal, 2),
-                        "unit": unit,
-                    },
-                }
+            res = _deepseek_balance_result(infos, "total_balance", "API Balance", now_iso)
+            if res is not None:
+                return res
         except Exception as exc:
             last_exc = exc
 
@@ -139,44 +145,19 @@ def _probe_deepseek_limits(home: Path) -> dict[str, Any]:
                 payload = json.loads(_read_response_bytes(resp).decode("utf-8"))
             biz = ((payload.get("data") or {}).get("biz_data")) if isinstance(payload.get("data"), dict) else None
             wallets = [w for w in ((biz or {}).get("normal_wallets") or []) if isinstance(w, dict)]
-            chosen = (
-                next((w for w in wallets if (_safe_float(w.get("balance")) or 0.0) > 0), None)
-                or next((w for w in wallets if str(w.get("currency") or "").upper() == "CNY"), None)
-                or (wallets[0] if wallets else None)
-            )
-            if chosen is not None:
-                bal = _safe_float(chosen.get("balance")) or 0.0
-                unit = str(chosen.get("currency") or "CNY").upper()
-                return {
-                    "cli": "DeepSeek Harness",
-                    "planType": "DSH Account",
-                    "updatedAt": now_iso,
-                    "source": "live",
-                    "status": "ok",
-                    "message": None,
-                    "windows": [],
-                    "credits": {
-                        "label": _tr("账户余额", "Account balance"),
-                        "used": 0.0,
-                        "limit": None,
-                        "remaining": round(bal, 2),
-                        "unit": unit,
-                    },
-                }
+            res = _deepseek_balance_result(wallets, "balance", "DSH Account", now_iso)
+            if res is not None:
+                return res
         except Exception as exc:
             last_exc = exc
 
     err_name = type(last_exc).__name__ if last_exc is not None else "Unavailable"
-    return {
-        "cli": "DeepSeek Harness",
-        "planType": "DeepSeek",
-        "updatedAt": now_iso,
-        "source": "unavailable",
-        "status": "error",
-        "message": _tr(f"读取 DeepSeek 余额失败：{err_name}", f"Failed to read DeepSeek balance: {err_name}"),
-        "windows": [],
-        "credits": None,
-    }
+    return _limit_result(
+        "DeepSeek Harness",
+        now_iso,
+        plan_type="DeepSeek",
+        message=_tr(f"读取 DeepSeek 余额失败：{err_name}", f"Failed to read DeepSeek balance: {err_name}"),
+    )
 
 
 def _has_deepseek_auth(home: Path) -> bool:

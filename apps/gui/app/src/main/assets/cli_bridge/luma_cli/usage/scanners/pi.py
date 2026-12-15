@@ -5,20 +5,14 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import _read_jsonl_incremental
-from ..common import _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
+from ..common import _collect_recent_files, _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
 
 def _scan_pi(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[dict[str, Any]]:
     cli_name, dot_dir = "pi", ".pi"
     sessions_dir = home / dot_dir / "agent" / "sessions"
     if not sessions_dir.is_dir():
         return []
-    files: set[str] = set()
-    for path in sessions_dir.rglob("*.jsonl"):
-        try:
-            if path.stat().st_mtime_ns // 1_000_000 >= cutoff_ms - 86_400_000:
-                files.add(str(path))
-        except OSError:
-            pass
+    files = _collect_recent_files((sessions_dir,), "*.jsonl", cutoff_ms)
 
     def parse_line(obj: dict[str, Any], _state: dict[str, Any]) -> dict[str, Any] | None:
         if obj.get("type") != "message":

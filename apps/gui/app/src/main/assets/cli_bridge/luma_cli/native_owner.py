@@ -33,9 +33,6 @@ def _read_proc_cmdline_args(pid):
         return []
     return [part.decode("utf-8", "ignore") for part in raw.split(b"\x00") if part]
 
-def _read_proc_cmdline(pid):
-    return " ".join(_read_proc_cmdline_args(pid))
-
 def _cmdline_non_inline_args(args):
     if not args:
         return []
@@ -348,7 +345,7 @@ def pi_process_has_live_subprocesses(pid):
         return True
     return False
 
-def tmux_pi_has_live_subprocesses(command, socket_path):
+def _tmux_has_live_subprocesses(command, socket_path, pane_predicate, child_predicate):
     if not command or not socket_path:
         return False
     try:
@@ -357,22 +354,15 @@ def tmux_pi_has_live_subprocesses(command, socket_path):
         return True
     except (OSError, ValueError):
         return False
-    if not pane_pid or not _is_pi_host_cmdline(pane_pid):
+    if not pane_pid or not pane_predicate(pane_pid):
         return False
-    return pi_process_has_live_subprocesses(pane_pid)
+    return child_predicate(pane_pid)
+
+def tmux_pi_has_live_subprocesses(command, socket_path):
+    return _tmux_has_live_subprocesses(command, socket_path, _is_pi_host_cmdline, pi_process_has_live_subprocesses)
 
 def tmux_pty_has_live_subprocesses(command, socket_path, handle):
-    if not command or not socket_path:
-        return False
-    try:
-        pane_pid, _ = _query_tmux_pane_pid(command, socket_path)
-    except subprocess.TimeoutExpired:
-        return True
-    except (OSError, ValueError):
-        return False
-    if not pane_pid or not _is_expected_tmux_pane(pane_pid, handle):
-        return False
-    return non_mcp_background_child_alive(pane_pid)
+    return _tmux_has_live_subprocesses(command, socket_path, lambda pid: _is_expected_tmux_pane(pid, handle), non_mcp_background_child_alive)
 
 def pty_owner_settled(directory, startup_grace_sec=5):
     if directory is None:
@@ -489,6 +479,19 @@ def recorded_owner_alive(config):
         return result.returncode == 0 and result.stdout.strip() == b"0"
     except (OSError, subprocess.TimeoutExpired): return None
 
+def _terminate_pid(pid, start, sigterm_timeout=5, force=True, wait_sigkill=True):
+    try: os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError: pass
+    until = time.monotonic() + sigterm_timeout
+    while process_start(pid) == start and time.monotonic() < until: time.sleep(.05)
+    if force and process_start(pid) == start:
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        if wait_sigkill:
+            until = time.monotonic() + 1
+            while process_start(pid) == start and time.monotonic() < until: time.sleep(.05)
+    return process_start(pid) == start
+
 def _stop_tmux_pane(command, socket_path, handle, sigterm_timeout=3, force=True, raise_on_alive=False):
     pane_pid, start = _verified_tmux_pane_pid(command, socket_path, handle)
     try:
@@ -497,17 +500,8 @@ def _stop_tmux_pane(command, socket_path, handle, sigterm_timeout=3, force=True,
     except (OSError, subprocess.TimeoutExpired):
         pass
     if pane_pid and start:
-        try: os.kill(pane_pid, signal.SIGTERM)
-        except ProcessLookupError: pass
-        until = time.monotonic() + sigterm_timeout
-        while process_start(pane_pid) == start and time.monotonic() < until: time.sleep(.05)
-        if force and process_start(pane_pid) == start:
-            try: os.kill(pane_pid, signal.SIGKILL)
-            except ProcessLookupError: pass
-            if raise_on_alive:
-                until = time.monotonic() + 1
-                while process_start(pane_pid) == start and time.monotonic() < until: time.sleep(.05)
-        if raise_on_alive and not force and process_start(pane_pid) == start:
+        still_alive = _terminate_pid(pane_pid, start, sigterm_timeout=sigterm_timeout, force=force, wait_sigkill=raise_on_alive)
+        if raise_on_alive and not force and still_alive:
             raise OSError(tr("原生终端宿主进程尚未退出", "Native terminal host process has not exited yet"))
     try:
         subprocess.run([*command, "-S", socket_path, "-f", "/dev/null", "kill-server"],
@@ -530,13 +524,7 @@ def stop_recorded_owner(config):
             locked = grok_lock_leader(_owner_control_socket(handle, directory))
             if locked: pid, start = locked
         if pid and start and process_start(pid) == start:
-            try: os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError: pass
-            until = time.monotonic() + 3
-            while process_start(pid) == start and time.monotonic() < until: time.sleep(.05)
-            if process_start(pid) == start:
-                try: os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError: pass
+            _terminate_pid(pid, start, sigterm_timeout=3, force=True, wait_sigkill=False)
     if directory and not directory.is_symlink():
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -710,15 +698,27 @@ def reap_recorded_owner(config, max_client_idle_sec, idle_tracker=None):
         return False
     kind = handle.get("kind")
     instance_id = handle.get("instanceId")
+    has_tracker_key = idle_tracker is not None and isinstance(instance_id, str) and bool(instance_id)
+    def clear_idle():
+        if has_tracker_key:
+            idle_tracker.pop(instance_id, None)
+    def reap_after_idle_window():
+        if has_tracker_key:
+            since = idle_tracker.setdefault(instance_id, time.monotonic())
+            if time.monotonic() - since < max_client_idle_sec:
+                return False
+            idle_tracker.pop(instance_id, None)
+        elif max_client_idle_sec > 0:
+            return False
+        stop_recorded_owner(config)
+        return recorded_owner_alive(config) is False
     alive = recorded_owner_alive(config)
     if alive is False:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+        clear_idle()
         stop_recorded_owner(config)
         return True
     if foreground_terminal_protects(config):
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+        clear_idle()
         return False
     if alive is True and kind == "grok-leader":
         directory = _owner_directory(handle)
@@ -729,37 +729,18 @@ def reap_recorded_owner(config, max_client_idle_sec, idle_tracker=None):
             if locked:
                 pid, _ = locked
         if not pid or grok_socket_has_client(sock_path, pid) or process_has_children(pid):
-            if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-                idle_tracker.pop(instance_id, None)
+            clear_idle()
             return False
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            since = idle_tracker.setdefault(instance_id, time.monotonic())
-            if time.monotonic() - since < max_client_idle_sec:
-                return False
-            idle_tracker.pop(instance_id, None)
-        elif max_client_idle_sec > 0:
-            return False
-        stop_recorded_owner(config)
-        return recorded_owner_alive(config) is False
+        return reap_after_idle_window()
     elif alive is True and kind == "codebuddy-server":
         pid, start, port = handle.get("pid"), handle.get("processStart"), handle.get("port")
         if not pid or not start or process_start(pid) != start or type(port) is not int or port <= 0:
-            if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-                idle_tracker.pop(instance_id, None)
+            clear_idle()
             return False
         if tcp_port_has_established_client(port) or non_mcp_background_child_alive(pid):
-            if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-                idle_tracker.pop(instance_id, None)
+            clear_idle()
             return False
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            since = idle_tracker.setdefault(instance_id, time.monotonic())
-            if time.monotonic() - since < max_client_idle_sec:
-                return False
-            idle_tracker.pop(instance_id, None)
-        elif max_client_idle_sec > 0:
-            return False
-        stop_recorded_owner(config)
-        return recorded_owner_alive(config) is False
+        return reap_after_idle_window()
     if alive is not True or kind != "tmux":
         return False
     command, term_sock = handle.get("tmuxCommand"), handle.get("terminalSocket")
@@ -768,28 +749,26 @@ def reap_recorded_owner(config, max_client_idle_sec, idle_tracker=None):
     host_kind = _tmux_host_kind(handle)
     ctrl_sock = handle.get("socket") if host_kind == "pi-sdk" else None
     if ctrl_sock and unix_socket_has_connected_client(ctrl_sock):
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+        clear_idle()
         return False
     idle_for = tmux_client_idle_seconds(command, term_sock)
     if idle_for is None or idle_for < max_client_idle_sec:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+        clear_idle()
         return False
     if idle_for == float("inf") and max_client_idle_sec > 0:
-        if idle_tracker is None or not isinstance(instance_id, str) or not instance_id:
+        if not has_tracker_key:
             return False
         since = idle_tracker.setdefault(instance_id, time.monotonic())
         if time.monotonic() - since < max_client_idle_sec:
             return False
-    has_subprocesses = (
-        tmux_pi_has_live_subprocesses(command, term_sock)
-        if host_kind == "pi-sdk"
-        else tmux_pty_has_live_subprocesses(command, term_sock, handle)
-    )
-    if has_subprocesses:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+    def _has_live_subs():
+        return (
+            tmux_pi_has_live_subprocesses(command, term_sock)
+            if host_kind == "pi-sdk"
+            else tmux_pty_has_live_subprocesses(command, term_sock, handle)
+        )
+    if _has_live_subs():
+        clear_idle()
         return False
     directory = _owner_directory(handle)
     if host_kind == "pi-sdk":
@@ -798,34 +777,14 @@ def reap_recorded_owner(config, max_client_idle_sec, idle_tracker=None):
     else:
         grace = min(30, max(1, max_client_idle_sec)) if max_client_idle_sec > 0 else 0
         settled = pty_owner_settled(directory, grace)
-    if not settled:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
-        return False
-    if foreground_terminal_protects(config):
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
-        return False
-    if ctrl_sock and unix_socket_has_connected_client(ctrl_sock):
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+    if not settled or foreground_terminal_protects(config) or (ctrl_sock and unix_socket_has_connected_client(ctrl_sock)):
+        clear_idle()
         return False
     recheck_idle = tmux_client_idle_seconds(command, term_sock)
-    if recheck_idle is None or recheck_idle < max_client_idle_sec:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
+    if recheck_idle is None or recheck_idle < max_client_idle_sec or _has_live_subs():
+        clear_idle()
         return False
-    recheck_subprocesses = (
-        tmux_pi_has_live_subprocesses(command, term_sock)
-        if host_kind == "pi-sdk"
-        else tmux_pty_has_live_subprocesses(command, term_sock, handle)
-    )
-    if recheck_subprocesses:
-        if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-            idle_tracker.pop(instance_id, None)
-        return False
-    if idle_tracker is not None and isinstance(instance_id, str) and instance_id:
-        idle_tracker.pop(instance_id, None)
+    clear_idle()
     if recheck_idle != float("inf"):
         try:
             subprocess.run([*command, "-S", term_sock, "-f", "/dev/null", "detach-client", "-s", "owner"],
@@ -1121,16 +1080,8 @@ class NativeOwner:
                 locked = grok_lock_leader(self.socket)
                 if locked: pid, start = locked
             if pid and start and process_start(pid) == start:
-                try: os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError: pass
-                until = time.monotonic() + 5
-                while process_start(pid) == start and time.monotonic() < until: time.sleep(.05)
-                if process_start(pid) == start:
-                    try: os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError: pass
-                    until = time.monotonic() + 1
-                    while process_start(pid) == start and time.monotonic() < until: time.sleep(.05)
-                if not force and process_start(pid) == start:
+                still_alive = _terminate_pid(pid, start, sigterm_timeout=5, force=True, wait_sigkill=True)
+                if not force and still_alive:
                     raise OSError(tr("Grok 私有 leader 进程尚未退出", "Grok private leader process has not exited yet"))
         if not self.directory.is_symlink():
             shutil.rmtree(self.directory, ignore_errors=True)

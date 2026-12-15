@@ -620,6 +620,28 @@ def collect_summary(
             if isinstance(lbl, str) and lbl and lbl not in m_entry["uiLabels"] and len(m_entry["uiLabels"]) < 4:
                 m_entry["uiLabels"].append(lbl)
 
+    def _accumulate_archive_entry(entry: dict[str, Any], bucket: dict[str, Any] | None) -> None:
+        _accumulate_chunk(
+            bucket=bucket,
+            cli=str(entry.get("cli") or "Unknown"),
+            model=str(entry.get("model") or "unknown"),
+            events=_safe_int(entry.get("events")),
+            uncached=_safe_int(entry.get("uncachedInputTokens")),
+            cached=_safe_int(entry.get("cachedInputTokens")),
+            cache_write=_safe_int(entry.get("cacheCreationTokens")),
+            out_tok=_safe_int(entry.get("outputTokens")),
+            reason_tok=_safe_int(entry.get("reasoningTokens")),
+            tot_tok=_safe_int(entry.get("totalTokens")),
+            cost_usd=float(_safe_float(entry.get("costUsd")) or 0.0),
+            rep_cost=float(_safe_float(entry.get("providerReportedCostUsd")) or 0.0),
+            mod_cost=float(_safe_float(entry.get("modelPricedCostUsd")) or 0.0),
+            unpriced_ev=_safe_int(entry.get("unpricedEvents")),
+            unpriced_tok=_safe_int(entry.get("unpricedTokens")),
+            cache_sav=float(_safe_float(entry.get("cacheSavingsUsd")) or 0.0),
+            cat_cost=entry.get("categoryCostUsd") if isinstance(entry.get("categoryCostUsd"), dict) else {},
+            ui_labels=entry.get("uiLabels") if isinstance(entry.get("uiLabels"), list) else [],
+        )
+
     if hourly and effective_period == "today":
         for rec, rec_dt, priced in priced_records:
             ts_ms = rec["timestampMs"]
@@ -639,31 +661,13 @@ def collect_summary(
             c_slot = bucket["byCli"].setdefault(cli, {"totalTokens": 0, "costUsd": 0.0})
             c_slot["totalTokens"] += tot_tok
             c_slot["costUsd"] += cost_usd
+
         today_map = tz_archive.get(today_key)
         if isinstance(today_map, dict):
             for entry in today_map.values():
                 if not isinstance(entry, dict):
                     continue
-                _accumulate_chunk(
-                    bucket=None,
-                    cli=str(entry.get("cli") or "Unknown"),
-                    model=str(entry.get("model") or "unknown"),
-                    events=_safe_int(entry.get("events")),
-                    uncached=_safe_int(entry.get("uncachedInputTokens")),
-                    cached=_safe_int(entry.get("cachedInputTokens")),
-                    cache_write=_safe_int(entry.get("cacheCreationTokens")),
-                    out_tok=_safe_int(entry.get("outputTokens")),
-                    reason_tok=_safe_int(entry.get("reasoningTokens")),
-                    tot_tok=_safe_int(entry.get("totalTokens")),
-                    cost_usd=float(_safe_float(entry.get("costUsd")) or 0.0),
-                    rep_cost=float(_safe_float(entry.get("providerReportedCostUsd")) or 0.0),
-                    mod_cost=float(_safe_float(entry.get("modelPricedCostUsd")) or 0.0),
-                    unpriced_ev=_safe_int(entry.get("unpricedEvents")),
-                    unpriced_tok=_safe_int(entry.get("unpricedTokens")),
-                    cache_sav=float(_safe_float(entry.get("cacheSavingsUsd")) or 0.0),
-                    cat_cost=entry.get("categoryCostUsd") if isinstance(entry.get("categoryCostUsd"), dict) else {},
-                    ui_labels=entry.get("uiLabels") if isinstance(entry.get("uiLabels"), list) else [],
-                )
+                _accumulate_archive_entry(entry, None)
     elif hourly:
         for rec, rec_dt, priced in priced_records:
             ts_ms = rec["timestampMs"]
@@ -707,26 +711,7 @@ def collect_summary(
             for entry in m_map.values():
                 if not isinstance(entry, dict):
                     continue
-                _accumulate_chunk(
-                    bucket=bucket,
-                    cli=str(entry.get("cli") or "Unknown"),
-                    model=str(entry.get("model") or "unknown"),
-                    events=_safe_int(entry.get("events")),
-                    uncached=_safe_int(entry.get("uncachedInputTokens")),
-                    cached=_safe_int(entry.get("cachedInputTokens")),
-                    cache_write=_safe_int(entry.get("cacheCreationTokens")),
-                    out_tok=_safe_int(entry.get("outputTokens")),
-                    reason_tok=_safe_int(entry.get("reasoningTokens")),
-                    tot_tok=_safe_int(entry.get("totalTokens")),
-                    cost_usd=float(_safe_float(entry.get("costUsd")) or 0.0),
-                    rep_cost=float(_safe_float(entry.get("providerReportedCostUsd")) or 0.0),
-                    mod_cost=float(_safe_float(entry.get("modelPricedCostUsd")) or 0.0),
-                    unpriced_ev=_safe_int(entry.get("unpricedEvents")),
-                    unpriced_tok=_safe_int(entry.get("unpricedTokens")),
-                    cache_sav=float(_safe_float(entry.get("cacheSavingsUsd")) or 0.0),
-                    cat_cost=entry.get("categoryCostUsd") if isinstance(entry.get("categoryCostUsd"), dict) else {},
-                    ui_labels=entry.get("uiLabels") if isinstance(entry.get("uiLabels"), list) else [],
-                )
+                _accumulate_archive_entry(entry, bucket)
 
     for m_entry in by_model.values():
         rep_c = m_entry.pop("_repCost", 0.0)

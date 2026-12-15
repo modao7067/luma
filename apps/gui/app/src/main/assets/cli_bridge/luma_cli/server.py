@@ -122,6 +122,25 @@ def _write_json_atomic(path, payload):
     finally:
         os.close(directory_fd)
 
+def _dispatch_hook_post(handler, manager_ref, path, reply_fn):
+    hook_key = path[len("/hooks/"):].strip("/")
+    if "/" in hook_key or not hook_key:
+        reply_fn(404, {"message": "Unknown hook endpoint"})
+        return
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        if not 0 <= length <= 4 * 1024 * 1024:
+            handler.close_connection = True
+            reply_fn(413, {"message": "Hook payload too large"})
+            return
+        raw = handler.rfile.read(length) if length > 0 else b"{}"
+        payload = json.loads(raw) if raw.strip() else {}
+    except (ValueError, OSError):
+        reply_fn(400, {"message": "Invalid hook payload"})
+        return
+    status, result = manager_ref.dispatch_hook(hook_key, handler.headers.get("Authorization", ""), payload)
+    reply_fn(status, result)
+
 class Manager:
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -245,23 +264,7 @@ class Manager:
                     self.close_connection = True
                     self._reply(403, {"message": "Forbidden"})
                     return
-                hook_key = path[len("/hooks/"):].strip("/")
-                if "/" in hook_key or not hook_key:
-                    self._reply(404, {"message": "Unknown hook endpoint"})
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= length <= 4 * 1024 * 1024:
-                        self.close_connection = True
-                        self._reply(413, {"message": "Hook payload too large"})
-                        return
-                    raw = self.rfile.read(length) if length > 0 else b"{}"
-                    payload = json.loads(raw) if raw.strip() else {}
-                except (ValueError, OSError):
-                    self._reply(400, {"message": "Invalid hook payload"})
-                    return
-                status, result = manager_ref.dispatch_hook(hook_key, self.headers.get("Authorization", ""), payload)
-                self._reply(status, result)
+                _dispatch_hook_post(self, manager_ref, path, self._reply)
         return HookOnlyHandler
 
     def _ensure_hook_base_url(self):
@@ -545,24 +548,27 @@ class Manager:
             def save():
                 with save_lock:
                     _write_json_atomic(path, config)
+            def _register_session_locked():
+                try:
+                    save()
+                    created = adapter(config, save)
+                    created._watch_notify = self.notify_watch
+                    if hasattr(created, "attach_hook_manager"):
+                        created.attach_hook_manager(self)
+                    created.touch()
+                    created.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
+                    self.sessions[key] = created
+                    return created
+                except Exception:
+                    if key not in self.sessions:
+                        self._release_observer_lock(key)
+                    raise
             self._acquire_observer_lock(key)
             if old:
                 self.retiring.add(key)
                 retire_old = old
             else:
-                try:
-                    save()
-                    session = adapter(config, save)
-                    session._watch_notify = self.notify_watch
-                    if hasattr(session, "attach_hook_manager"):
-                        session.attach_hook_manager(self)
-                    session.touch()
-                    session.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
-                    self.sessions[key] = session
-                except Exception:
-                    if key not in self.sessions:
-                        self._release_observer_lock(key)
-                    raise
+                session = _register_session_locked()
         if retire_old is not None:
             try:
                 retire_old.retire_observer()
@@ -576,19 +582,7 @@ class Manager:
                         raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
                     if self.sessions.get(key) is retire_old:
                         del self.sessions[key]
-                    try:
-                        save()
-                        session = adapter(config, save)
-                        session._watch_notify = self.notify_watch
-                        if hasattr(session, "attach_hook_manager"):
-                            session.attach_hook_manager(self)
-                        session.touch()
-                        session.update(connecting=True, **({"nativeProtocol": config["nativeProtocol"]} if config.get("nativeProtocol") else {}))
-                        self.sessions[key] = session
-                    except Exception:
-                        if key not in self.sessions:
-                            self._release_observer_lock(key)
-                        raise
+                    session = _register_session_locked()
             finally:
                 with self.lock:
                     self.retiring.discard(key)
@@ -1029,19 +1023,7 @@ def serve(port, password_file, directory):
             if self.command == "POST" and path.startswith("/hooks/"):
                 if self.headers.get("Origin"):
                     self.close_connection = True; self.reply(403, {"message": "Origin rejected"}); return
-                hook_key = path[len("/hooks/"):].strip("/")
-                if "/" in hook_key or not hook_key:
-                    self.reply(404, {"message": "Unknown hook endpoint"}); return
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= length <= 4 * 1024 * 1024:
-                        self.close_connection = True; self.reply(413, {"message": "Hook payload too large"}); return
-                    raw = self.rfile.read(length) if length > 0 else b"{}"
-                    body = json.loads(raw) if raw.strip() else {}
-                except (ValueError, OSError):
-                    self.reply(400, {"message": "Invalid hook payload"}); return
-                status, result = manager.dispatch_hook(hook_key, self.headers.get("Authorization", ""), body)
-                self.reply(status, result)
+                _dispatch_hook_post(self, manager, path, self.reply)
                 return
             auth_header = self.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
             expected_header = ("Bearer " + token).encode("utf-8")

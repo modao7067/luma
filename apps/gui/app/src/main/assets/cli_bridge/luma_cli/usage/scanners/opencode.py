@@ -74,24 +74,13 @@ def _scan_opencode(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> l
             try:
                 with common._open_readonly_sqlite(db_path, timeout=2.0) as con:
                     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    if "session_message" in tables:
-                        cur = con.execute(
-                            "SELECT id, time_created, data FROM session_message WHERE type = 'assistant'"
-                        )
-                        for m_id, t_created, raw_data in cur:
-                            if not raw_data:
-                                continue
-                            try:
-                                d = json.loads(raw_data)
-                            except Exception:
-                                continue
-                            if isinstance(d, dict):
-                                rec = parse_msg_data(str(m_id), t_created, d)
-                                if rec:
-                                    db_records.append(rec)
-                    if "message" in tables:
-                        cur = con.execute("SELECT id, time_created, data FROM message")
-                        for m_id, t_created, raw_data in cur:
+                    for tbl, query in (
+                        ("session_message", "SELECT id, time_created, data FROM session_message WHERE type = 'assistant'"),
+                        ("message", "SELECT id, time_created, data FROM message"),
+                    ):
+                        if tbl not in tables:
+                            continue
+                        for m_id, t_created, raw_data in con.execute(query):
                             if not raw_data:
                                 continue
                             try:

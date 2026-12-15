@@ -14,12 +14,14 @@ import uuid
 from .acp import AcpSession
 from .antigravity import AntigravitySession
 from .antigravity_cli import (
+    _FullStepCursor,
     _PARENT_TOOL_TEXT_LIMIT,
     _SWARM_BOARD_PING_RE,
+    _apply_manage_task,
     _artifact_media_from_params,
-    _line_unique_step_index,
     _matching_bg_task_ids,
     _merge_media_entries,
+    _probe_agy_version_cached,
     _settle_terminal_child_messages,
     AgyChildTailMixin,
     agy_timer_condition,
@@ -34,14 +36,13 @@ from .antigravity_cli import (
     is_agy_oneshot_timer,
     parse_system_message,
     read_agy_bg_log_tail,
-    read_full_step,
-    read_transcript,
     transcript_args,
     truncate_tool_text,
 )
-from .base import display_content, image_blocks, item, parse_ts_ms, text
+from .base import image_blocks, item, parse_ts_ms, text
 from .external_browser import BrowserRelay
 from .i18n import lang_code, tr
+from .media import display_content
 from .task_plan import build_task_plan, parse_agy_steps
 from .transport import Peer, Rejected
 
@@ -79,48 +80,24 @@ def _normalize_agy_cwd(cwd):
     return os.path.realpath(target)
 
 def _probe_agy_binary(argv0, cwd, browser_config=""):
-    binary = shutil.which(argv0)
-    if not binary:
-        raise Rejected(tr("未找到 agy；请在当前运行环境的普通终端安装 agy（1.5.0 及以上）并完成原生登录。",
-                          "agy not found; install agy (1.5.0 or newer) in a regular terminal of the current environment and sign in."))
-    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN and shutil.which is _ORIG_SHUTIL_WHICH
-    cache_key = None
-    if use_cache:
-        try:
-            real_bin = os.path.realpath(binary)
-            st = os.stat(real_bin)
-            cache_key = (real_bin, st.st_mtime_ns, st.st_size)
-        except OSError:
-            cache_key = None
-        if cache_key is not None:
-            with _AGY_ACP_VERSION_CACHE_LOCK:
-                cached_ver = _AGY_ACP_VERSION_CACHE.get(cache_key)
-            if cached_ver is not None:
-                if cached_ver < (1, 5, 0):
-                    raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
-                                      "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
-                return
     env = os.environ.copy()
     env["LUMA_LANG"] = lang_code()
     if browser_config:
         env["LUMA_BROWSER_CONFIG"] = browser_config
     try:
-        version = subprocess.run([argv0, "--version"], env=env, cwd=cwd,
-                                 capture_output=True, timeout=10, check=False)
+        found, parsed_ver = _probe_agy_version_cached(
+            [argv0], cwd, env,
+            which_fn=shutil.which, run_fn=subprocess.run,
+            orig_which=_ORIG_SHUTIL_WHICH, orig_run=_ORIG_SUBPROCESS_RUN,
+            cache_lock=_AGY_ACP_VERSION_CACHE_LOCK, cache=_AGY_ACP_VERSION_CACHE,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Rejected(tr("agy 版本探测失败；请在普通终端核对 agy 安装状态。",
                           "Failed to probe agy version; check agy installation in a regular terminal.")) from exc
-    match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
-    if version.returncode or not match:
-        raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
-                          "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
-    parsed_ver = tuple(map(int, match.groups()))
-    if cache_key is not None:
-        with _AGY_ACP_VERSION_CACHE_LOCK:
-            if len(_AGY_ACP_VERSION_CACHE) >= 16:
-                _AGY_ACP_VERSION_CACHE.clear()
-            _AGY_ACP_VERSION_CACHE[cache_key] = parsed_ver
-    if parsed_ver < (1, 5, 0):
+    if not found:
+        raise Rejected(tr("未找到 agy；请在当前运行环境的普通终端安装 agy（1.5.0 及以上）并完成原生登录。",
+                          "agy not found; install agy (1.5.0 or newer) in a regular terminal of the current environment and sign in."))
+    if parsed_ver is None or parsed_ver < (1, 5, 0):
         raise Rejected(tr("当前 agy 版本未提供稳定官方 acp 接口；请升级至 1.5.0 或更新版本。",
                           "Current agy version lacks a stable official acp interface; upgrade to 1.5.0 or newer."))
 
@@ -686,9 +663,6 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
             return None
 
-    def release_blocker(self):
-        return super().release_blocker()
-
     def discover_binary(self):
         _probe_agy_binary(self.argv[0], self.config["cwd"], self.config.get("browserConfig", ""))
 
@@ -940,27 +914,24 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
         if was_autonomous:
             self.update(running=False)
 
-    def destroy_resources(self):
+    def _teardown_acp_runtime(self, clear_live_tasks=False):
         self.tail_stop.set()
         self.tail_wake.set()
         tail_thread = getattr(self, "tail_thread", None)
         if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
             tail_thread.join(timeout=2.0)
         with self.lock:
+            if clear_live_tasks:
+                self._clear_live_process_tasks()
             self._reset_parent_tracking()
         self._cleanup_standby_browser_file()
+
+    def destroy_resources(self):
+        self._teardown_acp_runtime(clear_live_tasks=False)
         super().destroy_resources()
 
     def finish_observer_close(self):
-        self.tail_stop.set()
-        self.tail_wake.set()
-        tail_thread = getattr(self, "tail_thread", None)
-        if tail_thread is not None and tail_thread.is_alive() and threading.current_thread() is not tail_thread:
-            tail_thread.join(timeout=2.0)
-        with self.lock:
-            self._clear_live_process_tasks()
-            self._reset_parent_tracking()
-        self._cleanup_standby_browser_file()
+        self._teardown_acp_runtime(clear_live_tasks=True)
         super().finish_observer_close()
 
     def stop(self):
@@ -1592,39 +1563,15 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 self.row({**cur, **updates})
 
     def _note_manage_task(self, params, state, output):
-        if not isinstance(params, dict):
-            return
-        action = params.get("Action")
-        task_id = params.get("TaskId")
-        lower_out = (output or "").lower()
-        if action == "kill" and isinstance(task_id, str) and task_id:
-            if state == "DONE" or "not running" in lower_out or "not found" in lower_out:
-                for matched in (_matching_bg_task_ids(task_id, self.background_tasks) or [task_id]):
-                    self._settle_background_task(matched, "cancelled")
-        elif action == "status" and isinstance(task_id, str) and task_id and state == "DONE":
-            if any(term in lower_out for term in ("completed", "finished", "exited", "not running", "not found", "cancelled", "canceled", "killed")):
-                t_state = "cancelled" if ("cancel" in lower_out or "killed" in lower_out) else "completed"
-                for matched in (_matching_bg_task_ids(task_id, self.background_tasks) or [task_id]):
-                    self._settle_background_task(matched, t_state)
-        elif action == "list" and state == "DONE":
-            if "no running" in lower_out or "no background" in lower_out:
-                for tid in list(self.background_tasks):
-                    self._settle_background_task(tid, "completed")
-                return
-            try:
-                parsed = json.loads(output or "")
-            except (ValueError, TypeError):
-                return
-            if isinstance(parsed, list):
-                live = {
-                    str(entry.get("taskId") or entry.get("TaskId") or entry.get("id") or "")
-                    for entry in parsed
-                    if isinstance(entry, dict)
-                }
-                live.discard("")
-                for tid in list(self.background_tasks):
-                    if tid not in live and not any(tid.endswith("/" + l) or l.endswith("/" + tid) for l in live):
-                        self._settle_background_task(tid, "completed")
+        _apply_manage_task(
+            params,
+            output,
+            self.background_tasks,
+            self._settle_background_task,
+            require_done=True,
+            state=state,
+            fallback_task_id=True,
+        )
 
     def _sync_autonomous_running(self):
         if not self.data.get("connected") or self.close_pending or self.released:
@@ -1692,69 +1639,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                 return
             full_path = str(pathlib.Path(path).with_name("transcript_full.jsonl"))
             before_bg = set(self.background_tasks)
-            full_handle = None
-            full_eof = False
-            full_peek = None
-
-            def _next_full_step(target_index):
-                nonlocal full_handle, full_eof, full_peek
-                if type(target_index) is not int:
-                    return None
-                if full_peek is not None:
-                    pidx = full_peek.get("step_index")
-                    if pidx == target_index:
-                        res = full_peek
-                        full_peek = None
-                        self.parent_full_last_index = pidx
-                        return res
-                    if type(pidx) is int and pidx > target_index:
-                        return read_full_step(full_path, target_index)
-                    full_peek = None
-                if full_handle is None and not full_eof:
-                    try:
-                        full_handle = open(full_path, "rb")
-                        fsize = os.fstat(full_handle.fileno()).st_size
-                        if fsize < self.parent_full_offset or target_index <= self.parent_full_last_index:
-                            self.parent_full_offset = 0
-                            self.parent_full_last_index = -1
-                        full_handle.seek(self.parent_full_offset)
-                    except OSError:
-                        full_eof = True
-                        return None
-                if full_handle is not None and not full_eof:
-                    while True:
-                        line_pos = full_handle.tell()
-                        fline = full_handle.readline()
-                        if not fline or not fline.endswith(b"\n"):
-                            full_eof = True
-                            break
-                        next_pos = full_handle.tell()
-                        unique_idx = _line_unique_step_index(fline)
-                        if unique_idx is not None and unique_idx < target_index:
-                            self.parent_full_offset = next_pos
-                            self.parent_full_last_index = unique_idx
-                            continue
-                        try:
-                            fstep = json.loads(fline)
-                        except ValueError:
-                            self.parent_full_offset = next_pos
-                            continue
-                        if not isinstance(fstep, dict):
-                            self.parent_full_offset = next_pos
-                            continue
-                        fidx = fstep.get("step_index")
-                        if fidx == target_index:
-                            self.parent_full_offset = next_pos
-                            self.parent_full_last_index = fidx
-                            return fstep
-                        if type(fidx) is int and fidx > target_index:
-                            full_peek = fstep
-                            self.parent_full_offset = line_pos
-                            return read_full_step(full_path, target_index)
-                        self.parent_full_offset = next_pos
-                        if type(fidx) is int:
-                            self.parent_full_last_index = fidx
-                return read_full_step(full_path, target_index)
+            full_cursor = _FullStepCursor(self, full_path)
 
             try:
                 with open(path, "rb") as source:
@@ -1812,7 +1697,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                 and "tool_calls" not in trunc_fields
                             )
                             if not skip_full:
-                                step = _next_full_step(step.get("step_index")) or step
+                                step = full_cursor.next(step.get("step_index")) or step
                         kind = step.get("type")
                         state = step.get("status")
                         index = step.get("step_index")
@@ -2207,11 +2092,7 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
             except OSError:
                 return
             finally:
-                if full_handle is not None:
-                    try:
-                        full_handle.close()
-                    except OSError:
-                        pass
+                full_cursor.close()
             if before_bg != self.background_tasks:
                 self.seq += 1
             if getattr(self, "history_loaded", False):
@@ -2787,61 +2668,17 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                         error = None
                     self.prompt_wait_error = None
                     self.update(running=False, error=error)
-            except Rejected as exc:
-                with self.lock:
-                    self._ensure_prompt_tracking()
-                    was_current = self.current_submission == ident
-                    if ident in self.active_prompts:
-                        self.active_prompts.remove(ident)
-                    self.steered_submissions.discard(ident)
-                    if ident in self.pending_echo_submissions:
-                        self.pending_echo_submissions.remove(ident)
-                    cleared_steer = False
-                    if self.steer_submission == ident:
-                        self.steer_submission = None
-                        cleared_steer = True
-                    if (is_steer or not was_current) and not self.config.get("consumedSubmissions", {}).get(ident):
-                        existing = self.rows.get(ident)
-                        if existing and existing.get("origin") == "local":
-                            self.rows.pop(ident, None)
-                            self.touch()
-                            self.seq += 1
-                    self.receipt(ident, "rejected")
-                    if self.active_prompts:
-                        if was_current:
-                            next_id = self.active_prompts[0]
-                            self.current_submission = next_id
-                            if self.steer_submission == next_id:
-                                self.steer_submission = None
-                                cleared_steer = True
-                            self.echoed_user_submission = bool(self.config.get("consumedSubmissions", {}).get(next_id))
-                            self.update(running=True, error=str(exc))
-                        else:
-                            self.update(error=str(exc))
-                        if cleared_steer:
-                            self.delivery_wake.set()
-                        return
-                    if self.current_submission is not None and not was_current:
-                        self.update(error=str(exc))
-                        if cleared_steer:
-                            self.delivery_wake.set()
-                        return
-                    self.current_submission = None
-                    self.steer_submission = None
-                    self.prompt_wait_error = None
-                    self.finish_chunk("failed")
-                    self.settle_incomplete_rows("unknown")
-                    self.pending_requests.clear()
-                    self.update(running=False, requests=[], error=str(exc))
             except Exception as exc:
+                is_rejected = isinstance(exc, Rejected)
+                err_extra = {"error": str(exc)} if is_rejected else {}
                 with self.lock:
                     self._ensure_prompt_tracking()
                     was_current = self.current_submission == ident
-                    uncertain_steer = is_steer and not was_current
-                    if uncertain_steer:
-                        self._steer_uncertain(ident, exc)
-                    else:
-                        self.prompt_uncertain(ident, exc)
+                    if not is_rejected:
+                        if is_steer and not was_current:
+                            self._steer_uncertain(ident, exc)
+                        else:
+                            self.prompt_uncertain(ident, exc)
                     if ident in self.active_prompts:
                         self.active_prompts.remove(ident)
                     self.steered_submissions.discard(ident)
@@ -2851,6 +2688,14 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                     if self.steer_submission == ident:
                         self.steer_submission = None
                         cleared_steer = True
+                    if is_rejected:
+                        if (is_steer or not was_current) and not self.config.get("consumedSubmissions", {}).get(ident):
+                            existing = self.rows.get(ident)
+                            if existing and existing.get("origin") == "local":
+                                self.rows.pop(ident, None)
+                                self.touch()
+                                self.seq += 1
+                        self.receipt(ident, "rejected")
                     if self.active_prompts:
                         if was_current:
                             next_id = self.active_prompts[0]
@@ -2859,19 +2704,30 @@ class AntigravityAgyAcpSession(AgyChildTailMixin, AntigravitySession):
                                 self.steer_submission = None
                                 cleared_steer = True
                             self.echoed_user_submission = bool(self.config.get("consumedSubmissions", {}).get(next_id))
-                            self.update(running=True)
+                            self.update(running=True, **err_extra)
+                        elif err_extra:
+                            self.update(**err_extra)
                         if cleared_steer:
                             self.delivery_wake.set()
                         return
                     if self.current_submission is not None and not was_current:
+                        if err_extra:
+                            self.update(**err_extra)
                         if cleared_steer:
                             self.delivery_wake.set()
                         return
                     self.current_submission = None
                     self.steer_submission = None
-                    self.finish_chunk("unknown")
-                    self.settle_incomplete_rows("unknown")
-                    self.update(running=False)
+                    if is_rejected:
+                        self.prompt_wait_error = None
+                        self.finish_chunk("failed")
+                        self.settle_incomplete_rows("unknown")
+                        self.pending_requests.clear()
+                        self.update(running=False, requests=[], **err_extra)
+                    else:
+                        self.finish_chunk("unknown")
+                        self.settle_incomplete_rows("unknown")
+                        self.update(running=False)
 
         threading.Thread(target=dispatch, daemon=True, name="LumaAgyAcpSteer" if is_steer else "LumaAgyAcpPrompt").start()
         return False

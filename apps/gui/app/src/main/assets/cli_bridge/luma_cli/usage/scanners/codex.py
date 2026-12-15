@@ -8,7 +8,7 @@ from typing import Any
 
 from .. import pricing
 from ..cache import _read_jsonl_incremental, _valid_codex_state
-from ..common import _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
+from ..common import _collect_recent_files, _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
 
 def _codex_rollout_init_state() -> dict[str, Any]:
     return {
@@ -62,6 +62,16 @@ def _codex_totals(usage: Any) -> dict[str, int] | None:
         "out": _safe_int(usage.get("output_tokens")),
         "reason": _safe_int(usage.get("reasoning_output_tokens")),
     }
+
+
+def _codex_totals_diff(cur_tot: dict[str, int], prev: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    return (
+        cur_tot["in"] - _safe_int(prev.get("in")),
+        max(0, cur_tot["cached"] - _safe_int(prev.get("cached"))),
+        max(0, cur_tot["write"] - _safe_int(prev.get("write"))),
+        cur_tot["out"] - _safe_int(prev.get("out")),
+        max(0, cur_tot["reason"] - _safe_int(prev.get("reason"))),
+    )
 
 
 def _codex_rollout_parse_line(
@@ -180,18 +190,10 @@ def _codex_rollout_parse_line(
                 diff_in = cur_tot["in"] - p_in
                 diff_out = cur_tot["out"] - p_out
                 if d_in > diff_in or d_out > diff_out:
-                    d_in = diff_in
-                    d_cached = max(0, cur_tot["cached"] - _safe_int(prev.get("cached")))
-                    d_write = max(0, cur_tot["write"] - _safe_int(prev.get("write")))
-                    d_out = diff_out
-                    d_reason = max(0, cur_tot["reason"] - _safe_int(prev.get("reason")))
+                    d_in, d_cached, d_write, d_out, d_reason = _codex_totals_diff(cur_tot, prev)
     elif cur_tot is not None:
         if prev is not None and cur_tot["in"] >= _safe_int(prev.get("in")) and cur_tot["out"] >= _safe_int(prev.get("out")):
-            d_in = cur_tot["in"] - _safe_int(prev.get("in"))
-            d_cached = max(0, cur_tot["cached"] - _safe_int(prev.get("cached")))
-            d_write = max(0, cur_tot["write"] - _safe_int(prev.get("write")))
-            d_out = cur_tot["out"] - _safe_int(prev.get("out"))
-            d_reason = max(0, cur_tot["reason"] - _safe_int(prev.get("reason")))
+            d_in, d_cached, d_write, d_out, d_reason = _codex_totals_diff(cur_tot, prev)
         else:
             d_in = cur_tot["in"]
             d_cached = cur_tot["cached"]
@@ -231,15 +233,7 @@ def _codex_rollout_parse_line(
 def _scan_codex(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[dict[str, Any]]:
     codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
     roots = [codex_home / "sessions", codex_home / "archived_sessions"]
-    files: set[str] = set()
-    for r in roots:
-        if r.is_dir():
-            for path in r.rglob("*.jsonl"):
-                try:
-                    if path.stat().st_mtime_ns // 1_000_000 >= cutoff_ms - 86_400_000:
-                        files.add(str(path))
-                except OSError:
-                    pass
+    files = _collect_recent_files(roots, "*.jsonl", cutoff_ms)
 
     deduped: dict[str, dict[str, Any]] = {}
     for fp in sorted(files):

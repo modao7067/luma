@@ -4,8 +4,6 @@ import datetime as dt
 import json
 import os
 import select
-import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
@@ -13,35 +11,29 @@ from typing import Any
 
 from ..common import (
     MAX_PROBE_RPC_BUFFER_BYTES,
+    _kill_probe_proc,
     _parse_ts_ms,
     _register_probe_proc,
+    _resolve_cli_binary,
     _safe_float,
     _tr,
     _unregister_probe_proc,
 )
-from .store import _make_window
+from .store import _limit_result, _make_window
 
 def _resolve_grok_binary(home: Path) -> str | None:
-    for env_key in ("LUMA_GROK_BIN", "GROK_CLI_PATH"):
-        override = (os.environ.get(env_key) or "").strip()
-        if override:
-            cand = Path(override).expanduser()
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
-            return None
-    found = shutil.which("grok")
-    if found:
-        return found
-    for candidate in (
-        home / ".grok" / "bin" / "grok",
-        home / ".local" / "bin" / "grok",
-        home / ".npm-global" / "bin" / "grok",
-        Path("/usr/local/bin/grok"),
-        Path("/usr/bin/grok"),
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    return _resolve_cli_binary(
+        "grok",
+        home,
+        env_keys=("LUMA_GROK_BIN", "GROK_CLI_PATH"),
+        search_paths=(
+            home / ".grok" / "bin" / "grok",
+            home / ".local" / "bin" / "grok",
+            home / ".npm-global" / "bin" / "grok",
+            Path("/usr/local/bin/grok"),
+            Path("/usr/bin/grok"),
+        ),
+    )
 
 
 def _grok_login_hint(home: Path) -> tuple[bool, str | None]:
@@ -169,16 +161,12 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
     grok_bin = _resolve_grok_binary(home)
     has_login, email = _grok_login_hint(home)
     if not grok_bin or not has_login:
-        return {
-            "cli": "Grok Build",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未检测到 Grok Build 登录环境", "Grok Build sign-in environment not detected"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Grok Build",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未检测到 Grok Build 登录环境", "Grok Build sign-in environment not detected"),
+        )
 
     env = dict(os.environ)
     env["HOME"] = str(home)
@@ -264,63 +252,46 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
             err_msg = str(billing_resp["error"].get("message") or "billing failed")
             low = err_msg.lower()
             if any(k in low for k in ("auth", "login", "sign in", "unauthenticated", "expired", "token")):
-                return {
-                    "cli": "Grok Build",
-                    "planType": email or "xAI",
-                    "updatedAt": now_iso,
-                    "source": "unavailable",
-                    "status": "error",
-                    "message": _tr("Grok 登录已失效，请在 Grok Build 中重新登录", "Grok sign-in expired; sign in again in Grok Build"),
-                    "windows": [],
-                    "credits": None,
-                }
+                return _limit_result(
+                    "Grok Build",
+                    now_iso,
+                    plan_type=email or "xAI",
+                    message=_tr("Grok 登录已失效，请在 Grok Build 中重新登录", "Grok sign-in expired; sign in again in Grok Build"),
+                )
             raise RuntimeError(err_msg)
 
         result = billing_resp.get("result")
         windows, credits, tier = _parse_grok_rpc_billing(result)
         if not windows and credits is None:
-            return {
-                "cli": "Grok Build",
-                "planType": tier or email or "xAI",
-                "updatedAt": now_iso,
-                "source": "unavailable",
-                "status": "error",
-                "message": _tr("Grok 账单未返回额度信息", "Grok billing returned no quota data"),
-                "windows": [],
-                "credits": None,
-            }
-        return {
-            "cli": "Grok Build",
-            "planType": tier or email or "xAI",
-            "updatedAt": now_iso,
-            "source": "live",
-            "status": "ok",
-            "message": None,
-            "windows": windows,
-            "credits": credits,
-        }
+            return _limit_result(
+                "Grok Build",
+                now_iso,
+                plan_type=tier or email or "xAI",
+                message=_tr("Grok 账单未返回额度信息", "Grok billing returned no quota data"),
+            )
+        return _limit_result(
+            "Grok Build",
+            now_iso,
+            plan_type=tier or email or "xAI",
+            source="live",
+            status="ok",
+            windows=windows,
+            credits=credits,
+        )
     except TimeoutError:
-        return {
-            "cli": "Grok Build",
-            "planType": email or "xAI",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr("Grok 限额查询超时，请稍后刷新重试", "Grok usage query timed out; refresh to retry"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Grok Build",
+            now_iso,
+            plan_type=email or "xAI",
+            message=_tr("Grok 限额查询超时，请稍后刷新重试", "Grok usage query timed out; refresh to retry"),
+        )
     except Exception as exc:
-        return {
-            "cli": "Grok Build",
-            "planType": email or "xAI",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr(f"读取 Grok 限额失败：{type(exc).__name__}", f"Failed to read Grok limits: {type(exc).__name__}"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Grok Build",
+            now_iso,
+            plan_type=email or "xAI",
+            message=_tr(f"读取 Grok 限额失败：{type(exc).__name__}", f"Failed to read Grok limits: {type(exc).__name__}"),
+        )
     finally:
         if proc is not None:
             _unregister_probe_proc(proc)
@@ -330,27 +301,7 @@ def _probe_grok_limits(home: Path, timeout_sec: float = 10.0) -> dict[str, Any]:
                         stream.close()
                     except Exception:
                         pass
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+            _kill_probe_proc(proc.pid, proc, graceful_timeout=1.0, wait_timeout=1.0)
 
 
 def _has_grok_oauth(home: Path) -> bool:

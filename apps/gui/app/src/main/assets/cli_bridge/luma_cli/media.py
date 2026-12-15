@@ -1,8 +1,6 @@
 import base64
 import difflib
 import json
-import mimetypes
-from pathlib import Path
 from .i18n import tr
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -30,18 +28,15 @@ def media_blocks(value):
         if not mime: mime = "image/*" if kind == "image" else "audio/*" if kind == "audio" else "application/octet-stream"
     elif kind in ("file", "attachment", "resource_link"):
         source = value.get("uri") or value.get("url") or value.get("path")
-    elif kind == "image_url":
-        source = value.get("image_url") if "image_url" in value else value.get("imageUrl")
+    elif kind in ("image_url", "video_url", "audio_url"):
+        camel, default_mime = {
+            "image_url": ("imageUrl", "image/*"),
+            "video_url": ("videoUrl", "video/*"),
+            "audio_url": ("audioUrl", "audio/*"),
+        }[kind]
+        source = value.get(kind) if kind in value else value.get(camel)
         if isinstance(source, dict): source = source.get("url")
-        mime = mime or "image/*"
-    elif kind == "video_url":
-        source = value.get("video_url") if "video_url" in value else value.get("videoUrl")
-        if isinstance(source, dict): source = source.get("url")
-        mime = mime or "video/*"
-    elif kind == "audio_url":
-        source = value.get("audio_url") if "audio_url" in value else value.get("audioUrl")
-        if isinstance(source, dict): source = source.get("url")
-        mime = mime or "audio/*"
+        mime = mime or default_mime
     elif kind == "resource":
         resource = value.get("resource") or {}
         mime = resource.get("mimeType") or mime
@@ -183,3 +178,40 @@ def display_object(value):
     if isinstance(value, list): return [display_object(v) for v in value]
     if not isinstance(value, dict): return value
     return {k: tr("[附件数据]", "[attachment data]") if isinstance(v, str) and len(v) > 256 and (k in ("data", "blob", "image_url", "imageUrl", "audio_url", "audioUrl", "video_url", "videoUrl") or v.startswith("data:")) else display_object(v) for k, v in value.items()}
+
+def resolve_tool_outcome(update, prev_outcome=""):
+    has_content = "content" in update
+    has_raw = "rawOutput" in update
+    if has_content and has_raw:
+        return display_tool_output(update["content"], update["rawOutput"])
+    if has_content:
+        return display_tool_output(update["content"], None)
+    if has_raw:
+        raw_text = display_tool_output(None, update["rawOutput"])
+        if raw_text and (not prev_outcome or not is_json_fallback_output(update["rawOutput"], raw_text)):
+            return raw_text
+    return None
+
+def merge_media_entries(existing, incoming, *, upgrade_mime=False):
+    merged = []
+    index_by_source = {}
+    for seq in (existing or (), incoming or ()):
+        if not isinstance(seq, list):
+            continue
+        for entry in seq:
+            if not isinstance(entry, dict):
+                continue
+            source = entry.get("source")
+            if not isinstance(source, str) or not source:
+                continue
+            idx = index_by_source.get(source)
+            if idx is None:
+                index_by_source[source] = len(merged)
+                merged.append(dict(entry))
+            else:
+                cur = merged[idx]
+                if entry.get("description") and not cur.get("description"):
+                    cur["description"] = entry["description"]
+                if upgrade_mime and entry.get("mimeType") and cur.get("mimeType") in ("", "application/octet-stream"):
+                    cur["mimeType"] = entry["mimeType"]
+    return merged

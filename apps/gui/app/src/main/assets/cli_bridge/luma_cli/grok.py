@@ -13,7 +13,7 @@ from .acp import AcpSession
 from .base import item, parse_ts_ms, text, image_blocks
 from .i18n import lang_code, tr
 from .metrics import grok_context, grok_usage
-from .media import display_content, display_object, display_tool_output, is_json_fallback_output
+from .media import resolve_tool_outcome
 from .task_plan import build_task_plan, parse_acp_plan, parse_todo_write
 from .transport import Rejected, RpcRejected, spawn_process
 from .native_owner import NativeOwner, grok_lock_leader, non_mcp_background_child_alive, process_start
@@ -168,18 +168,7 @@ class GrokSession(AcpSession):
         blocker = super().release_blocker()
         if blocker is not None:
             return blocker
-        with self.lock:
-            owner = getattr(self, "owner", None)
-            cand = owner.handle.get("pid") if owner else None
-            pid = cand if isinstance(cand, int) and cand > 0 else None
-        if pid is None:
-            return None
-        return self.cached_snapshot_probe(
-            ("grok-owner-bg", pid),
-            lambda: tr("后台子进程仍在运行", "Background subprocess is still running")
-            if non_mcp_background_child_alive(pid) else None,
-            pending_value=tr("正在确认后台子进程状态", "Checking background subprocess status"),
-        )
+        return self._owner_bg_release_blocker("grok-owner-bg", non_mcp_background_child_alive)
     argv = ["grok", "--no-auto-update", "agent", "--no-leader", "stdio"]
     desired_model_on_create = True
     permission_categories = ()
@@ -214,15 +203,7 @@ class GrokSession(AcpSession):
                 try:
                     self.save()
                 except Exception:
-                    if not self.config.get("creationUnknown"):
-                        try:
-                            self.owner.stop(force=True)
-                        except Exception:
-                            pass
-                        try:
-                            leader.wait(timeout=1)
-                        except Exception:
-                            pass
+                    if self._rollback_launched_owner(True, proc=leader, save=False):
                         self._launched_owner = False
                     raise
                 end = time.monotonic() + 15
@@ -233,15 +214,7 @@ class GrokSession(AcpSession):
                     try:
                         self.save()
                     except Exception:
-                        if not self.config.get("creationUnknown"):
-                            try:
-                                self.owner.stop(force=True)
-                            except Exception:
-                                pass
-                            try:
-                                leader.wait(timeout=1)
-                            except Exception:
-                                pass
+                        if self._rollback_launched_owner(True, proc=leader, save=False):
                             self._launched_owner = False
                         raise
                 if (leader.poll() is not None and not locked) or not Path(self.owner.socket).exists():
@@ -255,16 +228,7 @@ class GrokSession(AcpSession):
                             diagnostic = log_in.read(8192)
                     except OSError:
                         diagnostic = b""
-                    if not self.config.get("creationUnknown"):
-                        try:
-                            self.owner.stop(force=True)
-                            self.save()
-                        except Exception:
-                            pass
-                        try:
-                            leader.wait(timeout=1)
-                        except Exception:
-                            pass
+                    if self._rollback_launched_owner(True, proc=leader, save=True):
                         self._launched_owner = False
                     reason = (
                         tr("；当前原生 sandbox 不支持 leader，请保留原权限并使用原入口", "; native sandbox does not support leader, keep original permissions and entry")
@@ -292,12 +256,7 @@ class GrokSession(AcpSession):
         try:
             self._connect()
         except Exception as exc:
-            if self._launched_owner and hasattr(self, "owner") and not self.config.get("creationUnknown"):
-                try:
-                    self.owner.stop(force=True)
-                    self.save()
-                except Exception:
-                    pass
+            self._rollback_launched_owner(self._launched_owner)
             if self.data.get("lifecycle", {}).get("phase") != "blocked":
                 self.fail(exc, "configuration" if isinstance(exc, Rejected) else "transport")
             self.update(connected=False, catalogState="error")
@@ -1173,18 +1132,11 @@ class GrokSession(AcpSession):
                     if "rawInput" in update: fields["input"] = json.dumps(update["rawInput"], ensure_ascii=False)
                     if "content" in update or "rawOutput" in update:
                         has_content = "content" in update
-                        has_raw = "rawOutput" in update
                         if tool_media or has_content:
                             fields["media"] = tool_media or []
-                        if has_content and has_raw:
-                            fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
-                        elif has_content:
-                            fields["outcome"] = display_tool_output(update["content"], None)
-                        else:
-                            raw_text = display_tool_output(None, update["rawOutput"])
-                            prev_out = old.get("outcome", "")
-                            if raw_text and (not prev_out or not is_json_fallback_output(update["rawOutput"], raw_text)):
-                                fields["outcome"] = raw_text
+                        outcome = resolve_tool_outcome(update, old.get("outcome", ""))
+                        if outcome is not None:
+                            fields["outcome"] = outcome
                     adjust = self.native_tool(update, old)
                     if adjust.pop("dropKind", False): fields.pop("toolKind", None)
                     fields.update(adjust)
@@ -1464,19 +1416,12 @@ class GrokSession(AcpSession):
         if "rawInput" in update: fields["input"] = json.dumps(update["rawInput"], ensure_ascii=False)
         if "content" in update or "rawOutput" in update:
             has_content = "content" in update
-            has_raw = "rawOutput" in update
             child_media = self._merge_tool_media(update, old)
             if child_media or has_content:
                 fields["media"] = child_media
-            if has_content and has_raw:
-                fields["outcome"] = display_tool_output(update["content"], update["rawOutput"])
-            elif has_content:
-                fields["outcome"] = display_tool_output(update["content"], None)
-            else:
-                raw_text = display_tool_output(None, update["rawOutput"])
-                prev_out = old.get("outcome", "")
-                if raw_text and (not prev_out or not is_json_fallback_output(update["rawOutput"], raw_text)):
-                    fields["outcome"] = raw_text
+            outcome = resolve_tool_outcome(update, old.get("outcome", ""))
+            if outcome is not None:
+                fields["outcome"] = outcome
         if ts and not old.get("timestampMs"): fields["timestampMs"] = ts
         effective_status = fields.get("status", old.get("status", ""))
         if ts and effective_status not in ("running", "in_progress", "pending", ""): fields["completedAtMs"] = ts

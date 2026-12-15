@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,32 +12,26 @@ from ..common import (
     _kill_probe_proc,
     _parse_ts_ms,
     _register_probe_proc,
+    _resolve_cli_binary,
     _safe_float,
     _tr,
     _unregister_probe_proc,
 )
-from .store import _make_window
+from .store import _limit_result, _make_window
 
 def _resolve_agy_binary(home: Path) -> str | None:
-    override = (os.environ.get("LUMA_AGY_BIN") or "").strip()
-    if override:
-        cand = Path(override).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-        return None
-    found = shutil.which("agy")
-    if found:
-        return found
-    for candidate in (
-        home / ".local" / "bin" / "agy",
-        home / ".npm-global" / "bin" / "agy",
-        home / ".local" / "share" / "pnpm" / "bin" / "agy",
-        Path("/usr/local/bin/agy"),
-        Path("/usr/bin/agy"),
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    return _resolve_cli_binary(
+        "agy",
+        home,
+        env_keys=("LUMA_AGY_BIN",),
+        search_paths=(
+            home / ".local" / "bin" / "agy",
+            home / ".npm-global" / "bin" / "agy",
+            home / ".local" / "share" / "pnpm" / "bin" / "agy",
+            Path("/usr/local/bin/agy"),
+            Path("/usr/bin/agy"),
+        ),
+    )
 
 
 def _has_antigravity_cli_dir(home: Path) -> bool:
@@ -157,16 +150,12 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     agy_bin = _resolve_agy_binary(home)
     if not agy_bin or not _has_antigravity_cli_dir(home):
-        return {
-            "cli": "Antigravity",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未检测到 Antigravity CLI 登录环境", "Antigravity CLI environment not detected"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Antigravity",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未检测到 Antigravity CLI 登录环境", "Antigravity CLI environment not detected"),
+        )
 
     env = dict(os.environ)
     env["HOME"] = str(home)
@@ -186,27 +175,19 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
         out_bytes, err_bytes = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
-        return {
-            "cli": "Antigravity",
-            "planType": "Antigravity CLI",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr("Antigravity 限额查询超时，请稍后刷新重试", "Antigravity usage query timed out; refresh to retry"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Antigravity",
+            now_iso,
+            plan_type="Antigravity CLI",
+            message=_tr("Antigravity 限额查询超时，请稍后刷新重试", "Antigravity usage query timed out; refresh to retry"),
+        )
     except Exception as exc:
-        return {
-            "cli": "Antigravity",
-            "planType": "Antigravity CLI",
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "error",
-            "message": _tr(f"调用 Antigravity CLI 失败：{type(exc).__name__}", f"Failed to run Antigravity CLI: {type(exc).__name__}"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Antigravity",
+            now_iso,
+            plan_type="Antigravity CLI",
+            message=_tr(f"调用 Antigravity CLI 失败：{type(exc).__name__}", f"Failed to run Antigravity CLI: {type(exc).__name__}"),
+        )
     finally:
         if proc is not None:
             _unregister_probe_proc(proc)
@@ -224,32 +205,21 @@ def _probe_antigravity_limits(home: Path, timeout_sec: float = 18.0) -> dict[str
     payload = _decode_json_output(out_text)
     windows = _parse_agy_cli_usage(payload) if isinstance(payload, dict) else []
     if windows:
-        return {
-            "cli": "Antigravity",
-            "planType": "Antigravity CLI",
-            "updatedAt": now_iso,
-            "source": "live",
-            "status": "ok",
-            "message": None,
-            "windows": windows[:10],
-            "credits": None,
-        }
+        return _limit_result(
+            "Antigravity",
+            now_iso,
+            plan_type="Antigravity CLI",
+            source="live",
+            status="ok",
+            windows=windows[:10],
+        )
 
     combined = f"{out_text}\n{err_text}".lower()
     if any(k in combined for k in ("login", "sign in", "unauthenticated", "unauthorized", "not logged in")):
         msg = _tr("Antigravity 登录已失效，请在 Antigravity 会话中重新登录", "Antigravity sign-in expired; sign in again in an Antigravity session")
     else:
         msg = _tr("无法通过 agy /usage 读取限额，请检查网络或重新登录", "Unable to read limits via agy /usage; check network or sign in again")
-    return {
-        "cli": "Antigravity",
-        "planType": "Antigravity CLI",
-        "updatedAt": now_iso,
-        "source": "unavailable",
-        "status": "error",
-        "message": msg,
-        "windows": [],
-        "credits": None,
-    }
+    return _limit_result("Antigravity", now_iso, plan_type="Antigravity CLI", message=msg)
 
 
 def _has_antigravity_oauth(home: Path) -> bool:

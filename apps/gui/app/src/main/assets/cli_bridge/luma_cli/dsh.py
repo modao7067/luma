@@ -735,18 +735,7 @@ class DshSession(AcpSession):
             value = frame.get('params', {})
             if value.get('sessionId') == self.data['nativeId']:
                 items = value.get('items') if isinstance(value.get('items'), list) else value.get('queue', [])
-                self.native_queue = [
-                    {
-                        'id': str(it['id']),
-                        'text': it.get('text', ''),
-                        'canRemove': bool(it.get('canRemove', True)),
-                        'canSteer': bool(it.get('canSteer', True)),
-                        'canEdit': bool(it.get('canEdit', False)),
-                        'hostOwned': False,
-                    }
-                    for it in items if isinstance(it, dict) and it.get('id')
-                ]
-                self.update(queue=list(self.native_queue))
+                self._set_native_queue(items)
             return
         if method == 'luma/todos/updated':
             value = frame.get('params', {})
@@ -827,18 +816,7 @@ class DshSession(AcpSession):
                 'text': data.get('text', ''),
             })
             items = res.get('items', [])
-            self.native_queue = [
-                {
-                    'id': str(it['id']),
-                    'text': it.get('text', ''),
-                    'canRemove': bool(it.get('canRemove', True)),
-                    'canSteer': bool(it.get('canSteer', True)),
-                    'canEdit': bool(it.get('canEdit', False)),
-                    'hostOwned': False,
-                }
-                for it in items if isinstance(it, dict) and it.get('id')
-            ]
-            self.update(queue=list(self.native_queue))
+            self._set_native_queue(items)
             return {}
         if action == 'steer':
             with self.lock:
@@ -986,48 +964,60 @@ class DshSession(AcpSession):
         other = {k: v for k, v in values.items() if k not in ('permission', 'planMode', 'preset')}
         if other: super().configure(other)
         if has_perm:
-            selected = values['permission']
-            revision = self.permission_revision
-            try:
-                actual = self.call('luma/permissions/set', {'sessionId': self.data['nativeId'], 'value': selected})
-                self.apply_permissions(actual)
-                if self.data['permission'] != selected: raise Rejected(tr('DSH 尚未确认所选权限', 'DSH has not confirmed the selected permission'))
-            except Rejected:
-                try: self.refresh_permissions()
-                except Exception: self.update(permission='', permissions=[])
-                raise
-            except Exception:
-                if self.permission_revision == revision: self.update(permission='')
-                raise
+            self._apply_dsh_setting(
+                'luma/permissions/set', {'value': values['permission']},
+                self.apply_permissions, self.refresh_permissions,
+                'permission', values['permission'], 'permission_revision',
+                tr('DSH 尚未确认所选权限', 'DSH has not confirmed the selected permission'),
+                {'permission': '', 'permissions': []}, {'permission': ''},
+            )
         if has_plan:
-            target_plan = values['planMode']
-            revision = self.permission_revision
-            try:
-                actual = self.call('luma/permissions/plan', {'sessionId': self.data['nativeId'], 'enabled': target_plan})
-                self.apply_permissions(actual)
-                if self.data['planMode'] != target_plan: raise Rejected(tr('DSH 尚未确认规划模式切换', 'DSH has not confirmed the Plan mode change'))
-            except Rejected:
-                try: self.refresh_permissions()
-                except Exception: self.update(planMode=False)
-                raise
-            except Exception:
-                if self.permission_revision == revision: self.update(planMode=False)
-                raise
+            self._apply_dsh_setting(
+                'luma/permissions/plan', {'enabled': values['planMode']},
+                self.apply_permissions, self.refresh_permissions,
+                'planMode', values['planMode'], 'permission_revision',
+                tr('DSH 尚未确认规划模式切换', 'DSH has not confirmed the Plan mode change'),
+                {'planMode': False}, {'planMode': False},
+            )
         if has_preset:
-            selected = values['preset']
-            revision = getattr(self, 'preset_revision', 0)
-            try:
-                actual = self.call('luma/presets/set', {'sessionId': self.data['nativeId'], 'preset': selected})
-                self.apply_presets(actual)
-                if self.data['preset'] != selected: raise Rejected(tr('DSH 尚未确认所选 Agent 预设', 'DSH has not confirmed the selected agent preset'))
-            except Rejected:
-                try: self.refresh_presets()
-                except Exception: self.update(preset='', presets=[], presetChangeable=False)
-                raise
-            except Exception:
-                if getattr(self, 'preset_revision', 0) == revision: self.update(preset='')
-                raise
+            self._apply_dsh_setting(
+                'luma/presets/set', {'preset': values['preset']},
+                self.apply_presets, self.refresh_presets,
+                'preset', values['preset'], 'preset_revision',
+                tr('DSH 尚未确认所选 Agent 预设', 'DSH has not confirmed the selected agent preset'),
+                {'preset': '', 'presets': [], 'presetChangeable': False}, {'preset': ''},
+            )
         return {}
+
+    def _set_native_queue(self, items):
+        self.native_queue = [
+            {
+                'id': str(it['id']),
+                'text': it.get('text', ''),
+                'canRemove': bool(it.get('canRemove', True)),
+                'canSteer': bool(it.get('canSteer', True)),
+                'canEdit': bool(it.get('canEdit', False)),
+                'hostOwned': False,
+            }
+            for it in items if isinstance(it, dict) and it.get('id')
+        ]
+        self.update(queue=list(self.native_queue))
+
+    def _apply_dsh_setting(self, rpc_method, extra_params, apply_fn, refresh_fn, data_key, expected, rev_attr, mismatch_msg, reject_fallback, error_fallback):
+        revision = getattr(self, rev_attr, 0)
+        try:
+            actual = self.call(rpc_method, {'sessionId': self.data['nativeId'], **extra_params})
+            apply_fn(actual)
+            if self.data[data_key] != expected:
+                raise Rejected(mismatch_msg)
+        except Rejected:
+            try: refresh_fn()
+            except Exception: self.update(**reject_fallback)
+            raise
+        except Exception:
+            if getattr(self, rev_attr, 0) == revision:
+                self.update(**error_fallback)
+            raise
 
     def refresh(self):
         if self.permission_protocol: self.refresh_permissions()

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import _read_jsonl_incremental
-from ..common import _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
+from ..common import _collect_recent_files, _normalize_model_id, _parse_ts_ms, _safe_float, _safe_int
 
 def _scan_claude(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[dict[str, Any]]:
     roots = [home / ".claude" / "projects", home / ".config" / "claude" / "projects"]
@@ -16,15 +16,7 @@ def _scan_claude(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> lis
             if p.strip():
                 roots.append(Path(p.strip()) / "projects")
 
-    files: set[str] = set()
-    for r in roots:
-        if r.is_dir():
-            for path in r.rglob("*.jsonl"):
-                try:
-                    if path.stat().st_mtime_ns // 1_000_000 >= cutoff_ms - 86_400_000:
-                        files.add(str(path))
-                except OSError:
-                    pass
+    files = _collect_recent_files(roots, "*.jsonl", cutoff_ms)
 
     def parse_line(obj: dict[str, Any], _state: dict[str, Any]) -> dict[str, Any] | None:
         if obj.get("type") != "assistant":

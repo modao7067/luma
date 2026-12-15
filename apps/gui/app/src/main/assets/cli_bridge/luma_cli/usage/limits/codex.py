@@ -4,8 +4,6 @@ import datetime as dt
 import json
 import os
 import select
-import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
@@ -13,13 +11,15 @@ from typing import Any
 
 from ..common import (
     MAX_PROBE_RPC_BUFFER_BYTES,
+    _kill_probe_proc,
     _register_probe_proc,
+    _resolve_cli_binary,
     _safe_float,
     _safe_int,
     _tr,
     _unregister_probe_proc,
 )
-from .store import _iso_from_epoch_sec, _make_window
+from .store import _iso_from_epoch_sec, _limit_result, _make_window
 
 def _has_codex_oauth(home: Path) -> bool:
     codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
@@ -84,35 +84,50 @@ def _recent_codex_session_files(sessions_dir: Path, limit: int = 8) -> list[Path
 
 
 def _resolve_codex_binary(home: Path) -> str | None:
-    found = shutil.which("codex")
-    if found:
-        return found
-    for candidate in (
-        home / ".local" / "share" / "pnpm" / "bin" / "codex",
-        home / ".npm-global" / "bin" / "codex",
-        home / ".local" / "bin" / "codex",
-        Path("/usr/local/bin/codex"),
-        Path("/usr/bin/codex"),
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    return _resolve_cli_binary(
+        "codex",
+        home,
+        search_paths=(
+            home / ".local" / "share" / "pnpm" / "bin" / "codex",
+            home / ".npm-global" / "bin" / "codex",
+            home / ".local" / "bin" / "codex",
+            Path("/usr/local/bin/codex"),
+            Path("/usr/bin/codex"),
+        ),
+    )
+
+
+def _extract_codex_windows(rl: dict[str, Any], camel: bool = False) -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+    lbl_5h = _tr("短期", "Session")
+    lbl_7d = _tr("每周", "Weekly")
+    for key, default_label, default_mins in (("primary", lbl_5h, 300), ("secondary", lbl_7d, 10080)):
+        slot = rl.get(key)
+        if not isinstance(slot, dict):
+            continue
+        raw_used = (slot.get("usedPercent") if "usedPercent" in slot else slot.get("used_percent")) if camel else slot.get("used_percent")
+        used_p = _safe_float(raw_used)
+        if used_p is None:
+            continue
+        raw_mins = (slot.get("windowDurationMins") or slot.get("window_minutes")) if camel else slot.get("window_minutes")
+        mins = _safe_int(raw_mins) or default_mins
+        lbl = lbl_5h if mins == 300 else (lbl_7d if mins == 10080 else default_label)
+        resets = (slot.get("resetsAt") or slot.get("resets_at")) if camel else slot.get("resets_at")
+        resets_iso = resets if (camel and isinstance(resets, str)) else _iso_from_epoch_sec(resets)
+        windows.append(_make_window(key, lbl, used_p, resets_iso, mins * 60_000))
+    return windows
 
 
 def _probe_codex_limits(home: Path) -> dict[str, Any]:
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
     if not _has_codex_oauth(home):
-        return {
-            "cli": "Codex",
-            "planType": None,
-            "updatedAt": now_iso,
-            "source": "unavailable",
-            "status": "unconfigured",
-            "message": _tr("未检测到 Codex OAuth 登录凭证", "Codex OAuth credentials not detected"),
-            "windows": [],
-            "credits": None,
-        }
+        return _limit_result(
+            "Codex",
+            now_iso,
+            status="unconfigured",
+            message=_tr("未检测到 Codex OAuth 登录凭证", "Codex OAuth credentials not detected"),
+        )
 
     def fallback_from_sessions() -> dict[str, Any] | None:
         sessions_dir = codex_home / "sessions"
@@ -131,35 +146,17 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                     rl = payload.get("rate_limits")
                     if not isinstance(rl, dict):
                         continue
-                    windows = []
-                    lbl_5h = _tr("短期", "Session")
-                    lbl_7d = _tr("每周", "Weekly")
-                    for key, default_label, default_mins in (("primary", lbl_5h, 300), ("secondary", lbl_7d, 10080)):
-                        slot = rl.get(key)
-                        if isinstance(slot, dict) and _safe_float(slot.get("used_percent")) is not None:
-                            mins = _safe_int(slot.get("window_minutes")) or default_mins
-                            lbl = lbl_5h if mins == 300 else (lbl_7d if mins == 10080 else default_label)
-                            windows.append(
-                                _make_window(
-                                    key,
-                                    lbl,
-                                    float(slot["used_percent"]),
-                                    _iso_from_epoch_sec(slot.get("resets_at")),
-                                    mins * 60_000,
-                                )
-                            )
+                    windows = _extract_codex_windows(rl, camel=False)
                     if windows:
                         plan = rl.get("plan_type")
-                        return {
-                            "cli": "Codex",
-                            "planType": str(plan) if plan else None,
-                            "updatedAt": obj.get("timestamp") or now_iso,
-                            "source": "session_fallback",
-                            "status": "ok",
-                            "message": None,
-                            "windows": windows,
-                            "credits": None,
-                        }
+                        return _limit_result(
+                            "Codex",
+                            obj.get("timestamp") or now_iso,
+                            plan_type=str(plan) if plan else None,
+                            source="session_fallback",
+                            status="ok",
+                            windows=windows,
+                        )
             except Exception:
                 continue
         return None
@@ -222,30 +219,17 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                 send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
                 res = read_result(2)
                 rl = res.get("rateLimits") if isinstance(res.get("rateLimits"), dict) else res
-                windows = []
-                lbl_5h = _tr("短期", "Session")
-                lbl_7d = _tr("每周", "Weekly")
-                for key, default_label, default_mins in (("primary", lbl_5h, 300), ("secondary", lbl_7d, 10080)):
-                    slot = rl.get(key)
-                    if isinstance(slot, dict) and _safe_float(slot.get("usedPercent") if "usedPercent" in slot else slot.get("used_percent")) is not None:
-                        used_p = _safe_float(slot.get("usedPercent") if "usedPercent" in slot else slot.get("used_percent")) or 0.0
-                        mins = _safe_int(slot.get("windowDurationMins") or slot.get("window_minutes")) or default_mins
-                        lbl = lbl_5h if mins == 300 else (lbl_7d if mins == 10080 else default_label)
-                        resets = slot.get("resetsAt") or slot.get("resets_at")
-                        resets_iso = resets if isinstance(resets, str) else _iso_from_epoch_sec(resets)
-                        windows.append(_make_window(key, lbl, used_p, resets_iso, mins * 60_000))
+                windows = _extract_codex_windows(rl, camel=True)
                 if windows:
                     plan = rl.get("planType") or rl.get("plan_type")
-                    return {
-                        "cli": "Codex",
-                        "planType": str(plan) if plan else None,
-                        "updatedAt": now_iso,
-                        "source": "live",
-                        "status": "ok",
-                        "message": None,
-                        "windows": windows,
-                        "credits": None,
-                    }
+                    return _limit_result(
+                        "Codex",
+                        now_iso,
+                        plan_type=str(plan) if plan else None,
+                        source="live",
+                        status="ok",
+                        windows=windows,
+                    )
             finally:
                 _unregister_probe_proc(proc)
                 for pipe in (proc.stdin, proc.stdout):
@@ -254,17 +238,7 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
                             pipe.close()
                         except Exception:
                             pass
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    proc.wait(timeout=0.2)
-                except Exception:
-                    pass
+                _kill_probe_proc(proc.pid, proc, graceful_timeout=0.0, wait_timeout=0.2)
         except Exception:
             pass
 
@@ -272,13 +246,9 @@ def _probe_codex_limits(home: Path) -> dict[str, Any]:
     if fb is not None:
         return fb
 
-    return {
-        "cli": "Codex",
-        "planType": "ChatGPT OAuth",
-        "updatedAt": now_iso,
-        "source": "unavailable",
-        "status": "error",
-        "message": _tr("无法读取 Codex OAuth 实时限额，请检查网络或重新登录", "Unable to fetch live Codex OAuth limits; check network or sign in again"),
-        "windows": [],
-        "credits": None,
-    }
+    return _limit_result(
+        "Codex",
+        now_iso,
+        plan_type="ChatGPT OAuth",
+        message=_tr("无法读取 Codex OAuth 实时限额，请检查网络或重新登录", "Unable to fetch live Codex OAuth limits; check network or sign in again"),
+    )

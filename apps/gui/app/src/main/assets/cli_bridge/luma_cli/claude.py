@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from .base import Session, item, parse_ts_ms, text, user_text
 from .i18n import tr
+from .media import merge_media_entries
 from .transport import Rejected
 from .metrics import cache_ratio, claude_result, claude_context, estimate_cost, number
 from .task_plan import (
@@ -578,18 +579,7 @@ class ClaudeProjectionMixin:
         return resources
 
     def _merge_media_list(self, existing, additions):
-        merged = [dict(r) for r in (existing or []) if isinstance(r, dict)]
-        by_src = {r.get("source"): idx for idx, r in enumerate(merged) if r.get("source")}
-        for r in additions or []:
-            if not isinstance(r, dict) or not r.get("source"):
-                continue
-            idx = by_src.get(r["source"])
-            if idx is None:
-                by_src[r["source"]] = len(merged)
-                merged.append(dict(r))
-            elif r.get("description") and not merged[idx].get("description"):
-                merged[idx] = {**merged[idx], "description": r["description"]}
-        return merged
+        return merge_media_entries(existing, additions, upgrade_mime=False)
 
     def project(self, e):
         if _is_internal_message(e): return
@@ -853,6 +843,64 @@ class ClaudeProjectionMixin:
             answers[q["question"]] = ", ".join(values)
         return {**args, "answers": answers}
 
+    def _ensure_claude_session_identity(self):
+        native = self.config.get("nativeId")
+        if native and not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", native):
+            raise Rejected(tr("Claude Code 会话 ID 必须是原生 UUID", "Claude Code session ID must be a native UUID"))
+        if not native:
+            native = str(uuid.uuid4())
+            self.update(nativeId=native)
+        path = self.history_path()
+        if not path.exists() and self.config.get("hasNativeHistory"):
+            raise Rejected(tr(
+                "Claude Code 原生会话文件缺失，无法恢复；请在终端核对，不能自动建立替代会话",
+                "Claude Code native session file is missing and cannot be resumed; check in terminal instead of creating a replacement session",
+            ))
+        return native, path
+
+    @staticmethod
+    def _project_native_models(raw_models, include_efforts=True):
+        return [
+            {
+                "id": m["value"],
+                "label": m.get("displayName", m["value"]),
+                "supportsImages": False,
+                "efforts": list(dict.fromkeys(e for e in m.get("supportedEffortLevels", []) if isinstance(e, str)))
+                if include_efforts and m.get("supportsEffort") is not False
+                else [],
+            }
+            for m in raw_models
+            if isinstance(m, dict) and m.get("value")
+        ]
+
+    @staticmethod
+    def _allows_auto_mode_suggestion(payload):
+        suggestions = payload.get("permission_suggestions") if isinstance(payload.get("permission_suggestions"), list) else []
+        return bool(
+            payload.get("can_enter_auto_mode")
+            or payload.get("canEnterAutoMode")
+            or payload.get("offerAutoMode")
+            or any(isinstance(s, dict) and s.get("type") == "setMode" and s.get("mode") == "auto" for s in suggestions)
+        )
+
+    @staticmethod
+    def _override_tool_blocker_for_bg(blocker, has_bg_tasks):
+        if blocker in ("工具状态尚未确认结束", "Tool status has not been confirmed finished") and has_bg_tasks:
+            return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
+        return blocker
+
+    def validate_prompt(self, p):
+        super().validate_prompt(p)
+        if len(p.get("skills", [])) > 1:
+            raise Rejected(tr("Claude Code 每条消息最多选择一个 Skill", "Claude Code allows at most one skill per message"))
+        if any(k not in {s["id"] for s in self.data["skills"]} for k in p.get("skills", [])):
+            raise Rejected(tr("Skill 不在原生目录中", "Skill is not in the native catalog"))
+        if not p.get("skills") and p.get("text", "").lstrip().split(maxsplit=1)[0] in ("/clear", "/reset", "/new"):
+            raise Rejected(tr(
+                "此原生命令会更换会话 ID；请使用 GUI 新建会话，保留当前会话的身份与历史",
+                "This native command replaces the session ID; start a new session in GUI to preserve current identity and history",
+            ))
+
 class ClaudeSession(ClaudeProjectionMixin, Session):
     def __init__(self, config, save):
         super().__init__(config, save)
@@ -867,20 +915,16 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
 
     def fast_release_blocker(self):
         with self.lock:
-            blocker = super().fast_release_blocker()
-            if blocker in ("工具状态尚未确认结束", "Tool status has not been confirmed finished") and getattr(self, "background_tasks", None):
-                return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
+            has_bg = bool(getattr(self, "background_tasks", None))
+            blocker = self._override_tool_blocker_for_bg(super().fast_release_blocker(), has_bg)
             if blocker:
                 return blocker
             last_completed = getattr(self, "last_task_completed_at", None)
             if getattr(self, "autonomous_running", False) or (last_completed is not None and time.monotonic() - last_completed < 5.0):
                 return tr("后台唤醒回合尚未结算", "Background wake-up turn has not settled")
-            if getattr(self, "background_tasks", None):
+            if has_bg:
                 return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
             return None
-
-    def release_blocker(self):
-        return super().release_blocker()
 
     def exited(self, error):
         getattr(self, "background_tasks", {}).clear()
@@ -942,16 +986,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         self.background_tasks = {}
         self.autonomous_running = False
         self.last_task_completed_at = None
-        native = self.config.get("nativeId")
-        if native and not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", native):
-            raise Rejected(tr("Claude Code 会话 ID 必须是原生 UUID", "Claude Code session ID must be a native UUID"))
-        if not native:
-            native = str(uuid.uuid4())
-            self.update(nativeId=native)
-        path = self.history_path()
-        if not path.exists() and self.config.get("hasNativeHistory"):
-            raise Rejected(tr("Claude Code 原生会话文件缺失，无法恢复；请在终端核对，不能自动建立替代会话",
-                              "Claude Code native session file is missing and cannot be resumed; check in terminal instead of creating a replacement session"))
+        native, path = self._ensure_claude_session_identity()
         self.detect_permissions()
         selected_permission = self.config.get("selectedPermission")
         if selected_permission: self.validate_permission(selected_permission)
@@ -970,11 +1005,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         self.commands = {c["name"] for c in info.get("commands", []) if c.get("name")}
         self.native_models = info.get("models", [])
         supports_settings = self.read_settings(optional=True)
-        models = [{"id": m["value"], "label": m.get("displayName", m["value"]),
-                   "supportsImages": False,
-                   "efforts": list(dict.fromkeys(e for e in m.get("supportedEffortLevels", []) if isinstance(e, str)))
-                       if supports_settings and m.get("supportsEffort") is not False else []}
-                  for m in self.native_models]
+        models = self._project_native_models(self.native_models, include_efforts=supports_settings)
         self.update(models=models)
         selected_effort = self.config.get("selectedEffort")
         if selected_effort:
@@ -1114,13 +1145,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
 
     def permission_request(self, e):
         p = e["request"]; args = p.get("input", {})
-        suggestions = p.get("permission_suggestions") if isinstance(p.get("permission_suggestions"), list) else []
-        allow_auto = bool(
-            p.get("can_enter_auto_mode")
-            or p.get("canEnterAutoMode")
-            or p.get("offerAutoMode")
-            or any(isinstance(s, dict) and s.get("type") == "setMode" and s.get("mode") == "auto" for s in suggestions)
-        )
+        allow_auto = self._allows_auto_mode_suggestion(p)
         title, body, choices, questions, submit_choice, skip_choice = self._permission_request_spec(
             p.get("tool_name", ""), args, p.get("title", ""), p.get("description", ""), allow_auto_mode=allow_auto,
         )
@@ -1150,13 +1175,6 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         self.peer.send({"type": "control_response", "response": {"subtype": "success", "request_id": raw["request_id"], "response": response}})
         self.answered(p["id"])
         return {}
-
-    def validate_prompt(self, p):
-        super().validate_prompt(p)
-        if len(p.get("skills", [])) > 1: raise Rejected(tr("Claude Code 每条消息最多选择一个 Skill", "Claude Code allows at most one skill per message"))
-        if any(k not in {s["id"] for s in self.data["skills"]} for k in p.get("skills", [])): raise Rejected(tr("Skill 不在原生目录中", "Skill is not in the native catalog"))
-        if not p.get("skills") and p.get("text", "").lstrip().split(maxsplit=1)[0] in ("/clear", "/reset", "/new"):
-            raise Rejected(tr("此原生命令会更换会话 ID；请使用 GUI 新建会话，保留当前会话的身份与历史", "This native command replaces the session ID; start a new session in GUI to preserve current identity and history"))
 
     def prompt(self, p):
         body = p["text"]

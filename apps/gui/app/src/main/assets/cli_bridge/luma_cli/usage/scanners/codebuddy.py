@@ -4,19 +4,13 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import _read_jsonl_incremental
-from ..common import _fnv1a64, _normalize_model_id, _parse_ts_ms, _safe_int
+from ..common import _collect_recent_files, _fnv1a64, _normalize_model_id, _parse_ts_ms, _safe_int, _stringify_record_id
 
 def _scan_codebuddy(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> list[dict[str, Any]]:
     projects_dir = home / ".codebuddy" / "projects"
     if not projects_dir.is_dir():
         return []
-    files: set[str] = set()
-    for path in projects_dir.rglob("*.jsonl"):
-        try:
-            if path.stat().st_mtime_ns // 1_000_000 >= cutoff_ms - 86_400_000:
-                files.add(str(path))
-        except OSError:
-            pass
+    files = _collect_recent_files((projects_dir,), "*.jsonl", cutoff_ms)
 
     cur_fp_id = ""
 
@@ -101,12 +95,7 @@ def _scan_codebuddy(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> 
             return None
         model = _normalize_model_id(pd.get("model") or pd.get("requestModelId") or "unknown")
         raw_mid = pd.get("messageId") or pd.get("conversationRequestId") or obj.get("id")
-        if isinstance(raw_mid, str) and raw_mid.strip():
-            msg_id = raw_mid.strip()
-        elif isinstance(raw_mid, (int, float)) and not isinstance(raw_mid, bool):
-            msg_id = str(raw_mid)
-        else:
-            msg_id = f"{cur_fp_id}:{_safe_int(_state.get('_line_offset'))}"
+        msg_id = _stringify_record_id(raw_mid, f"{cur_fp_id}:{_safe_int(_state.get('_line_offset'))}")
         return {
             "cli": "CodeBuddy Code",
             "model": model,
