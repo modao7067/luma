@@ -304,6 +304,8 @@ class PtyTuiSession(Session):
         if self.owner is None or not self.owner.alive():
             raise Rejected(tr("原生执行宿主已退出", "Native execution host has exited"))
         self.handoff_requests_to_tui()
+        with self._probe_lock:
+            self._probe_cache.clear()
         return self.owner.terminal()
 
     def release_mode(self):
@@ -328,16 +330,20 @@ class PtyTuiSession(Session):
         owner = self.owner
         if owner is None:
             return None
-        if owner.has_attached_client():
-            return tr("会话终端仍处于附着状态", "Session terminal is still attached")
-        pid = owner.pane_pid()
-        if not pid:
-            return None
+        def _probe_pty_owner():
+            if owner.has_attached_client():
+                return tr("会话终端仍处于附着状态", "Session terminal is still attached")
+            pid = owner.pane_pid()
+            if not pid:
+                return None
+            return (
+                tr("后台子进程仍在运行", "Background subprocess is still running")
+                if non_mcp_background_child_alive(pid)
+                else None
+            )
         return self.cached_snapshot_probe(
-            ("pty-owner-bg", pid),
-            lambda: tr("后台子进程仍在运行", "Background subprocess is still running")
-            if non_mcp_background_child_alive(pid)
-            else None,
+            ("pty-owner-blocker", id(owner)),
+            _probe_pty_owner,
             pending_value=tr("正在确认后台子进程状态", "Checking background subprocess status"),
         )
 

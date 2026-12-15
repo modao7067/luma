@@ -15,6 +15,7 @@ import uuid
 from .base import item
 from .claude import (
     ClaudeProjectionMixin,
+    _read_claude_transcript_cached,
     canonical_permission,
     claude_help_output,
     permission_options,
@@ -230,22 +231,6 @@ def _pane_looks_like_startup_gate(text_snapshot):
         "anthropic api key",
     )
     return any(marker in low for marker in markers)
-
-def _transcript_entry_text(entry):
-    msg = entry.get("message")
-    if not isinstance(msg, dict):
-        return ""
-    body = msg.get("content")
-    if isinstance(body, str):
-        return body.strip()
-    if isinstance(body, list):
-        parts = [
-            block["text"]
-            for block in body
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
-        ]
-        return "\n".join(parts).strip()
-    return ""
 
 def _interrupt_marker_count(text_snapshot):
     low = (text_snapshot or "").lower()
@@ -541,32 +526,20 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
     def _scan_transcript_turn_end(self, *, record_only=False):
         path = self.history_path()
         if not path or not path.is_file():
+            self._transcript_parse_cache = None
+            self._history_sync_sig = None
             return None
-        try:
-            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        _, parsed = _read_claude_transcript_cached(self, path)
+        if parsed is None:
             return None
+        _, _, turn_end_events, _ = parsed
         native_id = self.data.get("nativeId")
         unseen_interrupt = False
         unseen_turn_end = False
-        for idx, line in enumerate(raw_lines):
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("isSidechain"):
-                continue
+        for idx, entry, is_interrupt in turn_end_events:
             if entry.get("sessionId") not in (None, native_id):
                 continue
             entry_type = entry.get("type")
-            is_interrupt = entry_type == "user" and _transcript_entry_text(entry).startswith("[Request interrupted by user")
-            is_turn_duration = entry_type == "system" and entry.get("subtype") == "turn_duration"
-            if not is_interrupt and not is_turn_duration:
-                continue
             marker = entry.get("uuid") or f"line:{idx}:{entry_type}"
             if marker in self._seen_turn_end_markers:
                 continue
@@ -574,7 +547,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             if not record_only:
                 if is_interrupt:
                     unseen_interrupt = True
-                elif is_turn_duration:
+                else:
                     unseen_turn_end = True
         if record_only:
             return None

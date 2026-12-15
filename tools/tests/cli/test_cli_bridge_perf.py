@@ -804,6 +804,256 @@ for raw in sys.stdin:
                 self.assertFalse(pathlib.Path(entry2.browser_file).exists())
                 self.assertIsNone(pool.entry)
 
+    def test_receipt_idempotent_skips_fsync_and_seq_bump_while_durable_persists(self):
+        saves = []
+        cfg = {
+            "id": "r1",
+            "cli": "Kimi Code",
+            "cwd": "/tmp",
+            "receipts": {"m1": "unknown"},
+            "settledUnknown": {"m1": True},
+            "deliveries": {"m1": {"state": "unknown", "settled": True, "payload": {"submissionId": "m1", "text": "hi"}}},
+        }
+        s = Session(cfg, lambda: saves.append(1))
+        seq0 = s.seq
+        s.receipt("m1", "accepted")
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(s.seq, seq0 + 1)
+        self.assertNotIn("m1", cfg["settledUnknown"])
+        self.assertEqual(cfg["deliveries"]["m1"]["state"], "accepted")
+        self.assertNotIn("settled", cfg["deliveries"]["m1"])
+
+        seq1 = s.seq
+        for _ in range(50):
+            s.receipt("m1", "accepted")
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(s.seq, seq1)
+
+        s.receipt("m1", "accepted", require_durable=True)
+        self.assertEqual(len(saves), 2)
+        self.assertEqual(s.seq, seq1 + 1)
+
+    def test_update_native_id_noop_skips_redundant_save_and_rolls_back_on_error(self):
+        saves = []
+        cfg = {"id": "u1", "cli": "pi", "cwd": "/tmp", "nativeId": "nat-1"}
+        s = Session(cfg, lambda: saves.append(cfg.get("nativeId")))
+        seq0 = s.seq
+        for _ in range(25):
+            s.update(nativeId="nat-1")
+        self.assertEqual(saves, [])
+        self.assertEqual(s.seq, seq0)
+
+        s.update(nativeId="nat-2")
+        self.assertEqual(saves, ["nat-2"])
+        self.assertEqual(cfg["nativeId"], "nat-2")
+        self.assertEqual(s.seq, seq0 + 1)
+
+        def fail_save():
+            raise OSError("disk full")
+
+        s2 = Session({"id": "u2", "cli": "pi", "cwd": "/tmp"}, fail_save)
+        with self.assertRaises(OSError):
+            s2.update(nativeId="nat-fail")
+        self.assertNotIn("nativeId", s2.config)
+
+    def test_pty_snapshot_caches_tmux_release_blocker_and_release_stays_sync(self):
+        from luma_cli.pty_tui import PtyOwnerPeer, PtyTuiSession
+
+        class CountingOwner:
+            def __init__(self):
+                self.attached = False
+                self.attach_calls = 0
+                self.pane_calls = 0
+
+            def alive(self):
+                return True
+
+            def has_attached_client(self):
+                self.attach_calls += 1
+                return self.attached
+
+            def pane_pid(self):
+                self.pane_calls += 1
+                return None
+
+            def terminal(self):
+                return {"argv": ["tmux"]}
+
+            def write_runtime_state(self, **state):
+                pass
+
+        owner = CountingOwner()
+        s = PtyTuiSession({"id": "p1", "cli": "Claude Code", "cwd": "/tmp", "nativeId": "n1"}, lambda: None)
+        s.owner = owner
+        s.peer = PtyOwnerPeer(owner, lambda: None)
+        s.update(connected=True, historyReady=True)
+
+        snap1 = s.snapshot()
+        self.assertTrue(snap1["releasable"])
+        self.assertEqual(owner.attach_calls, 1)
+        for _ in range(10):
+            snap_idle = s.snapshot(since=s.seq)
+            self.assertTrue(snap_idle["unchanged"])
+        self.assertEqual(owner.attach_calls, 1)
+
+        owner.attached = True
+        self.assertIsNotNone(s.release_blocker())
+        self.assertEqual(owner.attach_calls, 2)
+
+        s.terminal()
+        snap2 = s.snapshot()
+        self.assertFalse(snap2["releasable"])
+        self.assertEqual(owner.attach_calls, 3)
+
+    def test_claude_pty_unchanged_transcript_single_parse_and_zero_seq_bump(self):
+        from luma_cli.pty_tui import PtyOwnerPeer
+
+        with tempfile.TemporaryDirectory(prefix="luma-claude-sync-perf-") as tmp:
+            transcript = pathlib.Path(tmp) / "t.jsonl"
+            nid = "11111111-2222-4333-8444-555555555555"
+            lines = []
+            prev_u = None
+            for i in range(40):
+                uid = f"u-{i}"
+                aid = f"a-{i}"
+                lines.append(json.dumps({
+                    "type": "user", "uuid": uid, "parentUuid": prev_u, "sessionId": nid,
+                    "message": {"role": "user", "content": f"q {i}"},
+                }))
+                lines.append(json.dumps({
+                    "type": "assistant", "uuid": aid, "parentUuid": uid, "sessionId": nid,
+                    "message": {"role": "assistant", "id": f"m-{i}", "model": "claude-sonnet-4-6",
+                                "content": [{"type": "text", "text": f"ans {i}"}]},
+                }))
+                prev_u = aid
+            transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            owner = Mock(alive=Mock(return_value=True), has_attached_client=Mock(return_value=False),
+                         pane_pid=Mock(return_value=None), capture_pane=Mock(return_value=""))
+            s = ClaudePtySession({"id": "cp1", "cli": "Claude Code", "cwd": tmp, "nativeId": nid}, lambda: None)
+            s.owner = owner
+            s.peer = PtyOwnerPeer(owner, lambda: None)
+            s._transcript_path = str(transcript)
+            s.update(connected=True, historyReady=True)
+
+            orig_loads = json.loads
+            calls = {"n": 0}
+            def spy_loads(*a, **kw):
+                calls["n"] += 1
+                return orig_loads(*a, **kw)
+
+            with patch("luma_cli.claude.json.loads", side_effect=spy_loads):
+                s.sync_transcript()
+                first_loads = calls["n"]
+                seq_after_first = s.seq
+                for _ in range(10):
+                    s.sync_transcript()
+                self.assertEqual(calls["n"], first_loads)
+                self.assertEqual(first_loads, len(lines))
+                self.assertEqual(s.seq, seq_after_first)
+
+                with transcript.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "type": "user", "uuid": "u-new", "parentUuid": prev_u, "sessionId": nid,
+                        "message": {"role": "user", "content": "follow up"},
+                    }) + "\n")
+                s.sync_transcript()
+                self.assertGreater(s.seq, seq_after_first)
+                self.assertIn("u-new:0", s.rows)
+
+    def test_same_json_type_strictness_and_fast_paths(self):
+        from luma_cli.base import _same_json
+
+        nan = float("nan")
+        self.assertFalse(_same_json(nan, nan))
+        self.assertFalse(_same_json(True, 1))
+        self.assertFalse(_same_json(False, 0))
+        self.assertFalse(_same_json(1, 1.0))
+        self.assertFalse(_same_json({"a": True}, {"a": 1}))
+        self.assertFalse(_same_json([1], [1.0]))
+        self.assertFalse(_same_json({"x": nan}, {"x": nan}))
+        shared = {"k": [1, "two", None, False]}
+        self.assertTrue(_same_json(shared, shared))
+        self.assertTrue(_same_json(shared, {"k": [1, "two", None, False]}))
+        self.assertFalse(_same_json(shared, {"k": [1, "two", None, 0]}))
+
+    def test_deepseek_scanner_single_pass_and_seeded_v3_equivalence(self):
+        from luma_cli.usage.scanners import deepseek as dsh_scan
+
+        with tempfile.TemporaryDirectory(prefix="luma-dsh-scan-") as tmp:
+            home = pathlib.Path(tmp)
+            sess_dir = home / ".dsh" / "sessions"
+            now_ms = int(time.time() * 1000)
+
+            s_plain = sess_dir / "plain" / "session.jsonl"
+            s_plain.parent.mkdir(parents=True)
+            s_plain.write_text("\n".join([
+                json.dumps({"type": "session", "id": "plain"}),
+                json.dumps({"type": "assistant/message", "seq": 1, "time": now_ms, "data": {
+                    "turn": 1, "step": 1,
+                    "usage": {"inputTokens": 100, "cacheReadTokens": 20, "cacheWriteTokens": 0, "outputTokens": 50, "reasoningTokens": 10},
+                    "message": {"id": "m1", "source": {"provider": "deepseek", "model": "deepseek-chat"}},
+                }}),
+            ]) + "\n", encoding="utf-8")
+
+            s_v3 = sess_dir / "seeded" / "session.jsonl"
+            s_v3.parent.mkdir(parents=True)
+            s_v3.write_text("\n".join([
+                json.dumps({"type": "session", "id": "seeded", "isSeeded": True}),
+                json.dumps({"type": "assistant/message", "seq": 1, "time": now_ms, "data": {
+                    "turn": 1, "step": 1,
+                    "usage": {"inputTokens": 999, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 99, "reasoningTokens": 0},
+                    "message": {"id": "m-old", "source": {"provider": "deepseek", "model": "deepseek-chat"}},
+                }}),
+                json.dumps({"type": "session/end-seed", "seq": 5, "data": {"inherited": True}}),
+                json.dumps({"type": "assistant/message", "seq": 6, "time": now_ms, "data": {
+                    "turn": 2, "step": 1,
+                    "usage": {"inputTokens": 200, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 40, "reasoningTokens": 0},
+                    "message": {"id": "m-new", "source": {"provider": "deepseek", "model": "deepseek-chat"}},
+                }}),
+            ]) + "\n", encoding="utf-8")
+
+            orig_iter = dsh_scan._iter_dsh_json_objects
+            iter_calls = {"n": 0}
+            def spy_iter(path, on_obj):
+                iter_calls["n"] += 1
+                return orig_iter(path, on_obj)
+
+            with patch.object(dsh_scan, "_iter_dsh_json_objects", side_effect=spy_iter):
+                recs = dsh_scan._scan_deepseek(home, {}, now_ms - 60_000)
+            self.assertEqual(iter_calls["n"], 2)
+            self.assertEqual(len(recs), 2)
+            inputs = sorted(r["uncachedInputTokens"] for r in recs)
+            self.assertEqual(inputs, [100, 200])
+
+    def test_agy_session_metrics_caches_by_db_fingerprint_and_invalidates(self):
+        from luma_cli import metrics
+
+        with tempfile.TemporaryDirectory(prefix="luma-agy-metrics-cache-") as tmp:
+            home = pathlib.Path(tmp)
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True)
+            db_path = conv_dir / "conv123.db"
+            db_path.write_bytes(b"v1")
+
+            calls = {"n": 0}
+            sample = ([{"model": "gemini-3.1-pro", "uncachedInputTokens": 1000, "cachedInputTokens": 500,
+                        "cacheCreationTokens": 0, "outputTokens": 200, "reasoningTokens": 0}], 1500, 200000, "gemini-3.1-pro", True)
+
+            def fake_checked(path):
+                calls["n"] += 1
+                return sample
+
+            with patch.object(metrics, "_extract_agy_db_session_checked", side_effect=fake_checked):
+                r1 = metrics.agy_session_metrics("conv123", home=home)
+                r2 = metrics.agy_session_metrics("conv123", home=home)
+                self.assertEqual(calls["n"], 1)
+                self.assertEqual(r1, r2)
+                db_path.write_bytes(b"v2-longer")
+                r3 = metrics.agy_session_metrics("conv123", home=home)
+                self.assertEqual(calls["n"], 2)
+                self.assertEqual(r3, r1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

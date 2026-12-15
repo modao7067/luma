@@ -9,7 +9,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from .base import Session, item, parse_ts_ms, text, user_text
+from .base import Session, _same_json, item, parse_ts_ms, text, user_text
 from .i18n import tr
 from .media import merge_media_entries
 from .transport import Rejected
@@ -22,12 +22,84 @@ from .task_plan import (
     parse_todo_write,
     rebind_claude_task_result,
 )
-from .claude_history import (_sanitize_path, _parse_transcript_entries, _build_conversation_chain,
+from .claude_history import (_TRANSCRIPT_ENTRY_TYPES, _sanitize_path, _build_conversation_chain,
                              _is_visible_message, _is_internal_message, _is_human_turn)
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _CLAUDE_HELP_LOCK = threading.Lock()
 _CLAUDE_HELP_CACHE = {}
+
+def _transcript_entry_text(entry):
+    msg = entry.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    body = msg.get("content")
+    if isinstance(body, str):
+        return body.strip()
+    if isinstance(body, list):
+        parts = [
+            block["text"]
+            for block in body
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+def _parse_claude_transcript_once(content):
+    entries = []
+    meta_events = []
+    turn_end_events = []
+    for idx, raw_line in enumerate(content.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        entry_type = entry.get("type")
+        if entry_type in _TRANSCRIPT_ENTRY_TYPES and isinstance(entry.get("uuid"), str):
+            entries.append(entry)
+        subtype = entry.get("subtype", "")
+        if (
+            (entry_type == "custom-title" and isinstance(entry.get("customTitle"), str))
+            or (entry_type == "system" and isinstance(subtype, str) and (subtype.startswith("task_") or subtype == "background_tasks_changed"))
+            or entry_type == "summary"
+            or (entry_type == "permission-mode" and isinstance(entry.get("permissionMode"), str))
+        ):
+            meta_events.append(entry)
+        if not entry.get("isSidechain"):
+            is_interrupt = entry_type == "user" and _transcript_entry_text(entry).startswith("[Request interrupted by user")
+            is_turn_duration = entry_type == "system" and subtype == "turn_duration"
+            if is_interrupt or is_turn_duration:
+                turn_end_events.append((idx, entry, is_interrupt))
+    subagent_links = [(m.group(1), m.group(2)) for m in _TASK_NOTIF_PAIR_RE.finditer(content)]
+    return entries, meta_events, turn_end_events, subagent_links
+
+def _read_claude_transcript_cached(session, path, *, check_size_limit=False):
+    try:
+        st = path.stat()
+    except OSError:
+        session._transcript_parse_cache = None
+        session._history_sync_sig = None
+        return None, None
+    if check_size_limit and st.st_size > 64 * 1024 * 1024:
+        raise Rejected(tr("Claude 原生历史超过 64 MiB，请在原生 CLI 查看", "Claude native history exceeds 64 MiB; view it in the native CLI"))
+    file_sig = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = getattr(session, "_transcript_parse_cache", None)
+    if cached is not None and cached[0] == file_sig:
+        return file_sig, cached[1]
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        session._transcript_parse_cache = None
+        session._history_sync_sig = None
+        return None, None
+    parsed = _parse_claude_transcript_once(content)
+    session._transcript_parse_cache = (file_sig, parsed)
+    return file_sig, parsed
 
 def claude_help_output(binary=None, cwd=None):
     cmd_bin = binary or "claude"
@@ -219,85 +291,129 @@ class ClaudeProjectionMixin:
                     media = [{"source": p, "mimeType": mimetypes.guess_type(p)[0] or "image/*"} for p in images] if images else []
                     self.row(item(user_row_id, "user", body or "", media=media, status="completed", origin="native"))
 
+    def _current_history_sync_sig(self, file_sig):
+        return (
+            file_sig,
+            self.seq,
+            bool(self.data.get("running")),
+            self.data.get("nativeId"),
+            tuple(sorted(getattr(self, "background_tasks", {}).items())),
+            bool(getattr(self, "result_usage_authoritative", False)),
+            bool(getattr(self, "usage_rows", None)),
+            bool(getattr(self, "sync_permission_from_history", False)),
+            bool(self.config.get("hasNativeHistory")),
+            tuple(sorted(self.config.get("receipts", {}).items())),
+            tuple(sorted(self.config.get("consumedSubmissions", {}).items())),
+        )
+
     def load_history(self):
         path = self.history_path()
         if not path.is_file():
+            self._transcript_parse_cache = None
+            self._history_sync_sig = None
             with self.lock:
                 self._restore_unflushed_accepted_rows(dict(self.rows), set())
             return
-        if path.stat().st_size > 64 * 1024 * 1024: raise Rejected(tr("Claude 原生历史超过 64 MiB，请在原生 CLI 查看", "Claude native history exceeds 64 MiB; view it in the native CLI"))
-        content = path.read_text(encoding="utf-8", errors="replace")
-        entries = _parse_transcript_entries(content)
+        file_sig, parsed = _read_claude_transcript_cached(self, path, check_size_limit=True)
+        if parsed is None:
+            with self.lock:
+                self._restore_unflushed_accepted_rows(dict(self.rows), set())
+            return
+        with self.lock:
+            if getattr(self, "_history_sync_sig", None) == self._current_history_sync_sig(file_sig):
+                skip_main = True
+            else:
+                skip_main = False
+        if skip_main:
+            self._sync_subagent_transcripts()
+            return
+        entries, meta_events, _, subagent_links = parsed
         local_cmd_uuids = _collect_local_command_uuids(entries)
         transcript_uuids = {e.get("uuid") for e in entries if isinstance(e, dict) and e.get("uuid")}
         chain = _build_conversation_chain(entries)
+        notify_watch = False
         with self.lock:
             prev_rows = dict(self.rows)
-            self.rows.clear()
-            self.usage_message = {}
-            self._reset_claude_task_plan()
-            for e in chain:
-                if _is_visible_message(e) and e.get("uuid") not in local_cmd_uuids:
-                    self.project(e)
-            self._restore_unflushed_accepted_rows(prev_rows, transcript_uuids)
-            last_perm = None
-            for line in content.splitlines():
-                try: e = json.loads(line)
-                except (ValueError, TypeError): continue
-                if not isinstance(e, dict): continue
-                if e.get("sessionId") not in (None, self.data["nativeId"]): continue
-                if e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str): self.update(title=e["customTitle"])
-                elif e.get("type") == "system" and (e.get("subtype", "").startswith("task_") or e.get("subtype") == "background_tasks_changed"): self.task_event(e, from_history=True)
-                elif e.get("type") == "summary" and not self.data["title"]: self.update(title=e.get("summary", ""))
-                elif e.get("type") == "permission-mode" and isinstance(e.get("permissionMode"), str):
-                    last_perm = canonical_permission(e["permissionMode"])
-            if last_perm and getattr(self, "sync_permission_from_history", False):
-                self.update(permission=last_perm)
-            if not self.data["running"]: self.settle_incomplete_rows("unknown")
-            for tool_key in getattr(self, "background_tasks", {}).values():
-                if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "in_progress", "pending", "completed"):
-                    self.row({**self.rows[tool_key], "status": "running"})
-            if not getattr(self, "result_usage_authoritative", False) or not getattr(self, "usage_rows", None):
-                by_msg = {}
+            self.rows = {}
+            self._suppress_row_seq = True
+            try:
+                self.usage_message = {}
+                self._reset_claude_task_plan()
                 for e in chain:
-                    msg = e.get("message") if isinstance(e, dict) else None
-                    if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("usage"), dict):
-                        mid = msg.get("id") or e.get("uuid")
-                        if mid:
-                            by_msg[mid] = (msg.get("model"), msg["usage"])
-                if by_msg:
-                    tot_in = sum(number(u.get("input_tokens")) or 0 for _, u in by_msg.values())
-                    tot_read = sum(number(u.get("cache_read_input_tokens")) or 0 for _, u in by_msg.values())
-                    tot_write = 0
-                    tot_write_1h = 0
-                    for _, u in by_msg.values():
-                        cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
-                        w1h = number(cc.get("ephemeral_1h_input_tokens")) or 0
-                        w5m = number(cc.get("ephemeral_5m_input_tokens")) or 0
-                        w_tot = max(number(u.get("cache_creation_input_tokens")) or 0, w1h + w5m)
-                        tot_write += w_tot
-                        tot_write_1h += min(w_tot, w1h)
-                    tot_out = sum(number(u.get("output_tokens")) or 0 for _, u in by_msg.values())
-                    last_m = next((m for m, _ in reversed(list(by_msg.values())) if m), self.data.get("model"))
-                    self.usage_rows = (
-                        cache_ratio(tot_read, tot_in + tot_read + tot_write, tr("累计输入缓存命中", "Total input cache hit"))
-                        + estimate_cost(
-                            last_m,
-                            uncached_input=tot_in,
-                            cache_read=tot_read,
-                            cache_write=tot_write,
-                            output=tot_out,
-                            cache_write_1h=tot_write_1h,
-                            event_count=len(by_msg),
+                    if _is_visible_message(e) and e.get("uuid") not in local_cmd_uuids:
+                        self.project(e)
+                self._restore_unflushed_accepted_rows(prev_rows, transcript_uuids)
+                last_perm = None
+                for e in meta_events:
+                    if e.get("sessionId") not in (None, self.data["nativeId"]): continue
+                    if e.get("type") == "custom-title" and isinstance(e.get("customTitle"), str): self.update(title=e["customTitle"])
+                    elif e.get("type") == "system" and (e.get("subtype", "").startswith("task_") or e.get("subtype") == "background_tasks_changed"): self.task_event(e, from_history=True)
+                    elif e.get("type") == "summary" and not self.data["title"]: self.update(title=e.get("summary", ""))
+                    elif e.get("type") == "permission-mode" and isinstance(e.get("permissionMode"), str):
+                        last_perm = canonical_permission(e["permissionMode"])
+                if last_perm and getattr(self, "sync_permission_from_history", False):
+                    self.update(permission=last_perm)
+                if not self.data["running"]: self.settle_incomplete_rows("unknown")
+                for tool_key in getattr(self, "background_tasks", {}).values():
+                    if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "in_progress", "pending", "completed"):
+                        self.row({**self.rows[tool_key], "status": "running"})
+                if not getattr(self, "result_usage_authoritative", False) or not getattr(self, "usage_rows", None):
+                    by_msg = {}
+                    for e in chain:
+                        msg = e.get("message") if isinstance(e, dict) else None
+                        if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("usage"), dict):
+                            mid = msg.get("id") or e.get("uuid")
+                            if mid:
+                                by_msg[mid] = (msg.get("model"), msg["usage"])
+                    if by_msg:
+                        tot_in = sum(number(u.get("input_tokens")) or 0 for _, u in by_msg.values())
+                        tot_read = sum(number(u.get("cache_read_input_tokens")) or 0 for _, u in by_msg.values())
+                        tot_write = 0
+                        tot_write_1h = 0
+                        for _, u in by_msg.values():
+                            cc = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+                            w1h = number(cc.get("ephemeral_1h_input_tokens")) or 0
+                            w5m = number(cc.get("ephemeral_5m_input_tokens")) or 0
+                            w_tot = max(number(u.get("cache_creation_input_tokens")) or 0, w1h + w5m)
+                            tot_write += w_tot
+                            tot_write_1h += min(w_tot, w1h)
+                        tot_out = sum(number(u.get("output_tokens")) or 0 for _, u in by_msg.values())
+                        last_m = next((m for m, _ in reversed(list(by_msg.values())) if m), self.data.get("model"))
+                        self.usage_rows = (
+                            cache_ratio(tot_read, tot_in + tot_read + tot_write, tr("累计输入缓存命中", "Total input cache hit"))
+                            + estimate_cost(
+                                last_m,
+                                uncached_input=tot_in,
+                                cache_read=tot_read,
+                                cache_write=tot_write,
+                                output=tot_out,
+                                cache_write_1h=tot_write_1h,
+                                event_count=len(by_msg),
+                            )
                         )
-                    )
-            self.publish_usage()
-        self._discover_history_subagents(content)
+                self.publish_usage()
+                staged = self.rows
+                rows_changed = list(staged.keys()) != list(prev_rows.keys()) or not _same_json(staged, prev_rows)
+                if rows_changed:
+                    if not self.data.get("running") or self.data.get("requests"):
+                        notify_watch = True
+                    self.touch()
+                    self.seq += 1
+            except Exception:
+                self.rows = prev_rows
+                raise
+            finally:
+                self._suppress_row_seq = False
+        if notify_watch:
+            self._emit_watch()
+        self._discover_history_subagents(subagent_links)
         self._sync_subagent_transcripts()
         if chain:
             if not self.config.get("hasNativeHistory"):
                 self.config["hasNativeHistory"] = True
                 self.save()
+        with self.lock:
+            self._history_sync_sig = self._current_history_sync_sig(file_sig)
 
     def _subagent_transcript_path(self, agent_id):
         if not agent_id or not isinstance(agent_id, str):
@@ -310,7 +426,7 @@ class ClaudeProjectionMixin:
             return None
         return base.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
 
-    def _discover_history_subagents(self, content):
+    def _discover_history_subagents(self, content_or_links):
         base = self.history_path()
         if not base:
             return
@@ -327,8 +443,12 @@ class ClaudeProjectionMixin:
             m = _AGENT_ID_RESULT_RE.search(outcome)
             if m:
                 links[m.group(1)] = rk
-        for m in _TASK_NOTIF_PAIR_RE.finditer(content):
-            aid, tid = m.group(1), m.group(2)
+        pairs = (
+            [(m.group(1), m.group(2)) for m in _TASK_NOTIF_PAIR_RE.finditer(content_or_links)]
+            if isinstance(content_or_links, str)
+            else content_or_links
+        )
+        for aid, tid in pairs:
             tkey = "tool-" + tid
             if tkey in tool_rows and aid not in links:
                 links[aid] = tkey
@@ -888,6 +1008,18 @@ class ClaudeProjectionMixin:
         if blocker in ("工具状态尚未确认结束", "Tool status has not been confirmed finished") and has_bg_tasks:
             return tr("后台任务尚未确认结束", "Background task has not been confirmed finished")
         return blocker
+
+    def _clear_transcript_caches(self):
+        self._transcript_parse_cache = None
+        self._history_sync_sig = None
+
+    def destroy_resources(self):
+        self._clear_transcript_caches()
+        super().destroy_resources()
+
+    def finish_observer_close(self):
+        self._clear_transcript_caches()
+        super().finish_observer_close()
 
     def validate_prompt(self, p):
         super().validate_prompt(p)

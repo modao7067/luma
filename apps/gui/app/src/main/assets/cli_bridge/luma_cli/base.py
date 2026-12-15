@@ -235,13 +235,39 @@ def image_blocks(paths):
         result.append({"type": "image", "data": base64.b64encode(path.read_bytes()).decode(), "mimeType": mime})
     return result
 
+_SIMPLE_JSON_TYPES = (str, int, bool, type(None))
+
 def _same_json(a, b):
-    if type(a) is not type(b):
+    if a is b:
+        return type(a) is not float or a == b
+    ta = type(a)
+    if ta is not type(b):
         return False
-    if isinstance(a, dict):
-        return len(a) == len(b) and all(k in b and _same_json(v, b[k]) for k, v in a.items())
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    if ta in _SIMPLE_JSON_TYPES or ta is float:
+        return a == b
+    if ta is dict or isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        for k, v in a.items():
+            if k not in b:
+                return False
+            bv = b[k]
+            if v is not bv:
+                if not _same_json(v, bv):
+                    return False
+            elif type(v) is float and v != bv:
+                return False
+        return True
+    if ta is list or isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        for x, y in zip(a, b):
+            if x is not y:
+                if not _same_json(x, y):
+                    return False
+            elif type(x) is float and x != y:
+                return False
+        return True
     return a == b
 
 class DeliveryPersistenceError(OSError):
@@ -318,11 +344,19 @@ class Session:
             if fields.get("running") or self.data.get("running"):
                 self.touch()
             changed = any(k not in self.data or not _same_json(self.data[k], v) for k, v in fields.items())
-            if fields.get("nativeId"):
-                if self.config.get("nativeId") != fields["nativeId"]:
-                    changed = True
+            if fields.get("nativeId") and self.config.get("nativeId") != fields["nativeId"]:
+                had_native = "nativeId" in self.config
+                prev_native = self.config.get("nativeId")
                 self.config["nativeId"] = fields["nativeId"]
-                self.save()
+                try:
+                    self.save()
+                except Exception:
+                    if had_native:
+                        self.config["nativeId"] = prev_native
+                    else:
+                        self.config.pop("nativeId", None)
+                    raise
+                changed = True
             if not changed:
                 return
             notify_watch = any(
@@ -346,7 +380,7 @@ class Session:
                 with lock.open("a+b") as handle:
                     os.chmod(lock, 0o600)
                     fcntl.flock(handle, fcntl.LOCK_EX)
-                    return self._media(content)
+                    return self._media(content, resources=[dict(r) for r in resources])
             except OSError:
                 return [{**r, "source": "luma-error:" + tr("无法保存会话附件", "Unable to save session attachment")} if r["source"].startswith("data:") else r for r in resources]
 
@@ -453,8 +487,9 @@ class Session:
             except OSError:
                 return {"source": "luma-error:" + tr("无法保存会话附件", "Unable to save session attachment"), "name": "", "mimeType": mime_type}
 
-    def _media(self, content):
-        resources = media_blocks(content)
+    def _media(self, content, resources=None):
+        if resources is None:
+            resources = media_blocks(content)
         directory = self.config.get("ownerDirectory")
         if not directory: return resources
         for resource in resources:
@@ -494,9 +529,11 @@ class Session:
             old = self.rows.get(value["id"])
             if old is not None and _same_json(old, value):
                 return
+            self.rows[value["id"]] = value
+            if getattr(self, "_suppress_row_seq", False):
+                return
             if not self.data.get("running") or self.data.get("requests"):
                 notify_watch = True
-            self.rows[value["id"]] = value
             self.touch()
             self.seq += 1
         if notify_watch:
@@ -578,12 +615,18 @@ class Session:
         with self.lock:
             receipts = self.config.setdefault("receipts", {})
             if receipts.get(ident) == "accepted" and value != "accepted": return
-            receipts[ident] = value
-            if value in ("accepted", "rejected"):
-                settled = self.config.get("settledUnknown")
-                if isinstance(settled, dict):
-                    settled.pop(ident, None)
+            settled = self.config.get("settledUnknown")
             delivery = self.config.get("deliveries", {}).get(ident)
+            settled_dirty = value in ("accepted", "rejected") and isinstance(settled, dict) and ident in settled
+            delivery_dirty = bool(
+                delivery and value in ("accepted", "rejected")
+                and (delivery.get("state") != value or "settled" in delivery)
+            )
+            if not require_durable and receipts.get(ident) == value and not settled_dirty and not delivery_dirty:
+                return
+            receipts[ident] = value
+            if settled_dirty:
+                settled.pop(ident, None)
             if delivery and value in ("accepted", "rejected"):
                 delivery["state"] = value
                 delivery.pop("settled", None)
@@ -701,6 +744,12 @@ class Session:
             mem_blocker = self.fast_release_blocker()
             if not mode or mem_blocker is not None:
                 return self._build_snapshot_locked(since, mode, False)
+            if (
+                "release_blocker" not in self.__dict__
+                and type(self).release_blocker is Session.release_blocker
+                and (not self.check_peer_background_children or self.peer is None)
+            ):
+                return self._build_snapshot_locked(since, mode, True)
         prev_probe = getattr(self._snapshot_probe_tls, "active", False)
         self._snapshot_probe_tls.active = True
         try:

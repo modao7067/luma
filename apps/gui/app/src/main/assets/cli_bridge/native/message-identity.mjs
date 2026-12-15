@@ -113,11 +113,14 @@ export function observeMessages(session,book,emit,after=()=>{},opts={}){
  });
  return {unsubscribe,queue,identity(message){const id=tags.get(message);return id?{clientUserMessageId:id}:{};},messages(){
   const entries=session.sessionManager.getEntries();const byEntry=new Map(Object.entries(book.entries).filter(([,r])=>r.nativeEntryId).map(([id,r])=>[r.nativeEntryId,id]));
+  const entryByMessage=new Map();
+  for(const e of entries){if(e?.type==='message'&&e.message&&!entryByMessage.has(e.message))entryByMessage.set(e.message,e);}
   return session.messages.map(message=>{
    let id=tags.get(message);
    if(!id){
-    const entry=findEntry(entries,message);
-    const stableSummaryId=(message?.role==='compactionSummary'||message?.role==='branchSummary')?entry?.id:undefined;
+    const isSummary=message?.role==='compactionSummary'||message?.role==='branchSummary';
+    const entry=isSummary?findEntry(entries,message):entryByMessage.get(message);
+    const stableSummaryId=isSummary?entry?.id:undefined;
     id=(entry&&byEntry.get(entry.id))??stableSummaryId??liveIds.get(message)??uniqueNaturalId(message)??entry?.id;
    }
    if(id){liveIds.set(message,id);claimedIds.add(id);}

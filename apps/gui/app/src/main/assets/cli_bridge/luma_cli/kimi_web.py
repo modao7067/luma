@@ -257,18 +257,18 @@ class KimiWebSession(Session):
 
     def turns_transcript(self, agent="main"):
         query = {"page_size": 200}
-        turns = []
+        pages = []
         while True:
             page = self.api.request("GET", self.path + "/agents/" + encoded(agent) + "/turns?" + urlencode(query))
             page_turns = page.get("turns", [])
-            turns = page_turns + turns
+            pages.append(page_turns)
             if not page.get("has_more"):
                 break
             first_ord = page_turns[0].get("ordinal") if page_turns else None
             if first_ord is None or query.get("before_ordinal") == first_ord:
                 raise ValueError(tr("Kimi 历史分页未前进", "Kimi history pagination did not advance"))
             query["before_ordinal"] = first_ord
-        return {"turns": turns}
+        return {"turns": [t for batch in reversed(pages) for t in batch]}
 
     @staticmethod
     def _enable_peer_turns_api(peer):
@@ -338,19 +338,19 @@ class KimiWebSession(Session):
     def transcript(self, agent="main"):
         query = {"agent_id": agent, "page_size": 100}
         result = None
-        items = []
+        pages = []
         while True:
             page = self.api.request("GET", self.path + "/transcript?" + urlencode(query))
             if result is None:
                 result = dict(page)
-            items = page["items"] + items
+            pages.append(page["items"])
             if not page["has_more"]:
                 break
             turns = [v for v in page["items"] if v.get("kind") == "turn"]
             if not turns or query.get("before_turn") == turns[0]["turnId"]:
                 raise ValueError(tr("Kimi 历史分页未前进", "Kimi history pagination did not advance"))
             query["before_turn"] = turns[0]["turnId"]
-        result["items"] = items
+        result["items"] = [it for batch in reversed(pages) for it in batch]
         return result
 
     def attachment(self, raw):

@@ -10,15 +10,42 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
+from .usage.common import _db_fingerprint_sig
 from .usage.pricing import (
     _get_pricing_catalog,
     _lookup_model_rate,
     _price_record,
     _sync_pricing_catalog,
 )
-from .usage.scanners.antigravity import _extract_agy_db_session
+from .usage.scanners.antigravity import _extract_agy_db_session, _extract_agy_db_session_checked
 from .usage.scanners.kimi import _concrete_kimi_code_model
 from .i18n import tr
+
+_ORIG_EXTRACT_AGY_DB_SESSION = _extract_agy_db_session
+_AGY_DB_CACHE_LOCK = threading.Lock()
+_AGY_DB_CACHE: OrderedDict[tuple[str, str], tuple[list[dict[str, Any]], int, int, str]] = OrderedDict()
+
+def _load_agy_db_session_cached(db_path: Path) -> tuple[list[dict[str, Any]], int, int, str]:
+    if _extract_agy_db_session is not _ORIG_EXTRACT_AGY_DB_SESSION:
+        return _extract_agy_db_session(db_path)
+    fp_sig = _db_fingerprint_sig(db_path)
+    if fp_sig is None:
+        return _extract_agy_db_session(db_path)
+    key = (str(db_path), fp_sig)
+    with _AGY_DB_CACHE_LOCK:
+        cached = _AGY_DB_CACHE.get(key)
+        if cached is not None:
+            _AGY_DB_CACHE.move_to_end(key)
+            return cached
+    db_records, db_est_used, db_max_ctx, db_latest_model, scan_ok = _extract_agy_db_session_checked(db_path)
+    result = (db_records, db_est_used, db_max_ctx, db_latest_model)
+    if scan_ok:
+        with _AGY_DB_CACHE_LOCK:
+            _AGY_DB_CACHE[key] = result
+            _AGY_DB_CACHE.move_to_end(key)
+            while len(_AGY_DB_CACHE) > 16:
+                _AGY_DB_CACHE.popitem(last=False)
+    return result
 
 _BG_PRICING_LOCK = threading.Lock()
 _BG_PRICING_IN_FLIGHT = False
@@ -529,7 +556,7 @@ def agy_session_metrics(
     latest_model = model or ''
 
     if db_path is not None:
-        db_records, db_est_used, db_max_ctx, db_latest_model = _extract_agy_db_session(db_path)
+        db_records, db_est_used, db_max_ctx, db_latest_model = _load_agy_db_session_cached(db_path)
         if db_est_used > 0:
             est_used = db_est_used
         if db_max_ctx > 0:

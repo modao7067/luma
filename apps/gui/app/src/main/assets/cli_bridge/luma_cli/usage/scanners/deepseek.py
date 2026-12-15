@@ -214,9 +214,14 @@ def _scan_deepseek(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> l
         if isinstance(cached, dict) and cached.get("fp_sig") == fp_sig and _cache_entry_covers(cached, cutoff_ms):
             file_records = cached["records"]
         else:
-            ok_boundary, seed_cut, missing_tagged_cut = _dsh_fork_boundary_stream(path)
-            if not ok_boundary or missing_tagged_cut:
-                continue
+            pass_state: dict[str, Any] = {
+                "header_seen": False,
+                "seeded_v3": False,
+                "seed_cut": 0,
+                "last_tagged_cut": None,
+            }
+            pre_header: list[dict[str, Any]] = []
+            v3_buffer: list[dict[str, Any]] = []
 
             dsh_state: dict[str, Any] = {
                 "session_id": path.parent.name or "unknown",
@@ -273,6 +278,7 @@ def _scan_deepseek(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> l
                             dsh_state["last_settlement"] = None
                 elif ev_type in ("assistant/message", "assistant/attempt", "compaction/summary"):
                     seq_val = obj.get("seq")
+                    seed_cut = pass_state["seed_cut"]
                     if dsh_state["session_header_seen"] and seed_cut > 0 and isinstance(seq_val, int) and seq_val < seed_cut:
                         return
                     usage = _extract_dsh_event_usage(data, ev_type)
@@ -373,8 +379,46 @@ def _scan_deepseek(home: Path, cache_files: dict[str, Any], cutoff_ms: int) -> l
                         file_records.append(rec)
                         dsh_state["last_settlement"] = None
 
-            if not _iter_dsh_json_objects(path, _on_dsh_obj):
+            def _on_single_pass_obj(obj: dict[str, Any]) -> None:
+                ev_type = obj.get("type")
+                if ev_type == "session/end-seed":
+                    d = obj.get("data")
+                    if isinstance(d, dict) and d.get("inherited") is True and isinstance(obj.get("seq"), int):
+                        pass_state["last_tagged_cut"] = obj["seq"]
+                if not pass_state["header_seen"]:
+                    if ev_type == "session":
+                        pass_state["header_seen"] = True
+                        if "seedLength" in obj and obj.get("seedLength") is not None:
+                            pass_state["seed_cut"] = max(0, _safe_int(obj.get("seedLength")))
+                        elif obj.get("isSeeded") is True:
+                            pass_state["seeded_v3"] = True
+                            v3_buffer.extend(pre_header)
+                            pre_header.clear()
+                            v3_buffer.append(obj)
+                            return
+                        for pending_obj in pre_header:
+                            _on_dsh_obj(pending_obj)
+                        pre_header.clear()
+                        _on_dsh_obj(obj)
+                        return
+                    pre_header.append(obj)
+                    return
+                if pass_state["seeded_v3"]:
+                    v3_buffer.append(obj)
+                    return
+                _on_dsh_obj(obj)
+
+            if not _iter_dsh_json_objects(path, _on_single_pass_obj):
                 continue
+            if pass_state["seeded_v3"]:
+                if pass_state["last_tagged_cut"] is None:
+                    continue
+                pass_state["seed_cut"] = max(0, pass_state["last_tagged_cut"])
+                for buffered_obj in v3_buffer:
+                    _on_dsh_obj(buffered_obj)
+            elif not pass_state["header_seen"] and pre_header:
+                for pending_obj in pre_header:
+                    _on_dsh_obj(pending_obj)
 
             cache_files[cache_key] = _build_cache_entry(file_records, fp_sig=fp_sig)
 
