@@ -1615,8 +1615,7 @@ class AntigravityCliSession(AgyChildTailMixin, Session):
                 if self.data["nativeId"] and ident != self.data["nativeId"]: raise ValueError(tr("agy 恢复了不同原生会话，已拒绝接入", "agy resumed a different native session; refused to attach"))
                 if info.get("permission_mode") != FULL_ACCESS: raise ValueError(tr("agy 未确认已选全权限模式", "agy did not confirm full-access mode"))
                 if self.requested_model and info.get("model") != self.requested_model: raise ValueError(tr("agy 未确认所选原生模型", "agy did not confirm the selected native model"))
-                self.config["creationUnknown"] = False
-                self.update(nativeId=ident)
+                self._bind_native_id(ident)
                 self.ready = info; self.condition.notify_all(); return
             payload = frame.get("step_update" if kind == "step_update" else "result")
             if not isinstance(payload, dict): return

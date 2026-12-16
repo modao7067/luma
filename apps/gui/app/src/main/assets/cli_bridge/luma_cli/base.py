@@ -337,6 +337,26 @@ class Session:
     def set_task_plan(self, plan):
         self.update(taskPlan=copy_task_plan(plan) if plan is not None else None)
 
+    def _bind_native_id(self, ident):
+        had_creation_unknown = False
+        with self.lock:
+            had_creation_unknown = bool(self.config.get("creationUnknown"))
+            self.config["creationUnknown"] = False
+            if had_creation_unknown and self.config.get("nativeId") == ident:
+                try:
+                    self.save()
+                except Exception:
+                    self.config["creationUnknown"] = True
+                    raise
+        try:
+            self.update(nativeId=ident)
+        except Exception:
+            if had_creation_unknown:
+                with self.lock:
+                    if self.config.get("nativeId") != ident:
+                        self.config["creationUnknown"] = True
+            raise
+
     def update(self, **fields):
         if not fields: return
         notify_watch = False
@@ -611,7 +631,7 @@ class Session:
                 self.seq += 1
                 self.delivery_wake.set()
 
-    def receipt(self, ident, value, *, require_durable=False):
+    def receipt(self, ident, value, *, require_durable=False, config_dirty=False):
         with self.lock:
             receipts = self.config.setdefault("receipts", {})
             if receipts.get(ident) == "accepted" and value != "accepted": return
@@ -622,7 +642,7 @@ class Session:
                 delivery and value in ("accepted", "rejected")
                 and (delivery.get("state") != value or "settled" in delivery)
             )
-            if not require_durable and receipts.get(ident) == value and not settled_dirty and not delivery_dirty:
+            if not require_durable and not config_dirty and receipts.get(ident) == value and not settled_dirty and not delivery_dirty:
                 return
             receipts[ident] = value
             if settled_dirty:

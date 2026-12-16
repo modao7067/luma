@@ -961,6 +961,185 @@ for raw in sys.stdin:
                 self.assertGreater(s.seq, seq_after_first)
                 self.assertIn("u-new:0", s.rows)
 
+    def test_claude_transcript_preserves_unicode_line_separators_in_main_pty_and_subagent(self):
+        from luma_cli.claude import _parse_claude_transcript_once
+        from luma_cli.claude_history import _build_conversation_chain, _parse_transcript_entries
+        from luma_cli.pty_tui import PtyOwnerPeer
+
+        nid = "11111111-2222-4333-8444-555555555556"
+        for sep_name, sep in (("ls", "\u2028"), ("ps", "\u2029"), ("nel", "\u0085")):
+            with tempfile.TemporaryDirectory(prefix=f"luma-claude-sep-{sep_name}-") as tmp:
+                mid_text = f"alpha{sep}beta"
+                raw_lines = [
+                    json.dumps({
+                        "type": "user", "uuid": "u1", "parentUuid": None, "sessionId": nid,
+                        "message": {"role": "user", "content": "first"},
+                    }, ensure_ascii=False),
+                    json.dumps({
+                        "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": nid,
+                        "message": {"role": "assistant", "id": "m1", "model": "claude-sonnet-4-6",
+                                    "content": [{"type": "text", "text": mid_text}]},
+                    }, ensure_ascii=False),
+                    json.dumps({
+                        "type": "user", "uuid": "v1", "parentUuid": "a1", "sessionId": nid,
+                        "message": {"role": "user", "content": "second"},
+                    }, ensure_ascii=False),
+                    json.dumps({
+                        "type": "system", "subtype": "turn_duration", "sessionId": nid, "durationMs": 50,
+                    }, ensure_ascii=False),
+                ]
+                content = "\n".join(raw_lines) + "\n"
+                ref_chain = _build_conversation_chain(_parse_transcript_entries(content))
+                entries, _, turn_ends, _ = _parse_claude_transcript_once(content)
+                new_chain = _build_conversation_chain(entries)
+                self.assertEqual([e["uuid"] for e in new_chain], [e["uuid"] for e in ref_chain])
+                self.assertEqual([e["uuid"] for e in new_chain], ["u1", "a1", "v1"])
+                self.assertEqual(len(turn_ends), 1)
+                self.assertEqual(turn_ends[0][0], 3)
+
+                transcript = pathlib.Path(tmp) / f"{nid}.jsonl"
+                transcript.write_text(content, encoding="utf-8")
+
+                s_main = ClaudeSession({"id": f"cm-{sep_name}", "cli": "Claude Code", "cwd": tmp, "nativeId": nid}, lambda: None)
+                s_main.history_path = lambda p=transcript: p
+                s_main.load_history()
+                main_rows = [(k, r["text"]) for k, r in s_main.rows.items()]
+                self.assertEqual(main_rows, [("u1:0", "first"), ("a1:0", mid_text), ("v1:0", "second")])
+
+                owner = Mock(alive=Mock(return_value=True), has_attached_client=Mock(return_value=False),
+                             pane_pid=Mock(return_value=None), capture_pane=Mock(return_value=""))
+                s_pty = ClaudePtySession({"id": f"cp-{sep_name}", "cli": "Claude Code", "cwd": tmp, "nativeId": nid}, lambda: None)
+                s_pty.owner = owner
+                s_pty.peer = PtyOwnerPeer(owner, lambda: None)
+                s_pty._transcript_path = str(transcript)
+                s_pty.update(connected=True, historyReady=True)
+                s_pty.sync_transcript()
+                pty_rows = [(k, r["text"]) for k, r in s_pty.rows.items()]
+                self.assertEqual(pty_rows, [("u1:0", "first"), ("a1:0", mid_text), ("v1:0", "second")])
+
+                sub_path = pathlib.Path(tmp) / nid / "subagents" / "agent-child.jsonl"
+                sub_path.parent.mkdir(parents=True)
+                sub_path.write_text(
+                    json.dumps({
+                        "type": "assistant", "uuid": "sa1",
+                        "message": {"role": "assistant", "model": "claude-sonnet-4-6",
+                                    "content": [{"type": "text", "text": mid_text}]},
+                    }, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                sub_msgs, _ = s_pty._project_subagent_jsonl(sub_path, "child")
+                self.assertEqual([(m["id"], m["text"]) for m in sub_msgs], [("sa1:0", mid_text)])
+
+    def test_claude_history_read_error_preserves_rows_reports_error_and_recovers(self):
+        nid = "11111111-2222-4333-8444-555555555557"
+        with tempfile.TemporaryDirectory(prefix="luma-claude-err-") as tmp:
+            missing = pathlib.Path(tmp) / f"{nid}-fresh.jsonl"
+            s_fresh = ClaudePtySession({"id": "cf1", "cli": "Claude Code", "cwd": tmp, "nativeId": nid}, lambda: None)
+            s_fresh._transcript_path = str(missing)
+            s_fresh.load_history()
+            self.assertIsNone(s_fresh.data.get("error"))
+            self.assertEqual(s_fresh.rows, {})
+
+            transcript = pathlib.Path(tmp) / f"{nid}.jsonl"
+            line1 = json.dumps({
+                "type": "user", "uuid": "u1", "parentUuid": None, "sessionId": nid,
+                "message": {"role": "user", "content": "initial"},
+            })
+            line2 = json.dumps({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": nid,
+                "message": {"role": "assistant", "id": "m1", "model": "claude-sonnet-4-6",
+                            "content": [{"type": "text", "text": "replied"}]},
+            })
+            transcript.write_text(line1 + "\n", encoding="utf-8")
+
+            s_cold = ClaudePtySession(
+                {"id": "cc1", "cli": "Claude Code", "cwd": tmp, "nativeId": nid, "hasNativeHistory": True},
+                lambda: None,
+            )
+            s_cold._transcript_path = str(transcript)
+            with patch.object(pathlib.Path, "read_text", side_effect=PermissionError("denied")):
+                self.assertIsNone(s_cold._scan_transcript_turn_end())
+                self.assertIsNone(s_cold.data.get("error"))
+                with self.assertRaises(PermissionError):
+                    s_cold.load_history()
+            self.assertFalse(s_cold.data.get("historyReady"))
+            self.assertIsNotNone(s_cold.data.get("error"))
+            self.assertTrue(s_cold.should_poll_sync())
+            s_cold.load_history()
+            self.assertTrue(s_cold.data.get("historyReady"))
+            self.assertIsNone(s_cold.data.get("error"))
+            self.assertFalse(s_cold.should_poll_sync())
+            self.assertIn("u1:0", s_cold.rows)
+
+            transcript.write_text(line1 + "\n" + line2 + "\n", encoding="utf-8")
+            with patch.object(pathlib.Path, "read_text", side_effect=PermissionError("denied-hot")):
+                with self.assertRaises(PermissionError):
+                    s_cold.load_history()
+            self.assertIn("u1:0", s_cold.rows)
+            self.assertFalse(s_cold.data.get("historyReady"))
+            self.assertIsNotNone(s_cold.data.get("error"))
+
+            s_cold.load_history()
+            self.assertTrue(s_cold.data.get("historyReady"))
+            self.assertIsNone(s_cold.data.get("error"))
+            self.assertEqual(list(s_cold.rows.keys()), ["u1:0", "a1:0"])
+
+    def test_claude_delayed_subagent_discovered_without_reparsing_main_transcript(self):
+        from luma_cli import claude as claude_mod
+
+        nid = "11111111-2222-4333-8444-555555555558"
+        with tempfile.TemporaryDirectory(prefix="luma-claude-sub-") as tmp:
+            transcript = pathlib.Path(tmp) / f"{nid}.jsonl"
+            transcript.write_text("\n".join([
+                json.dumps({
+                    "type": "user", "uuid": "u1", "parentUuid": None, "sessionId": nid,
+                    "message": {"role": "user", "content": "delegate"},
+                }),
+                json.dumps({
+                    "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": nid,
+                    "message": {"role": "assistant", "id": "m1", "model": "claude-sonnet-4-6",
+                                "content": [{"type": "tool_use", "id": "tu-1", "name": "Agent",
+                                             "input": {"name": "worker", "description": "check"}}]},
+                }),
+                json.dumps({
+                    "type": "user", "uuid": "u2", "parentUuid": "a1", "sessionId": nid,
+                    "message": {"role": "user",
+                                "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "agentId: child"}]},
+                }),
+            ]) + "\n", encoding="utf-8")
+
+            s = ClaudePtySession({"id": "cs1", "cli": "Claude Code", "cwd": tmp, "nativeId": nid}, lambda: None)
+            s._transcript_path = str(transcript)
+            s.update(connected=True, historyReady=True)
+
+            orig_parse = claude_mod._parse_claude_transcript_once
+            parse_calls = {"n": 0}
+            def spy_parse(content):
+                parse_calls["n"] += 1
+                return orig_parse(content)
+
+            with patch.object(claude_mod, "_parse_claude_transcript_once", side_effect=spy_parse):
+                s.load_history()
+                self.assertEqual(parse_calls["n"], 1)
+                self.assertEqual(list(s.subagents.keys()), [])
+                sub_path = pathlib.Path(tmp) / nid / "subagents" / "agent-child.jsonl"
+                self.assertIn(sub_path, s.watched_transcript_paths())
+
+                sub_path.parent.mkdir(parents=True)
+                sub_path.write_text(json.dumps({
+                    "type": "assistant", "uuid": "sa1",
+                    "message": {"role": "assistant", "model": "claude-sonnet-4-6",
+                                "content": [{"type": "text", "text": "child done"}]},
+                }) + "\n", encoding="utf-8")
+
+                s.load_history()
+                self.assertEqual(parse_calls["n"], 1)
+                self.assertEqual(list(s.subagents.keys()), ["child"])
+                self.assertEqual([m["text"] for m in s.subagents["child"].get("messages", [])], ["child done"])
+
+                s.load_history()
+                self.assertEqual(parse_calls["n"], 1)
+
     def test_same_json_type_strictness_and_fast_paths(self):
         from luma_cli.base import _same_json
 
@@ -1026,6 +1205,116 @@ for raw in sys.stdin:
             inputs = sorted(r["uncachedInputTokens"] for r in recs)
             self.assertEqual(inputs, [100, 200])
 
+    def test_deepseek_scanner_bounds_memory_on_large_v3_and_headerless_and_handles_fork_boundaries(self):
+        import tracemalloc
+        from luma_cli.usage.scanners import deepseek as dsh_scan
+
+        with tempfile.TemporaryDirectory(prefix="luma-dsh-mem-") as tmp:
+            home = pathlib.Path(tmp)
+            sess_dir = home / ".dsh" / "sessions"
+            now_ms = int(time.time() * 1000)
+
+            s_heavy = sess_dir / "heavy-v3" / "session.jsonl"
+            s_heavy.parent.mkdir(parents=True)
+            s_heavy.write_text("{}\n", encoding="utf-8")
+
+            def stream_heavy(_path, on_obj):
+                on_obj({"type": "session", "id": "heavy-v3", "isSeeded": True})
+                on_obj({"type": "session/end-seed", "seq": 2, "data": {"inherited": True}})
+                payload = "x" * 2048
+                for i in range(4096):
+                    on_obj({"type": "tool/result", "seq": 3 + i, "data": {"output": payload}})
+                return True
+
+            tracemalloc.start()
+            try:
+                with patch.object(dsh_scan, "_iter_dsh_json_objects", side_effect=stream_heavy):
+                    recs = dsh_scan._scan_deepseek(home, {}, now_ms - 60_000)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(recs, [])
+            self.assertLess(peak, 256 * 1024)
+
+            s_heavy.unlink()
+
+            s_multi = sess_dir / "multi-seed" / "session.jsonl"
+            s_multi.parent.mkdir(parents=True)
+            s_multi.write_text("\n".join([
+                json.dumps({"type": "session", "id": "multi-seed", "isSeeded": True}),
+                json.dumps({"type": "request/header", "data": {"header": {"config": {"provider": "deepseek", "model": "deepseek-reasoner"}}}}),
+                json.dumps({"type": "assistant/message", "seq": 1, "time": now_ms, "data": {
+                    "turn": 1, "step": 1,
+                    "usage": {"inputTokens": 111, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 10, "reasoningTokens": 0},
+                    "message": {"id": "m-cut1"},
+                }}),
+                json.dumps({"type": "session/end-seed", "seq": 3, "data": {"inherited": True}}),
+                json.dumps({"type": "assistant/message", "seq": 4, "time": now_ms, "data": {
+                    "turn": 2, "step": 1,
+                    "usage": {"inputTokens": 222, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 20, "reasoningTokens": 0},
+                    "message": {"id": "m-cut2"},
+                }}),
+                json.dumps({"type": "session/end-seed", "seq": 6, "data": {"inherited": True}}),
+                json.dumps({"type": "assistant/attempt", "seq": 7, "time": now_ms, "data": {
+                    "turn": 3, "step": 1, "attemptId": "att-1",
+                    "stream": [
+                        {"type": "text-delta", "text": "y" * 4096},
+                        {"type": "usage", "usage": {"inputTokens": 333, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 30, "reasoningTokens": 5}},
+                    ],
+                    "message": {"id": "m-live"},
+                }}),
+            ]) + "\n", encoding="utf-8")
+
+            s_missing = sess_dir / "missing-seed" / "session.jsonl"
+            s_missing.parent.mkdir(parents=True)
+            s_missing.write_text("\n".join([
+                json.dumps({"type": "session", "id": "missing-seed", "isSeeded": True}),
+                json.dumps({"type": "assistant/message", "seq": 1, "time": now_ms, "data": {
+                    "turn": 1, "step": 1,
+                    "usage": {"inputTokens": 444, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 40, "reasoningTokens": 0},
+                    "message": {"id": "m-skip"},
+                }}),
+            ]) + "\n", encoding="utf-8")
+
+            s_headerless = sess_dir / "headerless" / "session.jsonl"
+            s_headerless.parent.mkdir(parents=True)
+            headerless_lines = [
+                json.dumps({"type": "tool/result", "seq": i, "data": {"output": "z" * 256}})
+                for i in range(80)
+            ]
+            headerless_lines.append(json.dumps({
+                "type": "assistant/message", "seq": 90, "time": now_ms, "data": {
+                    "turn": 1, "step": 1,
+                    "usage": {"inputTokens": 555, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 50, "reasoningTokens": 0},
+                    "message": {"id": "m-headless", "source": {"provider": "deepseek", "model": "deepseek-chat"}},
+                },
+            }))
+            s_headerless.write_text("\n".join(headerless_lines) + "\n", encoding="utf-8")
+
+            recs_all = dsh_scan._scan_deepseek(home, {}, now_ms - 60_000)
+            self.assertEqual(sorted(r["uncachedInputTokens"] for r in recs_all), [333, 555])
+            by_in = {r["uncachedInputTokens"]: r for r in recs_all}
+            self.assertEqual(by_in[333]["model"], "deepseek-reasoner")
+            self.assertEqual(by_in[333]["reasoningTokens"], 5)
+            self.assertEqual(by_in[333]["outputTokens"], 25)
+
+            s_overflow = sess_dir / "overflow-v3" / "session.jsonl"
+            s_overflow.parent.mkdir(parents=True)
+            overflow_lines = [json.dumps({"type": "session", "id": "overflow-v3", "isSeeded": True})]
+            for i in range(6):
+                overflow_lines.append(json.dumps({
+                    "type": "assistant/message", "seq": i + 1, "time": now_ms, "data": {
+                        "turn": i + 1, "step": 1,
+                        "usage": {"inputTokens": 10 + i, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 5, "reasoningTokens": 0},
+                        "message": {"id": f"m-ov-{i}", "source": {"provider": "deepseek", "model": "deepseek-chat"}},
+                    },
+                }))
+            overflow_lines.append(json.dumps({"type": "session/end-seed", "seq": 4, "data": {"inherited": True}}))
+            s_overflow.write_text("\n".join(overflow_lines) + "\n", encoding="utf-8")
+            with patch.object(dsh_scan, "MAX_V3_BUFFERED_EVENTS", 2):
+                recs_ov = dsh_scan._scan_deepseek(home, {}, now_ms - 60_000)
+            self.assertEqual(sorted(r["uncachedInputTokens"] for r in recs_ov), [13, 14, 15, 333, 555])
+
     def test_agy_session_metrics_caches_by_db_fingerprint_and_invalidates(self):
         from luma_cli import metrics
 
@@ -1053,6 +1342,95 @@ for raw in sys.stdin:
                 r3 = metrics.agy_session_metrics("conv123", home=home)
                 self.assertEqual(calls["n"], 2)
                 self.assertEqual(r3, r1)
+
+    def test_grok_and_dsh_persist_config_mutations_even_when_receipt_already_accepted(self):
+        from luma_cli.grok import GrokSession
+
+        grok_saves = {"n": 0}
+        gs = GrokSession(
+            {"id": "g1", "cli": "Grok Build", "cwd": "/tmp", "receipts": {"s1": "accepted", "s2": "accepted"}},
+            lambda: grok_saves.__setitem__("n", grok_saves["n"] + 1),
+        )
+        gs.loading = False
+        gs.processing_replay = False
+        gs.background_tools = {}
+        gs.current_submission = None
+        gs.chunk_id = None
+        gs.chunk_kind = None
+        gs.data["running"] = True
+        gs.event({"method": "x.ai/session/interjection", "params": {"interjectionId": "s1", "text": "steer 1"}})
+        self.assertEqual(grok_saves["n"], 1)
+        self.assertEqual([e["id"] for e in gs.config["pendingInterjections"]], ["s1"])
+        gs.event({"method": "x.ai/session/interjection", "params": {"interjectionId": "s1", "text": "steer 1"}})
+        self.assertEqual(grok_saves["n"], 1)
+
+        gs.data["running"] = False
+        gs.event({"method": "x.ai/session/interjection", "params": {"interjectionId": "s2", "text": "steer 2"}})
+        self.assertEqual(grok_saves["n"], 2)
+        self.assertTrue(gs.config["admittedDisplaySubmissions"]["s2"])
+        gs.event({"method": "x.ai/session/interjection", "params": {"interjectionId": "s2", "text": "steer 2"}})
+        self.assertEqual(grok_saves["n"], 2)
+
+        dsh_saves = {"n": 0}
+        ds = DshSession(
+            {"id": "d1", "cli": "DeepSeek Harness", "cwd": "/tmp", "nativeId": "n1", "receipts": {"sub1": "accepted"}},
+            lambda: dsh_saves.__setitem__("n", dsh_saves["n"] + 1),
+        )
+        ds.initialize_info = {"_meta": {"lumaSubmissions": {"protocol": 1}}}
+        ds.current_submission = "sub1"
+        frame = {
+            "method": "luma/submissions/accepted",
+            "params": {"sessionId": "n1", "submissionId": "sub1", "nativeMessageId": "nm-1"},
+        }
+        ds.event(frame)
+        self.assertEqual(dsh_saves["n"], 1)
+        self.assertEqual(ds.config["submissionNativeIds"]["sub1"], "nm-1")
+        ds.event(frame)
+        self.assertEqual(dsh_saves["n"], 1)
+        ds.event({
+            "method": "luma/submissions/accepted",
+            "params": {"sessionId": "n1", "submissionId": "sub1", "nativeMessageId": "nm-2"},
+        })
+        self.assertEqual(dsh_saves["n"], 2)
+        self.assertEqual(ds.config["submissionNativeIds"]["sub1"], "nm-2")
+
+    def test_bind_native_id_persists_creation_unknown_clear_and_rolls_back_on_save_error(self):
+        saves = {"n": 0}
+        s = Session(
+            {"id": "a1", "cli": "Antigravity", "cwd": "/tmp", "nativeId": "conv-1", "creationUnknown": True},
+            lambda: saves.__setitem__("n", saves["n"] + 1),
+        )
+        s._bind_native_id("conv-1")
+        self.assertEqual(saves["n"], 1)
+        self.assertFalse(s.config["creationUnknown"])
+        s._bind_native_id("conv-1")
+        self.assertEqual(saves["n"], 1)
+
+        s_fail = Session(
+            {"id": "a2", "cli": "Antigravity", "cwd": "/tmp", "nativeId": "conv-2", "creationUnknown": True},
+            Mock(side_effect=OSError("disk full")),
+        )
+        with self.assertRaises(OSError):
+            s_fail._bind_native_id("conv-2")
+        self.assertTrue(s_fail.config["creationUnknown"])
+
+        s_new = Session(
+            {"id": "a3", "cli": "Antigravity", "cwd": "/tmp", "creationUnknown": True},
+            Mock(side_effect=OSError("disk full")),
+        )
+        with self.assertRaises(OSError):
+            s_new._bind_native_id("conv-3")
+        self.assertTrue(s_new.config["creationUnknown"])
+        self.assertNotIn("nativeId", s_new.config)
+
+        s_ok = Session(
+            {"id": "a4", "cli": "Antigravity", "cwd": "/tmp", "creationUnknown": True},
+            lambda: saves.__setitem__("n", saves["n"] + 1),
+        )
+        s_ok._bind_native_id("conv-4")
+        self.assertEqual(saves["n"], 2)
+        self.assertFalse(s_ok.config["creationUnknown"])
+        self.assertEqual(s_ok.config["nativeId"], "conv-4")
 
 
 if __name__ == "__main__":

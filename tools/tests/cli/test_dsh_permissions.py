@@ -333,4 +333,101 @@ class DshPermissions(unittest.TestCase):
         s_old._sync_extensions({'lumaPresets':{'protocol':1,'available':True}},restoring=True)
         self.assertEqual(s_old.data['preset'],'standard')
         self.assertFalse(any(m=='luma/presets/set' for m,_ in old_calls))
+    def test_initial_preset_requires_confirmed_match_on_connect_across_failures(self):
+        catalog=[
+            {'id':'standard','name':'标准模式','description':'处理代码'},
+            {'id':'chat','name':'聊天模式','description':'纯对话与联网搜索'},
+            {'id':'ptc','name':'PTC 模式','description':'批量调用'},
+        ]
+        meta={
+            'lumaHistory':{'protocol':1,'available':True},
+            'lumaPermissions':{'protocol':1,'available':True},
+            'lumaPresets':{'protocol':1,'available':True},
+        }
+        def run_connect(cfg, set_handler, *, read_preset='standard', changeable=True, connect_meta=meta, history_rows=None):
+            s=DshSession(dict(cfg),lambda:None)
+            calls=[]
+            def fake_acp_connect(self_sess):
+                self_sess.initialize_info={'protocolVersion':1,'agentCapabilities':{},'_meta':connect_meta}
+                self_sess.update(nativeId=self_sess.config.get('nativeId') or 'native')
+            def fake_call(method,params=None,timeout=45):
+                calls.append((method,params))
+                if method=='luma/permissions/read':
+                    return state()
+                if method=='luma/history/read':
+                    return {'sessionId':'native','throughSeq':0,'messages':history_rows or [],'nextOffset':None}
+                if method=='luma/presets/read':
+                    return {'sessionId':'native','currentPreset':read_preset,'changeable':changeable,'presets':catalog}
+                if method=='luma/presets/set':
+                    return set_handler(s,params)
+                return {}
+            s.call=fake_call
+            orig_connect=AcpSession.connect
+            orig_balance=DshSession._refresh_balances_async
+            AcpSession.connect=fake_acp_connect
+            DshSession._refresh_balances_async=lambda self_sess:None
+            try:
+                s.connect()
+            finally:
+                AcpSession.connect=orig_connect
+                DshSession._refresh_balances_async=orig_balance
+            return s,calls
+
+        s_ok,calls_ok=run_connect(
+            {'cli':'DeepSeek Harness','cwd':'/tmp','preset':'chat'},
+            lambda _s,p:{'sessionId':'native','currentPreset':p['preset'],'changeable':True,'presets':catalog},
+        )
+        self.assertTrue(s_ok.data['connected'])
+        self.assertTrue(s_ok.data['historyReady'])
+        self.assertEqual(s_ok.data['preset'],'chat')
+        self.assertIsNone(s_ok.data['error'])
+        self.assertIn(('luma/presets/set',{'sessionId':'native','preset':'chat'}),calls_ok)
+
+        def fail_reject(_s,_p):
+            raise Rejected('DSH tool restrictions are unavailable')
+        s_rej,calls_rej=run_connect({'cli':'DeepSeek Harness','cwd':'/tmp','preset':'chat'},fail_reject)
+        self.assertTrue(s_rej.data['connected'])
+        self.assertEqual(s_rej.data['preset'],'standard')
+        self.assertTrue(s_rej.data['presetChangeable'])
+        self.assertIsNotNone(s_rej.data['error'])
+        self.assertIn('chat',s_rej.data['error'])
+        self.assertEqual([m for m,_ in calls_rej if m.startswith('luma/presets/')],['luma/presets/read','luma/presets/set','luma/presets/read'])
+        s_rej.call=lambda m,p:{'sessionId':'native','currentPreset':p['preset'],'changeable':True,'presets':catalog}
+        s_rej.configure({'preset':'chat'})
+        self.assertEqual(s_rej.data['preset'],'chat')
+        self.assertIsNone(s_rej.data['error'])
+
+        def fail_timeout(_s,_p):
+            raise TimeoutError('preset set timed out')
+        s_to,_=run_connect({'cli':'DeepSeek Harness','cwd':'/tmp','preset':'chat'},fail_timeout)
+        self.assertTrue(s_to.data['connected'])
+        self.assertEqual(s_to.data['preset'],'')
+        self.assertIsNotNone(s_to.data['error'])
+
+        s_bad,calls_bad=run_connect(
+            {'cli':'DeepSeek Harness','cwd':'/tmp','preset':'chat'},
+            lambda _s,_p:{'sessionId':'native','currentPreset':'standard','changeable':True,'presets':catalog},
+        )
+        self.assertTrue(s_bad.data['connected'])
+        self.assertEqual(s_bad.data['preset'],'standard')
+        self.assertIsNotNone(s_bad.data['error'])
+        self.assertEqual([m for m,_ in calls_bad if m.startswith('luma/presets/')],['luma/presets/read','luma/presets/set','luma/presets/read'])
+
+        s_unavail,_=run_connect(
+            {'cli':'DeepSeek Harness','cwd':'/tmp','preset':'chat'},
+            lambda _s,_p:self.fail('must not call set'),
+            connect_meta={'lumaHistory':{'protocol':1,'available':True},'lumaPermissions':{'protocol':1,'available':True}},
+        )
+        self.assertTrue(s_unavail.data['connected'])
+        self.assertEqual(s_unavail.data['preset'],'')
+        self.assertIsNotNone(s_unavail.data['error'])
+
+        s_restored,calls_restored=run_connect(
+            {'cli':'DeepSeek Harness','cwd':'/tmp','nativeId':'native','preset':'chat'},
+            lambda _s,_p:self.fail('restoring existing session must not replay initial preset'),
+        )
+        self.assertTrue(s_restored.data['connected'])
+        self.assertEqual(s_restored.data['preset'],'standard')
+        self.assertIsNone(s_restored.data['error'])
+        self.assertFalse(any(m=='luma/presets/set' for m,_ in calls_restored))
 if __name__=='__main__':unittest.main(verbosity=2)

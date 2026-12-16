@@ -3,6 +3,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -45,11 +46,23 @@ def _transcript_entry_text(entry):
         return "\n".join(parts).strip()
     return ""
 
+def _iter_lf_lines(content):
+    start = 0
+    length = len(content)
+    idx = 0
+    while start < length:
+        end = content.find("\n", start)
+        if end == -1:
+            end = length
+        yield idx, content[start:end]
+        start = end + 1
+        idx += 1
+
 def _parse_claude_transcript_once(content):
     entries = []
     meta_events = []
     turn_end_events = []
-    for idx, raw_line in enumerate(content.splitlines()):
+    for idx, raw_line in _iter_lf_lines(content):
         line = raw_line.strip()
         if not line:
             continue
@@ -78,12 +91,14 @@ def _parse_claude_transcript_once(content):
     subagent_links = [(m.group(1), m.group(2)) for m in _TASK_NOTIF_PAIR_RE.finditer(content)]
     return entries, meta_events, turn_end_events, subagent_links
 
-def _read_claude_transcript_cached(session, path, *, check_size_limit=False):
+def _read_claude_transcript_cached(session, path, *, check_size_limit=False, raise_on_error=False):
     try:
         st = path.stat()
     except OSError:
         session._transcript_parse_cache = None
         session._history_sync_sig = None
+        if raise_on_error:
+            raise
         return None, None
     if check_size_limit and st.st_size > 64 * 1024 * 1024:
         raise Rejected(tr("Claude 原生历史超过 64 MiB，请在原生 CLI 查看", "Claude native history exceeds 64 MiB; view it in the native CLI"))
@@ -96,6 +111,8 @@ def _read_claude_transcript_cached(session, path, *, check_size_limit=False):
     except OSError:
         session._transcript_parse_cache = None
         session._history_sync_sig = None
+        if raise_on_error:
+            raise
         return None, None
     parsed = _parse_claude_transcript_once(content)
     session._transcript_parse_cache = (file_sig, parsed)
@@ -306,26 +323,70 @@ class ClaudeProjectionMixin:
             tuple(sorted(self.config.get("consumedSubmissions", {}).items())),
         )
 
+    def _set_history_read_error(self, exc):
+        msg = str(exc) if isinstance(exc, Rejected) else tr(
+            "Claude 原生历史读取失败，请重试：",
+            "Failed to read Claude native history; retry: ",
+        ) + str(exc)
+        self._history_read_error = msg
+        self.update(historyReady=False, error=msg)
+
+    def _clear_history_read_error(self):
+        prev = getattr(self, "_history_read_error", None)
+        if prev is None:
+            return
+        self._history_read_error = None
+        updates = {"historyReady": True}
+        if self.data.get("error") == prev:
+            updates["error"] = None
+        self.update(**updates)
+
     def load_history(self):
         path = self.history_path()
         if not path.is_file():
-            self._transcript_parse_cache = None
-            self._history_sync_sig = None
-            with self.lock:
-                self._restore_unflushed_accepted_rows(dict(self.rows), set())
-            return
-        file_sig, parsed = _read_claude_transcript_cached(self, path, check_size_limit=True)
-        if parsed is None:
-            with self.lock:
-                self._restore_unflushed_accepted_rows(dict(self.rows), set())
-            return
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                self._transcript_parse_cache = None
+                self._history_sync_sig = None
+                self._pending_subagent_links = {}
+                self._clear_history_read_error()
+                with self.lock:
+                    self._restore_unflushed_accepted_rows(dict(self.rows), set())
+                return
+            except OSError as exc:
+                self._transcript_parse_cache = None
+                self._history_sync_sig = None
+                self._set_history_read_error(exc)
+                raise
+            if not stat.S_ISREG(st.st_mode):
+                self._transcript_parse_cache = None
+                self._history_sync_sig = None
+                self._pending_subagent_links = {}
+                self._clear_history_read_error()
+                with self.lock:
+                    self._restore_unflushed_accepted_rows(dict(self.rows), set())
+                return
+        try:
+            file_sig, parsed = _read_claude_transcript_cached(
+                self, path, check_size_limit=True, raise_on_error=True,
+            )
+        except (OSError, Rejected) as exc:
+            self._set_history_read_error(exc)
+            raise
         with self.lock:
-            if getattr(self, "_history_sync_sig", None) == self._current_history_sync_sig(file_sig):
-                skip_main = True
-            else:
-                skip_main = False
+            before_sig = self._current_history_sync_sig(file_sig)
+            skip_main = getattr(self, "_history_sync_sig", None) == before_sig
         if skip_main:
-            self._sync_subagent_transcripts()
+            discovered = self._retry_pending_history_subagents()
+            synced = self._sync_subagent_transcripts()
+            if discovered or synced:
+                with self.lock:
+                    if getattr(self, "_history_sync_sig", None) == before_sig:
+                        current_sig = self._current_history_sync_sig(file_sig)
+                        if (current_sig[0], before_sig[1], *current_sig[2:]) == before_sig:
+                            self._history_sync_sig = current_sig
+            self._clear_history_read_error()
             return
         entries, meta_events, _, subagent_links = parsed
         local_cmd_uuids = _collect_local_command_uuids(entries)
@@ -412,6 +473,7 @@ class ClaudeProjectionMixin:
             if not self.config.get("hasNativeHistory"):
                 self.config["hasNativeHistory"] = True
                 self.save()
+        self._clear_history_read_error()
         with self.lock:
             self._history_sync_sig = self._current_history_sync_sig(file_sig)
 
@@ -426,17 +488,33 @@ class ClaudeProjectionMixin:
             return None
         return base.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
 
+    def _register_history_subagent(self, aid, tkey, rv):
+        try:
+            args = json.loads(rv.get("input", "{}"))
+        except (ValueError, TypeError):
+            args = {}
+        t_status = rv.get("status", "completed")
+        st = "running" if t_status in ("running", "in_progress", "pending") else ("failed" if t_status == "failed" else "succeeded")
+        self.subagent(
+            aid,
+            itemId=tkey,
+            name=args.get("name", "") if isinstance(args, dict) else "",
+            role=args.get("subagent_type", "") if isinstance(args, dict) else "",
+            task=(args.get("description") or args.get("prompt", "")) if isinstance(args, dict) else "",
+            status=st,
+            nativeStatus="running" if st == "running" else "completed",
+        )
+
     def _discover_history_subagents(self, content_or_links):
         base = self.history_path()
         if not base:
-            return
-        sub_dir = base.with_suffix("") / "subagents"
-        if not sub_dir.is_dir():
+            self._pending_subagent_links = {}
             return
         links = {}
         with self.lock:
             tool_rows = {k: dict(v) for k, v in self.rows.items() if k.startswith("tool-") and v.get("toolName") in ("Agent", "Task")}
         if not tool_rows:
+            self._pending_subagent_links = {}
             return
         for rk, rv in tool_rows.items():
             outcome = rv.get("outcome") or ""
@@ -452,28 +530,45 @@ class ClaudeProjectionMixin:
             tkey = "tool-" + tid
             if tkey in tool_rows and aid not in links:
                 links[aid] = tkey
+        sub_dir = base.with_suffix("") / "subagents"
+        sub_dir_exists = sub_dir.is_dir()
+        pending = {}
         for aid, tkey in links.items():
             if aid in self.subagents:
                 continue
             path = sub_dir / f"agent-{aid}.jsonl"
-            if not path.is_file():
+            if not sub_dir_exists or not path.is_file():
+                pending[aid] = tkey
                 continue
-            rv = tool_rows.get(tkey, {})
-            try:
-                args = json.loads(rv.get("input", "{}"))
-            except (ValueError, TypeError):
-                args = {}
-            t_status = rv.get("status", "completed")
-            st = "running" if t_status in ("running", "in_progress", "pending") else ("failed" if t_status == "failed" else "succeeded")
-            self.subagent(
-                aid,
-                itemId=tkey,
-                name=args.get("name", "") if isinstance(args, dict) else "",
-                role=args.get("subagent_type", "") if isinstance(args, dict) else "",
-                task=(args.get("description") or args.get("prompt", "")) if isinstance(args, dict) else "",
-                status=st,
-                nativeStatus="running" if st == "running" else "completed",
-            )
+            self._register_history_subagent(aid, tkey, tool_rows.get(tkey, {}))
+        self._pending_subagent_links = pending
+
+    def _retry_pending_history_subagents(self):
+        pending = getattr(self, "_pending_subagent_links", None)
+        if not pending:
+            return False
+        base = self.history_path()
+        if not base:
+            self._pending_subagent_links = {}
+            return False
+        sub_dir = base.with_suffix("") / "subagents"
+        if not sub_dir.is_dir():
+            return False
+        with self.lock:
+            tool_rows = {k: dict(v) for k, v in self.rows.items() if k.startswith("tool-") and v.get("toolName") in ("Agent", "Task")}
+        remaining = {}
+        registered_any = False
+        for aid, tkey in list(pending.items()):
+            if aid in self.subagents:
+                continue
+            path = sub_dir / f"agent-{aid}.jsonl"
+            if not path.is_file():
+                remaining[aid] = tkey
+                continue
+            self._register_history_subagent(aid, tkey, tool_rows.get(tkey, {}))
+            registered_any = True
+        self._pending_subagent_links = remaining
+        return registered_any
 
     def _project_subagent_jsonl(self, path, agent_id):
         try:
@@ -496,7 +591,7 @@ class ClaudeProjectionMixin:
         rows = {}
         handback_ids = set()
         sub_model = ""
-        for idx, line in enumerate(raw.splitlines()):
+        for idx, line in _iter_lf_lines(raw):
             if not line.strip():
                 continue
             try:
@@ -590,6 +685,7 @@ class ClaudeProjectionMixin:
         with self.lock:
             agent_ids = list(self.subagents.keys())
         hook_tools_map = getattr(self, "_subagent_hook_tools", {})
+        updated_any = False
         for aid in agent_ids:
             path = self._subagent_transcript_path(aid)
             disk_msgs, sub_model = self._project_subagent_jsonl(path, aid) if (path and path.is_file()) else (None, "")
@@ -623,6 +719,8 @@ class ClaudeProjectionMixin:
                 fields["model"] = sub_model
             if fields:
                 self.subagent(aid, **fields)
+                updated_any = True
+        return updated_any
 
     def _reset_claude_task_plan(self):
         self._claude_task_state = new_claude_task_state()
@@ -1012,6 +1110,7 @@ class ClaudeProjectionMixin:
     def _clear_transcript_caches(self):
         self._transcript_parse_cache = None
         self._history_sync_sig = None
+        self._pending_subagent_links = {}
 
     def destroy_resources(self):
         self._clear_transcript_caches()

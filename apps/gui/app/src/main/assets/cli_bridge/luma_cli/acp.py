@@ -104,8 +104,7 @@ class AcpSession(Session):
         self.chunk_id = self.chunk_kind = None
         ident = result.get("sessionId", native)
         if not ident or (native and ident != native): raise Rejected(tr("ACP 返回了不同会话身份", "ACP returned a mismatched session identity"))
-        self.config["creationUnknown"] = False
-        self.update(nativeId=ident)
+        self._bind_native_id(ident)
         self.apply_options(result.get("configOptions", []))
         if self.desired_model_on_create and not native and self.config.get("model"):
             self.configure({"model": self.config["model"]})

@@ -496,7 +496,10 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
 
     def should_poll_sync(self):
         with self.lock:
-            return bool(self._interrupt_requested_at is not None and self.data.get("running"))
+            return bool(
+                (self._interrupt_requested_at is not None and self.data.get("running"))
+                or getattr(self, "_history_read_error", None)
+            )
 
     def fast_release_blocker(self):
         with self.lock:
@@ -660,6 +663,12 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             paths.append(self.owner.directory / "session-start.json")
         with self.lock:
             sub_ids = [aid for aid, a in self.subagents.items() if a.get("status") not in ("succeeded", "completed", "failed", "cancelled")]
+        pending_ids = list(getattr(self, "_pending_subagent_links", None) or ())
+        seen_ids = set(sub_ids)
+        for aid in pending_ids:
+            if aid not in seen_ids:
+                seen_ids.add(aid)
+                sub_ids.append(aid)
         for aid in sub_ids:
             sub_path = self._subagent_transcript_path(aid)
             if sub_path is not None:
@@ -711,13 +720,24 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             self.publish_usage()
         self._session_started.set()
         if was_waiting and not self._identity_mismatched:
-            self.update(
-                connected=True,
-                canOpenTui=True,
-                historyReady=True,
-                error=None,
-                nativeProtocol=CLAUDE_PTY_PROTOCOL,
-            )
+            try:
+                self.load_history()
+            except (OSError, Rejected) as exc:
+                self.diagnostic("claude-start-load-history-failed", exc)
+                self.update(
+                    connected=True,
+                    canOpenTui=True,
+                    historyReady=False,
+                    nativeProtocol=CLAUDE_PTY_PROTOCOL,
+                )
+            else:
+                self.update(
+                    connected=True,
+                    canOpenTui=True,
+                    historyReady=True,
+                    error=None,
+                    nativeProtocol=CLAUDE_PTY_PROTOCOL,
+                )
             self.sync_owner_runtime_state()
             self.start_delivery_worker()
             self._refresh_catalog_async()
@@ -768,6 +788,8 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
         self._subagent_hook_tools = {}
         self._subagent_transcript_paths = {}
         self._subagent_jsonl_cache = {}
+        self._pending_subagent_links = {}
+        self._history_read_error = None
         self._session_model = ""
         self._identity_mismatched = False
         self._seen_turn_end_markers = set()
@@ -947,6 +969,22 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             self.update(permission=selected_permission)
         if self.config.get("selectedEffort") and not self.data.get("effort"):
             self.update(effort=self.config["selectedEffort"])
+        try:
+            self.load_history()
+        except (OSError, Rejected) as exc:
+            self.diagnostic("claude-connect-load-history-failed", exc)
+            self.update(
+                connected=True,
+                canOpenTui=True,
+                historyReady=False,
+                nativeProtocol=CLAUDE_PTY_PROTOCOL,
+                ownerInstanceId=owner.handle["instanceId"],
+                **({"permissionNotice": hook_drift_notice} if hook_drift_notice else {}),
+            )
+            self.sync_owner_runtime_state()
+            self._sync_pane_permission(force=True)
+            self._refresh_catalog_async()
+            return
         self.update(
             connected=True,
             canOpenTui=True,
@@ -957,7 +995,6 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             **({"permissionNotice": hook_drift_notice} if hook_drift_notice else {}),
         )
         self.sync_owner_runtime_state()
-        self.load_history()
         self._sync_pane_permission(force=True)
         self._scan_transcript_turn_end(record_only=True)
         self._refresh_catalog_async()

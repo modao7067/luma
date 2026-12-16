@@ -36,8 +36,8 @@
     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/acp.py": {
-    "bytes": 37365,
-    "sha256": "503b25a2b4814a32a40cec233e6a8208d5b0ac978353372c5a15d0cbf671a171"
+    "bytes": 37318,
+    "sha256": "0d435a125f1fabb591373157e9a55d8e04a2884c940f66f3a010334d75f7f0c5"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/agy_stream.py": {
     "bytes": 7259,
@@ -52,28 +52,28 @@
     "sha256": "0a292926d1f8632b90f2a61c89b48873e69d1901140a028b076adf587e13e1d0"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_cli.py": {
-    "bytes": 105001,
-    "sha256": "023fdecb95b315ee04b9cad1b611e5fb694e70d3aa81af784b4d13fe84be62af"
+    "bytes": 104946,
+    "sha256": "8ae23ffb180f65ca263d7b3fd0943828488726bf06c37ebd49ffd65f6865bb14"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/balances.py": {
     "bytes": 9247,
     "sha256": "9eb67e85156d5b24e66f31ecbc96da081fc6be50dbf3588cca65acb98fd87eda"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/base.py": {
-    "bytes": 59934,
-    "sha256": "7430b6618bea9f11c31f3225f0c89a71f0831f40232fc4a39de4b713d69ef152"
+    "bytes": 60740,
+    "sha256": "fc29244cd4ebb35c719494744ac20c41ecbbeee89e376a88127775146b829123"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude.py": {
-    "bytes": 72782,
-    "sha256": "fd8b179a4b7c84f85bf84946c104ebea7c1b0ec34ce2ad61b97908c230817750"
+    "bytes": 76600,
+    "sha256": "66f5ae671d8c230becb4deda65edff99b9294c13e2f1e1e9e5c5ef56155c80b4"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude_history.py": {
     "bytes": 12060,
     "sha256": "9405ec3f6448c25f1a303406aa688cff06ba1060e4b946cf29a1b9fab0268e62"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude_pty.py": {
-    "bytes": 71854,
-    "sha256": "e8479cdbf2b74519a3e19f2c58b29b1c90e7902982e3135d7c09316d20b4fb86"
+    "bytes": 73345,
+    "sha256": "ef0f0aaf4b90b616ea05f7cc7884ced5dcc04ef712e94e23a4c4bae71580da39"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/codebuddy.py": {
     "bytes": 35668,
@@ -88,8 +88,8 @@
     "sha256": "e914edb5ea867783e0bdd5ed11f14a73d764f11e13231e4371bbbf2f25bc49da"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh.py": {
-    "bytes": 56340,
-    "sha256": "aa4af2f12c02418118e7dbfab0598425128cdfc739f9e0722b1f733e8c8c22b6"
+    "bytes": 59283,
+    "sha256": "15df1b8b4da4bfd65f3d7156762b0a44f73a14aaf15e2b1a4aa366bec352ce4b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh_acp.mjs": {
     "bytes": 81298,
@@ -104,8 +104,8 @@
     "sha256": "93d96ad139263de878a9603b1ebcad9f75ee2691a5471dd536d77a6ea73b3944"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/grok.py": {
-    "bytes": 88185,
-    "sha256": "f0da740b47c919478603667f97a7147bb03bf661eaece00505f4ff84fb48d0cc"
+    "bytes": 88530,
+    "sha256": "5143aaed4a7a25a6d4858272b0058d5df290eb054ad88f46dc3080c07fe8a4d7"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/i18n.py": {
     "bytes": 806,
@@ -248,8 +248,8 @@
     "sha256": "5eddcbe6fab0e7fc470e650f928400d947b07192efcfbd4ebf57bff88d9045de"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/deepseek.py": {
-    "bytes": 19123,
-    "sha256": "1a85a84d26fccc3565b56c686798fff0cafc947c1315d8d4e1c4a07c37dad051"
+    "bytes": 24994,
+    "sha256": "339caa07c06edd526e35f3801309ac0f9dfd1e19d2ac188d3d1a1e97d451cd2b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/grok.py": {
     "bytes": 20936,
@@ -330,6 +330,14 @@
   "apps/gui/app/src/main/assets/sessions/luma-sessions": {
     "bytes": 4147,
     "sha256": "176d858ceaf8e04f94a8176ce4138e3182f183f529e658bf65291f76d14ffa6b"
+  },
+  "backend/root/daemon.py": {
+    "bytes": 21998,
+    "sha256": "043083934a6b50b19abc54ab2898650b0c76fc77d8de04ea235ebd973a4526ad"
+  },
+  "backend/root/mode_state.py": {
+    "bytes": 14480,
+    "sha256": "54b1340315d8e090599e0a83f65530cf7f53ba4ee797c3eb063b37ac90d606be"
   },
   "runtime/noroot/src/main/assets/JetBrainsMono-NerdFont-OFL.txt": {
     "bytes": 4399,
@@ -2442,13 +2450,5 @@
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
     "bytes": 11284464,
     "sha256": "a7c9b402788e3d26ed775230d1adbfa787d75f84a2fb2b8c81a69db91862e1f3"
-  },
-  "backend/root/daemon.py": {
-    "bytes": 21998,
-    "sha256": "043083934a6b50b19abc54ab2898650b0c76fc77d8de04ea235ebd973a4526ad"
-  },
-  "backend/root/mode_state.py": {
-    "bytes": 14480,
-    "sha256": "54b1340315d8e090599e0a83f65530cf7f53ba4ee797c3eb063b37ac90d606be"
   }
 }

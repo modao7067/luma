@@ -1219,17 +1219,21 @@ class GrokSession(AcpSession):
         if method == "x.ai/session/interjection":
             ident = params.get("interjectionId")
             if ident:
+                config_dirty = False
                 with self.lock:
                     entry = {"id": ident, "text": params.get("text", ""), "armed": self._has_active_step_wait()}
                     if not self.data["running"]:
+                        had_admitted = bool(self.config.get("admittedDisplaySubmissions", {}).get(ident))
                         self._admit_interjection_row(entry)
+                        config_dirty = bool(self.config.get("admittedDisplaySubmissions", {}).get(ident)) and not had_admitted
                     else:
                         pending = self.config.setdefault("pendingInterjections", [])
                         if all(e["id"] != ident for e in pending):
                             pending.append(entry)
+                            config_dirty = True
                         self.seq += 1
                 if ident in self.config.get("receipts", {}):
-                    self.receipt(ident, "accepted")
+                    self.receipt(ident, "accepted", config_dirty=config_dirty)
                 else:
                     self._checkpoint_native_evidence("interjection-queued")
             return

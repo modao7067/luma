@@ -126,6 +126,7 @@ class DshSession(AcpSession):
         self.permission_revision = 0
         self.preset_protocol = False
         self.preset_revision = 0
+        self._initial_preset_error = None
         if not getattr(self, '_disable_patch', False):
             self.permission_unavailable = tr('当前 DSH 版本未提供已验证的权限扩展；保留官方 ACP。', 'Current DSH version lacks verified permission extensions; keeping official ACP.')
         self.permission_patch = None
@@ -287,22 +288,56 @@ class DshSession(AcpSession):
         rename_ok = bool(isinstance(meta.get('lumaRename'), dict) and meta['lumaRename'].get('available'))
         presets_cap = meta.get('lumaPresets', {})
         self.preset_protocol = isinstance(presets_cap, dict) and presets_cap.get('protocol') == 1 and presets_cap.get('available') is True
+        desired_preset = '' if restoring else str(self.config.get('preset') or '').strip()
+        preset_error = None
         if self.preset_protocol:
             try:
                 self.refresh_presets()
-                if not restoring and self.data.get('presetChangeable'):
-                    desired = str(self.config.get('preset') or '').strip()
-                    if desired and desired != self.data.get('preset') and desired in {p['id'] for p in self.data.get('presets', [])}:
-                        try:
-                            actual = self.call('luma/presets/set', {'sessionId': self.data['nativeId'], 'preset': desired}, timeout=8)
-                            self.apply_presets(actual)
-                        except Exception:
-                            pass
-            except Exception:
+            except Exception as exc:
                 self.preset_protocol = False
                 self.update(preset='', presets=[], presetChangeable=False)
+                if desired_preset:
+                    preset_error = tr(
+                        f'无法确认目标 Agent 预设（{desired_preset}）：',
+                        f'Could not confirm target agent preset ({desired_preset}): ',
+                    ) + str(exc)
+            else:
+                if desired_preset and desired_preset != self.data.get('preset'):
+                    if not self.data.get('presetChangeable'):
+                        preset_error = tr(
+                            f'任务已锁定，无法切换到目标 Agent 预设（{desired_preset}）',
+                            f'Preset is locked; cannot switch to target agent preset ({desired_preset})',
+                        )
+                    elif desired_preset not in {p['id'] for p in self.data.get('presets', [])}:
+                        preset_error = tr(
+                            f'目标 Agent 预设（{desired_preset}）不在 DSH 原生目录中',
+                            f'Target agent preset ({desired_preset}) is not in the native DSH catalog',
+                        )
+                    else:
+                        try:
+                            self._apply_dsh_setting(
+                                'luma/presets/set', {'preset': desired_preset},
+                                self.apply_presets, self.refresh_presets,
+                                'preset', desired_preset, 'preset_revision',
+                                tr('DSH 尚未确认所选 Agent 预设', 'DSH has not confirmed the selected agent preset'),
+                                {'preset': '', 'presets': [], 'presetChangeable': False}, {'preset': ''},
+                                timeout=8,
+                            )
+                        except Exception as exc:
+                            preset_error = tr(
+                                f'未能切换到目标 Agent 预设（{desired_preset}）：',
+                                f'Failed to switch to target agent preset ({desired_preset}): ',
+                            ) + str(exc)
         else:
             self.update(preset='', presets=[], presetChangeable=False)
+            if desired_preset:
+                preset_error = tr(
+                    f'当前 DSH ACP 不支持切换目标 Agent 预设（{desired_preset}）',
+                    f'Current DSH ACP does not support switching to target agent preset ({desired_preset})',
+                )
+        self._initial_preset_error = preset_error
+        if preset_error and not self.data.get('error'):
+            self.update(error=preset_error)
         if steer_ok or rename_ok or skills or getattr(self, 'commands', ()):
             caps = {
                 **self.data['capabilities'],
@@ -426,7 +461,12 @@ class DshSession(AcpSession):
             if not isinstance(option, dict) or not isinstance(option.get('id'), str) or not option['id']: raise Rejected(tr('DSH 原生 Agent 预设选项不兼容', 'Incompatible native DSH agent preset option'))
             rows.append({'id': option['id'], 'label': option.get('name') or option['id'], 'description': option.get('description', '')})
         self.preset_revision = getattr(self, 'preset_revision', 0) + 1
-        self.update(preset=current, presets=rows, presetChangeable=bool(value.get('changeable', False)))
+        updates = {'preset': current, 'presets': rows, 'presetChangeable': bool(value.get('changeable', False))}
+        initial_err = getattr(self, '_initial_preset_error', None)
+        if initial_err and self.data.get('error') == initial_err and current == str(self.config.get('preset') or '').strip():
+            self._initial_preset_error = None
+            updates['error'] = None
+        self.update(**updates)
 
     def refresh_presets(self):
         if not getattr(self, 'preset_protocol', False): raise Rejected(tr('当前 DSH ACP 未提供可用的 Agent 预设切换', 'Current DSH ACP does not support agent preset switching'))
@@ -682,8 +722,11 @@ class DshSession(AcpSession):
                 if (getattr(self, 'initialize_info', {}).get('_meta', {}).get('lumaSubmissions', {}).get('protocol') == 1
                         and value.get('sessionId') == self.data['nativeId'] and valid_ident
                         and isinstance(value.get('nativeMessageId'), str) and value['nativeMessageId']):
-                    self.config.setdefault('submissionNativeIds', {})[ident] = value['nativeMessageId']
-                    self.receipt(ident, 'accepted')
+                    mapping = self.config.setdefault('submissionNativeIds', {})
+                    native_msg_id = value['nativeMessageId']
+                    mapping_dirty = mapping.get(ident) != native_msg_id
+                    mapping[ident] = native_msg_id
+                    self.receipt(ident, 'accepted', config_dirty=mapping_dirty)
             return
         if method == 'luma/permissions/updated':
             value = frame.get('params', {})
@@ -987,6 +1030,10 @@ class DshSession(AcpSession):
                 tr('DSH 尚未确认所选 Agent 预设', 'DSH has not confirmed the selected agent preset'),
                 {'preset': '', 'presets': [], 'presetChangeable': False}, {'preset': ''},
             )
+            initial_err = getattr(self, '_initial_preset_error', None)
+            if initial_err and self.data.get('error') == initial_err:
+                self._initial_preset_error = None
+                self.update(error=None)
         return {}
 
     def _set_native_queue(self, items):
@@ -1003,10 +1050,11 @@ class DshSession(AcpSession):
         ]
         self.update(queue=list(self.native_queue))
 
-    def _apply_dsh_setting(self, rpc_method, extra_params, apply_fn, refresh_fn, data_key, expected, rev_attr, mismatch_msg, reject_fallback, error_fallback):
+    def _apply_dsh_setting(self, rpc_method, extra_params, apply_fn, refresh_fn, data_key, expected, rev_attr, mismatch_msg, reject_fallback, error_fallback, timeout=None):
         revision = getattr(self, rev_attr, 0)
         try:
-            actual = self.call(rpc_method, {'sessionId': self.data['nativeId'], **extra_params})
+            params = {'sessionId': self.data['nativeId'], **extra_params}
+            actual = self.call(rpc_method, params) if timeout is None else self.call(rpc_method, params, timeout=timeout)
             apply_fn(actual)
             if self.data[data_key] != expected:
                 raise Rejected(mismatch_msg)
