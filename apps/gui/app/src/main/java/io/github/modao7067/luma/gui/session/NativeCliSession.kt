@@ -358,7 +358,10 @@ internal class NativeCliSession(
     internal val canDispatchLocal: Boolean get() = canDispatchFor(null)
     fun submit(steer: Boolean) = run { submitInput(steer) }
     suspend fun submitManaged(input: ManagedSubmission) = submitInput(false, input)
-    suspend fun submitFirstDraft() = submitInput(false)
+    suspend fun submitFirstDraft() {
+        ManagedSessionPolicy.initialPresetBlockError(record, view)?.let { throw IllegalStateException(it) }
+        submitInput(false)
+    }
     private suspend fun submitInput(steer: Boolean, external: ManagedSubmission? = null) {
         check(!view.configuring) { tr("会话正在更新设置，输入已保留", "Session is updating settings; input preserved") }
         val input = if (external?.prepared == true) {

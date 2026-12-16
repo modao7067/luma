@@ -2,14 +2,23 @@ package io.github.modao7067.luma.gui.runtime
 
 import io.github.modao7067.luma.gui.session.MediaResource
 import io.github.modao7067.luma.gui.session.PreviewFileReadResult
+import io.github.modao7067.luma.gui.session.ResolvedMedia
 import io.github.modao7067.luma.gui.session.parsePreviewFileTarget
 import io.github.modao7067.luma.gui.session.readBoundedPreviewText
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.URI
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 class SessionMediaResolverTempFileTest {
     private inline fun withTempDir(block: (File) -> Unit) {
@@ -313,5 +322,218 @@ class SessionMediaResolverTempFileTest {
         assertEquals(1, removed)
         assertEquals(0, cache.size)
         assertEquals(0L, cache.totalKeyChars)
+    }
+
+    @Test
+    fun remoteDiskTtlTracksFetchTimeSeparatelyFromAccessTimeAcrossTouchesAndRestarts() = withTempDir { dir ->
+        runBlocking {
+            val dayMs = 24L * 60L * 60L * 1000L
+            var now = 1_700_000_000_000L
+            val url = "https://cdn.example.com/images/avatar.png"
+            val downloads = AtomicInteger(0)
+            var currentPayload = "payload-A".toByteArray()
+
+            fun newResolver() = SessionMediaResolver.forTest(
+                directory = dir,
+                clockMs = { now },
+                originalReader = { _, _, file, _ ->
+                    downloads.incrementAndGet()
+                    val bytes = currentPayload
+                    file.writeBytes(bytes)
+                    ResolvedMedia(file.toURI().toString(), "image/png", "avatar.png", bytes.size.toLong())
+                },
+                trimTaskDispatcher = { _, _ -> null },
+            )
+
+            val firstProc = newResolver()
+            val day0 = firstProc.resolve("root", MediaResource(url, sessionId = "s1", cwd = "/w1"))
+            assertEquals(1, downloads.get())
+            assertArrayEquals("payload-A".toByteArray(), File(URI(day0.uri)).readBytes())
+            assertEquals(now + SessionMediaResolver.REMOTE_DISK_TTL_MS, day0.expiresAtMs)
+
+            now += 6 * dayMs
+            val day6Mem = firstProc.resolve("noroot", MediaResource(url, sessionId = "s2", cwd = "/w2"))
+            assertEquals(1, downloads.get())
+            assertEquals(day0.uri, day6Mem.uri)
+
+            val restartedDay6 = newResolver()
+            val day6Disk = restartedDay6.resolve("root", MediaResource(url, sessionId = "s3", cwd = "/w3"))
+            assertEquals(1, downloads.get())
+            assertEquals(day0.uri, day6Disk.uri)
+            assertEquals(day0.expiresAtMs, day6Disk.expiresAtMs)
+
+            now += 2 * dayMs
+            currentPayload = "payload-B-updated".toByteArray()
+            val day8MemExpired = restartedDay6.resolve("root", MediaResource(url, sessionId = "s3", cwd = "/w3"))
+            assertEquals(2, downloads.get())
+            assertNotEquals(day0.uri, day8MemExpired.uri)
+            assertArrayEquals("payload-B-updated".toByteArray(), File(URI(day8MemExpired.uri)).readBytes())
+            assertEquals("payload-B-updated".length.toLong(), day8MemExpired.sizeBytes)
+
+            val restartedDay8 = newResolver()
+            val day8Reloaded = restartedDay8.resolve("noroot", MediaResource(url, sessionId = "s4", cwd = "/w4"))
+            assertEquals(2, downloads.get())
+            assertEquals(day8MemExpired.uri, day8Reloaded.uri)
+            assertArrayEquals("payload-B-updated".toByteArray(), File(URI(day8Reloaded.uri)).readBytes())
+        }
+    }
+
+    @Test
+    fun olderDownloadFinishingAfterForceRefreshCannotOverwriteNewerFileOrResult() = withTempDir { dir ->
+        runBlocking {
+            val now = 1_700_000_000_000L
+            val url = "https://cdn.example.com/images/live.png"
+            val callIndex = AtomicInteger(0)
+            val startedA = CompletableDeferred<Unit>()
+            val releaseA = CompletableDeferred<Unit>()
+            val bytesA = "old-content-A".toByteArray()
+            val bytesB = "fresh-content-B-longer-body".toByteArray()
+
+            fun newResolver() = SessionMediaResolver.forTest(
+                directory = dir,
+                clockMs = { now },
+                originalReader = { _, _, file, _ ->
+                    val n = callIndex.incrementAndGet()
+                    if (n == 1) {
+                        startedA.complete(Unit)
+                        runBlocking { releaseA.await() }
+                        file.writeBytes(bytesA)
+                        ResolvedMedia(file.toURI().toString(), "image/png", "live.png", bytesA.size.toLong())
+                    } else {
+                        file.writeBytes(bytesB)
+                        ResolvedMedia(file.toURI().toString(), "image/png", "live.png", bytesB.size.toLong())
+                    }
+                },
+                trimTaskDispatcher = { _, _ -> null },
+            )
+
+            val resolver = newResolver()
+            val reqA = async { resolver.resolve("root", MediaResource(url, sessionId = "s1", cwd = "/w1"), forceRefresh = false) }
+            startedA.await()
+
+            val resB = resolver.resolve("root", MediaResource(url, sessionId = "s1", cwd = "/w1"), forceRefresh = true)
+            assertEquals(bytesB.size.toLong(), resB.sizeBytes)
+            assertArrayEquals(bytesB, File(URI(resB.uri)).readBytes())
+
+            releaseA.complete(Unit)
+            val resA = reqA.await()
+            assertEquals(resB.uri, resA.uri)
+            assertEquals(bytesB.size.toLong(), resA.sizeBytes)
+            assertArrayEquals(bytesB, File(URI(resA.uri)).readBytes())
+            assertArrayEquals(bytesB, File(URI(resB.uri)).readBytes())
+
+            val payloadFiles = dir.listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(SessionMediaResolver.REMOTE_META_SUFFIX) }
+            assertEquals(1, payloadFiles.size)
+            assertArrayEquals(bytesB, payloadFiles.single().readBytes())
+
+            val restarted = newResolver()
+            val afterRestart = restarted.resolve("root", MediaResource(url, sessionId = "s2", cwd = "/w2"), forceRefresh = false)
+            assertEquals(2, callIndex.get())
+            assertEquals(bytesB.size.toLong(), afterRestart.sizeBytes)
+            assertArrayEquals(bytesB, File(URI(afterRestart.uri)).readBytes())
+        }
+    }
+
+    @Test
+    fun burstWritesOverBudgetAndPinnedFilesConvergeWithinBudgetWithoutFurtherWrites() = withTempDir { dir ->
+        runBlocking {
+            var now = 1_700_000_000_000L
+            val scheduled = CopyOnWriteArrayList<Pair<Long, Runnable>>()
+            val resolver = SessionMediaResolver.forTest(
+                directory = dir,
+                clockMs = { now },
+                cacheBudgetBytes = 192L,
+                trimMinIntervalMs = 15_000L,
+                trimBatchWrites = 4,
+                recentWriteProtectMs = 2_000L,
+                originalReader = { _, res, file, _ ->
+                    val bytes = ByteArray(50) { res.name.firstOrNull()?.code?.toByte() ?: 1 }
+                    file.writeBytes(bytes)
+                    ResolvedMedia(file.toURI().toString(), "application/octet-stream", res.name, bytes.size.toLong())
+                },
+                trimTaskDispatcher = { delayMs, task ->
+                    scheduled.add(delayMs to task)
+                    null
+                },
+            )
+
+            for (i in 1..4) {
+                now += 10L
+                resolver.resolve("root", MediaResource("local-$i.bin", name = "$i.bin", sessionId = "s1", cwd = "/w1"))
+            }
+            assertTrue(scheduled.any { it.first == 0L })
+            val firstBatch = scheduled.toList()
+            scheduled.clear()
+            firstBatch.last().second.run()
+
+            val bytesDuringGrace = dir.listFiles().orEmpty().sumOf { it.length() }
+            assertEquals(200L, bytesDuringGrace)
+            assertTrue(scheduled.isNotEmpty())
+            val followUpDelay = scheduled.last().first
+            assertTrue(followUpDelay > 0L)
+
+            now += followUpDelay + 1L
+            val followUpTask = scheduled.last().second
+            scheduled.clear()
+            followUpTask.run()
+
+            val bytesAfterGrace = dir.listFiles().orEmpty().sumOf { it.length() }
+            assertTrue(bytesAfterGrace <= 192L)
+
+            val allPinned = mutableListOf<String>()
+            for (i in 5..8) {
+                now += 10L
+                val resolved = resolver.resolve("root", MediaResource("local-$i.bin", name = "$i.bin", sessionId = "s1", cwd = "/w1"))
+                allPinned.add(SessionMediaResolver.pinFile(File(URI(resolved.uri))))
+            }
+            now += 3_000L
+            scheduled.clear()
+            resolver.runBackgroundTrim()
+            assertTrue(dir.listFiles().orEmpty().sumOf { it.length() } > 192L)
+
+            allPinned.forEach { SessionMediaResolver.unpinPath(it) }
+            assertTrue(scheduled.any { it.first == 0L })
+            val unpinTask = scheduled.last().second
+            scheduled.clear()
+            unpinTask.run()
+            assertTrue(dir.listFiles().orEmpty().sumOf { it.length() } <= 192L)
+        }
+    }
+
+    @Test
+    fun reachingTrimBatchWritesWithinIntervalTriggersImmediateTrimEarly() = withTempDir { dir ->
+        runBlocking {
+            var now = 1_700_000_000_000L
+            val delays = CopyOnWriteArrayList<Long>()
+            val resolver = SessionMediaResolver.forTest(
+                directory = dir,
+                clockMs = { now },
+                cacheBudgetBytes = 10_000L,
+                trimMinIntervalMs = 15_000L,
+                trimBatchWrites = 16,
+                recentWriteProtectMs = 0L,
+                originalReader = { _, res, file, _ ->
+                    file.writeBytes(byteArrayOf(1, 2, 3, 4))
+                    ResolvedMedia(file.toURI().toString(), "application/octet-stream", res.name, 4L)
+                },
+                trimTaskDispatcher = { delayMs, _ ->
+                    delays.add(delayMs)
+                    null
+                },
+            )
+            resolver.runBackgroundTrim()
+            delays.clear()
+
+            for (i in 1..15) {
+                now += 10L
+                resolver.resolve("root", MediaResource("batch-$i.bin", name = "$i.bin", sessionId = "s1", cwd = "/w1"))
+            }
+            assertEquals(1, delays.size)
+            assertTrue(delays[0] > 0L)
+
+            now += 10L
+            resolver.resolve("root", MediaResource("batch-16.bin", name = "16.bin", sessionId = "s1", cwd = "/w1"))
+            assertEquals(0L, delays.last())
+        }
     }
 }

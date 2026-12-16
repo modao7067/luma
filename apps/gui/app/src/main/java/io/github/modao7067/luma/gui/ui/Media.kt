@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,7 +55,19 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal data class MediaContext(val sessionId: String? = null, val cwd: String? = null)
-internal val MediaFrameCache = BoundedMediaFrameCache()
+private val RemoteMediaRevisions = mutableStateMapOf<String, Long>()
+internal val MediaFrameCache = BoundedMediaFrameCache(
+    onRemoteInvalidated = { source ->
+        Snapshot.withMutableSnapshot {
+            RemoteMediaRevisions[source] = (RemoteMediaRevisions[source] ?: 0L) + 1L
+        }
+    },
+    onCleared = {
+        Snapshot.withMutableSnapshot {
+            RemoteMediaRevisions.clear()
+        }
+    },
+)
 internal val LocalMediaContext = compositionLocalOf { MediaContext() }
 internal val LocalMediaActions = compositionLocalOf<CockpitActions?> { null }
 internal val LocalOpenMedia = compositionLocalOf<((MediaResource, Offset?) -> Unit)?> { null }
@@ -175,17 +188,20 @@ private fun rememberMediaFrame(resource: MediaResource, maxDimension: Int, page:
     val key = remember(cacheOwner, bound, maxDimension, page) {
         mediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, maxDimension, page)
     }
-    val warmCached = remember(key, retry, override) {
+    val remoteRevision = if (SessionMediaResolver.isRemoteHttpSource(bound.source)) {
+        RemoteMediaRevisions[bound.source] ?: 0L
+    } else 0L
+    val warmCached = remember(key, retry, override, remoteRevision) {
         if (retry == 0 && override == null) MediaFrameCache.preview(key) else null
     }
-    val knownSize = remember(key, override) {
+    val knownSize = remember(key, override, remoteRevision) {
         if (override == null) MediaFrameCache.dimensions(key) else null
     }
     val skipRemoteResolve = warmCached != null && retry == 0 && override == null &&
         (SessionMediaResolver.isRemoteHttpSource(bound.source) || bound.source.startsWith("data:"))
     return produceState(
         initialValue = FrameState(frame = warmCached, knownSize = knownSize),
-        key, bound, maxDimension, page, retry, actions, override, cacheOwner,
+        key, bound, maxDimension, page, retry, actions, override, cacheOwner, remoteRevision,
     ) {
         if (skipRemoteResolve) {
             value = FrameState(frame = warmCached, knownSize = knownSize)
@@ -554,7 +570,10 @@ internal fun MediaViewerScreen(resource: MediaResource, previewLoading: Boolean 
         else -> FrameState()
     }
     val hasFixtureFrame = LocalMediaFixtureFrame.current != null
-    val placeholderFrame = remember(bound, page, retry, state.frame, state.error, previewLoading, previewError, cacheOwner, raster, hasFixtureFrame) {
+    val viewerRemoteRevision = if (SessionMediaResolver.isRemoteHttpSource(bound.source)) {
+        RemoteMediaRevisions[bound.source] ?: 0L
+    } else 0L
+    val placeholderFrame = remember(bound, page, retry, state.frame, state.error, previewLoading, previewError, cacheOwner, raster, hasFixtureFrame, viewerRemoteRevision) {
         if (retry == 0 && !previewLoading && previewError == null && state.frame == null && state.error == null && raster && !hasFixtureFrame) {
             val card = mediaFrameKey(cacheOwner, bound.sessionId.orEmpty(), bound.cwd.orEmpty(), bound.source, MEDIA_CARD_DIMENSION, page)
             MediaFrameCache.preview(card) ?: MediaFrameCache.preview(card.copy(maxDimension = MEDIA_GRID_DIMENSION))

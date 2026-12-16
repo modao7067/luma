@@ -684,23 +684,34 @@ class SessionController(private val context: Context) : CockpitActions {
             val consumedBefore = s.record.submissions.count { it.nativeConsumed }
             if (s.firstSendPending && !s.view.loading && !s.view.connected && s.view.error != null) s.firstSendPending = false
             if (s.firstSendPending && s.observing && s.view.connected && !s.view.loading && s.connectJob?.isActive != true && !s.firstSendScheduled) {
-                s.firstSendScheduled = true
-                val epoch = s.generation
-                s.firstSendJob = scope.launch {
-                    yield()
-                    try {
-                        if (sessions[s.record.id] !== s || !s.firstSendPending || !s.observing || s.generation != epoch || !s.view.connected) return@launch
-                        s.firstSendPending = false
-                        when {
-                            s.record.cli in CliCatalog.bridged -> s.nativeCli!!.submitFirstDraft()
-                            s.record.cli == "OpenCode" -> s.openCode!!.submitFirstDraft()
-                            else -> submitCodex(s, false)
+                val presetBlocked = ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)
+                if (presetBlocked != null) {
+                    s.firstSendPending = false
+                    if (s.view.error == null) s.view = s.view.copy(error = presetBlocked)
+                } else {
+                    s.firstSendScheduled = true
+                    val epoch = s.generation
+                    s.firstSendJob = scope.launch {
+                        yield()
+                        try {
+                            if (sessions[s.record.id] !== s || !s.firstSendPending || !s.observing || s.generation != epoch || !s.view.connected) return@launch
+                            ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)?.let { blocked ->
+                                s.firstSendPending = false
+                                if (s.view.error == null) s.view = s.view.copy(error = blocked)
+                                return@launch
+                            }
+                            s.firstSendPending = false
+                            when {
+                                s.record.cli in CliCatalog.bridged -> s.nativeCli!!.submitFirstDraft()
+                                s.record.cli == "OpenCode" -> s.openCode!!.submitFirstDraft()
+                                else -> submitCodex(s, false)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { s.view = s.view.copy(error = e.message ?: tr("首次发送失败，输入已保留", "Initial send failed; input preserved")) }
+                        finally {
+                            if (s.firstSendJob === currentCoroutineContext()[Job]) { s.firstSendScheduled = false; s.firstSendJob = null }
+                            publish(s.record.id)
                         }
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { s.view = s.view.copy(error = e.message ?: tr("首次发送失败，输入已保留", "Initial send failed; input preserved")) }
-                    finally {
-                        if (s.firstSendJob === currentCoroutineContext()[Job]) { s.firstSendScheduled = false; s.firstSendJob = null }
-                        publish(s.record.id)
                     }
                 }
             }

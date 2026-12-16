@@ -7,7 +7,6 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.util.LruCache
 import androidx.compose.ui.unit.IntSize
 import com.caverock.androidsvg.SVG
 import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
@@ -141,68 +140,240 @@ internal class InFlightCoalescer<K : Any, V>(
     }
 }
 
-internal class BoundedMediaFrameCache(
-    thumbnailBudgetBytes: Int = THUMBNAIL_BUDGET_BYTES,
-    fullscreenBudgetBytes: Int = FULLSCREEN_BUDGET_BYTES,
+internal class ByteBoundedLruPool<K : Any, V>(
+    budgetBytes: Int,
+    private val sizeOf: (K, V) -> Int,
 ) {
-    private data class Entry(val resolvedUri: String, val frame: MediaFrame)
-    private data class InFlightKey(val frameKey: MediaFrameKey, val resolvedUri: String)
+    private val maxBytes = budgetBytes.coerceAtLeast(1).toLong()
+    private val lock = Any()
+    private val map = LinkedHashMap<K, V>(16, 0.75f, true)
+    private val sizes = HashMap<K, Long>()
+    private var currentBytes = 0L
 
-    private fun createCache(budgetBytes: Int) =
-        object : LruCache<MediaFrameKey, Entry>(budgetBytes.coerceAtLeast(1)) {
-            override fun sizeOf(key: MediaFrameKey, value: Entry): Int =
-                value.frame.bitmap.allocationByteCount.coerceAtLeast(1)
+    fun get(key: K): V? = synchronized(lock) { map[key] }
+
+    fun put(key: K, value: V) {
+        val entrySize = sizeOf(key, value).coerceAtLeast(1).toLong()
+        synchronized(lock) {
+            val prevSize = sizes.remove(key)
+            if (prevSize != null) {
+                map.remove(key)
+                currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
+            }
+            if (entrySize > maxBytes) return
+            map[key] = value
+            sizes[key] = entrySize
+            currentBytes += entrySize
+            while (currentBytes > maxBytes && map.isNotEmpty()) {
+                val eldest = map.keys.first()
+                map.remove(eldest)
+                val removedSize = sizes.remove(eldest) ?: 0L
+                currentBytes = (currentBytes - removedSize).coerceAtLeast(0L)
+            }
         }
-
-    private val thumbnailPool = createCache(thumbnailBudgetBytes)
-    private val fullscreenPool = createCache(fullscreenBudgetBytes)
-    private val coalescer = InFlightCoalescer<InFlightKey, MediaFrame>()
-    private val dimensionsLock = Any()
-    private val dimensionsMap = object : LinkedHashMap<String, IntSize>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, IntSize>?): Boolean =
-            size > DIMENSION_CACHE_LIMIT
     }
 
-    private fun poolFor(key: MediaFrameKey): LruCache<MediaFrameKey, Entry> =
+    fun remove(key: K): V? = synchronized(lock) {
+        val removed = map.remove(key)
+        val prevSize = sizes.remove(key)
+        if (prevSize != null) {
+            currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
+        }
+        removed
+    }
+
+    fun removeMatching(predicate: (K, V) -> Boolean): Int = synchronized(lock) {
+        var removed = 0
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (predicate(entry.key, entry.value)) {
+                iter.remove()
+                val prevSize = sizes.remove(entry.key) ?: 0L
+                currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
+                removed++
+            }
+        }
+        removed
+    }
+
+    fun evictAll() = synchronized(lock) {
+        map.clear()
+        sizes.clear()
+        currentBytes = 0L
+    }
+
+    internal val size: Int get() = synchronized(lock) { map.size }
+    internal val usedBytes: Long get() = synchronized(lock) { currentBytes }
+}
+
+internal class BoundedFrameStore<V>(
+    thumbnailBudgetBytes: Int = BoundedMediaFrameCache.THUMBNAIL_BUDGET_BYTES,
+    fullscreenBudgetBytes: Int = BoundedMediaFrameCache.FULLSCREEN_BUDGET_BYTES,
+    private val maxDimensionEntries: Int = BoundedMediaFrameCache.DIMENSION_CACHE_LIMIT,
+    private val maxDimensionKeyChars: Long = BoundedMediaFrameCache.MAX_DIMENSION_KEY_CHARS,
+    private val maxInlineDataDimensionChars: Int = BoundedMediaFrameCache.MAX_INLINE_DATA_DIMENSION_CHARS,
+    private val maxSingleDimensionKeyChars: Int = BoundedMediaFrameCache.MAX_SINGLE_DIMENSION_KEY_CHARS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val onRemoteInvalidated: ((String) -> Unit)? = null,
+    private val onCleared: (() -> Unit)? = null,
+    private val frameSizeBytes: (V) -> Int,
+    private val isFrameValid: (V) -> Boolean,
+    private val intrinsicSizeOf: (V) -> IntSize,
+) {
+    private data class Entry<V>(val resolvedUri: String, val frame: V, val expiresAtMs: Long)
+    private data class InFlightKey(val frameKey: MediaFrameKey, val resolvedUri: String)
+    private data class RemoteVersion(val uri: String, val version: Long)
+
+    private fun entrySizeBytes(key: MediaFrameKey, entry: Entry<V>): Int {
+        val base = frameSizeBytes(entry.frame).coerceAtLeast(1).toLong()
+        val keyBytes = if (key.source.startsWith("data:", ignoreCase = true) && key.source.length > maxInlineDataDimensionChars) {
+            key.source.length.toLong() * 2L
+        } else {
+            0L
+        }
+        return (base + keyBytes).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    private val thumbnailPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(thumbnailBudgetBytes, ::entrySizeBytes)
+    private val fullscreenPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(fullscreenBudgetBytes, ::entrySizeBytes)
+    private val coalescer = InFlightCoalescer<InFlightKey, V>()
+    private val remoteLock = Any()
+    private val remoteLatest = HashMap<String, RemoteVersion>()
+    private val dimensionsLock = Any()
+    private val dimensionsMap = LinkedHashMap<String, IntSize>(128, 0.75f, true)
+    internal var dimensionKeyChars: Long = 0L
+        private set
+
+    internal val dimensionEntryCount: Int
+        get() = synchronized(dimensionsLock) { dimensionsMap.size }
+
+    private fun poolFor(key: MediaFrameKey): ByteBoundedLruPool<MediaFrameKey, Entry<V>> =
         if (key.maxDimension >= MEDIA_VIEWER_DIMENSION) fullscreenPool else thumbnailPool
 
-    private fun dimensionKey(key: MediaFrameKey): String =
-        if (SessionMediaResolver.isRemoteHttpSource(key.source)) key.source
-        else "${key.owner}|${key.sessionId}|${key.cwd}|${key.source}|${key.page}"
+    private fun dimensionKey(key: MediaFrameKey): String? {
+        if (SessionMediaResolver.isRemoteHttpSource(key.source)) {
+            return key.source.takeIf { it.length <= maxSingleDimensionKeyChars }
+        }
+        if (key.source.startsWith("data:", ignoreCase = true) && key.source.length > maxInlineDataDimensionChars) {
+            return null
+        }
+        val estimated = key.owner.length + key.sessionId.length + key.cwd.length + key.source.length + 16
+        if (estimated > maxSingleDimensionKeyChars) return null
+        return "${key.owner}|${key.sessionId}|${key.cwd}|${key.source}|${key.page}"
+    }
 
-    private fun entry(key: MediaFrameKey): Entry? =
-        poolFor(key).get(key)?.takeUnless { it.frame.bitmap.isRecycled }
+    private fun removeDimensionKey(dimKey: String) {
+        synchronized(dimensionsLock) {
+            if (dimensionsMap.remove(dimKey) != null) {
+                dimensionKeyChars = (dimensionKeyChars - dimKey.length.toLong()).coerceAtLeast(0L)
+            }
+        }
+    }
 
-    fun preview(key: MediaFrameKey): MediaFrame? = entry(key)?.frame
+    private fun recordRemoteResolved(
+        source: String,
+        resolvedUri: String,
+        version: Long,
+        forceInvalidate: Boolean,
+    ): Boolean {
+        val shouldInvalidate: Boolean
+        synchronized(remoteLock) {
+            val prev = remoteLatest[source]
+            if (prev != null && version > 0L && prev.version > version && prev.uri != resolvedUri) {
+                return false
+            }
+            shouldInvalidate = forceInvalidate || (prev != null && prev.uri != resolvedUri)
+            remoteLatest[source] = RemoteVersion(resolvedUri, max(prev?.version ?: 0L, version))
+        }
+        if (shouldInvalidate) {
+            thumbnailPool.removeMatching { k, v -> k.source == source && (forceInvalidate || v.resolvedUri != resolvedUri) }
+            fullscreenPool.removeMatching { k, v -> k.source == source && (forceInvalidate || v.resolvedUri != resolvedUri) }
+            removeDimensionKey(source)
+            onRemoteInvalidated?.invoke(source)
+        }
+        return true
+    }
 
-    fun dimensions(key: MediaFrameKey): IntSize? = synchronized(dimensionsLock) {
-        dimensionsMap[dimensionKey(key)]
+    private fun entry(key: MediaFrameKey): Entry<V>? {
+        val pool = poolFor(key)
+        val candidate = pool.get(key) ?: return null
+        if (!isFrameValid(candidate.frame) || clockMs() > candidate.expiresAtMs) {
+            pool.remove(key)
+            return null
+        }
+        if (SessionMediaResolver.isRemoteHttpSource(key.source)) {
+            val latest = synchronized(remoteLock) { remoteLatest[key.source] }
+            if (latest != null && latest.uri != candidate.resolvedUri) {
+                pool.remove(key)
+                return null
+            }
+        }
+        return candidate
+    }
+
+    fun preview(key: MediaFrameKey): V? = entry(key)?.frame
+
+    fun dimensions(key: MediaFrameKey): IntSize? {
+        val dimKey = dimensionKey(key) ?: return null
+        return synchronized(dimensionsLock) { dimensionsMap[dimKey] }
     }
 
     internal fun recordDimensions(key: MediaFrameKey, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
+        val dimKey = dimensionKey(key) ?: return
+        val keyLen = dimKey.length.toLong()
+        if (keyLen > maxDimensionKeyChars) return
         synchronized(dimensionsLock) {
-            dimensionsMap[dimensionKey(key)] = IntSize(width, height)
+            if (dimensionsMap.remove(dimKey) != null) {
+                dimensionKeyChars = (dimensionKeyChars - keyLen).coerceAtLeast(0L)
+            }
+            dimensionsMap[dimKey] = IntSize(width, height)
+            dimensionKeyChars += keyLen
+            while (dimensionsMap.size > maxDimensionEntries || dimensionKeyChars > maxDimensionKeyChars) {
+                val eldest = dimensionsMap.keys.first()
+                dimensionsMap.remove(eldest)
+                dimensionKeyChars = (dimensionKeyChars - eldest.length.toLong()).coerceAtLeast(0L)
+            }
         }
     }
 
-    fun put(key: MediaFrameKey, resolvedUri: String, frame: MediaFrame) {
-        recordDimensions(key, frame.intrinsicWidth, frame.intrinsicHeight)
-        if (!frame.bitmap.isRecycled) poolFor(key).put(key, Entry(resolvedUri, frame))
+    fun put(
+        key: MediaFrameKey,
+        resolvedUri: String,
+        frame: V,
+        expiresAtMs: Long = Long.MAX_VALUE,
+        version: Long = 0L,
+    ) {
+        if (SessionMediaResolver.isRemoteHttpSource(key.source) &&
+            !recordRemoteResolved(key.source, resolvedUri, version, forceInvalidate = false)
+        ) {
+            return
+        }
+        val size = intrinsicSizeOf(frame)
+        recordDimensions(key, size.width, size.height)
+        if (isFrameValid(frame) && clockMs() <= expiresAtMs) {
+            poolFor(key).put(key, Entry(resolvedUri, frame, expiresAtMs))
+        }
     }
 
     suspend fun getOrDecode(
         key: MediaFrameKey,
         media: ResolvedMedia,
         forceDecode: Boolean = false,
-        decode: () -> MediaFrame,
-    ): MediaFrame {
+        decode: () -> V,
+    ): V {
+        val accept = if (SessionMediaResolver.isRemoteHttpSource(key.source)) {
+            recordRemoteResolved(key.source, media.uri, media.version, forceInvalidate = forceDecode)
+        } else {
+            true
+        }
         if (forceDecode) {
             val gen = coalescer.currentGeneration()
             return withContext(Dispatchers.IO) {
                 decode().also { frame ->
-                    if (coalescer.currentGeneration() == gen) {
-                        put(key, media.uri, frame)
+                    if (accept && coalescer.currentGeneration() == gen) {
+                        put(key, media.uri, frame, media.expiresAtMs, media.version)
                     }
                 }
             }
@@ -210,7 +381,11 @@ internal class BoundedMediaFrameCache(
         return coalescer.getOrRun(
             key = InFlightKey(key, media.uri),
             checkCached = { entry(key)?.takeIf { it.resolvedUri == media.uri }?.frame },
-            onCompleted = { frame, freshGen -> if (freshGen) put(key, media.uri, frame) },
+            onCompleted = { frame, freshGen ->
+                if (freshGen && accept) {
+                    put(key, media.uri, frame, media.expiresAtMs, media.version)
+                }
+            },
             work = { decode() },
         )
     }
@@ -219,12 +394,69 @@ internal class BoundedMediaFrameCache(
         coalescer.bumpGeneration()
         thumbnailPool.evictAll()
         fullscreenPool.evictAll()
+        synchronized(dimensionsLock) {
+            dimensionsMap.clear()
+            dimensionKeyChars = 0L
+        }
+        synchronized(remoteLock) {
+            remoteLatest.clear()
+        }
+        onCleared?.invoke()
     }
+}
+
+internal class BoundedMediaFrameCache(
+    thumbnailBudgetBytes: Int = THUMBNAIL_BUDGET_BYTES,
+    fullscreenBudgetBytes: Int = FULLSCREEN_BUDGET_BYTES,
+    clockMs: () -> Long = System::currentTimeMillis,
+    onRemoteInvalidated: ((String) -> Unit)? = null,
+    onCleared: (() -> Unit)? = null,
+) {
+    private val store = BoundedFrameStore<MediaFrame>(
+        thumbnailBudgetBytes = thumbnailBudgetBytes,
+        fullscreenBudgetBytes = fullscreenBudgetBytes,
+        clockMs = clockMs,
+        onRemoteInvalidated = onRemoteInvalidated,
+        onCleared = onCleared,
+        frameSizeBytes = { it.bitmap.allocationByteCount.coerceAtLeast(1) },
+        isFrameValid = { !it.bitmap.isRecycled },
+        intrinsicSizeOf = { IntSize(it.intrinsicWidth, it.intrinsicHeight) },
+    )
+
+    internal val dimensionKeyChars: Long get() = store.dimensionKeyChars
+    internal val dimensionEntryCount: Int get() = store.dimensionEntryCount
+
+    fun preview(key: MediaFrameKey): MediaFrame? = store.preview(key)
+
+    fun dimensions(key: MediaFrameKey): IntSize? = store.dimensions(key)
+
+    internal fun recordDimensions(key: MediaFrameKey, width: Int, height: Int) =
+        store.recordDimensions(key, width, height)
+
+    fun put(
+        key: MediaFrameKey,
+        resolvedUri: String,
+        frame: MediaFrame,
+        expiresAtMs: Long = Long.MAX_VALUE,
+        version: Long = 0L,
+    ) = store.put(key, resolvedUri, frame, expiresAtMs, version)
+
+    suspend fun getOrDecode(
+        key: MediaFrameKey,
+        media: ResolvedMedia,
+        forceDecode: Boolean = false,
+        decode: () -> MediaFrame,
+    ): MediaFrame = store.getOrDecode(key, media, forceDecode, decode)
+
+    fun clear() = store.clear()
 
     companion object {
         internal const val THUMBNAIL_BUDGET_BYTES = 64 * 1024 * 1024
         internal const val FULLSCREEN_BUDGET_BYTES = 64 * 1024 * 1024
         internal const val DIMENSION_CACHE_LIMIT = 1024
+        internal const val MAX_DIMENSION_KEY_CHARS = 256L * 1024L
+        internal const val MAX_INLINE_DATA_DIMENSION_CHARS = 512
+        internal const val MAX_SINGLE_DIMENSION_KEY_CHARS = 4096
     }
 }
 

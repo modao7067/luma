@@ -58,7 +58,14 @@ data class UserRequest(
 data class FileEntry(val name: String, val path: String, val directory: Boolean, val size: Long? = null, val modified: Long? = null)
 data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false)
 data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null, val description: String = "")
-data class ResolvedMedia(val uri: String, val mimeType: String, val name: String = "", val sizeBytes: Long = 0)
+data class ResolvedMedia(
+    val uri: String,
+    val mimeType: String,
+    val name: String = "",
+    val sizeBytes: Long = 0,
+    val expiresAtMs: Long = Long.MAX_VALUE,
+    val version: Long = 0L,
+)
 enum class FilePreviewKind { TEXT, MARKDOWN, DIFF, MEDIA }
 data class FilePreview(
     val path: String,

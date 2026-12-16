@@ -62,4 +62,23 @@ internal object ManagedSessionPolicy {
     fun nativeTitle(record: SessionRecord, name: String?) {
         SessionTitlePolicy.nativeTitle(record, name)
     }
+
+    fun initialPresetBlockError(record: SessionRecord, view: SessionView): String? {
+        if (record.cli != "DeepSeek Harness") return null
+        val desired = record.initialPreset.trim()
+        if (desired.isEmpty()) return null
+        val actual = view.preset.trim()
+        if (actual == desired && view.error == null) return null
+        return view.error ?: if (actual.isNotEmpty()) {
+            tr(
+                "未能切换到目标 Agent 预设（$desired），当前为 $actual；输入已保留，请切换预设重试或直接发送",
+                "Could not switch to target agent preset ($desired); currently $actual. Input preserved; switch preset to retry or send as-is",
+            )
+        } else {
+            tr(
+                "未能确认目标 Agent 预设（$desired）；输入已保留，请重试切换预设或重新连接",
+                "Could not confirm target agent preset ($desired). Input preserved; retry switching preset or reconnect",
+            )
+        }
+    }
 }

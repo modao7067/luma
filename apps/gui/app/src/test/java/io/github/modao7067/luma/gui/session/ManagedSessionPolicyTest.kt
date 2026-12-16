@@ -99,4 +99,34 @@ class ManagedSessionPolicyTest {
         val restored = decodeSessionIndex(org.json.JSONObject(encoded.toString()))
         assertEquals(listOf("always-proceed", "accept-edits", ""), restored.map { it.initialPermission })
     }
+    @Test fun initialPresetBlocksAutoFirstSendUnlessNativeMatchesWithoutErrorAndNeverAppliesOnRestore() {
+        val fresh = ManagedSessionPolicy.newRecord("dsh-new", "DeepSeek Harness", "", "root", "/work", "", null, initialPreset = " chat ")
+        val restored = ManagedSessionPolicy.newRecord("dsh-old", "DeepSeek Harness", "", "root", "/work", "", "native-1", initialPreset = "chat")
+        val otherCli = ManagedSessionPolicy.newRecord("codex-new", "Codex", "", "root", "/work", "", null, initialPreset = "chat")
+        assertEquals("chat", fresh.initialPreset)
+        assertEquals("", restored.initialPreset)
+        assertEquals("", otherCli.initialPreset)
+
+        val summary = SessionSummary(fresh.id, fresh.title, fresh.environment, fresh.cwd, cli = fresh.cli)
+        assertNull(ManagedSessionPolicy.initialPresetBlockError(fresh, SessionView(summary, connected = true, preset = "chat")))
+        val mismatched = ManagedSessionPolicy.initialPresetBlockError(fresh, SessionView(summary, connected = true, preset = "standard"))
+        assertNotNull(mismatched)
+        assertTrue(mismatched!!.contains("chat"))
+        assertTrue(mismatched.contains("standard"))
+
+        val unknown = ManagedSessionPolicy.initialPresetBlockError(fresh, SessionView(summary, connected = true, preset = ""))
+        assertNotNull(unknown)
+        assertTrue(unknown!!.contains("chat"))
+
+        assertEquals(
+            "bridge rejected preset",
+            ManagedSessionPolicy.initialPresetBlockError(fresh, SessionView(summary, connected = true, preset = "standard", error = "bridge rejected preset")),
+        )
+        assertEquals(
+            "preset timeout",
+            ManagedSessionPolicy.initialPresetBlockError(fresh, SessionView(summary, connected = true, preset = "chat", error = "preset timeout")),
+        )
+        assertNull(ManagedSessionPolicy.initialPresetBlockError(restored, SessionView(summary, connected = true, preset = "standard")))
+        assertNull(ManagedSessionPolicy.initialPresetBlockError(otherCli, SessionView(summary, connected = true, preset = "")))
+    }
 }
