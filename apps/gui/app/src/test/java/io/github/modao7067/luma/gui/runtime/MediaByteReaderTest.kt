@@ -1,5 +1,7 @@
 package io.github.modao7067.luma.gui.runtime
 
+import com.termux.terminal.TerminalFileTypes
+import com.termux.terminal.TerminalLinks
 import okhttp3.Dns
 import org.junit.Assert.*
 import org.junit.Test
@@ -150,6 +152,71 @@ class MediaByteReaderTest {
         assertEquals("application/octet-stream",MediaSourcePolicy.mime("unknown.binary"))
         assertFalse(MediaSourcePolicy.isText(MediaSourcePolicy.mime("unknown.binary")))
         assertTrue(MediaSourcePolicy.isText(MediaSourcePolicy.mime("source.kt")))
+    }
+    @Test fun terminalFileTypesAndMediaSourcePolicyStayInSync() {
+        val sharedTextSamples = listOf(
+            "MainActivity.kt", "build.gradle.kts", "build.gradle", "settings.gradle", "gradle.properties",
+            "App.tsx", "luma.zig", "kernel.c", "header.hpp", "module.rs", "script.py", "page.vue", "ui.svelte",
+            "site.astro", "schema.graphql", "service.proto", "Android.bp", "schema.avsc", "changes.diff", "fix.patch",
+            "trace.jsonl", "events.ndjson", "config.json5", "notebook.ipynb", "doc.mdx", "report.qmd",
+            "Makefile", "Makefile.local", "Dockerfile", "Dockerfile.dev", "Containerfile.prod",
+            "CMakeLists.txt", "LICENSE", "gradlew", "CODEOWNERS", "BUILD", "WORKSPACE",
+            ".env", ".env.local", ".gitignore", ".editorconfig", ".clang-format", ".zshrc",
+            "/workspace/project/apps/gui/app/MainActivity.kt:42:5",
+        )
+        for (sample in sharedTextSamples) {
+            assertTrue(sample, TerminalFileTypes.isTextName(sample))
+            assertTrue(sample, MediaSourcePolicy.isTextName(sample))
+            assertTrue(sample, MediaSourcePolicy.isText(MediaSourcePolicy.mime(sample)))
+            assertTrue(sample, TerminalFileTypes.isTerminalTextPreviewable(sample))
+        }
+        val nonTextSamples = listOf(
+            "a.png", "photo.heif", "photo.heic", "a.pdf", "a.zip", "a.apk", "a.mp4", "lib.so", "blob.bin", "noext", "/workspace/build/",
+        )
+        for (sample in nonTextSamples) {
+            assertFalse(sample, TerminalFileTypes.isTextName(sample))
+            assertFalse(sample, MediaSourcePolicy.isTextName(sample))
+            assertFalse(sample, MediaSourcePolicy.isText(MediaSourcePolicy.mime(sample)))
+            assertFalse(sample, TerminalFileTypes.isTerminalTextPreviewable(sample))
+        }
+        assertFalse(TerminalFileTypes.isTextName("icon.svg"))
+        assertFalse(MediaSourcePolicy.isTextName("icon.svg"))
+        assertEquals("image/svg+xml", MediaSourcePolicy.mime("icon.svg"))
+        assertFalse(MediaSourcePolicy.isText(MediaSourcePolicy.mime("icon.svg")))
+        assertTrue(TerminalFileTypes.isTerminalTextPreviewable("icon.svg"))
+        assertTrue(TerminalFileTypes.isRasterImageName("photo.heif"))
+        assertTrue(TerminalFileTypes.isMarkdownName("doc.mdx"))
+
+        for (openable in listOf("MainActivity.kt:42:5", "build.gradle.kts#L10-L20", "luma.zig", "Makefile", "Dockerfile.dev", ".env.local", "photo.heif", "changes.patch", "icon.svg", "app.apk")) {
+            assertTrue(openable, TerminalLinks.isOpenable(openable))
+        }
+        for (unsafe in listOf("javascript:fake.kt", "data:text/x.md", "content://a/b.kt", "blob:https://example.test/1", "vbscript:x", "noext")) {
+            assertFalse(unsafe, TerminalLinks.isOpenable(unsafe))
+        }
+
+        val textPayloads = listOf(
+            "#!/usr/bin/env python3\nprint('ok')\n".toByteArray(),
+            "中文日志\nline 2\r\n".toByteArray(),
+            byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte()) + "hello=world\n".toByteArray(),
+            "\u001b[32mPASS\u001b[0m\n".toByteArray(),
+        )
+        for (payload in textPayloads) {
+            assertTrue(TerminalFileTypes.looksLikeText(payload, payload.size))
+        }
+        val binaryPayloads = listOf(
+            byteArrayOf(),
+            byteArrayOf('a'.code.toByte(), 0, 'b'.code.toByte()),
+            byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0),
+            byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 0x0d, 0x0a, 0x1a, 0x0a),
+            "%PDF-1.7\n".toByteArray(),
+            byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4, 20, 0),
+            byteArrayOf(0x1f, 0x8b.toByte(), 8, 0),
+            "SQLite format 3\u0000xxxx".toByteArray(),
+            byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0xfd.toByte()),
+        )
+        for (payload in binaryPayloads) {
+            assertFalse(TerminalFileTypes.looksLikeText(payload, payload.size))
+        }
     }
     @Test fun streamingInlineDataPreservesUnicodeAndRejectsTrailingBase64Garbage() {
         val dir=temp()

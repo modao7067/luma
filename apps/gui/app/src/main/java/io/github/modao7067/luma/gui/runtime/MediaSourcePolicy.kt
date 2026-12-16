@@ -1,5 +1,6 @@
 package io.github.modao7067.luma.gui.runtime
 
+import com.termux.terminal.TerminalFileTypes
 import io.github.modao7067.luma.gui.i18n.tr
 
 import java.io.File
@@ -54,43 +55,8 @@ internal object MediaSourcePolicy {
         val path = if (source.contains("://") || source.startsWith("file:") || source.startsWith("sandbox:")) URI(source.replace(" ", "%20")).path else source
         path.trimEnd('/').substringAfterLast('/').ifBlank { tr("附件", "attachment") }
     }.getOrDefault(tr("附件", "attachment"))
-    fun mime(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-        "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "webp" -> "image/webp"; "gif" -> "image/gif"
-        "bmp" -> "image/bmp"; "avif" -> "image/avif"; "heic", "heif" -> "image/heif"; "svg" -> "image/svg+xml"
-        "pdf" -> "application/pdf"; "txt", "log", "csv" -> "text/plain"; "md", "markdown" -> "text/markdown"
-        "json" -> "application/json"; "xml" -> "application/xml"; "html", "htm" -> "text/html"
-        "kt", "kts", "java", "py", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "rs", "go", "sh", "yaml", "yml", "toml", "ini", "conf", "css", "sql", "patch", "diff" -> "text/plain"
-        "mp3" -> "audio/mpeg"; "wav" -> "audio/wav"; "ogg" -> "audio/ogg"; "m4a" -> "audio/mp4"
-        "mp4" -> "video/mp4"; "webm" -> "video/webm"; "zip" -> "application/zip"; "gz" -> "application/gzip"
-        "apk" -> "application/vnd.android.package-archive"
-        "doc" -> "application/msword"; "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        "xls" -> "application/vnd.ms-excel"; "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        "ppt" -> "application/vnd.ms-powerpoint"; "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-        else -> if (isTextName(name)) "text/plain" else "application/octet-stream"
-    }
-    private val textExtensions = setOf(
-        "txt", "text", "log", "out", "csv", "tsv", "md", "markdown", "mdx", "rst", "adoc", "asciidoc", "org", "tex", "bib",
-        "kt", "kts", "java", "groovy", "gradle", "scala", "sc", "clj", "cljs", "edn",
-        "py", "pyi", "pyw", "rb", "pl", "pm", "php", "lua", "r", "jl", "dart", "swift", "m", "mm",
-        "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "coffee",
-        "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "cs", "fs", "fsx", "go", "rs", "zig", "nim", "v", "d", "hs", "ml", "mli", "ex", "exs", "erl", "elm",
-        "sh", "bash", "zsh", "fish", "ksh", "ps1", "psm1", "bat", "cmd", "awk", "sed",
-        "json", "jsonc", "json5", "jsonl", "ndjson", "xml", "xsd", "xsl", "plist", "html", "htm", "xhtml", "css", "scss", "sass", "less",
-        "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "properties", "prop", "env", "lock", "pro", "cmake", "mk", "make", "ninja", "bazel", "bzl",
-        "sql", "graphql", "gql", "proto", "thrift", "avsc", "patch", "diff", "srt", "vtt", "service", "desktop", "rules",
-        "gitignore", "gitattributes", "gitmodules", "editorconfig", "dockerignore", "npmrc", "nvmrc", "bashrc", "zshrc", "profile", "vimrc",
-    )
-    private val textFileNames = setOf(
-        "makefile", "gnumakefile", "dockerfile", "containerfile", "jenkinsfile", "vagrantfile", "gemfile", "rakefile", "podfile", "procfile",
-        "brewfile", "justfile", "cmakelists.txt", "license", "licence", "copying", "notice", "authors", "contributors", "readme", "changelog",
-        "todo", "gradlew", "codeowners", "build", "workspace", "manifest",
-    )
-    fun isTextName(name: String): Boolean {
-        val file = name.substringBefore('?').substringBefore('#').substringAfterLast('/').lowercase(Locale.ROOT)
-        if (file.isEmpty()) return false
-        if (file in textFileNames) return true
-        return file.contains('.') && file.substringAfterLast('.') in textExtensions
-    }
+    fun mime(name: String): String = TerminalFileTypes.mimeForName(name) ?: "application/octet-stream"
+    fun isTextName(name: String): Boolean = TerminalFileTypes.isTextName(name)
     fun isText(mime: String): Boolean {
         val m = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
         if (m.startsWith("image/")) return false

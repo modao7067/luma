@@ -6,9 +6,9 @@ import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
+import com.termux.terminal.TerminalFileTypes;
 import java.io.*;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -19,48 +19,10 @@ public class TerminalFileProvider extends ContentProvider {
     });
     @Override public boolean onCreate(){return true;}
     static String mime(String name){
-        int dot=name.lastIndexOf('.');String extension=dot<0 ? "" : name.substring(dot+1).toLowerCase(Locale.ROOT);
-        switch(extension){
-            case "apk": return "application/vnd.android.package-archive";
-            case "md":
-            case "markdown": return "text/markdown";
-            case "diff":
-            case "patch": return "text/x-diff";
-            case "svg": return "image/svg+xml";
-            case "pdf": return "application/pdf";
-            case "png": return "image/png";
-            case "jpg":
-            case "jpeg": return "image/jpeg";
-            case "webp": return "image/webp";
-            case "gif": return "image/gif";
-            case "bmp": return "image/bmp";
-            case "json": return "application/json";
-            case "txt":
-            case "log":
-            case "csv":
-            case "kt":
-            case "kts":
-            case "java":
-            case "py":
-            case "js":
-            case "ts":
-            case "tsx":
-            case "jsx":
-            case "c":
-            case "h":
-            case "cpp":
-            case "rs":
-            case "go":
-            case "sh":
-            case "yaml":
-            case "yml":
-            case "toml":
-            case "ini":
-            case "conf":
-            case "sql": return "text/plain";
-            default: break;
-        }
-        String mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        String known=TerminalFileTypes.mimeForName(name);
+        if(known!=null)return known;
+        String extension=TerminalFileTypes.extensionLower(name);
+        String mime=extension.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
         return mime==null ? "application/octet-stream" : mime;
     }
     private static boolean isValidFileNameSegment(String name){

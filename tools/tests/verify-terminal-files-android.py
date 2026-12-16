@@ -68,6 +68,7 @@ sources += [
     repo / 'runtime/root/src/main/java/io/github/modao7067/luma/root/RootEntry.java',
     repo / 'runtime/root/src/main/java/io/github/modao7067/luma/root/TerminalLinkReader.java',
     repo / 'shared/terminal-emulator/java/com/termux/terminal/LumaLang.java',
+    repo / 'shared/terminal-emulator/java/com/termux/terminal/TerminalFileTypes.java',
     repo / 'tools/tests/terminal-files/PreviewFileCheck.java',
 ]
 subprocess.run(['javac', '--release', '17', '-cp', sdk, '-d', str(classes), *map(str, sources)], check=True)

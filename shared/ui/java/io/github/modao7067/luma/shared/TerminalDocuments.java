@@ -3,14 +3,14 @@ package io.github.modao7067.luma.shared;
 import android.graphics.*;
 import android.graphics.pdf.PdfRenderer;
 import android.os.ParcelFileDescriptor;
+import com.termux.terminal.TerminalFileTypes;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 
 final class TerminalDocuments {
     static final int MAX_TEXT_BYTES=1024*1024;
     static boolean isText(String name){
-        return name.toLowerCase(Locale.ROOT).matches(".*\\.(txt|md|markdown|log|json|jsonl|ya?ml|csv|tsv|xml|html?|css|js|ts|java|py|sh|toml|ini|conf|c|h|cpp|rs|go|sql)$");
+        return TerminalFileTypes.isTerminalTextPreviewable(name);
     }
     static String text(File file)throws IOException {
         byte[] bytes;

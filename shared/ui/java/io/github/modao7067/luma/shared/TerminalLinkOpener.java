@@ -10,6 +10,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import com.termux.view.*;
+import com.termux.terminal.TerminalFileTypes;
 import com.termux.terminal.TerminalLinks;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -72,8 +73,8 @@ final class TerminalLinkOpener implements AutoCloseable {
         active=new TerminalPreviewView(activity,source,this::dismiss);owner.setFilePreview(active);
         ((FrameLayout)activity.findViewById(android.R.id.content)).addView(active,new FrameLayout.LayoutParams(-1,-1));
         showMessage(com.termux.terminal.LumaLang.tr("正在打开…","Opening…"));final int ticket=++generation;
-        final String requested=path,name=new File(path).getName(),lower=name.toLowerCase(Locale.ROOT);
-        final boolean image=lower.matches(".*\\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$"),document=TerminalDocuments.isText(name),isPdf=lower.endsWith(".pdf");
+        final String requested=path,name=new File(path).getName();
+        final boolean image=TerminalFileTypes.isRasterImageName(name),document=TerminalDocuments.isText(name),isPdf=TerminalFileTypes.isPdfName(name),knownBinary=TerminalFileTypes.isKnownBinaryName(name);
         final int pid=source.getCurrentSession()==null ? 0 : source.getCurrentSession().getPid();
         final int width=source.getWidth(),height=source.getHeight(),textSize=fontSize,columns=source.getFilePreviewColumns();final int[] colors=palette.clone();
         final TerminalFileTransfer.Cancellation transfer=new TerminalFileTransfer.Cancellation();
@@ -91,6 +92,19 @@ final class TerminalLinkOpener implements AutoCloseable {
                 if(image)bitmap=WallpaperImages.decode(staged,width,height);
                 else if(document)text=TerminalPreviewScreen.prepareText(Files.readAllBytes(staged.toPath()));
                 else if(isPdf){TerminalDocuments.PdfPage first=TerminalDocuments.pdf(staged,0,width,height);pages=first.count;bitmap=first.bitmap;}
+                else if(!knownBinary&&looksLikeStagedText(staged)){
+                    File highlighted=null;
+                    try{
+                        highlighted=File.createTempFile("open-hl-",".data",dir);
+                        reader.copy(requested,pid,highlighted,9L*1024*1024,true,columns);
+                        text=TerminalPreviewScreen.prepareText(Files.readAllBytes(highlighted.toPath()));
+                    }catch(IOException ignored){
+                        String fallback=new String(Files.readAllBytes(staged.toPath()),StandardCharsets.UTF_8).replace("\r\n","\n").replace("\n","\r\n");
+                        text=TerminalPreviewScreen.prepareText(fallback.getBytes(StandardCharsets.UTF_8));
+                    }finally{
+                        if(highlighted!=null)highlighted.delete();
+                    }
+                }
                 final File result=staged;final Bitmap decoded=bitmap;final TerminalPreviewScreen.PreparedText prepared=text;final int count=pages;
                 activity.runOnUiThread(()->{
                     if(!current(ticket)){result.delete();return;}
@@ -109,6 +123,18 @@ final class TerminalLinkOpener implements AutoCloseable {
                 TerminalFileTransfer.bindCancellation(previous);
             }
         });return true;
+    }
+    private static boolean looksLikeStagedText(File file){
+        long size=file.length();
+        if(size<=0||size>TerminalDocuments.MAX_TEXT_BYTES)return false;
+        byte[] sample=new byte[(int)Math.min(size,8192L)];
+        try(InputStream in=new FileInputStream(file)){
+            int total=0,n;
+            while(total<sample.length&&(n=in.read(sample,total,sample.length-total))!=-1)total+=n;
+            return TerminalFileTypes.looksLikeText(sample,total);
+        }catch(IOException ignored){
+            return false;
+        }
     }
     private boolean current(int ticket){return !closed&&!activity.isDestroyed()&&active!=null&&ticket==generation;}
     private void showMessage(String message){

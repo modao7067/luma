@@ -32,6 +32,20 @@ function soft(raw){
   }return '\x1b['+out.join(';')+'m';
  }).replace(/\r\n/g,'\n').replace(/\n/g,'\r\n'));
 }
+function looksBinary(data){
+ const head=data.subarray(0,8192);
+ if(head.includes(0))return true;
+ const sigs=[[0x7f,0x45,0x4c,0x46],[0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a],[0xff,0xd8,0xff],[0x47,0x49,0x46,0x38,0x37,0x61],[0x47,0x49,0x46,0x38,0x39,0x61],[0x25,0x50,0x44,0x46,0x2d],[0x50,0x4b,0x03,0x04],[0x50,0x4b,0x05,0x06],[0x50,0x4b,0x07,0x08],[0x1f,0x8b],[0xfd,0x37,0x7a,0x58,0x5a,0x00],[0x28,0xb5,0x2f,0xfd],[0x4f,0x67,0x67,0x53],[0x66,0x4c,0x61,0x43],[0x00,0x61,0x73,0x6d],[0x64,0x65,0x78,0x0a]];
+ for(const sig of sigs){if(head.length>=sig.length&&sig.every((v,i)=>head[i]===v))return true;}
+ if(head.length>=16&&head.subarray(0,16).equals(Buffer.from('SQLite format 3\0')))return true;
+ if(head.length>=12){
+  const riff=head[0]===0x52&&head[1]===0x49&&head[2]===0x46&&head[3]===0x46;
+  const t=head.subarray(8,12).toString('latin1');
+  if(riff&&(t==='WEBP'||t==='WAVE'))return true;
+  if(head.subarray(4,8).toString('latin1')==='ftyp')return true;
+ }
+ return false;
+}
 function isForbiddenPseudoPath(p){return p==='/proc'||p==='/sys'||p==='/dev'||p.startsWith('/proc/')||p.startsWith('/sys/')||p.startsWith('/dev/');}
 function safeGuestPath(raw){
  let cur='/';
@@ -70,15 +84,19 @@ try{
  if(mode==='ansi'){
   const data=Buffer.alloc(Math.min(TEXT,info.size));let n=0;
   while(n<data.length){const count=fs.readSync(fd,data,n,data.length-n,null);if(!count)break;n+=count;}let raw=data.subarray(0,n);fs.closeSync(fd);fd=undefined;
+  if(looksBinary(raw))throw new Error(tr('该文件不是可预览的文本','File is not previewable text'));
   const env={...process.env,TERM:'xterm-256color',COLORTERM:'truecolor',CLICOLOR_FORCE:'1'};delete env.NO_COLOR;
-  const markdown=/\.(md|markdown)$/i.test(requested);const tool=markdown?find('glow'):(find('bat')||find('batcat'));let rendered=null;
+  const markdown=/\.(md|markdown|mdx)$/i.test(requested);const tool=markdown?find('glow'):(find('bat')||find('batcat'));let rendered=null;
   if(tool){
    if(markdown){let tmp;
-    try{tmp=fs.mkdtempSync(path.join(os.tmpdir(),'luma-preview-'));const style=JSON.parse(fs.readFileSync('/opt/luma/shell/glow.json','utf8'));style.document={...style.document,margin:0};const config=path.join(tmp,'style.json');fs.writeFileSync(config,JSON.stringify(style));rendered=run(tool,['--style',config,'--width',String(Math.max(8,columns-4)),'-'],raw,env);}finally{if(tmp)fs.rmSync(tmp,{recursive:true,force:true});}
+    try{tmp=fs.mkdtempSync(path.join(os.tmpdir(),'luma-preview-'));const style=JSON.parse(fs.readFileSync('/opt/luma/shell/glow.json','utf8'));style.document={...style.document,margin:0};const config=path.join(tmp,'style.json');fs.writeFileSync(config,JSON.stringify(style));rendered=run(tool,['--style',config,'--width',String(Math.max(8,columns-4)),'-'],raw,env);}catch{}finally{if(tmp)fs.rmSync(tmp,{recursive:true,force:true});}
    }else{
     const listing=cp.spawnSync(tool,['--list-themes'],{env,timeout:2000,maxBuffer:64*1024,encoding:'utf8'});
     const theme=listing.status===0&&listing.stdout.includes('Luma-Morandi')?'Luma-Morandi':'Nord';
-    rendered=run(tool,['--theme='+theme,'--color=always','--paging=never','--style=plain','--wrap=never','--file-name',requested,'-'],raw,env);
+    const baseArgs=['--theme='+theme,'--color=always','--paging=never','--style=plain','--wrap=never'];
+    const maps=['*.ndjson:JSON','*.json5:JSON','*.avsc:JSON','Android.bp:JSON','.env:Bourne Again Shell (bash)','.env.*:Bourne Again Shell (bash)','Dockerfile.*:Dockerfile','dockerfile.*:Dockerfile','Containerfile.*:Dockerfile','containerfile.*:Dockerfile','Makefile.*:Makefile','makefile.*:Makefile','*.mdx:Markdown','*.rmd:Markdown','*.qmd:Markdown'];
+    const mapArgs=maps.flatMap(m=>['-m',m]);
+    rendered=run(tool,[...baseArgs,...mapArgs,'--file-name',requested,'-'],raw,env)||run(tool,[...baseArgs,'--file-name',requested,'-'],raw,env);
    }
   }
   if(rendered)raw=rendered;else if(markdown)raw=basic(raw);
