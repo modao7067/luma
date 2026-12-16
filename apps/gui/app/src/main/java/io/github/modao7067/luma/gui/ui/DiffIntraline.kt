@@ -19,12 +19,14 @@ import androidx.compose.ui.util.unpackInt1
 import androidx.compose.ui.util.unpackInt2
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 private const val INTRALINE_MAX_LINE_CHARS = 1024
 private const val INTRALINE_MAX_LCS_CELLS = 32_768
-private const val INTRALINE_MAX_UNPAIRED_BLOCK = 24
 private const val INTRALINE_MAX_EQUAL_BLOCK = 64
+private const val INTRALINE_MIN_SIMILARITY = 0.38f
+private const val INTRALINE_SHORT_MATCH_MAX_NON_WS = 2
+private const val INTRALINE_MAX_FRAGMENTS_LOW_SIM = 4
+private const val INTRALINE_HIGH_SIM_FOR_FRAGMENTS = 0.70f
 private const val INTRALINE_MAX_CACHE_CHARS = 512_000
 private const val INTRALINE_CACHE_BUDGET_CHARS = 1_500_000
 private const val INTRALINE_CACHE_MAX_ENTRIES = 64
@@ -42,7 +44,7 @@ internal fun diffGutterBgColor(base: Color, dark: Boolean): Color =
     base.copy(alpha = if (dark) 0.19f else 0.14f)
 
 internal fun diffEmphasisBgColor(base: Color, dark: Boolean): Color =
-    base.copy(alpha = if (dark) 0.34f else 0.24f)
+    base.copy(alpha = if (dark) 0.42f else 0.30f)
 
 internal class IntralineDiffIndex(
     val lineCount: Int,
@@ -205,18 +207,13 @@ private inline fun computeIntralineDiffCore(
         val addEnd = i
         val delCount = delEnd - delStart
         val addCount = addEnd - addStart
-        if (delCount == addCount) {
-            if (delCount > INTRALINE_MAX_EQUAL_BLOCK) continue
+        if (delCount == addCount && delCount <= INTRALINE_MAX_EQUAL_BLOCK) {
             for (k in 0 until delCount) {
                 val dIdx = delStart + k
                 val aIdx = addStart + k
-                if (computePairRanges(textAt(dIdx), textAt(aIdx), perLine, dIdx, aIdx, minSimilarity = 0.22f)) {
+                if (computePairRanges(textAt(dIdx), textAt(aIdx), perLine, dIdx, aIdx, minSimilarity = INTRALINE_MIN_SIMILARITY)) {
                     hasAny = true
                 }
-            }
-        } else if (delCount <= INTRALINE_MAX_UNPAIRED_BLOCK && addCount <= INTRALINE_MAX_UNPAIRED_BLOCK) {
-            if (pairUnequalBlock(delStart, delCount, addStart, addCount, textAt, perLine)) {
-                hasAny = true
             }
         }
     }
@@ -239,116 +236,6 @@ private inline fun computeIntralineDiffCore(
         cursor += arr.size
     }
     return IntralineDiffIndex(count, starts, packed)
-}
-
-private inline fun pairUnequalBlock(
-    delStart: Int,
-    delCount: Int,
-    addStart: Int,
-    addCount: Int,
-    textAt: (Int) -> String,
-    perLine: Array<LongArray?>,
-): Boolean {
-    val scores = FloatArray(delCount * addCount)
-    val scratch = IntArray(96)
-    for (di in 0 until delCount) {
-        val dt = textAt(delStart + di)
-        for (ai in 0 until addCount) {
-            val at = textAt(addStart + ai)
-            val sim = fastLineSimilarity(dt, at, scratch)
-            scores[di * addCount + ai] = if (sim >= 0.68f) sim else 0f
-        }
-    }
-    val dp = FloatArray((delCount + 1) * (addCount + 1))
-    val cols = addCount + 1
-    for (di in delCount - 1 downTo 0) {
-        for (ai in addCount - 1 downTo 0) {
-            val skipDel = dp[(di + 1) * cols + ai]
-            val skipAdd = dp[di * cols + (ai + 1)]
-            var best = if (skipDel >= skipAdd) skipDel else skipAdd
-            val sc = scores[di * addCount + ai]
-            if (sc > 0f) {
-                val take = sc + dp[(di + 1) * cols + (ai + 1)]
-                if (take > best) best = take
-            }
-            dp[di * cols + ai] = best
-        }
-    }
-    var hasAny = false
-    var di = 0
-    var ai = 0
-    while (di < delCount && ai < addCount) {
-        val cur = dp[di * cols + ai]
-        val sc = scores[di * addCount + ai]
-        if (sc > 0f && abs(cur - (sc + dp[(di + 1) * cols + (ai + 1)])) < 1e-4f) {
-            val dIdx = delStart + di
-            val aIdx = addStart + ai
-            if (computePairRanges(textAt(dIdx), textAt(aIdx), perLine, dIdx, aIdx, minSimilarity = 0.55f)) {
-                hasAny = true
-            }
-            di++
-            ai++
-        } else if (dp[(di + 1) * cols + ai] >= dp[di * cols + (ai + 1)]) {
-            di++
-        } else {
-            ai++
-        }
-    }
-    return hasAny
-}
-
-private fun fastLineSimilarity(a: String, b: String, counts: IntArray = IntArray(96)): Float {
-    if (a.length > INTRALINE_MAX_LINE_CHARS || b.length > INTRALINE_MAX_LINE_CHARS) return 0f
-    var aStart = 0
-    var aEnd = a.length
-    while (aStart < aEnd && a[aStart].isWhitespace()) aStart++
-    while (aEnd > aStart && a[aEnd - 1].isWhitespace()) aEnd--
-    var bStart = 0
-    var bEnd = b.length
-    while (bStart < bEnd && b[bStart].isWhitespace()) bStart++
-    while (bEnd > bStart && b[bEnd - 1].isWhitespace()) bEnd--
-    val aLen = aEnd - aStart
-    val bLen = bEnd - bStart
-    if (aLen == 0 || bLen == 0) return 0f
-    if (aLen == bLen && a.regionMatches(aStart, b, bStart, aLen)) return 1f
-    val maxLen = maxOf(aLen, bLen)
-    val minLen = minOf(aLen, bLen)
-    if (minLen * 4 < maxLen) return 0f
-    var p = 0
-    while (p < minLen && a[aStart + p] == b[bStart + p]) p++
-    var s = 0
-    while (s < minLen - p && a[aEnd - 1 - s] == b[bEnd - 1 - s]) s++
-    val edgeMatch = p + s
-    if (edgeMatch * 2 >= maxLen) {
-        return (edgeMatch.toFloat() / maxLen.toFloat()).coerceAtMost(1f)
-    }
-    counts.fill(0)
-    var aNonWs = 0
-    for (idx in aStart + p until aEnd - s) {
-        val ch = a[idx]
-        if (!ch.isWhitespace()) {
-            aNonWs++
-            val bucket = ch.code - 32
-            if (bucket in 0 until 96) counts[bucket]++
-        }
-    }
-    var bNonWs = 0
-    var overlap = 0
-    for (idx in bStart + p until bEnd - s) {
-        val ch = b[idx]
-        if (!ch.isWhitespace()) {
-            bNonWs++
-            val bucket = ch.code - 32
-            if (bucket in 0 until 96 && counts[bucket] > 0) {
-                counts[bucket]--
-                overlap++
-            }
-        }
-    }
-    val edgeNonWs = countNonWhitespace(a, aStart, aStart + p) + countNonWhitespace(a, aEnd - s, aEnd)
-    val denom = edgeNonWs + maxOf(aNonWs, bNonWs)
-    if (denom <= 0) return 0f
-    return ((edgeNonWs + overlap).toFloat() / denom.toFloat()).coerceIn(0f, 1f)
 }
 
 private fun isWordChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_'
@@ -456,9 +343,10 @@ private fun computePairRanges(
         }
     }
 
-    val oldMatched = BooleanArray(aCount)
-    val newMatched = BooleanArray(bCount)
-    var commonMidNonWs = 0
+    val maxMatches = minOf(aCount, bCount)
+    val matchedOld = IntArray(maxMatches)
+    val matchedNew = IntArray(maxMatches)
+    var matchCount = 0
     var ai = 0
     var bi = 0
     while (ai < aCount && bi < bCount) {
@@ -468,9 +356,9 @@ private fun computePairRanges(
             aLen == newToks.ends[bi] - newToks.starts[bi] &&
             oldLine.regionMatches(aStart, newLine, newToks.starts[bi], aLen)
         if (matched && dp[ai * cols + bi] == dp[(ai + 1) * cols + bi + 1] + 1) {
-            oldMatched[ai] = true
-            newMatched[bi] = true
-            commonMidNonWs += countNonWhitespace(oldLine, aStart, aStart + aLen)
+            matchedOld[matchCount] = ai
+            matchedNew[matchCount] = bi
+            matchCount++
             ai++
             bi++
         } else if (dp[(ai + 1) * cols + bi] >= dp[ai * cols + bi + 1]) {
@@ -480,13 +368,46 @@ private fun computePairRanges(
         }
     }
 
+    val oldMatched = BooleanArray(aCount)
+    val newMatched = BooleanArray(bCount)
+    var commonMidNonWs = 0
+    var runStart = 0
+    while (runStart < matchCount) {
+        var runEnd = runStart + 1
+        while (runEnd < matchCount &&
+            matchedOld[runEnd] == matchedOld[runEnd - 1] + 1 &&
+            matchedNew[runEnd] == matchedNew[runEnd - 1] + 1
+        ) {
+            runEnd++
+        }
+        var runNonWs = 0
+        for (r in runStart until runEnd) {
+            val idx = matchedOld[r]
+            runNonWs += countNonWhitespace(oldLine, oldToks.starts[idx], oldToks.ends[idx])
+        }
+        if (runNonWs > INTRALINE_SHORT_MATCH_MAX_NON_WS) {
+            for (r in runStart until runEnd) {
+                oldMatched[matchedOld[r]] = true
+                newMatched[matchedNew[r]] = true
+            }
+            commonMidNonWs += runNonWs
+        }
+        runStart = runEnd
+    }
+
     val edgeCommonNonWs = countNonWhitespace(oldLine, 0, prefix) + countNonWhitespace(oldLine, oldLen - suffix, oldLen)
     val totalCommonNonWs = edgeCommonNonWs + commonMidNonWs
-    if (totalCommonNonWs.toFloat() / totalNonWs.toFloat() < minSimilarity) return false
+    val similarity = totalCommonNonWs.toFloat() / totalNonWs.toFloat()
+    if (similarity < minSimilarity) return false
 
     val oldRanges = buildMergedUnmatchedRanges(oldLine, oldToks, oldMatched)
     val newRanges = buildMergedUnmatchedRanges(newLine, newToks, newMatched)
     if (oldRanges.isEmpty() && newRanges.isEmpty()) return false
+    if ((oldRanges.size > INTRALINE_MAX_FRAGMENTS_LOW_SIM || newRanges.size > INTRALINE_MAX_FRAGMENTS_LOW_SIM) &&
+        similarity < INTRALINE_HIGH_SIM_FOR_FRAGMENTS
+    ) {
+        return false
+    }
     if (oldRanges.isNotEmpty()) perLine[oldIdx] = oldRanges
     if (newRanges.isNotEmpty()) perLine[newIdx] = newRanges
     return true
@@ -543,7 +464,7 @@ private fun trimRangeIfHasNonWhitespace(text: String, start: Int, end: Int): Lon
     var s = start
     var e = end
     while (s < e && text[s].isWhitespace()) s++
-    if (s == e) return packInts(start, end)
+    if (s == e) return 0L
     while (e > s && text[e - 1].isWhitespace()) e--
     return packInts(s, e)
 }

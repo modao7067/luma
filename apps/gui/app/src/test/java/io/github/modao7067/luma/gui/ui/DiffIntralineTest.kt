@@ -35,16 +35,26 @@ class DiffIntralineTest {
         assertTrue(index.rangesOf(5).isEmpty())
     }
 
-    @Test fun `unequal deletion and addition blocks pair only similar lines in order`() {
-        val lines = listOf(
+    @Test fun `unequal deletion and addition blocks skip intraline emphasis like diff-highlight`() {
+        val insertedLine = listOf(
             DiffLine(DiffLineKind.DELETION, 10, null, "val timeoutMs = 5000"),
             DiffLine(DiffLineKind.ADDITION, null, 20, "val header = buildHeader()"),
             DiffLine(DiffLineKind.ADDITION, null, 21, "val timeoutMs = 10000"),
         )
-        val index = computeIntralineDiff(lines)
-        assertEquals(listOf("5000"), extractSegments(lines[0].text, index.rangesOf(0)))
-        assertTrue(index.rangesOf(1).isEmpty())
-        assertEquals(listOf("10000"), extractSegments(lines[2].text, index.rangesOf(2)))
+        val insertedIndex = computeIntralineDiff(insertedLine)
+        for (i in insertedLine.indices) {
+            assertTrue("expected no intraline emphasis on unequal line $i", insertedIndex.rangesOf(i).isEmpty())
+        }
+
+        val splitTernary = listOf(
+            DiffLine(DiffLineKind.DELETION, 57, null, "        setTextColor(value == TerminalSession.COMMAND_RUNNING ? 0xffffffff"),
+            DiffLine(DiffLineKind.ADDITION, null, 73, "        setTextColor(value == TerminalSession.COMMAND_BLOCKED ? LumaUi.BRAND_ACTIVE"),
+            DiffLine(DiffLineKind.ADDITION, null, 74, "                : value == TerminalSession.COMMAND_RUNNING ? 0xffffffff"),
+        )
+        val splitTernaryIndex = computeIntralineDiff(splitTernary)
+        for (i in splitTernary.indices) {
+            assertTrue("expected no misleading emphasis on split ternary line $i", splitTernaryIndex.rangesOf(i).isEmpty())
+        }
 
         val splitStatement = listOf(
             DiffLine(DiffLineKind.DELETION, 296, null, """                if "status" in u: changes["status"] = u["status"]"""),
@@ -64,9 +74,9 @@ class DiffIntralineTest {
             DiffLine(DiffLineKind.ADDITION, null, 289, """                            self.row(item(self.chunk_id, "user", "", origin="native", timestampMs=prev_ts))"""),
         )
         val addedPrefixIndex = computeIntralineDiff(addedPrefixLine)
-        assertTrue(addedPrefixIndex.rangesOf(0).isEmpty())
-        assertTrue(addedPrefixIndex.rangesOf(1).isEmpty())
-        assertEquals(listOf(", timestampMs=prev_ts"), extractSegments(addedPrefixLine[2].text, addedPrefixIndex.rangesOf(2)))
+        for (i in addedPrefixLine.indices) {
+            assertTrue("expected no intraline emphasis on unequal line $i", addedPrefixIndex.rangesOf(i).isEmpty())
+        }
 
         val finishChunk = listOf(
             DiffLine(DiffLineKind.DELETION, 446, null, """    def finish_chunk(self, status="completed"):"""),
@@ -79,6 +89,40 @@ class DiffIntralineTest {
         assertTrue(finishIndex.rangesOf(1).isEmpty())
         assertEquals(listOf(", end_ms=None, chunk_id=None"), extractSegments(finishChunk[2].text, finishIndex.rangesOf(2)))
         assertEquals(listOf("if chunk_id is None:"), extractSegments(finishChunk[3].text, finishIndex.rangesOf(3)))
+    }
+
+    @Test fun `short interior matches merge cleanly and pure whitespace shifts stay unemphasized`() {
+        val mergedExpr = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "if (x == 1) return true;"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "if (y == 2) return true;"),
+        )
+        val mergedIndex = computeIntralineDiff(mergedExpr)
+        assertEquals(listOf("x == 1"), extractSegments(mergedExpr[0].text, mergedIndex.rangesOf(0)))
+        assertEquals(listOf("y == 2"), extractSegments(mergedExpr[1].text, mergedIndex.rangesOf(1)))
+
+        val rewrittenCall = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "foo(a)"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "bar(b)"),
+        )
+        val rewrittenIndex = computeIntralineDiff(rewrittenCall)
+        assertTrue(rewrittenIndex.rangesOf(0).isEmpty())
+        assertTrue(rewrittenIndex.rangesOf(1).isEmpty())
+
+        val indentAndEdit = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "    val timeout = 5000"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "        val timeout = 10000"),
+        )
+        val indentAndEditIndex = computeIntralineDiff(indentAndEdit)
+        assertEquals(listOf("5000"), extractSegments(indentAndEdit[0].text, indentAndEditIndex.rangesOf(0)))
+        assertEquals(listOf("10000"), extractSegments(indentAndEdit[1].text, indentAndEditIndex.rangesOf(1)))
+
+        val indentOnly = listOf(
+            DiffLine(DiffLineKind.DELETION, 1, null, "    val keep = true"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "        val keep = true"),
+        )
+        val indentOnlyIndex = computeIntralineDiff(indentOnly)
+        assertTrue(indentOnlyIndex.rangesOf(0).isEmpty())
+        assertTrue(indentOnlyIndex.rangesOf(1).isEmpty())
     }
 
     @Test fun `unrelated replacements suppress noisy emphasis and word renames snap to identifiers`() {
@@ -135,30 +179,26 @@ class DiffIntralineTest {
         }
     }
 
-    @Test fun `reusable scratch unequal pairing stays deterministic across multiple blocks and cache clears cleanly`() {
+    @Test fun `equal block pairing stays deterministic across multiple blocks and cache clears cleanly`() {
         val lines = listOf(
             DiffLine(DiffLineKind.DELETION, 1, null, "val firstTimeoutMs = 1500"),
-            DiffLine(DiffLineKind.ADDITION, null, 1, "val unrelatedBanner = computeBanner()"),
-            DiffLine(DiffLineKind.ADDITION, null, 2, "val firstTimeoutMs = 3000"),
-            DiffLine(DiffLineKind.CONTEXT, 2, 3, "val divider = true"),
+            DiffLine(DiffLineKind.ADDITION, null, 1, "val firstTimeoutMs = 3000"),
+            DiffLine(DiffLineKind.CONTEXT, 2, 2, "val divider = true"),
             DiffLine(DiffLineKind.DELETION, 3, null, "val secondRetryCount = 2"),
             DiffLine(DiffLineKind.DELETION, 4, null, "val secondBackoffMs = 250"),
-            DiffLine(DiffLineKind.ADDITION, null, 4, "val secondRetryCount = 6"),
-            DiffLine(DiffLineKind.ADDITION, null, 5, "val extraFlag = false"),
-            DiffLine(DiffLineKind.ADDITION, null, 6, "val secondBackoffMs = 500"),
+            DiffLine(DiffLineKind.ADDITION, null, 3, "val secondRetryCount = 6"),
+            DiffLine(DiffLineKind.ADDITION, null, 4, "val secondBackoffMs = 500"),
         )
         clearIntralineCache()
         assertNull(cachedIntralineDiff(lines))
         val first = computeIntralineDiff(lines)
         assertSame(first, cachedIntralineDiff(lines))
         assertEquals(listOf("1500"), extractSegments(lines[0].text, first.rangesOf(0)))
-        assertTrue(first.rangesOf(1).isEmpty())
-        assertEquals(listOf("3000"), extractSegments(lines[2].text, first.rangesOf(2)))
-        assertEquals(listOf("2"), extractSegments(lines[4].text, first.rangesOf(4)))
-        assertEquals(listOf("250"), extractSegments(lines[5].text, first.rangesOf(5)))
-        assertEquals(listOf("6"), extractSegments(lines[6].text, first.rangesOf(6)))
-        assertTrue(first.rangesOf(7).isEmpty())
-        assertEquals(listOf("500"), extractSegments(lines[8].text, first.rangesOf(8)))
+        assertEquals(listOf("3000"), extractSegments(lines[1].text, first.rangesOf(1)))
+        assertEquals(listOf("2"), extractSegments(lines[3].text, first.rangesOf(3)))
+        assertEquals(listOf("250"), extractSegments(lines[4].text, first.rangesOf(4)))
+        assertEquals(listOf("6"), extractSegments(lines[5].text, first.rangesOf(5)))
+        assertEquals(listOf("500"), extractSegments(lines[6].text, first.rangesOf(6)))
 
         clearIntralineCache()
         assertNull(cachedIntralineDiff(lines))

@@ -2103,6 +2103,9 @@ internal fun FullFileInlineDiffView(
     val delSignStyle = remember(gutterNumStyle, delBarColor) {
         gutterNumStyle.copy(color = delBarColor, fontWeight = FontWeight.SemiBold)
     }
+    val addNumStyle = remember(gutterNumStyle, addBarColor) {
+        gutterNumStyle.copy(color = addBarColor.copy(alpha = 0.78f))
+    }
     val delNumStyle = remember(gutterNumStyle, delBarColor) {
         gutterNumStyle.copy(color = delBarColor.copy(alpha = 0.78f))
     }
@@ -2297,6 +2300,7 @@ internal fun FullFileInlineDiffView(
                                         if (displayNum != null) {
                                             val numStyle = when {
                                                 dLine.kind == FullFileDiffLineKind.REMOVED -> delNumStyle
+                                                dLine.kind == FullFileDiffLineKind.ADDED -> addNumStyle
                                                 focused -> focusGutterStyle
                                                 else -> gutterNumStyle
                                             }
