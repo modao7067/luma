@@ -26,9 +26,9 @@ Download the APK from [Releases](../../releases/latest). Luma requires an ARM64 
 
 ## Build and test
 
-Prerequisites: JDK 21, Android SDK platform 37.2, build-tools 37.0.0 and Python 3.11+. Rebuilding native libraries also requires NDK r27c and Zig 0.16.0.
+Prerequisites: JDK 21, Android SDK platform 37.2, build-tools 37.0.0 and Python 3.11+. Rebuilding native libraries also requires NDK r27c and Zig 0.17.0.
 
-A fresh clone can compile and run JVM tests. APK builds additionally need large inputs that are not stored in Git. `tools/bootstrap.py` restores fonts, pnpm and native sources, and rebuilds native binaries including the Root service launcher (`libluma_service_launch.so`, using `aarch64-linux-musl-gcc` / ARM64 `musl-gcc` or Zig 0.16.0). Download `debian-arm64.zip.xz` and `rootfs-manifest.json` from the [`rootfs-v1`](../../releases/tag/rootfs-v1) release and place them under `runtime/noroot/src/main/assets/` before bootstrapping and building the APK.
+A fresh clone can compile and run JVM tests. APK builds additionally need large inputs that are not stored in Git. `tools/bootstrap.py` restores fonts, pnpm and native sources, and rebuilds native binaries including the Root service launcher (`libluma_service_launch.so`, using `aarch64-linux-musl-gcc` / ARM64 `musl-gcc` or Zig 0.17.0). Download `debian-arm64.zip.xz` and `rootfs-manifest.json` from the [`rootfs-v1`](../../releases/tag/rootfs-v1) release and place them under `runtime/noroot/src/main/assets/` before bootstrapping and building the APK.
 
 ```sh
 echo "sdk.dir=$HOME/Android/Sdk" > local.properties

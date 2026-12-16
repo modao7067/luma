@@ -12,7 +12,7 @@ fn flags(values: modes.ModePacked) i32 {
     return result;
 }
 fn color(value: Style.Color, default: i32) i32 {
-    return switch (value) {
+    return switch (value.value()) {
         .none => default,
         .palette => |index| index,
         .rgb => |rgb| @bitCast(@as(u32, 0xff000000) | (@as(u32, rgb.r) << 16) | (@as(u32, rgb.g) << 8) | rgb.b),

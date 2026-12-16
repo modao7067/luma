@@ -232,7 +232,7 @@ def resolve_zig():
     if zig_env:
         candidate = Path(zig_env)
         return candidate / 'zig' if candidate.is_dir() else candidate
-    return ensure_toolchain('zig-0.16.0') / 'zig'
+    return ensure_toolchain('zig-0.17.0') / 'zig'
 
 
 def run_step(command, env=None):
@@ -284,7 +284,7 @@ def cmd_fetch(args):
     if missing('build:ghostty') and not args.no_native:
         ndk = resolve_ndk()
         zig = resolve_zig()
-        src = ensure_toolchain('ghostty-0e6afb2600d4')
+        src = ensure_toolchain('ghostty-58deb5fb9250')
         rc = run_step([sys.executable, str(REPO / 'shared/terminal-ghostty/build-native.py'),
                        '--source', str(src), '--zig', str(zig), '--ndk', str(ndk),
                        '--build-dir', str(REPO / 'artifacts/native-build/ghostty')])

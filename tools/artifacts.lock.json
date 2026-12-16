@@ -2947,12 +2947,12 @@
    "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-   "bytes": 2025800,
-   "fileSha256": "bba666e98928697fd4e0931c658d93c57a858b29158eabd7c8f992ff8f2d48d7",
+   "bytes": 2332888,
+   "fileSha256": "b9be3b97da695769d185d33522f8a0fd82a6ec9eedfbe0d1108e47b2e481c839",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",
-   "sha256": "0892243e89e6b1dc10abb2f1008e97593f9c3dcdb593ae8e710b5b04a2bce5fb"
+   "sha256": "000ea5c90ebe82715cbc2c25ea29476130b84c9c1f612435b53907e8ac7f17d0"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
    "bytes": 11128,
@@ -2961,23 +2961,23 @@
    "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-   "bytes": 11334792,
-   "fileSha256": "6bde25aeb162666d691db7ca958519159143c892ed87d64aab0acccfe61947f1",
+   "bytes": 13276608,
+   "fileSha256": "2ce31008beb7c631e7e68aa90934c73ab5af60e28db76d3249bb940f2000a683",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",
-   "sha256": "6b0c60e0410153f21185fcdf23afa58091f64f7d766a179b85701026987b2b46"
+   "sha256": "516f5e7e5134e84465e0085e238d45184ecab776510521d73ffea17096358d9c"
   }
  },
  "schema": 1,
  "toolchains": {
-  "ghostty-0e6afb2600d4": {
-   "extractTo": "artifacts/toolchain/ghostty-0e6afb2600d4",
-   "file": "ghostty-0e6afb2600d4.zip",
-   "note": "Ghostty source at the pinned commit",
+  "ghostty-58deb5fb9250": {
+   "extractTo": "artifacts/toolchain/ghostty-58deb5fb9250",
+   "file": "ghostty-58deb5fb9250.zip",
+   "note": "Ghostty source at the pinned vt-1.1.0 commit (58deb5fb92503433c9da25047f9e7932b0ef1a2c)",
    "probe": "src/lib_vt.zig",
-   "sha256": "f019eb9c34cf1f3ac2abaa9e44203b5f43c598ce049d2e34183a8b88d12e4b4c",
-   "url": "https://codeload.github.com/ghostty-org/ghostty/zip/0e6afb2600d4"
+   "sha256": "79be89f9c7316542b40de47c1fe4dfd7d0779953266af44d16d591f7fa11abee",
+   "url": "https://codeload.github.com/ghostty-org/ghostty/zip/58deb5fb9250"
   },
   "ndk-r27c": {
    "extractTo": "artifacts/toolchain/android-ndk-r27c",
@@ -2987,14 +2987,14 @@
    "sha256": "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc",
    "url": "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
   },
-  "zig-0.16.0": {
-   "extractTo": "artifacts/toolchain/zig-0.16.0",
-   "file": "zig-x86_64-linux-0.16.0.tar.xz",
-   "note": "x86_64 Linux host; the shipped build pins Zig 0.16.0 (0.17 crashes on the author host)",
+  "zig-0.17.0": {
+   "extractTo": "artifacts/toolchain/zig-0.17.0",
+   "file": "zig-x86_64-linux-0.17.0.tar.xz",
+   "note": "x86_64 Linux host; build-native.py automatically builds a baseline host Maker on aarch64 kernels lacking HWCAP2_MOPS",
    "probe": "zig",
-   "sha256": "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00",
-   "unzippedAs": "zig-x86_64-linux-0.16.0",
-   "url": "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+   "sha256": "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026",
+   "unzippedAs": "zig-x86_64-linux-0.17.0",
+   "url": "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz"
   }
  }
 }

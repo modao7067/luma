@@ -104,7 +104,7 @@ final class VtdBackend implements AutoCloseable {
         this.uid = context.getApplicationInfo().uid;
         GhosttyNative.loadLibrary();
         String nativeAbi = GhosttyNative.abiId();
-        this.abiId = (nativeAbi == null || nativeAbi.isEmpty()) ? "0e6afb2600d4-dev" : nativeAbi;
+        this.abiId = (nativeAbi == null || nativeAbi.isEmpty()) ? "58deb5fb9250-dev" : nativeAbi;
         int dash = this.abiId.lastIndexOf('-');
         String tail = (dash >= 0 && dash + 1 < this.abiId.length()) ? this.abiId.substring(dash + 1) : this.abiId;
         this.abiTag = tail.length() > 8 ? tail.substring(0, 8) : tail;

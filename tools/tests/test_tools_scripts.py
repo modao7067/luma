@@ -82,7 +82,7 @@ class BootstrapTest(unittest.TestCase):
             ):
                 rc = bootstrap.cmd_fetch(args)
         self.assertEqual(rc, 0)
-        self.assertEqual(ensured, ['ghostty-0e6afb2600d4'])
+        self.assertEqual(ensured, ['ghostty-58deb5fb9250'])
         self.assertEqual(len(calls), 1)
         self.assertIn(str(ndk_dir), calls[0])
         self.assertIn(str(zig_bin), calls[0])
@@ -101,7 +101,7 @@ class BootstrapTest(unittest.TestCase):
             patch.object(bootstrap, 'missing', side_effect=lambda p: ['so'] if p == 'build:service-launch' else []),
             patch.object(bootstrap.shutil, 'which', return_value=None),
             patch.object(bootstrap.os, 'uname', return_value=fake_uname),
-            patch.object(bootstrap, 'resolve_zig', return_value=Path('/tmp/zig-0.16.0/zig')),
+            patch.object(bootstrap, 'resolve_zig', return_value=Path('/tmp/zig-0.17.0/zig')),
             patch.object(bootstrap.subprocess, 'run', side_effect=fake_run),
             patch.dict(os.environ, env_clean, clear=True),
         ):
@@ -109,7 +109,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0][0][1].endswith('runtime/root/scripts/build-service-launch.sh'))
-        self.assertEqual(calls[0][1].get('LUMA_ZIG'), '/tmp/zig-0.16.0/zig')
+        self.assertEqual(calls[0][1].get('LUMA_ZIG'), '/tmp/zig-0.17.0/zig')
 
         calls.clear()
         with (

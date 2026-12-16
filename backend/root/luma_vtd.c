@@ -24,7 +24,7 @@
 #include <ghostty/vt.h>
 
 #ifndef LUMA_VTD_ABI_ID
-#define LUMA_VTD_ABI_ID "0e6afb2600d4-dev"
+#define LUMA_VTD_ABI_ID "58deb5fb9250-dev"
 #endif
 
 #define VTD_PROTO_VERSION 4
@@ -662,12 +662,12 @@ static void apply_scroll_window(VtdWindow *w, uint32_t scroll_back) {
     GhosttyTerminalScrollViewport sv;
     memset(&sv, 0, sizeof(sv));
     if (scroll_back == 0) {
-        sv.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM;
+        sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
     } else {
         GhosttyTerminalScrollbar sb = {0};
         if (ghostty_terminal_get(w->vt, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) != GHOSTTY_SUCCESS) return;
         uint64_t hist = sb.total > sb.len ? (sb.total - sb.len) : 0;
-        sv.tag = GHOSTTY_SCROLL_VIEWPORT_ROW;
+        sv.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
         sv.value.row = (size_t)(hist > scroll_back ? (hist - scroll_back) : 0);
     }
     ghostty_terminal_scroll_viewport(w->vt, sv);
@@ -1597,24 +1597,19 @@ static bool send_attach_snapshot(VtdClient *c, VtdWindow *w, uint32_t attach_gen
         }
     } else {
         GhosttyFormatter fmt = NULL;
-        GhosttyFormatterTerminalOptions opts = {
-            .size = sizeof(opts),
-            .emit = GHOSTTY_FORMATTER_FORMAT_VT,
-            .unwrap = false,
-            .trim = false,
-            .extra = {
-                .size = sizeof(GhosttyFormatterTerminalExtra),
-                .palette = true, .modes = true, .scrolling_region = true,
-                .tabstops = true, .pwd = true, .keyboard = true,
-                .screen = {
-                    .size = sizeof(GhosttyFormatterScreenExtra),
-                    .cursor = true, .style = true, .hyperlink = true,
-                    .protection = true, .kitty_keyboard = true, .charsets = true,
-                },
-            },
-        };
-        if (ghostty_formatter_terminal_new(NULL, &fmt, w->vt, opts) != GHOSTTY_SUCCESS) {
+        if (ghostty_formatter_terminal_new(NULL, &fmt, w->vt) != GHOSTTY_SUCCESS) {
             client_send_error(c, 0, w->id, "Compat formatter init failed");
+            return false;
+        }
+        GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_VT;
+        bool b_false = false;
+        GhosttyFormatterExtras extras = GHOSTTY_FORMATTER_EXTRAS_ALL;
+        if (ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_EMIT, &emit) != GHOSTTY_SUCCESS ||
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_UNWRAP, &b_false) != GHOSTTY_SUCCESS ||
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_TRIM, &b_false) != GHOSTTY_SUCCESS ||
+            ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_EXTRAS, &extras) != GHOSTTY_SUCCESS) {
+            ghostty_formatter_free(fmt);
+            client_send_error(c, 0, w->id, "Compat formatter opt failed");
             return false;
         }
         GhosttyResult rc = ghostty_formatter_format_alloc(fmt, NULL, &snap, &snap_len);

@@ -21,7 +21,7 @@
 #include <ghostty/vt/key/event.h>
 
 #ifndef LUMA_VTD_ABI_ID
-#define LUMA_VTD_ABI_ID "0e6afb2600d4-dev"
+#define LUMA_VTD_ABI_ID "58deb5fb9250-dev"
 #endif
 
 typedef struct SnapPipe SnapPipe;
@@ -989,8 +989,8 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snaps
     if (screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) flags |= FLAG_ALTERNATE_SCREEN;
     if ((st_flags & (1 << 3)) != 0) flags |= FLAG_HAS_IMAGES;
     int cursor_style = 0;
-    if (cursor.visual_style == GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR) cursor_style = 2;
-    else if (cursor.visual_style == GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE) cursor_style = 1;
+    if (cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR) cursor_style = 2;
+    else if (cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE) cursor_style = 1;
     snap[0] = SNAP_VERSION; snap[1] = vt->cols; snap[2] = vt->rows;
     snap[3] = cursor.viewport_has_value ? cursor.viewport_x : -1;
     snap[4] = cursor.viewport_has_value ? cursor.viewport_y : -1;
@@ -1026,7 +1026,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snaps
         while (ghostty_render_state_row_cells_next(vt->row_cells)) {
             if (column >= vt->cols) break;
             uint32_t cluster_len = 0;
-            GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
+            GhosttyStyle style = {0};
             GhosttyCell raw = 0;
             const GhosttyRenderStateRowCellsData keys[] = {
                 GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
@@ -1052,8 +1052,10 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snaps
             size_t cluster = 0;
             if (cluster_len > 1) {
                 if (!ensure_graphemes(vt, cluster_len)) return -5;
+                GhosttyCodepointBuffer cp_buf = { .ptr = vt->graphemes, .cap = cluster_len, .len = 0 };
                 if (ghostty_render_state_row_cells_get(vt->row_cells,
-                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, vt->graphemes) != GHOSTTY_SUCCESS) {
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &cp_buf) != GHOSTTY_SUCCESS ||
+                    cp_buf.len != cluster_len) {
                     return -5;
                 }
                 if (cluster_offset + cluster_len > vt->cluster_bulk_cap) {
@@ -1076,15 +1078,16 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snaps
             if (wide == GHOSTTY_CELL_WIDE_WIDE) attr |= ATTR_WIDE;
             else if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) attr |= ATTR_WIDE_TAIL;
             else if (wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) attr |= ATTR_WIDE_HEAD;
-            if (style.bold) attr |= ATTR_BOLD;
-            if (style.italic) attr |= ATTR_ITALIC;
-            if (style.faint) attr |= ATTR_FAINT;
-            if (style.blink) attr |= ATTR_BLINK;
-            if (style.inverse) attr |= ATTR_INVERSE;
-            if (style.invisible) attr |= ATTR_INVISIBLE;
-            if (style.strikethrough) attr |= ATTR_STRIKETHROUGH;
-            if (style.overline) attr |= ATTR_OVERLINE;
-            if (style.underline > 0) attr |= (style.underline & ATTR_UNDERLINE_MASK) << ATTR_UNDERLINE_SHIFT;
+            if (style.flags & GHOSTTY_STYLE_FLAG_BOLD) attr |= ATTR_BOLD;
+            if (style.flags & GHOSTTY_STYLE_FLAG_ITALIC) attr |= ATTR_ITALIC;
+            if (style.flags & GHOSTTY_STYLE_FLAG_FAINT) attr |= ATTR_FAINT;
+            if (style.flags & GHOSTTY_STYLE_FLAG_BLINK) attr |= ATTR_BLINK;
+            if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) attr |= ATTR_INVERSE;
+            if (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) attr |= ATTR_INVISIBLE;
+            if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) attr |= ATTR_STRIKETHROUGH;
+            if (style.flags & GHOSTTY_STYLE_FLAG_OVERLINE) attr |= ATTR_OVERLINE;
+            int ul = GHOSTTY_STYLE_UNDERLINE(style);
+            if (ul > 0) attr |= (ul & ATTR_UNDERLINE_MASK) << ATTR_UNDERLINE_SHIFT;
             if (has_hyperlink) attr |= ATTR_HYPERLINK;
             if (column == 0 && wrap) attr |= ATTR_ROW_WRAP;
             cell[1] = attr;
@@ -1115,7 +1118,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_graph
     LumaVT *vt = registry_get(handle);
     if (!vt || !out || row < 0 || row >= vt->rows || column < 0 || column >= vt->cols) return -1;
     vt->maybe_restored_cold_page = true;
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     GhosttyPoint point = {
         .tag = GHOSTTY_POINT_TAG_VIEWPORT,
         .value = {.coordinate = {.x = (uint16_t)column, .y = (uint16_t)row}},
@@ -1188,8 +1191,10 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_clust
             ghostty_render_state_row_cells_get_multi(vt->row_cells, 1, &key, &value, &written);
             if (len > 0) {
                 if (!ensure_graphemes(vt, len)) return -3;
+                GhosttyCodepointBuffer cp_buf = { .ptr = vt->graphemes, .cap = len, .len = 0 };
                 if (ghostty_render_state_row_cells_get(vt->row_cells,
-                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, vt->graphemes) != GHOSTTY_SUCCESS)
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &cp_buf) != GHOSTTY_SUCCESS ||
+                    cp_buf.len != len)
                     return -3;
                 memcpy(vt->cluster_bulk + at, vt->graphemes, len * sizeof(int));
                 at += len;
@@ -1243,12 +1248,12 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_scrol
     (void)env; (void)cls;
     LumaVT *vt = registry_get(handle);
     if (!vt) return -1;
-    if (tag == GHOSTTY_SCROLL_VIEWPORT_BOTTOM && (luma_ghostty_state_flags(vt->terminal, NULL) & (1 << 4)) != 0)
+    if (tag == GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM && (luma_ghostty_state_flags(vt->terminal, NULL) & (1 << 4)) != 0)
         return 0;
     GhosttyTerminalScrollViewport scroll = {0};
     scroll.tag = (GhosttyTerminalScrollViewportTag)tag;
-    if (tag == GHOSTTY_SCROLL_VIEWPORT_DELTA) scroll.value.delta = (intptr_t)value;
-    else if (tag == GHOSTTY_SCROLL_VIEWPORT_ROW) scroll.value.row = (size_t)value;
+    if (tag == GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA) scroll.value.delta = (intptr_t)value;
+    else if (tag == GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW) scroll.value.row = (size_t)value;
     ghostty_terminal_scroll_viewport(vt->terminal, scroll);
     vt->cluster_bulk_ready = false;
     return 0;
@@ -1266,15 +1271,22 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
     pa.tag = GHOSTTY_POINT_TAG_SCREEN; pb.tag = GHOSTTY_POINT_TAG_SCREEN;
     pa.value.coordinate.x = (uint16_t)c1; pa.value.coordinate.y = (uint32_t)r1;
     pb.value.coordinate.x = (uint16_t)c2; pb.value.coordinate.y = (uint32_t)r2;
-    GhosttyGridRef a = GHOSTTY_INIT_SIZED(GhosttyGridRef), b = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef a = {0}, b = {0};
     if (ghostty_terminal_grid_ref(vt->terminal, pa, &a) != GHOSTTY_SUCCESS ||
         ghostty_terminal_grid_ref(vt->terminal, pb, &b) != GHOSTTY_SUCCESS) return NULL;
-    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    GhosttySelection sel = {0};
     sel.start = a; sel.end = b; sel.rectangle = false;
-    GhosttyFormatterTerminalOptions opt = GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
-    opt.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN; opt.trim = trim; opt.unwrap = unwrap; opt.selection = &sel;
     GhosttyFormatter fmt = NULL;
-    if (ghostty_formatter_terminal_new(NULL, &fmt, vt->terminal, opt) != GHOSTTY_SUCCESS) return NULL;
+    if (ghostty_formatter_terminal_new(NULL, &fmt, vt->terminal) != GHOSTTY_SUCCESS) return NULL;
+    GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    bool b_trim = trim ? true : false;
+    bool b_unwrap = unwrap ? true : false;
+    if (ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_EMIT, &emit) != GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_TRIM, &b_trim) != GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_UNWRAP, &b_unwrap) != GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_SELECTION, &sel) != GHOSTTY_SUCCESS) {
+        ghostty_formatter_free(fmt); return NULL;
+    }
     size_t need = 0;
     GhosttyResult rc = ghostty_formatter_format_buf(fmt, NULL, 0, &need);
     if ((rc != GHOSTTY_OUT_OF_SPACE && rc != GHOSTTY_SUCCESS) || need > 8u * 1024u * 1024u) {
@@ -1300,7 +1312,7 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
     LumaVT *vt = registry_get(handle);
     if (!vt || screenRow < 0) return NULL;
     vt->maybe_restored_cold_page = true;
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     GhosttyPoint point;
     if (!make_point(vt, screenRow, col, &point)) return NULL;
     if (ghostty_terminal_grid_ref(vt->terminal, point, &ref) != GHOSTTY_SUCCESS) return NULL;
@@ -1325,7 +1337,7 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
     point.tag = GHOSTTY_POINT_TAG_SCREEN;
     point.value.coordinate.x = (uint16_t)col;
     point.value.coordinate.y = (uint32_t)screenRow;
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     if (ghostty_terminal_grid_ref(vt->terminal, point, &ref) != GHOSTTY_SUCCESS) return NULL;
     GhosttyCell cell = 0;
     if (ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS || cell == 0) return NULL;
@@ -1334,8 +1346,8 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
     if (content == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || content == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) return NULL;
     bool hasText = false;
     if (ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_TEXT, &hasText) != GHOSTTY_SUCCESS || !hasText) return NULL;
-    GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
-    if (ghostty_grid_ref_style(&ref, &style) != GHOSTTY_SUCCESS || style.invisible) return NULL;
+    GhosttyStyle style = {0};
+    if (ghostty_grid_ref_style(&ref, &style) != GHOSTTY_SUCCESS || (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) != 0) return NULL;
     bool hasLink = false;
     if (ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_HYPERLINK, &hasLink) != GHOSTTY_SUCCESS || !hasLink) return NULL;
     size_t len = 0;
@@ -1365,7 +1377,7 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
             point.tag = GHOSTTY_POINT_TAG_SCREEN;
             point.value.coordinate.x = (uint16_t)x;
             point.value.coordinate.y = (uint32_t)y;
-            GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+            GhosttyGridRef ref = {0};
             if (ghostty_terminal_grid_ref(vt->terminal, point, &ref) != GHOSTTY_SUCCESS) continue;
             GhosttyCell cell = 0;
             if (ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS || cell == 0) continue;
@@ -1393,11 +1405,11 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
     point.tag = GHOSTTY_POINT_TAG_SCREEN;
     point.value.coordinate.x = (uint16_t)col;
     point.value.coordinate.y = (uint32_t)screenRow;
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     if (ghostty_terminal_grid_ref(vt->terminal, point, &ref) != GHOSTTY_SUCCESS) return NULL;
     GhosttyTerminalSelectWordOptions opt = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
     opt.ref = ref;
-    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    GhosttySelection sel = {0};
     if (ghostty_terminal_select_word(vt->terminal, &opt, &sel) != GHOSTTY_SUCCESS) return NULL;
     GhosttyPointCoordinate start = {0}, end = {0};
     if (ghostty_terminal_point_from_grid_ref(vt->terminal, &sel.start, GHOSTTY_POINT_TAG_SCREEN, &start) != GHOSTTY_SUCCESS ||
@@ -1418,7 +1430,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_cellW
     point.tag = GHOSTTY_POINT_TAG_SCREEN;
     point.value.coordinate.x = (uint16_t)col;
     point.value.coordinate.y = (uint32_t)screenRow;
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     if (ghostty_terminal_grid_ref(vt->terminal, point, &ref) != GHOSTTY_SUCCESS) return -1;
     GhosttyCell cell = 0;
     if (ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS || cell == 0) return -1;
@@ -1596,14 +1608,14 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
     GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, (uint32_t)imageId);
     if (!image) return NULL;
     uint32_t w = 0, h = 0, format = 0;
-    size_t len = 0;
-    const uint8_t *pixels = NULL;
-    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_WIDTH, &w);
-    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_HEIGHT, &h);
-    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_FORMAT, &format);
-    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN, &len);
-    if (ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR, &pixels) != GHOSTTY_SUCCESS)
+    GhosttyString px = {0};
+    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH, &w);
+    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT, &h);
+    ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT, &format);
+    if (ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, &px) != GHOSTTY_SUCCESS)
         return NULL;
+    const uint8_t *pixels = px.ptr;
+    size_t len = px.len;
     uint32_t hash = 0x811C9DC5u;
     for (size_t i = 0; i < len; i++) { hash ^= pixels[i]; hash *= 16777619u; }
     jint values[5] = {(jint)w, (jint)h, (jint)format, (jint)hash, (jint)len};
@@ -1642,9 +1654,9 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
         JNIEnv *env, jclass cls, jlong handle, jint kind) {
     (void)cls; LumaVT *vt = registry_get(handle); if (!vt) return NULL;
     GhosttyString value = {0};
-    if (kind == 6) { value.ptr = (const char *)vt->clipboard; value.len = vt->clipboard_len; }
-    else if (kind == 7) { value.ptr = vt->prog_msg; value.len = strlen(vt->prog_msg); }
-    else if (kind == 8) { value.ptr = vt->prog_app; value.len = strlen(vt->prog_app); }
+    if (kind == 6) { value.ptr = vt->clipboard; value.len = vt->clipboard_len; }
+    else if (kind == 7) { value.ptr = (const uint8_t *)vt->prog_msg; value.len = strlen(vt->prog_msg); }
+    else if (kind == 8) { value.ptr = (const uint8_t *)vt->prog_app; value.len = strlen(vt->prog_app); }
     else if (ghostty_terminal_get(vt->terminal, kind == 1 ? GHOSTTY_TERMINAL_DATA_TITLE : GHOSTTY_TERMINAL_DATA_PWD, &value) != GHOSTTY_SUCCESS)
         return NULL;
     if (value.len > REPLY_CAP) return NULL;
@@ -1779,27 +1791,27 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
             text_len = (size_t)length;
         }
     }
-    ghostty_key_encoder_setopt_from_terminal(vt->key_encoder, vt->terminal);
+    ghostty_key_encoder_set_from_terminal(vt->key_encoder, vt->terminal);
     ghostty_key_event_set_action(vt->key_event, (GhosttyKeyAction)action);
     ghostty_key_event_set_key(vt->key_event, (GhosttyKey)key);
     ghostty_key_event_set_mods(vt->key_event, (GhosttyMods)mods);
     ghostty_key_event_set_consumed_mods(vt->key_event, (GhosttyMods)consumed_mods);
     ghostty_key_event_set_composing(vt->key_event, composing ? true : false);
-    ghostty_key_event_set_utf8(vt->key_event, (const char *)text, text_len);
+    ghostty_key_event_set_utf8(vt->key_event, (GhosttyString){ .ptr = text_len ? text : NULL, .len = text_len });
     ghostty_key_event_set_unshifted_codepoint(vt->key_event, (uint32_t)unshifted_codepoint);
 
     uint8_t fixed[256];
     uint8_t *data = fixed;
     size_t written = 0;
     GhosttyResult result = ghostty_key_encoder_encode(vt->key_encoder, vt->key_event,
-        (char *)data, sizeof(fixed), &written);
+        data, sizeof(fixed), &written);
     bool heap = false;
     if (result == GHOSTTY_OUT_OF_SPACE && written > 0 && written <= 4096) {
         data = (uint8_t *)malloc(written);
         if (!data) return NULL;
         heap = true;
         result = ghostty_key_encoder_encode(vt->key_encoder, vt->key_event,
-            (char *)data, written, &written);
+            data, written, &written);
     }
     if (result != GHOSTTY_SUCCESS) {
         if (heap) free(data);
@@ -1819,10 +1831,9 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_setSe
     GhosttyTerminalScrollbar bar = {0}; ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar);
     int history = (int)(bar.total - bar.len);
     if (x1 < 0 || x2 < 0 || x1 >= vt->cols || x2 >= vt->cols || y1 < -history || y2 < -history || y1 >= vt->rows || y2 >= vt->rows) return -1;
-    GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+    GhosttySelection selection = {0};
     GhosttyPoint a = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {.x = (uint16_t)x1, .y = (uint32_t)(y1 + history)}};
     GhosttyPoint b = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {.x = (uint16_t)x2, .y = (uint32_t)(y2 + history)}};
-    selection.start.size = sizeof(selection.start); selection.end.size = sizeof(selection.end);
     if (ghostty_terminal_grid_ref(vt->terminal, a, &selection.start) != GHOSTTY_SUCCESS ||
             ghostty_terminal_grid_ref(vt->terminal, b, &selection.end) != GHOSTTY_SUCCESS) return -1;
     return ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &selection) == GHOSTTY_SUCCESS ? 0 : -1;
@@ -1832,7 +1843,7 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
         JNIEnv *env, jclass cls, jlong handle) {
     (void)cls; LumaVT *vt = registry_get(handle); if (!vt) return NULL;
     if (!luma_ghostty_selection_valid(vt->terminal)) return NULL;
-    GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+    GhosttySelection selection = {0};
     if (ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection) != GHOSTTY_SUCCESS) return NULL;
     GhosttyPointCoordinate a = {0}, b = {0};
     if (ghostty_terminal_point_from_grid_ref(vt->terminal, &selection.start, GHOSTTY_POINT_TAG_SCREEN, &a) != GHOSTTY_SUCCESS ||
@@ -1926,9 +1937,9 @@ JNIEXPORT jlongArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
                 ghostty_kitty_graphics_placement_get(iterator,GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET,&offx);
                 ghostty_kitty_graphics_placement_get(iterator,GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET,&offy);
                 uint64_t generation=0;
-                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_GENERATION,&generation);
-                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_WIDTH,&width);
-                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,&height);
+                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,&generation);
+                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width);
+                ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height);
                 if (count == capacity) {
                     capacity *= 2; jlong *grown = realloc(flat,(2+(size_t)capacity*stride)*sizeof(jlong));
                     if (!grown) break; flat = grown;
@@ -1951,9 +1962,11 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
     ghostty_terminal_get(vt->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&graphics);
     if(!graphics)return NULL;
     image=ghostty_kitty_graphics_image(graphics,(uint32_t)id);if(!image)return NULL;
-    uint32_t width=0,height=0;GhosttyKittyImageFormat format;size_t len=0;const uint8_t *pixels=NULL;
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_WIDTH,&width);ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,&height);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_FORMAT,&format);ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,&pixels);ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,&len);
+    uint32_t width=0,height=0;GhosttyKittyImageFormat format;GhosttyString px={0};
+    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width);ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height);
+    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format);
+    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return NULL;
+    const uint8_t *pixels=px.ptr;size_t len=px.len;
     size_t count=(size_t)width*height;int channels=format==GHOSTTY_KITTY_IMAGE_FORMAT_RGB?3:format==GHOSTTY_KITTY_IMAGE_FORMAT_RGBA?4:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA?2:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY?1:0;
     if(!pixels||!width||!height||!channels||count>4u*1024u*1024u||len!=count*(size_t)channels)return NULL;
     jint *argb=malloc((count+2)*sizeof(jint));if(!argb)return NULL;argb[0]=(jint)width;argb[1]=(jint)height;
@@ -1971,12 +1984,12 @@ JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_c
     if(!graphics)return JNI_FALSE;
     GhosttyKittyGraphicsImage image=ghostty_kitty_graphics_image(graphics,(uint32_t)id);
     if(!image)return JNI_FALSE;
-    uint32_t width=0,height=0; GhosttyKittyImageFormat format; size_t len=0; const uint8_t *pixels=NULL;
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_WIDTH,&width);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,&height);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_FORMAT,&format);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,&pixels);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,&len);
+    uint32_t width=0,height=0; GhosttyKittyImageFormat format; GhosttyString px={0};
+    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width);
+    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height);
+    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format);
+    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return JNI_FALSE;
+    const uint8_t *pixels=px.ptr; size_t len=px.len;
     uint64_t count=(uint64_t)width*height;
     int channels=format==GHOSTTY_KITTY_IMAGE_FORMAT_RGB?3:format==GHOSTTY_KITTY_IMAGE_FORMAT_RGBA?4:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA?2:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY?1:0;
     AndroidBitmapInfo info;
@@ -2025,7 +2038,7 @@ JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_c
 
 JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_setDefaultCursor(JNIEnv *env,jclass cls,jlong handle,jint style) {
     (void)env;(void)cls;LumaVT *vt=registry_get(handle);if(!vt)return -1;
-    GhosttyTerminalCursorStyle value=style==1?GHOSTTY_TERMINAL_CURSOR_STYLE_UNDERLINE:style==2?GHOSTTY_TERMINAL_CURSOR_STYLE_BAR:GHOSTTY_TERMINAL_CURSOR_STYLE_BLOCK;
+    GhosttyCursorStyle value=style==1?GHOSTTY_CURSOR_STYLE_UNDERLINE:style==2?GHOSTTY_CURSOR_STYLE_BAR:GHOSTTY_CURSOR_STYLE_BLOCK;
     return ghostty_terminal_set(vt->terminal,GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,&value)==GHOSTTY_SUCCESS?0:-1;
 }
 

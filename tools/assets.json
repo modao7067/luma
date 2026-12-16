@@ -2432,8 +2432,8 @@
     "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-    "bytes": 2025800,
-    "sha256": "bba666e98928697fd4e0931c658d93c57a858b29158eabd7c8f992ff8f2d48d7"
+    "bytes": 2332888,
+    "sha256": "b9be3b97da695769d185d33522f8a0fd82a6ec9eedfbe0d1108e47b2e481c839"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
     "bytes": 11128,
@@ -2444,8 +2444,8 @@
     "sha256": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-    "bytes": 11334792,
-    "sha256": "6bde25aeb162666d691db7ca958519159143c892ed87d64aab0acccfe61947f1"
+    "bytes": 13276608,
+    "sha256": "2ce31008beb7c631e7e68aa90934c73ab5af60e28db76d3249bb940f2000a683"
   },
   "backend/root/daemon.py": {
     "bytes": 21998,
