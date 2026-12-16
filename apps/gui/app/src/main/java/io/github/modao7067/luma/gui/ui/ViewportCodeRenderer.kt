@@ -1238,7 +1238,7 @@ internal fun ViewportNoWrapCodeBlock(
                         text = annotated,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(hScroll),
+                            .horizontalScroll(hScroll, overscrollEffect = null),
                         fontFamily = effectiveStyle.fontFamily,
                         style = effectiveStyle,
                         softWrap = false,
@@ -1378,7 +1378,7 @@ internal fun ViewportNoWrapCodeBlock(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(hScroll),
+                    .horizontalScroll(hScroll, overscrollEffect = null),
             ) {
                 ConditionalLumaSelectionContainer(allowSelectAll = false) {
                     Layout(
@@ -1802,7 +1802,7 @@ internal fun ViewportDiffHunkView(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(hScroll),
+                        .horizontalScroll(hScroll, overscrollEffect = null),
                 ) {
                     ConditionalLumaSelectionContainer {
                         Box(
@@ -1957,7 +1957,7 @@ internal fun ViewportDiffHunkView(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(hScroll),
+                    .horizontalScroll(hScroll, overscrollEffect = null),
             ) {
                 ConditionalLumaSelectionContainer {
                     Layout(

@@ -1022,6 +1022,8 @@ private fun detectProcessRawInputLanguage(item: ConversationItem, cli: String, t
     return if (lang == "params" || lang == "参数") "text" else lang
 }
 
+private val ZERO_VIEWPORT_PROVIDER: () -> Float = { 0f }
+
 internal class WindowViewportTracker(
     private val fallbackHeightPx: Float,
 ) {
@@ -3798,12 +3800,6 @@ private fun StreamingDiffViewer(
             onDispose { inlineFolds.remove(entry) }
         }
     }
-    val viewportTracker = rememberWindowViewportTracker()
-    val viewportFrozen = LocalCodeViewportFrozen.current
-    SideEffect {
-        if (!viewportFrozen) viewportTracker.refreshIfAttached()
-    }
-
     Column(Modifier.fillMaxWidth()) {
         ProcessFoldHeightContainer(expanded = isFoldable && expandedAll) { showFullContent ->
             val rowCap = if (!isFoldable || showFullContent) totalRows else PROCESS_FOLD_DEFAULT_LINES
@@ -3835,59 +3831,76 @@ private fun StreamingDiffViewer(
             }
             val gutterWidthDp = diffGutterWidthDp(maxLineNumber, fontSizeSp = codeFontSizeSp)
             val globalWidestLineWidthPx = rememberDiffWidestLineWidthPx(displayHunks, codeStyle)
+            val viewportFrozen = LocalCodeViewportFrozen.current
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .onGloballyPositioned { coords ->
-                        viewportTracker.update(coords, frozen = viewportFrozen)
-                    }
                     .horizontalScrollBoundary(hScroll),
             ) {
                 displayHunks.forEachIndexed { hunkIdx, hunk ->
-                    if (hunkIdx > 0) {
-                        HorizontalDivider(thickness = 0.5.dp, color = borderColor)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .background(hunkBandBg)
-                                .padding(horizontal = 10.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "⋯  " + hunk.headerLabel,
-                                fontFamily = termFont,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cardColors.mutedText,
-                                maxLines = 1,
-                            )
+                    key(hunkIdx) {
+                        if (hunkIdx > 0) {
+                            HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(hunkBandBg)
+                                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "⋯  " + hunk.headerLabel,
+                                    fontFamily = termFont,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cardColors.mutedText,
+                                    maxLines = 1,
+                                )
+                            }
+                            HorizontalDivider(thickness = 0.5.dp, color = borderColor)
                         }
-                        HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                        val vPad = if (hunkIdx == 0 && displayHunks.size == 1) 6.dp else 5.dp
+                        val needsViewport = remember(hunk.diffLines) {
+                            hunk.diffLines.size > CODE_WINDOW_THRESHOLD_LINES ||
+                                hunk.diffLines.sumOf { it.text.length + 3 } > CODE_WINDOW_THRESHOLD_CHARS
+                        }
+                        val hunkViewportTracker = if (needsViewport) rememberWindowViewportTracker() else null
+                        if (hunkViewportTracker != null) {
+                            SideEffect {
+                                if (!viewportFrozen) hunkViewportTracker.refreshIfAttached()
+                            }
+                        }
+                        ViewportDiffHunkView(
+                            diffLines = hunk.diffLines,
+                            language = language,
+                            colors = colors,
+                            codeStyle = codeStyle,
+                            gutterNumStyle = gutterNumStyle,
+                            gutterWidthDp = gutterWidthDp,
+                            gutterDefaultBg = gutterDefaultBg,
+                            borderColor = borderColor,
+                            addGutterBg = addGutterBg,
+                            addRowBg = addRowBg,
+                            addBarColor = addBarColor,
+                            addEmphasisBg = addEmphasisBg,
+                            delGutterBg = delGutterBg,
+                            delRowBg = delRowBg,
+                            delBarColor = delBarColor,
+                            delEmphasisBg = delEmphasisBg,
+                            vPad = vPad,
+                            hScroll = hScroll,
+                            minCodeContentWidthPx = globalWidestLineWidthPx,
+                            viewportTopPx = if (hunkViewportTracker != null) hunkViewportTracker::viewportTopPx else ZERO_VIEWPORT_PROVIDER,
+                            viewportHeightPx = if (hunkViewportTracker != null) hunkViewportTracker::viewportHeightPx else ZERO_VIEWPORT_PROVIDER,
+                            gutterMeasurer = textMeasurer,
+                            modifier = if (hunkViewportTracker != null) {
+                                Modifier.onGloballyPositioned { coords ->
+                                    hunkViewportTracker.update(coords, frozen = viewportFrozen)
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
                     }
-                    val vPad = if (hunkIdx == 0 && displayHunks.size == 1) 6.dp else 5.dp
-                    ViewportDiffHunkView(
-                        diffLines = hunk.diffLines,
-                        language = language,
-                        colors = colors,
-                        codeStyle = codeStyle,
-                        gutterNumStyle = gutterNumStyle,
-                        gutterWidthDp = gutterWidthDp,
-                        gutterDefaultBg = gutterDefaultBg,
-                        borderColor = borderColor,
-                        addGutterBg = addGutterBg,
-                        addRowBg = addRowBg,
-                        addBarColor = addBarColor,
-                        addEmphasisBg = addEmphasisBg,
-                        delGutterBg = delGutterBg,
-                        delRowBg = delRowBg,
-                        delBarColor = delBarColor,
-                        delEmphasisBg = delEmphasisBg,
-                        vPad = vPad,
-                        hScroll = hScroll,
-                        minCodeContentWidthPx = globalWidestLineWidthPx,
-                        viewportTopPx = viewportTracker::viewportTopPx,
-                        viewportHeightPx = viewportTracker::viewportHeightPx,
-                        gutterMeasurer = textMeasurer,
-                    )
                 }
             }
         }

@@ -1899,7 +1899,7 @@ private fun LazyCodeFileViewer(
                             Box(
                                 Modifier
                                     .weight(1f)
-                                    .horizontalScroll(sharedHScroll),
+                                    .horizontalScroll(sharedHScroll, overscrollEffect = null),
                             ) {
                                 Box(
                                     Modifier
@@ -2407,7 +2407,7 @@ internal fun FullFileInlineDiffView(
                             Box(
                                 Modifier
                                     .weight(1f)
-                                    .horizontalScroll(sharedHScroll),
+                                    .horizontalScroll(sharedHScroll, overscrollEffect = null),
                             ) {
                                 Box(
                                     Modifier
@@ -3000,7 +3000,7 @@ private fun LazyDiffDocumentView(
                                     Box(
                                         Modifier
                                             .weight(1f)
-                                            .horizontalScroll(fileHScroll),
+                                            .horizontalScroll(fileHScroll, overscrollEffect = null),
                                     ) {
                                         Box(
                                             Modifier
