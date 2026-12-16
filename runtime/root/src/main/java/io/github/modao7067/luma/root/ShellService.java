@@ -167,6 +167,13 @@ public final class ShellService extends Service {
         getSharedPreferences("root-scroll",MODE_PRIVATE).edit().remove(window.id).apply();
         if(savedOrder.remove(window.id))persistSavedOrder();
         if(window.modeStore!=null)window.modeStore.file.delete();
+        if(window.engineKind==ENGINE_V4&&vtdBackend!=null&&window.vtdEndpoint!=null&&!window.vtdEndpoint.equals(vtdBackend.primarySocket())){
+            boolean stillUsed=false;
+            for(RemoteWindow other:windows.values()){
+                if(other.engineKind==ENGINE_V4&&window.vtdEndpoint.equals(other.vtdEndpoint)){stillUsed=true;break;}
+            }
+            if(!stillUsed)vtdBackend.retireCompatEndpoint(window.vtdEndpoint);
+        }
         if(session==window.terminal)session=managedWorkspace()?(wasDedicated?null:ordinarySelection()):(sessions.isEmpty()?null:sessions.get(Math.min(index,sessions.size()-1)));
         Runnable completion=pendingCloses.remove(window.id);if(completion!=null)completion.run();
     }
@@ -564,8 +571,7 @@ public final class ShellService extends Service {
     }
     private void applyVtdWindowMetadata(RemoteWindow window,org.json.JSONObject obj){
         if(window==null||obj==null)return;
-        String srvTitle=obj.optString("title","");
-        if(!srvTitle.isEmpty())window.terminal.setFallbackTitle(srvTitle);
+        if(obj.has("title"))window.terminal.setFallbackTitle(obj.optString("title",""));
         if(obj.has("cmdState")||obj.has("statusMsg")||obj.has("statusKind")){
             window.terminal.restoreSemanticState(
                 obj.optInt("cmdState",window.terminal.getCommandState()),

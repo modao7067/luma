@@ -56,7 +56,8 @@ public final class TerminalSession extends TerminalOutput {
         String normalized = (title == null || title.isEmpty()) ? null : title;
         if (java.util.Objects.equals(mFallbackTitle, normalized)) return;
         mFallbackTitle = normalized;
-        if (mEmulator == null || mEmulator.getTitle() == null) mClient.onTitleChanged(this);
+        String live = mEmulator == null ? null : mEmulator.getTitle();
+        if (live == null || live.isEmpty()) mClient.onTitleChanged(this);
     }
 
     public void restoreCommandState(int state) {
@@ -367,7 +368,7 @@ public final class TerminalSession extends TerminalOutput {
     /** The terminal title as set through escape sequences or null if none set. */
     public String getTitle() {
         String live = (mEmulator == null) ? null : mEmulator.getTitle();
-        return live != null ? live : mFallbackTitle;
+        return (live != null && !live.isEmpty()) ? live : (mFallbackTitle != null ? mFallbackTitle : live);
     }
 
     /**

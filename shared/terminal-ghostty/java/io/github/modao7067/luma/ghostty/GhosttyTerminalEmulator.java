@@ -60,11 +60,9 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     private int mPendingRestoreScrollBack;
     private long mHydrateObservedHistory;
     private boolean mViewportRestored;
-    private final android.view.Choreographer.FrameCallback mHydrateFrame = new android.view.Choreographer.FrameCallback() {
-        @Override public void doFrame(long frameTimeNanos) {
-            mHydrateScheduled = false;
-            stepSnapshotHydration();
-        }
+    private final Runnable mHydrateTask = () -> {
+        mHydrateScheduled = false;
+        stepSnapshotHydration();
     };
     private final Runnable mHoldTimeout = () -> {
         if (mDisposed || mAdapter == null) return;
@@ -656,7 +654,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
             mViewportRestored = true;
         }
         getOutputSink().onScreenChanged();
-        scheduleHydrationFrame();
+        scheduleHydrationFrame(0L);
         return true;
     }
 
@@ -692,7 +690,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
 
     public void notifySnapshotChunkArrived() {
-        if (mHydrating && !mHydrateScheduled) scheduleHydrationFrame();
+        if (mHydrating && !mHydrateScheduled) scheduleHydrationFrame(0L);
     }
 
     public boolean isHydratingHistory() {
@@ -701,7 +699,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
 
     public void cancelSnapshotHydration() {
         if (mHydrateScheduled) {
-            android.view.Choreographer.getInstance().removeFrameCallback(mHydrateFrame);
+            mHandler.removeCallbacks(mHydrateTask);
             mHydrateScheduled = false;
         }
         mHydrating = false;
@@ -713,11 +711,12 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         if (!mDisposed && mAdapter != null) GhosttyNative.cancelSnapshot(mAdapter.handle());
     }
 
-    private void scheduleHydrationFrame() {
+    private void scheduleHydrationFrame(long delayMs) {
         if (!mHydrating || mHydrateScheduled || mDisposed || mAdapter == null) return;
         if (!GhosttyNative.snapStreamHasNextStep(mHydratePipe)) return;
         mHydrateScheduled = true;
-        android.view.Choreographer.getInstance().postFrameCallback(mHydrateFrame);
+        if (delayMs > 0) mHandler.postDelayed(mHydrateTask, delayMs);
+        else mHandler.post(mHydrateTask);
     }
 
     private void stepSnapshotHydration() {
@@ -770,7 +769,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
             mFrame = null;
             getOutputSink().onScreenChanged();
         }
-        if (mHydrating) scheduleHydrationFrame();
+        if (mHydrating) scheduleHydrationFrame(8L);
     }
 
     @Override public void dispose() {

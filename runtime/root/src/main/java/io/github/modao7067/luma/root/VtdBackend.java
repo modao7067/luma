@@ -126,6 +126,14 @@ final class VtdBackend implements AutoCloseable {
     String primarySocket() { return socketName; }
     String abiId() { return abiId; }
     boolean isCompatConnected(String endpointSocket) { return endpointSocket != null && compatControls.containsKey(endpointSocket); }
+    void retireCompatEndpoint(String endpointSocket) {
+        if (endpointSocket == null || endpointSocket.equals(socketName)) return;
+        CompatControl compat = compatControls.remove(endpointSocket);
+        if (compat != null) {
+            compat.close();
+            removeEndpointAndStaleBinary(endpointSocket, compat.tag);
+        }
+    }
 
     boolean isBinaryPackaged() {
         File bin = packagedBinary();
@@ -519,6 +527,7 @@ final class VtdBackend implements AutoCloseable {
                         JSONObject obj = f.payload.length == 0 ? new JSONObject()
                             : new JSONObject(new String(f.payload, StandardCharsets.UTF_8));
                         if (f.type == FRAME_HELLO_OK && obj.optJSONArray("windows") != null && obj.optJSONArray("windows").length() == 0) {
+                            removeEndpointAndStaleBinary(sock, tag);
                             releaseLatch();
                             break;
                         }
