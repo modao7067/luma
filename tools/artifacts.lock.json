@@ -2947,12 +2947,12 @@
    "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-   "bytes": 2024976,
-   "fileSha256": "9357ca092719dcd094329856c887379ecc5e2c7876e5faaeec36603276666839",
+   "bytes": 2025800,
+   "fileSha256": "bba666e98928697fd4e0931c658d93c57a858b29158eabd7c8f992ff8f2d48d7",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",
-   "sha256": "25e97b0ffcb317f5c3c67dfa6ddfd9b0bcc7d529b6b6473c2215ffef12dd9690"
+   "sha256": "0892243e89e6b1dc10abb2f1008e97593f9c3dcdb593ae8e710b5b04a2bce5fb"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
    "bytes": 11128,
@@ -2961,8 +2961,8 @@
    "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-   "bytes": 11334624,
-   "fileSha256": "c8ce1eb830e838b17194afc0f13aa7bb35b700987492e1ee4fc710366dd4fb68",
+   "bytes": 11334792,
+   "fileSha256": "6bde25aeb162666d691db7ca958519159143c892ed87d64aab0acccfe61947f1",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",

@@ -612,6 +612,14 @@ static void window_flush_pty_write(VtdWindow *w) {
 
 static void disconnect_client(VtdServer *s, VtdClient *c);
 
+static bool client_is_alive(const VtdServer *s, const VtdClient *c) {
+    if (!s || !c) return false;
+    for (size_t i = 0; i < s->client_count; i++) {
+        if (s->clients[i] == c) return true;
+    }
+    return false;
+}
+
 static bool client_enqueue_frame(VtdClient *c, uint8_t type, uint8_t flags,
                                  const void *payload, size_t len) {
     if (c->fd < 0) return false;
@@ -621,8 +629,12 @@ static bool client_enqueue_frame(VtdClient *c, uint8_t type, uint8_t flags,
     hdr[0] = type;
     hdr[1] = flags;
     put_u32le(hdr + 2, (uint32_t)len);
+    size_t prev_len = c->out_buf.len;
     if (!bb_append(&c->out_buf, hdr, 6u)) return false;
-    if (len > 0 && !bb_append(&c->out_buf, payload, len)) return false;
+    if (len > 0 && !bb_append(&c->out_buf, payload, len)) {
+        c->out_buf.len = prev_len;
+        return false;
+    }
     client_update_epoll(c);
     return true;
 }
@@ -890,14 +902,15 @@ static void jb_window_info(ByteBuf *b, VtdWindow *w) {
 }
 
 static void broadcast_control(VtdServer *s, uint8_t type, const void *payload, size_t len) {
-    for (size_t i = 0; i < s->client_count; i++) {
+    for (size_t i = 0; i < s->client_count; ) {
         VtdClient *c = s->clients[i];
         if (c->auth && !c->is_attach) {
             if (!client_enqueue_frame(c, type, 0, payload, len)) {
                 disconnect_client(s, c);
-                i--;
+                continue;
             }
         }
+        i++;
     }
 }
 
@@ -1745,15 +1758,15 @@ static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
     return w;
 }
 
-static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t *payload, size_t len) {
+static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t *payload, size_t len) {
     const char *js = (const char *)payload;
     if (!c->auth) {
-        if (type != FRAME_HELLO) { disconnect_client(s, c); return; }
+        if (type != FRAME_HELLO) { disconnect_client(s, c); return false; }
         ByteBuf tok = {0}, role = {0}, abi = {0}, lang = {0};
         if (!json_get_str(js, len, "token", &tok) || !ct_equal((const char *)tok.data, s->token)) {
             bb_free(&tok);
             disconnect_client(s, c);
-            return;
+            return false;
         }
         if (json_get_str(js, len, "lang", &lang) &&
             (strcmp((const char *)lang.data, "zh") == 0 || strcmp((const char *)lang.data, "en") == 0)) {
@@ -1777,9 +1790,13 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             jb_window_info(&resp, s->windows[i]);
         }
         jb_puts(&resp, "]}");
-        client_enqueue_frame(c, FRAME_HELLO_OK, 0, resp.data, resp.len);
+        bool queued = client_enqueue_frame(c, FRAME_HELLO_OK, 0, resp.data, resp.len);
         bb_free(&resp); bb_free(&tok); bb_free(&role); bb_free(&abi); bb_free(&lang);
-        return;
+        if (!queued) {
+            disconnect_client(s, c);
+            return false;
+        }
+        return true;
     }
 
     if (c->is_attach) {
@@ -1789,14 +1806,14 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             if (!json_get_str(js, len, "id", &id)) {
                 client_send_error(c, 0, "", "Missing window ID");
                 bb_free(&id);
-                return;
+                return true;
             }
             VtdWindow *w = find_window(s, (const char *)id.data);
             if (!w) {
                 client_send_error(c, 0, (const char *)id.data,
                                   "Window no longer exists (backend restarted or window closed)");
                 bb_free(&id);
-                return;
+                return true;
             }
             json_get_i64(js, len, "attachGen", &gen);
             json_get_i64(js, len, "cols", &cols);
@@ -1811,23 +1828,25 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
                                     (uint16_t)cw, (uint16_t)ch, false);
             }
             const char *cm = json_get_str(js, len, "compatMode", &compat) ? (const char *)compat.data : NULL;
-            if (!send_attach_snapshot(c, w, (uint32_t)gen, cm)) {
-                disconnect_client(s, c);
-            }
+            bool ok = send_attach_snapshot(c, w, (uint32_t)gen, cm);
             bb_free(&id); bb_free(&compat);
-            return;
+            if (!ok) {
+                disconnect_client(s, c);
+                return false;
+            }
+            return client_is_alive(s, c);
         }
         if (type == FRAME_INPUT) {
-            if (!c->window || !c->live || len < 4) return;
+            if (!c->window || !c->live || len < 4) return true;
             uint32_t gen = get_u32le(payload);
-            if (gen != c->attach_gen) return;
+            if (gen != c->attach_gen) return true;
             window_queue_pty_write(c->window, payload + 4, len - 4);
-            return;
+            return true;
         }
         if (type == FRAME_RESIZE_REQ) {
-            if (!c->window || !c->live || len < 12) return;
+            if (!c->window || !c->live || len < 12) return true;
             uint32_t gen = get_u32le(payload);
-            if (gen != c->attach_gen) return;
+            if (gen != c->attach_gen) return true;
             uint16_t cols = get_u16le(payload + 4);
             uint16_t rows = get_u16le(payload + 6);
             uint16_t cw = get_u16le(payload + 8);
@@ -1835,22 +1854,22 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             if (valid_dims(cols, rows, cw, ch)) {
                 apply_resize_window(c->window, cols, rows, cw, ch, true);
             }
-            return;
+            return client_is_alive(s, c);
         }
         if (type == FRAME_APPEARANCE_REQ) {
-            if (!c->window || !c->live) return;
+            if (!c->window || !c->live) return true;
             apply_appearance_json(c->window, js, len, true);
-            return;
+            return client_is_alive(s, c);
         }
         if (type == FRAME_SCROLL_REQ) {
-            if (!c->window || !c->live || len < 8) return;
+            if (!c->window || !c->live || len < 8) return true;
             uint32_t gen = get_u32le(payload);
-            if (gen != c->attach_gen) return;
+            if (gen != c->attach_gen) return true;
             uint32_t sb = get_u32le(payload + 4);
             apply_scroll_window(c->window, sb);
-            return;
+            return true;
         }
-        return;
+        return true;
     }
 
     int64_t req_id = 0;
@@ -1865,18 +1884,18 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             client_send_error(c, (int)req_id, id.data ? (const char *)id.data : "",
                               "Window exists or window limit reached");
             bb_free(&id);
-            return;
+            return true;
         }
         if (!json_get_str(js, len, "script", &script) || script.len > 32u * 1024u) {
             client_send_error(c, (int)req_id, (const char *)id.data, "Invalid startup script");
             bb_free(&id); bb_free(&script);
-            return;
+            return true;
         }
         if (sn != 4) { sz[0] = 80; sz[1] = 24; sz[2] = 0; sz[3] = 0; }
         if (!valid_dims(sz[0], sz[1], sz[2], sz[3])) {
             client_send_error(c, (int)req_id, (const char *)id.data, "Invalid terminal dimensions");
             bb_free(&id); bb_free(&script);
-            return;
+            return true;
         }
         json_get_str(js, len, "name", &name);
         size_t app_len = 0;
@@ -1887,6 +1906,7 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
                                      (uint16_t)sz[0], (uint16_t)sz[1],
                                      (uint16_t)sz[2], (uint16_t)sz[3],
                                      app_obj, app_len);
+        bool queued = true;
         if (!w) {
             client_send_error(c, (int)req_id, (const char *)id.data, "Failed to fork PTY window");
         } else {
@@ -1895,25 +1915,29 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             jb_puts(&out, ",\"id\":"); jb_escape(&out, w->id);
             jb_puts(&out, ",\"window\":"); jb_window_info(&out, w);
             jb_puts(&out, "}");
-            client_enqueue_frame(c, FRAME_CREATED, 0, out.data, out.len);
+            queued = client_enqueue_frame(c, FRAME_CREATED, 0, out.data, out.len);
             bb_free(&out);
         }
         bb_free(&id); bb_free(&name); bb_free(&script);
-        return;
+        if (!queued) {
+            disconnect_client(s, c);
+            return false;
+        }
+        return true;
     }
 
     ByteBuf id = {0};
     if (!json_get_str(js, len, "id", &id)) {
         client_send_error(c, (int)req_id, "", "Missing window ID");
         bb_free(&id);
-        return;
+        return true;
     }
     VtdWindow *w = find_window(s, (const char *)id.data);
     if (!w) {
         client_send_error(c, (int)req_id, (const char *)id.data,
                           "Window no longer exists (backend restarted or window closed)");
         bb_free(&id);
-        return;
+        return true;
     }
 
     if (type == FRAME_RENAME) {
@@ -1927,8 +1951,13 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
         jb_puts(&out, "{\"id\":"); jb_escape(&out, w->id);
         jb_puts(&out, ",\"window\":"); jb_window_info(&out, w);
         jb_puts(&out, "}");
-        client_enqueue_frame(c, FRAME_INFO, 0, out.data, out.len);
+        bool queued = client_enqueue_frame(c, FRAME_INFO, 0, out.data, out.len);
         bb_free(&out);
+        if (!queued) {
+            bb_free(&id);
+            disconnect_client(s, c);
+            return false;
+        }
     } else if (type == FRAME_CLOSE) {
         if (w->closing) {
             w->close_requester = c;
@@ -1953,6 +1982,7 @@ static void handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
         }
     }
     bb_free(&id);
+    return client_is_alive(s, c);
 }
 
 static void disconnect_client(VtdServer *s, VtdClient *c) {
@@ -2007,7 +2037,7 @@ static void handle_client_io(VtdServer *s, VtdClient *c, uint32_t events) {
                     disconnect_client(s, c);
                     return;
                 }
-                while (c->fd >= 0 && c->in_buf.len >= 6u) {
+                while (c->in_buf.len >= 6u) {
                     uint8_t type = c->in_buf.data[0];
                     uint32_t plen = get_u32le(c->in_buf.data + 2);
                     if (plen > MAX_FRAME_IN) { disconnect_client(s, c); return; }
@@ -2020,9 +2050,9 @@ static void handle_client_io(VtdServer *s, VtdClient *c, uint32_t events) {
                         copy[plen] = 0;
                     }
                     bb_consume(&c->in_buf, 6u + (size_t)plen);
-                    handle_frame(s, c, type, copy, (size_t)plen);
+                    bool alive = handle_frame(s, c, type, copy, (size_t)plen);
                     free(copy);
-                    if (c->fd < 0) return;
+                    if (!alive || !client_is_alive(s, c)) return;
                 }
             } else if (n == 0) {
                 disconnect_client(s, c);

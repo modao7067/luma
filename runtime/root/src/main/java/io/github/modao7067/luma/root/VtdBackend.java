@@ -52,6 +52,7 @@ final class VtdBackend implements AutoCloseable {
         void onControlFrame(String endpointSocket, boolean compatEndpoint, int type, JSONObject body);
         void onDisconnected(String message);
         void onUnavailable(String message);
+        default void onCompatDisconnected(String endpointSocket) {}
     }
 
     interface AttachListener {
@@ -124,6 +125,7 @@ final class VtdBackend implements AutoCloseable {
 
     String primarySocket() { return socketName; }
     String abiId() { return abiId; }
+    boolean isCompatConnected(String endpointSocket) { return endpointSocket != null && compatControls.containsKey(endpointSocket); }
 
     boolean isBinaryPackaged() {
         File bin = packagedBinary();
@@ -528,8 +530,9 @@ final class VtdBackend implements AutoCloseable {
                     removeEndpointAndStaleBinary(sock, tag);
                 } finally {
                     releaseLatch();
-                    compatControls.remove(sock, this);
+                    boolean had = compatControls.remove(sock, this);
                     close();
+                    if (had && !closed) main.post(() -> { if (!closed) listener.onCompatDisconnected(sock); });
                 }
             }, "LumaVtdCompat-" + tag);
             t.setDaemon(true);
@@ -555,7 +558,7 @@ final class VtdBackend implements AutoCloseable {
                 LocalSocket c = ls;
                 ls = null;
                 out = null;
-                if (c != null) try { c.close(); } catch (IOException ignored) {}
+                closeSocketQuietly(c);
             }
         }
     }
@@ -576,7 +579,8 @@ final class VtdBackend implements AutoCloseable {
         private final int reqCols, reqRows, reqCw, reqCh;
         private final JSONObject reqAppearance;
         private final AttachListener target;
-        private final AtomicBoolean disposed = new AtomicBoolean();
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean transportClosed = new AtomicBoolean();
         private final Object writeLock = new Object();
         private final ThreadPoolExecutor outExec = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(128), r -> { Thread t = new Thread(r, "LumaVtdIn"); t.setDaemon(true); return t; });
@@ -603,6 +607,7 @@ final class VtdBackend implements AutoCloseable {
         }
 
         void enableLiveInput() { liveInputEnabled = true; }
+        boolean isAlive() { return !cancelled.get() && !transportClosed.get(); }
 
         void releaseUiPipe() {
             if (uiPipeReleased.compareAndSet(false, true)) decrementPipeOwner();
@@ -621,7 +626,7 @@ final class VtdBackend implements AutoCloseable {
         }
 
         boolean sendInput(byte[] data, int off, int len) {
-            if (disposed.get() || !liveInputEnabled || data == null || len <= 0) return false;
+            if (!isAlive() || !liveInputEnabled || data == null || len <= 0) return false;
             byte[] payload = new byte[4 + len];
             putU32LE(payload, 0, attachGen);
             System.arraycopy(data, off, payload, 4, len);
@@ -634,7 +639,7 @@ final class VtdBackend implements AutoCloseable {
         }
 
         void sendResize(int cols, int rows, int cw, int ch) {
-            if (disposed.get()) return;
+            if (!isAlive()) return;
             byte[] payload = new byte[12];
             putU32LE(payload, 0, attachGen);
             putU16LE(payload, 4, cols);
@@ -646,14 +651,14 @@ final class VtdBackend implements AutoCloseable {
         }
 
         void sendAppearance(JSONObject appearance) {
-            if (disposed.get() || appearance == null) return;
+            if (!isAlive() || appearance == null) return;
             byte[] payload = appearance.toString().getBytes(StandardCharsets.UTF_8);
             try { outExec.execute(() -> writeRaw(FRAME_APPEARANCE_REQ, payload)); }
             catch (RejectedExecutionException ignored) {}
         }
 
         void sendScroll(int scrollBack) {
-            if (disposed.get() || !liveInputEnabled) return;
+            if (!isAlive() || !liveInputEnabled) return;
             byte[] payload = new byte[8];
             putU32LE(payload, 0, attachGen);
             putU32LE(payload, 4, Math.max(0, scrollBack));
@@ -664,9 +669,9 @@ final class VtdBackend implements AutoCloseable {
         private void writeRaw(int type, byte[] payload) {
             synchronized (writeLock) {
                 OutputStream current = out;
-                if (current == null || disposed.get()) return;
+                if (current == null || !isAlive()) return;
                 try { writeFrame(current, type, 0, payload, 0, payload.length); }
-                catch (IOException ignored) { close(); }
+                catch (IOException ignored) { closeTransport(); }
             }
         }
 
@@ -682,7 +687,7 @@ final class VtdBackend implements AutoCloseable {
                 LocalSocket current = connectSocket(endpointSocket);
                 current.setSoTimeout(15000);
                 synchronized (writeLock) {
-                    if (disposed.get()) { current.close(); return; }
+                    if (!isAlive()) { current.close(); return; }
                     sock = current;
                     out = current.getOutputStream();
                 }
@@ -728,7 +733,7 @@ final class VtdBackend implements AutoCloseable {
                     pipeOwners.set(2);
                     boolean readyDispatched = false;
                     try {
-                        while (!disposed.get()) {
+                        while (isAlive()) {
                             Frame sf = readFrame(in);
                             if (sf.type == FRAME_SNAP_CHUNK) {
                                 int pushFlags = GhosttyNative.snapStreamPush(snapPipe, sf.payload, 0, sf.payload.length);
@@ -737,15 +742,15 @@ final class VtdBackend implements AutoCloseable {
                                     readyDispatched = true;
                                     final long p = snapPipe;
                                     main.post(() -> {
-                                        if (disposed.get()) releaseUiPipe();
+                                        if (cancelled.get()) releaseUiPipe();
                                         else target.onSnapshotReady(meta, p, this);
                                     });
                                 } else if (readyDispatched) {
-                                    main.post(() -> { if (!disposed.get()) target.onSnapshotChunk(); });
+                                    main.post(() -> { if (!cancelled.get()) target.onSnapshotChunk(); });
                                 }
                             } else if (sf.type == FRAME_SNAP_END) {
                                 if (!readyDispatched) throw new IOException("Snapshot ended before READY marker");
-                                main.post(() -> { if (!disposed.get()) target.onSnapshotEnd(attachGen); });
+                                main.post(() -> { if (!cancelled.get()) target.onSnapshotEnd(attachGen); });
                                 break;
                             } else if (sf.type == FRAME_ERROR) {
                                 JSONObject err = new JSONObject(new String(sf.payload, StandardCharsets.UTF_8));
@@ -761,7 +766,7 @@ final class VtdBackend implements AutoCloseable {
                     }
                 } else {
                     ByteArrayOutputStream vtBuf = new ByteArrayOutputStream();
-                    while (!disposed.get()) {
+                    while (isAlive()) {
                         Frame sf = readFrame(in);
                         if (sf.type == FRAME_SNAP_CHUNK) {
                             if (vtBuf.size() + sf.payload.length > MAX_INBOUND_FRAME)
@@ -769,7 +774,7 @@ final class VtdBackend implements AutoCloseable {
                             vtBuf.write(sf.payload);
                         } else if (sf.type == FRAME_SNAP_END) {
                             byte[] bytes = vtBuf.toByteArray();
-                            main.post(() -> { if (!disposed.get()) target.onCompatVtSnapshot(meta, bytes, this); });
+                            main.post(() -> { if (!cancelled.get()) target.onCompatVtSnapshot(meta, bytes, this); });
                             break;
                         } else if (sf.type == FRAME_ERROR) {
                             JSONObject err = new JSONObject(new String(sf.payload, StandardCharsets.UTF_8));
@@ -779,7 +784,7 @@ final class VtdBackend implements AutoCloseable {
                 }
 
                 current.setSoTimeout(0);
-                while (!disposed.get()) {
+                while (isAlive()) {
                     Frame ef = readFrame(in);
                     if (ef.type == FRAME_STREAM_EVT) {
                         if (ef.payload.length < 13) throw new IOException("Truncated STREAM_EVT");
@@ -788,7 +793,7 @@ final class VtdBackend implements AutoCloseable {
                         long startSeq = readU64LE(ef.payload, 4);
                         int kind = ef.payload[12] & 0xff;
                         if (startSeq != expectedNext) {
-                            main.post(() -> { if (!disposed.get()) target.onResnapshotNeeded(attachGen, "seq_gap"); });
+                            main.post(() -> { if (!cancelled.get()) target.onResnapshotNeeded(attachGen, "seq_gap"); });
                             return;
                         }
                         if (kind == EVT_BYTES) {
@@ -796,7 +801,7 @@ final class VtdBackend implements AutoCloseable {
                             expectedNext += bodyLen;
                             if (bodyLen > 0) {
                                 byte[] data = Arrays.copyOfRange(ef.payload, 13, ef.payload.length);
-                                main.post(() -> { if (!disposed.get()) target.onBytes(attachGen, data); });
+                                main.post(() -> { if (!cancelled.get()) target.onBytes(attachGen, data); });
                             }
                         } else if (kind == EVT_RESIZE_APPLIED && ef.payload.length >= 21) {
                             expectedNext += 1;
@@ -804,55 +809,67 @@ final class VtdBackend implements AutoCloseable {
                             int r = readU16LE(ef.payload, 15);
                             int cw = readU16LE(ef.payload, 17);
                             int ch = readU16LE(ef.payload, 19);
-                            main.post(() -> { if (!disposed.get()) target.onResizeApplied(attachGen, c, r, cw, ch); });
+                            main.post(() -> { if (!cancelled.get()) target.onResizeApplied(attachGen, c, r, cw, ch); });
                         } else if (kind == EVT_APPEARANCE_APPLIED && ef.payload.length >= 22) {
                             expectedNext += 1;
                             int fg = readI32LE(ef.payload, 13);
                             int bg = readI32LE(ef.payload, 17);
                             boolean dark = ef.payload[21] != 0;
-                            main.post(() -> { if (!disposed.get()) target.onAppearanceApplied(attachGen, fg, bg, dark); });
+                            main.post(() -> { if (!cancelled.get()) target.onAppearanceApplied(attachGen, fg, bg, dark); });
                         } else if (kind == EVT_EXIT && ef.payload.length >= 17) {
                             expectedNext += 1;
                             int code = readI32LE(ef.payload, 13);
-                            main.post(() -> { if (!disposed.get()) target.onExit(attachGen, code); });
+                            main.post(() -> { if (!cancelled.get()) target.onExit(attachGen, code); });
                         }
                     } else if (ef.type == FRAME_RESNAP_REQUIRED) {
                         JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
                         String reason = obj.optString("reason", "resnap");
-                        main.post(() -> { if (!disposed.get()) target.onResnapshotNeeded(attachGen, reason); });
+                        main.post(() -> { if (!cancelled.get()) target.onResnapshotNeeded(attachGen, reason); });
                         return;
                     } else if (ef.type == FRAME_ERROR) {
                         JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
                         String msg = obj.optString("message", "VTD stream error");
-                        main.post(() -> { if (!disposed.get()) target.onError(attachGen, msg); });
+                        main.post(() -> { if (!cancelled.get()) target.onError(attachGen, msg); });
                         return;
                     }
                 }
             } catch (Exception e) {
-                if (!disposed.get()) {
+                if (!cancelled.get()) {
                     String msg = e.getMessage() == null ? "VTD connection closed" : e.getMessage();
-                    main.post(() -> { if (!disposed.get()) target.onError(attachGen, msg); });
+                    main.post(() -> { if (!cancelled.get()) target.onError(attachGen, msg); });
                 }
             } finally {
                 if (snapPipe != 0) {
                     releaseUiPipe();
                     releaseReaderPipe();
                 }
-                close();
+                closeTransport();
             }
         }
 
-        @Override public void close() {
-            if (!disposed.compareAndSet(false, true)) return;
+        private void closeTransport() {
+            if (!transportClosed.compareAndSet(false, true)) return;
             liveInputEnabled = false;
             synchronized (writeLock) {
                 LocalSocket c = sock;
                 sock = null;
                 out = null;
-                if (c != null) try { c.close(); } catch (IOException ignored) {}
+                closeSocketQuietly(c);
             }
             outExec.shutdownNow();
         }
+
+        @Override public void close() {
+            cancelled.set(true);
+            closeTransport();
+        }
+    }
+
+    private static void closeSocketQuietly(LocalSocket s) {
+        if (s == null) return;
+        try { s.shutdownInput(); } catch (IOException ignored) {}
+        try { s.shutdownOutput(); } catch (IOException ignored) {}
+        try { s.close(); } catch (IOException ignored) {}
     }
 
     private void disconnectSocket() {
@@ -863,7 +880,7 @@ final class VtdBackend implements AutoCloseable {
             output = null;
         }
         writer.getQueue().clear();
-        if (current != null) try { current.close(); } catch (IOException ignored) {}
+        closeSocketQuietly(current);
     }
 
     @Override public void close() {

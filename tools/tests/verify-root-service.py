@@ -27,7 +27,7 @@ ROOT_PACKAGE='io.github.modao7067.luma.root'
 for name in ['TerminalTheme','LogCallbacks','TerminalEngines', 'ManagedTerminalRequest']:
  (WORK/(name+'.java')).write_text((REPO/'shared/ui/java/io/github/modao7067/luma/shared'/(name+'.java')).read_text().replace('package io.github.modao7067.luma.shared;','package '+ROOT_PACKAGE+';'))
 sources=list((REPO/'shared/terminal-ghostty/java').rglob('*.java'))+list((REPO/'shared/terminal-emulator/java').rglob('*.java'))+list(WORK.glob('*.java'))
-sources += [REPO/'runtime/root/src/main/java/io/github/modao7067/luma/root'/(name+'.java') for name in ['ShellService','RootBackend','RootShellIntegration','DirectPty','TerminalModeStore','ColdStartRepaint','AgentWindowRequest']]
+sources += [REPO/'runtime/root/src/main/java/io/github/modao7067/luma/root'/(name+'.java') for name in ['ShellService','RootBackend','VtdBackend','RootEntry','RootShellIntegration','DirectPty','TerminalModeStore','ColdStartRepaint','AgentWindowRequest']]
 if negative:
  assert cold and not offline_exit
  original=REPO/'runtime/root/src/main/java/io/github/modao7067/luma/root/ShellService.java'

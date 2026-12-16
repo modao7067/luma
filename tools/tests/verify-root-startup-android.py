@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='startup-', dir=parent) as temporary:
         (work/(name+'.java')).write_text((repo/'shared/ui/java/io/github/modao7067/luma/shared'/(name+'.java')).read_text().replace('io.github.modao7067.luma.shared', 'io.github.modao7067.luma.root'))
     sources = list((repo/'shared/terminal-emulator/java').rglob('*.java'))+list((repo/'shared/terminal-ghostty/java').rglob('*.java'))+list(work.glob('*.java'))
     sources += [repo/'runtime/root/src/main/java/io/github/modao7067/luma/root'/(name+'.java') for name in [
-        'ShellService', 'RootBackend', 'RootShellIntegration', 'DirectPty', 'TerminalModeStore', 'ColdStartRepaint', 'AgentWindowRequest']]
+        'ShellService', 'RootBackend', 'VtdBackend', 'RootEntry', 'RootShellIntegration', 'DirectPty', 'TerminalModeStore', 'ColdStartRepaint', 'AgentWindowRequest']]
     sources.append(repo/'tools/tests/root-backend/RootStartupProbe.java')
     classes = work/'classes'
     classes.mkdir()
