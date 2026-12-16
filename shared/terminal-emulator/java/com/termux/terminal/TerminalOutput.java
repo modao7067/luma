@@ -26,6 +26,8 @@ public abstract class TerminalOutput {
     /** Shell integration events: -1 starts a top-level command, otherwise its exit status. */
     public void onCommandState(int exitStatus) {}
 
+    public void onProgramStatus(boolean active, int state, int kind, int progress, String message, String app) {}
+
     /** Notify the terminal client that text should be copied to clipboard. */
     public abstract void onCopyTextToClipboard(String text);
 

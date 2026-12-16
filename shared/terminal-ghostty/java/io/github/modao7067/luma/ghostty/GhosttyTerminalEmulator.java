@@ -51,6 +51,21 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     private boolean mKeeperKeyboardTracking;
     private GhosttyScrollbackCompressor mHistoryCompressor;
     private boolean mAutoScrollDisabled;
+    private long mHydratePipe;
+    private boolean mHydrating;
+    private boolean mHydrateScheduled;
+    private Runnable mOnHistoryDropped;
+    private Runnable mOnHistoryComplete;
+    private Runnable mOnDecodeError;
+    private int mPendingRestoreScrollBack;
+    private long mHydrateObservedHistory;
+    private boolean mViewportRestored;
+    private final android.view.Choreographer.FrameCallback mHydrateFrame = new android.view.Choreographer.FrameCallback() {
+        @Override public void doFrame(long frameTimeNanos) {
+            mHydrateScheduled = false;
+            stepSnapshotHydration();
+        }
+    };
     private final Runnable mHoldTimeout = () -> {
         if (mDisposed || mAdapter == null) return;
         long[] hold = GhosttyNative.holdState(mAdapter.handle());
@@ -131,6 +146,14 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
             updateAnimations();
         if ((status & GhosttyFrameAdapter.FEED_ACTIVITY_CHANGED) != 0)
             observeHistoryActivity();
+        if (mPendingRestoreScrollBack > 0) {
+            long afterHist = mAdapter.historyRows();
+            if (afterHist > mHydrateObservedHistory) {
+                long delta = afterHist - mHydrateObservedHistory;
+                mPendingRestoreScrollBack = (int) Math.min(Integer.MAX_VALUE, (long) mPendingRestoreScrollBack + delta);
+            }
+            mHydrateObservedHistory = afterHist;
+        }
         if (mNativeModeListener != null && (mLastCheckpoint == null || (status & GhosttyFrameAdapter.FEED_MODES_MAYBE_CHANGED) != 0)) {
             int[] currentState = exportModeState();
             int[] currentKeyboard = exportKeyboardState();
@@ -270,6 +293,17 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
                 case 6: {
                     String clip = readString(6);
                     if (clip != null) getOutputSink().onCopyTextToClipboard(clampClipboardText(clip));
+                    break;
+                }
+                case 7: {
+                    int packed = events[i + 1];
+                    boolean active = (packed & (1 << 16)) != 0;
+                    int st = packed & 0xf;
+                    int kd = (packed >>> 4) & 0xf;
+                    int prog = ((packed >>> 8) & 0xff) - 1;
+                    String msg = active ? readString(7) : "";
+                    String app = active ? readString(8) : "";
+                    getOutputSink().onProgramStatus(active, st, kd, prog, msg == null ? "" : msg, app == null ? "" : app);
                     break;
                 }
                 default: break;
@@ -432,6 +466,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
 
     @Override public void reset() {
+        cancelSnapshotHydration();
         if (mDisposed) return;
         if (mAdapter == null) return;
         mAdapter.resetTerminal();
@@ -474,7 +509,12 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
     @Override public void setViewportTopRow(int topRow) {
         if (mDisposed || mAdapter == null) return;
+        mPendingRestoreScrollBack = 0;
+        mViewportRestored = false;
         onUserInteraction();
+        applyViewportTopRowInternal(topRow);
+    }
+    private void applyViewportTopRowInternal(int topRow) {
         long history = mAdapter.historyRows();
         long clamped = Math.max(-history, Math.min(0, topRow));
         if (clamped == 0) mAdapter.scrollBottom();
@@ -483,8 +523,16 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
     @Override public void scrollViewportBottom() {
         if (mDisposed || mAdapter == null) return;
+        mPendingRestoreScrollBack = 0;
+        mViewportRestored = false;
         if (mAdapter.isViewportAtBottom()) return;
         mAdapter.scrollBottom(); mDirty = true;
+    }
+    @Override public boolean hasPendingViewportRestore() { return mPendingRestoreScrollBack > 0; }
+    @Override public boolean consumeViewportRestored() {
+        if (!mViewportRestored) return false;
+        mViewportRestored = false;
+        return true;
     }
     @Override public int getViewportHistoryRows() {
         return (mDisposed || mAdapter == null) ? 0 : (int) mAdapter.historyRows();
@@ -555,7 +603,178 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     public GhosttyFrameAdapter adapter() { return mAdapter; }
     GhosttyScrollbackCompressor compressor() { return mHistoryCompressor; }
 
+    public void setSuppressPtyReplies(boolean suppress) {
+        if (!mDisposed && mAdapter != null) GhosttyNative.setSuppressPtyReplies(mAdapter.handle(), suppress);
+    }
+
+    public void applyServerAppearance(int fg, int bg) {
+        if (mDisposed || mAdapter == null) return;
+        GhosttyNative.applyAppearance(mAdapter.handle(), fg, bg);
+        int[] current = mAdapter.pollPalette();
+        if (current != null) syncPublicColors(current);
+        mDirty = true;
+        mFrame = null;
+        getOutputSink().onScreenChanged();
+    }
+
+    public boolean applyServerSnapshotReady(long pipeHandle, int cols, int rows, int cellWidth, int cellHeight,
+                                            Runnable onHistoryDropped, Runnable onHistoryComplete, Runnable onDecodeError) {
+        return applyServerSnapshotReady(pipeHandle, cols, rows, cellWidth, cellHeight, 0,
+            onHistoryDropped, onHistoryComplete, onDecodeError);
+    }
+
+    public boolean applyServerSnapshotReady(long pipeHandle, int cols, int rows, int cellWidth, int cellHeight,
+                                            int restoreScrollBack,
+                                            Runnable onHistoryDropped, Runnable onHistoryComplete, Runnable onDecodeError) {
+        if (mDisposed || mAdapter == null) return false;
+        cancelSnapshotHydration();
+        int rc = GhosttyNative.restoreSnapshotReady(mAdapter.handle(), pipeHandle, true);
+        if (rc != 0) return false;
+        mAdapter.syncRestoredDimensions(cols, rows);
+        mColumns = cols;
+        mRows = rows;
+        setCellSizePixels(cellWidth, cellHeight);
+        mHeldImages = null;
+        mImages.clear();
+        mFrame = null;
+        mDirty = true;
+        dispatchEvents();
+        int[] current = mAdapter.pollPalette();
+        if (current != null) syncPublicColors(current);
+        mLastFlags = mAdapter.lastFlags();
+        mHydratePipe = pipeHandle;
+        mHydrating = true;
+        mOnHistoryDropped = onHistoryDropped;
+        mOnHistoryComplete = onHistoryComplete;
+        mOnDecodeError = onDecodeError;
+        mPendingRestoreScrollBack = Math.max(0, restoreScrollBack);
+        mViewportRestored = false;
+        mHydrateObservedHistory = mAdapter.historyRows();
+        if (mPendingRestoreScrollBack > 0 && mHydrateObservedHistory >= mPendingRestoreScrollBack) {
+            applyViewportTopRowInternal(-mPendingRestoreScrollBack);
+            mPendingRestoreScrollBack = 0;
+            mViewportRestored = true;
+        }
+        getOutputSink().onScreenChanged();
+        scheduleHydrationFrame();
+        return true;
+    }
+
+    public boolean applyVtCompatSnapshot(byte[] vtBytes, int cols, int rows, int cellWidth, int cellHeight) {
+        return applyVtCompatSnapshot(vtBytes, cols, rows, cellWidth, cellHeight, 0);
+    }
+
+    public boolean applyVtCompatSnapshot(byte[] vtBytes, int cols, int rows, int cellWidth, int cellHeight,
+                                         int restoreScrollBack) {
+        if (mDisposed || mAdapter == null) return false;
+        cancelSnapshotHydration();
+        if (mAdapter.resize(cols, rows, cellWidth, cellHeight) != 0) return false;
+        mColumns = cols;
+        mRows = rows;
+        setCellSizePixels(cellWidth, cellHeight);
+        int rc = GhosttyNative.applyVtCompatSnapshot(mAdapter.handle(), vtBytes, true);
+        if (rc != 0) return false;
+        mHeldImages = null;
+        mImages.clear();
+        mFrame = null;
+        mDirty = true;
+        dispatchEvents();
+        int[] current = mAdapter.pollPalette();
+        if (current != null) syncPublicColors(current);
+        mPendingRestoreScrollBack = 0;
+        mViewportRestored = false;
+        if (restoreScrollBack > 0) {
+            applyViewportTopRowInternal(-restoreScrollBack);
+            mViewportRestored = true;
+        }
+        getOutputSink().onScreenChanged();
+        return true;
+    }
+
+    public void notifySnapshotChunkArrived() {
+        if (mHydrating && !mHydrateScheduled) scheduleHydrationFrame();
+    }
+
+    public boolean isHydratingHistory() {
+        return mHydrating;
+    }
+
+    public void cancelSnapshotHydration() {
+        if (mHydrateScheduled) {
+            android.view.Choreographer.getInstance().removeFrameCallback(mHydrateFrame);
+            mHydrateScheduled = false;
+        }
+        mHydrating = false;
+        mHydratePipe = 0;
+        mOnHistoryDropped = null;
+        mOnHistoryComplete = null;
+        mOnDecodeError = null;
+        mPendingRestoreScrollBack = 0;
+        if (!mDisposed && mAdapter != null) GhosttyNative.cancelSnapshot(mAdapter.handle());
+    }
+
+    private void scheduleHydrationFrame() {
+        if (!mHydrating || mHydrateScheduled || mDisposed || mAdapter == null) return;
+        if (!GhosttyNative.snapStreamHasNextStep(mHydratePipe)) return;
+        mHydrateScheduled = true;
+        android.view.Choreographer.getInstance().postFrameCallback(mHydrateFrame);
+    }
+
+    private void stepSnapshotHydration() {
+        if (!mHydrating || mDisposed || mAdapter == null) return;
+        long deadline = System.nanoTime() + 2_000_000L;
+        boolean changed = false;
+        while (mHydrating && GhosttyNative.snapStreamHasNextStep(mHydratePipe)) {
+            long packed = GhosttyNative.restoreSnapshotStep(mAdapter.handle());
+            if (packed < 0) {
+                Runnable err = mOnDecodeError;
+                cancelSnapshotHydration();
+                if (err != null) err.run();
+                return;
+            }
+            int status = (int) (packed >> 32);
+            if (status == 0) {
+                int pendingScroll = mPendingRestoreScrollBack;
+                Runnable done = mOnHistoryComplete;
+                cancelSnapshotHydration();
+                if (pendingScroll > 0) {
+                    long hist = mAdapter.historyRows();
+                    if (hist > 0) {
+                        applyViewportTopRowInternal((int) -Math.min(pendingScroll, hist));
+                        mViewportRestored = true;
+                    }
+                }
+                mDirty = true;
+                mFrame = null;
+                getOutputSink().onScreenChanged();
+                if (done != null) done.run();
+                return;
+            }
+            if (status == 2) {
+                Runnable dropped = mOnHistoryDropped;
+                cancelSnapshotHydration();
+                if (dropped != null) dropped.run();
+                return;
+            }
+            mHydrateObservedHistory = mAdapter.historyRows();
+            if (mPendingRestoreScrollBack > 0 && mHydrateObservedHistory >= mPendingRestoreScrollBack) {
+                applyViewportTopRowInternal(-mPendingRestoreScrollBack);
+                mPendingRestoreScrollBack = 0;
+                mViewportRestored = true;
+            }
+            changed = true;
+            if (System.nanoTime() >= deadline) break;
+        }
+        if (changed) {
+            mDirty = true;
+            mFrame = null;
+            getOutputSink().onScreenChanged();
+        }
+        if (mHydrating) scheduleHydrationFrame();
+    }
+
     @Override public void dispose() {
+        cancelSnapshotHydration();
         if (mDisposed) return;
         if (mAdapter == null) { mDisposed = true; mFrame = null; return; }
         if (!mAdapter.closeChecked()) throw new IllegalStateException("native dispose requires the owner thread");

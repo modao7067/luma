@@ -1,0 +1,876 @@
+package io.github.modao7067.luma.root;
+
+import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.Handler;
+import android.os.Looper;
+import android.system.Os;
+import io.github.modao7067.luma.ghostty.GhosttyNative;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+final class VtdBackend implements AutoCloseable {
+    static final int FRAME_HELLO = 0x01;
+    static final int FRAME_HELLO_OK = 0x02;
+    static final int FRAME_CREATE = 0x03;
+    static final int FRAME_ATTACH = 0x04;
+    static final int FRAME_ATTACH_META = 0x05;
+    static final int FRAME_SNAP_CHUNK = 0x06;
+    static final int FRAME_SNAP_END = 0x07;
+    static final int FRAME_STREAM_EVT = 0x08;
+    static final int FRAME_INPUT = 0x09;
+    static final int FRAME_RESIZE_REQ = 0x0A;
+    static final int FRAME_APPEARANCE_REQ = 0x0B;
+    static final int FRAME_RESNAP_REQUIRED = 0x0C;
+    static final int FRAME_SCROLL_REQ = 0x0D;
+    static final int FRAME_CREATED = 0x0F;
+    static final int FRAME_ERROR = 0x10;
+    static final int FRAME_RENAME = 0x11;
+    static final int FRAME_INSPECT = 0x12;
+    static final int FRAME_INFO = 0x13;
+    static final int FRAME_CLOSE = 0x14;
+    static final int FRAME_CLOSED = 0x15;
+    static final int FRAME_EXIT_EVT = 0x16;
+    static final int FRAME_STATE_EVT = 0x17;
+
+    static final int EVT_BYTES = 1;
+    static final int EVT_RESIZE_APPLIED = 2;
+    static final int EVT_APPEARANCE_APPLIED = 3;
+    static final int EVT_EXIT = 4;
+
+    private static final int MAX_INBOUND_FRAME = 32 * 1024 * 1024;
+
+    interface Listener {
+        void onControlFrame(String endpointSocket, boolean compatEndpoint, int type, JSONObject body);
+        void onDisconnected(String message);
+        void onUnavailable(String message);
+    }
+
+    interface AttachListener {
+        void onSnapshotReady(JSONObject meta, long snapPipe, Attachment attachment);
+        void onSnapshotChunk();
+        void onSnapshotEnd(int attachGen);
+        void onCompatVtSnapshot(JSONObject meta, byte[] vtBytes, Attachment attachment);
+        void onBytes(int attachGen, byte[] data);
+        void onResizeApplied(int attachGen, int cols, int rows, int cw, int ch);
+        void onAppearanceApplied(int attachGen, int fg, int bg, boolean dark);
+        void onExit(int attachGen, int exitCode);
+        void onResnapshotNeeded(int attachGen, String reason);
+        void onError(int attachGen, String message);
+    }
+
+    static final class Frame {
+        final int type;
+        final int flags;
+        final byte[] payload;
+        Frame(int type, int flags, byte[] payload) {
+            this.type = type;
+            this.flags = flags;
+            this.payload = payload;
+        }
+    }
+
+    private final Context app;
+    private final Listener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final File tokenFile;
+    private final String token;
+    private final int uid;
+    private final String abiId;
+    private final String abiTag;
+    private final String socketName;
+    private final Object outputLock = new Object();
+    private final ThreadPoolExecutor writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(256), r -> { Thread t = new Thread(r, "LumaVtdWrite"); t.setDaemon(true); return t; });
+    private final Map<String, CompatControl> compatControls = new ConcurrentHashMap<>();
+    private volatile LocalSocket socket;
+    private volatile OutputStream output;
+    private volatile boolean closed;
+    private volatile boolean bootstrapAllowed = true;
+    private volatile CountDownLatch compatProbeLatch = new CountDownLatch(0);
+
+    VtdBackend(Context context, Listener listener) throws IOException {
+        this.app = context;
+        this.listener = listener;
+        this.uid = context.getApplicationInfo().uid;
+        GhosttyNative.loadLibrary();
+        String nativeAbi = GhosttyNative.abiId();
+        this.abiId = (nativeAbi == null || nativeAbi.isEmpty()) ? "0e6afb2600d4-dev" : nativeAbi;
+        int dash = this.abiId.lastIndexOf('-');
+        String tail = (dash >= 0 && dash + 1 < this.abiId.length()) ? this.abiId.substring(dash + 1) : this.abiId;
+        this.abiTag = tail.length() > 8 ? tail.substring(0, 8) : tail;
+        this.tokenFile = new File(context.getFilesDir(), "root-backend.token");
+        if (!tokenFile.isFile()) {
+            String value = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "");
+            File temp = File.createTempFile("root-token-", ".tmp", context.getFilesDir());
+            try {
+                Files.write(temp.toPath(), value.getBytes(StandardCharsets.UTF_8));
+                try { Os.chmod(temp.getAbsolutePath(), 0600); } catch (Exception e) { throw new IOException(e); }
+                if (!temp.renameTo(tokenFile)) throw new IOException(com.termux.terminal.LumaLang.tr("无法保存后端认证文件", "Failed to save backend auth token"));
+            } finally { temp.delete(); }
+        }
+        this.token = new String(Files.readAllBytes(tokenFile.toPath()), StandardCharsets.UTF_8).trim();
+        if (!token.matches("[a-f0-9]{64}")) throw new IOException(com.termux.terminal.LumaLang.tr("后端认证文件无效", "Invalid backend auth token"));
+        this.socketName = "luma.root.vtd." + abiTag + "." + uid + "." + token.substring(0, 12);
+    }
+
+    String primarySocket() { return socketName; }
+    String abiId() { return abiId; }
+
+    boolean isBinaryPackaged() {
+        File bin = packagedBinary();
+        return bin != null && bin.isFile() && bin.canRead();
+    }
+
+    private File packagedBinary() {
+        String dir = app.getApplicationInfo().nativeLibraryDir;
+        if (dir == null || dir.isEmpty()) return null;
+        return new File(dir, "libluma_vtd.so");
+    }
+
+    void start() {
+        Map<String, String> known = readEndpoints();
+        List<Map.Entry<String, String>> others = new ArrayList<>();
+        for (Map.Entry<String, String> entry : known.entrySet()) {
+            if (!entry.getKey().equals(socketName)) others.add(entry);
+        }
+        CountDownLatch latch = new CountDownLatch(others.size());
+        compatProbeLatch = latch;
+        for (Map.Entry<String, String> entry : others) {
+            new CompatControl(entry.getKey(), entry.getValue(), latch).start();
+        }
+        Thread thread = new Thread(this::connectLoop, "LumaVtdControl");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    void retryStartup() {
+        bootstrapAllowed = true;
+        disconnectSocket();
+    }
+
+    void sendControl(String endpointSocket, int type, JSONObject body) {
+        if (closed) return;
+        byte[] payload = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
+        if (endpointSocket != null && !endpointSocket.equals(socketName)) {
+            CompatControl compat = compatControls.get(endpointSocket);
+            if (compat != null) compat.send(type, payload);
+            return;
+        }
+        try {
+            writer.execute(() -> {
+                try {
+                    synchronized (outputLock) {
+                        OutputStream current = output;
+                        if (current == null) throw new IOException("VTD backend not connected");
+                        writeFrame(current, type, 0, payload, 0, payload.length);
+                    }
+                } catch (IOException e) {
+                    disconnectSocket();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            disconnectSocket();
+        }
+    }
+
+    private LocalSocket connectSocket(String target) throws IOException {
+        LocalSocket current = new LocalSocket();
+        try {
+            current.connect(new LocalSocketAddress(target, LocalSocketAddress.Namespace.ABSTRACT));
+            if (current.getPeerCredentials().getUid() != 0)
+                throw new IOException(com.termux.terminal.LumaLang.tr("后端连接身份不是 Root", "Backend peer UID is not root"));
+            return current;
+        } catch (IOException e) {
+            try { current.close(); } catch (IOException ignored) {}
+            throw e;
+        }
+    }
+
+    static void writeFrame(OutputStream out, int type, int flags, byte[] data, int off, int len) throws IOException {
+        byte[] hdr = new byte[6];
+        hdr[0] = (byte) (type & 0xff);
+        hdr[1] = (byte) (flags & 0xff);
+        hdr[2] = (byte) (len & 0xff);
+        hdr[3] = (byte) ((len >>> 8) & 0xff);
+        hdr[4] = (byte) ((len >>> 16) & 0xff);
+        hdr[5] = (byte) ((len >>> 24) & 0xff);
+        out.write(hdr);
+        if (len > 0) out.write(data, off, len);
+        out.flush();
+    }
+
+    static Frame readFrame(InputStream in) throws IOException {
+        byte[] hdr = new byte[6];
+        readFully(in, hdr, 0, 6);
+        int type = hdr[0] & 0xff;
+        int flags = hdr[1] & 0xff;
+        int len = (hdr[2] & 0xff)
+            | ((hdr[3] & 0xff) << 8)
+            | ((hdr[4] & 0xff) << 16)
+            | ((hdr[5] & 0xff) << 24);
+        if (len < 0 || len > MAX_INBOUND_FRAME) throw new IOException("VTD frame length invalid: " + len);
+        byte[] payload = len == 0 ? new byte[0] : new byte[len];
+        if (len > 0) readFully(in, payload, 0, len);
+        return new Frame(type, flags, payload);
+    }
+
+    private static void readFully(InputStream in, byte[] dst, int off, int len) throws IOException {
+        int pos = 0;
+        while (pos < len) {
+            int n = in.read(dst, off + pos, len - pos);
+            if (n < 0) throw new EOFException("VTD stream closed");
+            pos += n;
+        }
+    }
+
+    private static int readU16LE(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8);
+    }
+
+    private static int readI32LE(byte[] b, int off) {
+        return (b[off] & 0xff)
+            | ((b[off + 1] & 0xff) << 8)
+            | ((b[off + 2] & 0xff) << 16)
+            | ((b[off + 3] & 0xff) << 24);
+    }
+
+    private static long readU64LE(byte[] b, int off) {
+        long v = 0;
+        for (int i = 0; i < 8; i++) v |= ((long) (b[off + i] & 0xff)) << (i * 8);
+        return v;
+    }
+
+    private static void putU16LE(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >>> 8) & 0xff);
+    }
+
+    private static void putU32LE(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >>> 8) & 0xff);
+        b[off + 2] = (byte) ((v >>> 16) & 0xff);
+        b[off + 3] = (byte) ((v >>> 24) & 0xff);
+    }
+
+    private static byte[] sha256File(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) digest.update(buf, 0, n);
+        }
+        return digest.digest();
+    }
+
+    private File keeperDir() throws IOException {
+        File runtimeDir = new File(app.getFilesDir(), "runtime");
+        if (!runtimeDir.isDirectory() && !runtimeDir.mkdirs() && !runtimeDir.isDirectory())
+            throw new IOException("Failed to create runtime directory");
+        File dir = new File(runtimeDir, "root-keeper-v4");
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory())
+            throw new IOException("Failed to create root-keeper-v4 directory");
+        try { Os.chmod(dir.getAbsolutePath(), 0700); } catch (Exception ignored) {}
+        return dir;
+    }
+
+    private synchronized File stageBinary() throws Exception {
+        File source = packagedBinary();
+        if (source == null || !source.isFile())
+            throw new IOException("libluma_vtd.so missing from APK native libraries");
+        File dir = keeperDir();
+        File target = new File(dir, "luma-vtd-" + abiTag);
+        byte[] expectedHash = sha256File(source);
+        boolean matches = target.isFile() && !Files.isSymbolicLink(target.toPath()) && target.length() == source.length();
+        if (matches) {
+            try { matches = MessageDigest.isEqual(expectedHash, sha256File(target)); }
+            catch (Exception ignored) { matches = false; }
+        }
+        if (!matches) {
+            File temp = File.createTempFile("luma-vtd-", ".tmp", dir);
+            try {
+                try (InputStream in = new FileInputStream(source); FileOutputStream out = new FileOutputStream(temp)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    out.getFD().sync();
+                }
+                Os.chmod(temp.getAbsolutePath(), 0700);
+                if (!temp.renameTo(target)) {
+                    Files.deleteIfExists(target.toPath());
+                    if (!temp.renameTo(target)) throw new IOException("Failed to publish luma-vtd binary");
+                }
+            } finally { temp.delete(); }
+        } else {
+            try { Os.chmod(target.getAbsolutePath(), 0700); } catch (Exception ignored) {}
+        }
+        recordEndpoint(dir, socketName, abiTag);
+        return target;
+    }
+
+    private synchronized void recordEndpoint(File dir, String sock, String tag) {
+        File file = new File(dir, "endpoints.json");
+        JSONObject root = new JSONObject();
+        if (file.isFile()) {
+            try { root = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8)); }
+            catch (Exception ignored) { root = new JSONObject(); }
+        }
+        try {
+            root.put(sock, tag);
+            File temp = File.createTempFile("endpoints-", ".tmp", dir);
+            try {
+                Files.write(temp.toPath(), root.toString().getBytes(StandardCharsets.UTF_8));
+                Os.chmod(temp.getAbsolutePath(), 0600);
+                if (!temp.renameTo(file)) { Files.deleteIfExists(file.toPath()); temp.renameTo(file); }
+            } finally { temp.delete(); }
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized Map<String, String> readEndpoints() {
+        Map<String, String> map = new LinkedHashMap<>();
+        try {
+            File file = new File(keeperDir(), "endpoints.json");
+            if (!file.isFile()) return map;
+            JSONObject root = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+            Iterator<String> keys = root.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                map.put(k, root.optString(k, ""));
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    private synchronized void removeEndpointAndStaleBinary(String sock, String tag) {
+        try {
+            File dir = keeperDir();
+            File file = new File(dir, "endpoints.json");
+            if (file.isFile()) {
+                JSONObject root = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+                root.remove(sock);
+                Files.write(file.toPath(), root.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            if (tag != null && !tag.isEmpty() && !tag.equals(abiTag)) {
+                File oldBin = new File(dir, "luma-vtd-" + tag);
+                if (oldBin.isFile()) oldBin.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void launch() throws Exception {
+        File staged = stageBinary();
+        boolean builtin = RootEntry.usesBuiltinChroot(app);
+        String entry = RootEntry.launcher(app);
+        String binPath = builtin ? ("/opt/luma/root-keeper-v4/" + staged.getName())
+            : ("/proc/1/root" + staged.getAbsolutePath());
+        String command = "exec " + (builtin ? RootEntry.quote(entry) : entry)
+            + " /usr/bin/env LUMA_LANG=" + RootEntry.quote(com.termux.terminal.LumaLang.code())
+            + " " + RootEntry.quote(binPath)
+            + " --daemonize --socket " + RootEntry.quote(socketName)
+            + " --uid " + uid
+            + " --token-file " + RootEntry.quote("/proc/1/root" + tokenFile.getAbsolutePath());
+        Process process;
+        try {
+            process = new ProcessBuilder(RootEntry.suExecutable(), "-c", command).redirectErrorStream(true).start();
+        } catch (IOException startError) {
+            if (builtin)
+                throw new IOException(com.termux.terminal.LumaLang.tr("没拿到 Root 权限。用临时 Root 的话，重新激活后再试", "Root permission denied. If using temporary Root, re-activate it and try again"), startError);
+            throw startError;
+        }
+        ByteArrayOutputStream errors = new ByteArrayOutputStream();
+        Thread drain = new Thread(() -> {
+            try (InputStream in = process.getInputStream()) {
+                byte[] data = new byte[1024];
+                int n;
+                while ((n = in.read(data)) != -1)
+                    if (errors.size() < 8192) errors.write(data, 0, Math.min(n, 8192 - errors.size()));
+            } catch (IOException ignored) {}
+        }, "LumaVtdBootstrap");
+        drain.setDaemon(true);
+        drain.start();
+        if (!process.waitFor(15, TimeUnit.SECONDS)) {
+            process.destroy();
+            throw new IOException(com.termux.terminal.LumaLang.tr("Root 后端启动超时", "Root backend startup timed out"));
+        }
+        drain.join(500);
+        if (process.exitValue() != 0) {
+            String detail = errors.toString("UTF-8").trim();
+            throw new IOException(detail.isEmpty()
+                ? com.termux.terminal.LumaLang.tr("Ubuntu Root 后端启动失败，请确认 Root 授权与 " + entry + " 可用", "Failed to start Ubuntu Root backend; check Root access and " + entry)
+                : detail);
+        }
+    }
+
+    private void connectLoop() {
+        String lastError = null;
+        while (!closed) {
+            try {
+                LocalSocket current;
+                try {
+                    current = connectSocket(socketName);
+                } catch (IOException first) {
+                    if (!isBinaryPackaged()) {
+                        main.post(() -> { if (!closed) listener.onUnavailable("libluma_vtd.so unavailable"); });
+                        return;
+                    }
+                    if (!bootstrapAllowed)
+                        throw new IOException(com.termux.terminal.LumaLang.tr("Ubuntu 后端未连接，请在窗口列表中重试后端连接", "Ubuntu backend not connected; retry connection from the windows list"));
+                    bootstrapAllowed = false;
+                    launch();
+                    current = connectSocket(socketName);
+                }
+                synchronized (outputLock) {
+                    if (closed) {
+                        try { current.close(); } catch (IOException ignored) {}
+                        return;
+                    }
+                    socket = current;
+                    output = current.getOutputStream();
+                    JSONObject hello = new JSONObject()
+                        .put("token", token)
+                        .put("proto", 4)
+                        .put("abiId", abiId)
+                        .put("role", "control")
+                        .put("lang", com.termux.terminal.LumaLang.code());
+                    byte[] payload = hello.toString().getBytes(StandardCharsets.UTF_8);
+                    writeFrame(output, FRAME_HELLO, 0, payload, 0, payload.length);
+                }
+                lastError = null;
+                InputStream in = current.getInputStream();
+                while (!closed) {
+                    Frame f = readFrame(in);
+                    JSONObject obj = f.payload.length == 0 ? new JSONObject()
+                        : new JSONObject(new String(f.payload, StandardCharsets.UTF_8));
+                    int ft = f.type;
+                    if (ft == FRAME_HELLO_OK) {
+                        try { compatProbeLatch.await(300, TimeUnit.MILLISECONDS); }
+                        catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                    }
+                    main.post(() -> { if (!closed) listener.onControlFrame(socketName, false, ft, obj); });
+                }
+            } catch (Exception e) {
+                String message = e.getMessage() == null
+                    ? com.termux.terminal.LumaLang.tr("后端连接失败", "Backend connection failed")
+                    : e.getMessage();
+                if (!closed && !message.equals(lastError)) {
+                    lastError = message;
+                    main.post(() -> { if (!closed) listener.onDisconnected(message); });
+                }
+            } finally {
+                disconnectSocket();
+            }
+            if (!closed) {
+                try { Thread.sleep(2000); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
+        }
+    }
+
+    private final class CompatControl {
+        final String sock;
+        final String tag;
+        final CountDownLatch latch;
+        final AtomicBoolean latchReleased = new AtomicBoolean();
+        final Object lock = new Object();
+        volatile LocalSocket ls;
+        volatile OutputStream out;
+
+        CompatControl(String sock, String tag, CountDownLatch latch) {
+            this.sock = sock;
+            this.tag = tag;
+            this.latch = latch;
+        }
+
+        private void releaseLatch() {
+            if (latch != null && latchReleased.compareAndSet(false, true)) latch.countDown();
+        }
+
+        void start() {
+            Thread t = new Thread(() -> {
+                try {
+                    LocalSocket current = connectSocket(sock);
+                    synchronized (lock) {
+                        if (closed) { current.close(); return; }
+                        ls = current;
+                        out = current.getOutputStream();
+                        compatControls.put(sock, this);
+                        JSONObject hello = new JSONObject()
+                            .put("token", token)
+                            .put("proto", 4)
+                            .put("abiId", abiId)
+                            .put("role", "control")
+                            .put("lang", com.termux.terminal.LumaLang.code());
+                        byte[] payload = hello.toString().getBytes(StandardCharsets.UTF_8);
+                        writeFrame(out, FRAME_HELLO, 0, payload, 0, payload.length);
+                    }
+                    InputStream in = current.getInputStream();
+                    while (!closed) {
+                        Frame f = readFrame(in);
+                        JSONObject obj = f.payload.length == 0 ? new JSONObject()
+                            : new JSONObject(new String(f.payload, StandardCharsets.UTF_8));
+                        if (f.type == FRAME_HELLO_OK && obj.optJSONArray("windows") != null && obj.optJSONArray("windows").length() == 0) {
+                            releaseLatch();
+                            break;
+                        }
+                        int ft = f.type;
+                        main.post(() -> { if (!closed) listener.onControlFrame(sock, true, ft, obj); });
+                        if (ft == FRAME_HELLO_OK) releaseLatch();
+                    }
+                } catch (Exception ignored) {
+                    removeEndpointAndStaleBinary(sock, tag);
+                } finally {
+                    releaseLatch();
+                    compatControls.remove(sock, this);
+                    close();
+                }
+            }, "LumaVtdCompat-" + tag);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void send(int type, byte[] payload) {
+            Thread t = new Thread(() -> {
+                synchronized (lock) {
+                    try {
+                        if (out != null) writeFrame(out, type, 0, payload, 0, payload.length);
+                    } catch (IOException ignored) {
+                        close();
+                    }
+                }
+            }, "LumaVtdCompatWrite");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        void close() {
+            synchronized (lock) {
+                LocalSocket c = ls;
+                ls = null;
+                out = null;
+                if (c != null) try { c.close(); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    Attachment openAttachment(String endpointSocket, boolean compatMode, String windowId, int attachGen,
+                              int cols, int rows, int cw, int ch, JSONObject appearance, AttachListener target) {
+        String targetSock = (endpointSocket == null || endpointSocket.isEmpty()) ? socketName : endpointSocket;
+        Attachment att = new Attachment(targetSock, compatMode, windowId, attachGen, cols, rows, cw, ch, appearance, target);
+        att.start();
+        return att;
+    }
+
+    final class Attachment implements AutoCloseable {
+        final String endpointSocket;
+        final boolean compatMode;
+        final String windowId;
+        final int attachGen;
+        private final int reqCols, reqRows, reqCw, reqCh;
+        private final JSONObject reqAppearance;
+        private final AttachListener target;
+        private final AtomicBoolean disposed = new AtomicBoolean();
+        private final Object writeLock = new Object();
+        private final ThreadPoolExecutor outExec = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(128), r -> { Thread t = new Thread(r, "LumaVtdIn"); t.setDaemon(true); return t; });
+        private volatile LocalSocket sock;
+        private volatile OutputStream out;
+        private volatile boolean liveInputEnabled;
+        private volatile long activeSnapPipe;
+        private final java.util.concurrent.atomic.AtomicInteger pipeOwners = new java.util.concurrent.atomic.AtomicInteger(0);
+        private final AtomicBoolean readerPipeReleased = new AtomicBoolean();
+        private final AtomicBoolean uiPipeReleased = new AtomicBoolean();
+
+        Attachment(String endpointSocket, boolean compatMode, String windowId, int attachGen,
+                   int cols, int rows, int cw, int ch, JSONObject appearance, AttachListener target) {
+            this.endpointSocket = endpointSocket;
+            this.compatMode = compatMode;
+            this.windowId = windowId;
+            this.attachGen = attachGen;
+            this.reqCols = cols;
+            this.reqRows = rows;
+            this.reqCw = cw;
+            this.reqCh = ch;
+            this.reqAppearance = appearance;
+            this.target = target;
+        }
+
+        void enableLiveInput() { liveInputEnabled = true; }
+
+        void releaseUiPipe() {
+            if (uiPipeReleased.compareAndSet(false, true)) decrementPipeOwner();
+        }
+
+        private void releaseReaderPipe() {
+            if (readerPipeReleased.compareAndSet(false, true)) decrementPipeOwner();
+        }
+
+        private void decrementPipeOwner() {
+            long p = activeSnapPipe;
+            if (p != 0 && pipeOwners.decrementAndGet() == 0) {
+                activeSnapPipe = 0;
+                GhosttyNative.snapStreamRelease(p);
+            }
+        }
+
+        boolean sendInput(byte[] data, int off, int len) {
+            if (disposed.get() || !liveInputEnabled || data == null || len <= 0) return false;
+            byte[] payload = new byte[4 + len];
+            putU32LE(payload, 0, attachGen);
+            System.arraycopy(data, off, payload, 4, len);
+            try {
+                outExec.execute(() -> writeRaw(FRAME_INPUT, payload));
+                return true;
+            } catch (RejectedExecutionException full) {
+                return false;
+            }
+        }
+
+        void sendResize(int cols, int rows, int cw, int ch) {
+            if (disposed.get()) return;
+            byte[] payload = new byte[12];
+            putU32LE(payload, 0, attachGen);
+            putU16LE(payload, 4, cols);
+            putU16LE(payload, 6, rows);
+            putU16LE(payload, 8, cw);
+            putU16LE(payload, 10, ch);
+            try { outExec.execute(() -> writeRaw(FRAME_RESIZE_REQ, payload)); }
+            catch (RejectedExecutionException ignored) {}
+        }
+
+        void sendAppearance(JSONObject appearance) {
+            if (disposed.get() || appearance == null) return;
+            byte[] payload = appearance.toString().getBytes(StandardCharsets.UTF_8);
+            try { outExec.execute(() -> writeRaw(FRAME_APPEARANCE_REQ, payload)); }
+            catch (RejectedExecutionException ignored) {}
+        }
+
+        void sendScroll(int scrollBack) {
+            if (disposed.get() || !liveInputEnabled) return;
+            byte[] payload = new byte[8];
+            putU32LE(payload, 0, attachGen);
+            putU32LE(payload, 4, Math.max(0, scrollBack));
+            try { outExec.execute(() -> writeRaw(FRAME_SCROLL_REQ, payload)); }
+            catch (RejectedExecutionException ignored) {}
+        }
+
+        private void writeRaw(int type, byte[] payload) {
+            synchronized (writeLock) {
+                OutputStream current = out;
+                if (current == null || disposed.get()) return;
+                try { writeFrame(current, type, 0, payload, 0, payload.length); }
+                catch (IOException ignored) { close(); }
+            }
+        }
+
+        void start() {
+            Thread reader = new Thread(this::runLoop, "LumaVtdAttach-" + windowId.substring(0, Math.min(6, windowId.length())));
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        private void runLoop() {
+            long snapPipe = 0;
+            try {
+                LocalSocket current = connectSocket(endpointSocket);
+                current.setSoTimeout(15000);
+                synchronized (writeLock) {
+                    if (disposed.get()) { current.close(); return; }
+                    sock = current;
+                    out = current.getOutputStream();
+                }
+                JSONObject hello = new JSONObject()
+                    .put("token", token)
+                    .put("proto", 4)
+                    .put("abiId", abiId)
+                    .put("role", "attach")
+                    .put("lang", com.termux.terminal.LumaLang.code());
+                byte[] hp = hello.toString().getBytes(StandardCharsets.UTF_8);
+                writeRaw(FRAME_HELLO, hp);
+                InputStream in = current.getInputStream();
+                Frame hf = readFrame(in);
+                if (hf.type != FRAME_HELLO_OK) throw new IOException("Unexpected VTD hello response");
+                JSONObject hobj = new JSONObject(new String(hf.payload, StandardCharsets.UTF_8));
+                boolean useCompat = compatMode || !hobj.optBoolean("abiMatch", false);
+
+                JSONObject req = new JSONObject()
+                    .put("id", windowId)
+                    .put("attachGen", attachGen)
+                    .put("cols", reqCols)
+                    .put("rows", reqRows)
+                    .put("cw", reqCw)
+                    .put("ch", reqCh);
+                if (reqAppearance != null) req.put("appearance", reqAppearance);
+                if (useCompat) req.put("compatMode", "vt_formatter");
+                writeRaw(FRAME_ATTACH, req.toString().getBytes(StandardCharsets.UTF_8));
+
+                Frame mf = readFrame(in);
+                if (mf.type == FRAME_ERROR) {
+                    JSONObject err = new JSONObject(new String(mf.payload, StandardCharsets.UTF_8));
+                    throw new IOException(err.optString("message", "VTD attach rejected"));
+                }
+                if (mf.type != FRAME_ATTACH_META) throw new IOException("Expected ATTACH_META");
+                JSONObject meta = new JSONObject(new String(mf.payload, StandardCharsets.UTF_8));
+                long expectedNext = meta.getLong("snapshotNext");
+                String snapMode = meta.optString("snapMode", "ghostsnp");
+
+                if ("ghostsnp".equals(snapMode)) {
+                    snapPipe = GhosttyNative.snapStreamCreate();
+                    if (snapPipe == 0) throw new IOException("Failed to create snapshot stream");
+                    activeSnapPipe = snapPipe;
+                    pipeOwners.set(2);
+                    boolean readyDispatched = false;
+                    try {
+                        while (!disposed.get()) {
+                            Frame sf = readFrame(in);
+                            if (sf.type == FRAME_SNAP_CHUNK) {
+                                int pushFlags = GhosttyNative.snapStreamPush(snapPipe, sf.payload, 0, sf.payload.length);
+                                if (pushFlags < 0) throw new IOException("Malformed GHOSTSNP stream: " + pushFlags);
+                                if ((pushFlags & 1) != 0 && !readyDispatched) {
+                                    readyDispatched = true;
+                                    final long p = snapPipe;
+                                    main.post(() -> {
+                                        if (disposed.get()) releaseUiPipe();
+                                        else target.onSnapshotReady(meta, p, this);
+                                    });
+                                } else if (readyDispatched) {
+                                    main.post(() -> { if (!disposed.get()) target.onSnapshotChunk(); });
+                                }
+                            } else if (sf.type == FRAME_SNAP_END) {
+                                if (!readyDispatched) throw new IOException("Snapshot ended before READY marker");
+                                main.post(() -> { if (!disposed.get()) target.onSnapshotEnd(attachGen); });
+                                break;
+                            } else if (sf.type == FRAME_ERROR) {
+                                JSONObject err = new JSONObject(new String(sf.payload, StandardCharsets.UTF_8));
+                                throw new IOException(err.optString("message", "Snapshot error"));
+                            } else {
+                                throw new IOException("Unexpected frame during snapshot: " + sf.type);
+                            }
+                        }
+                    } finally {
+                        if (!readyDispatched) releaseUiPipe();
+                        releaseReaderPipe();
+                        snapPipe = 0;
+                    }
+                } else {
+                    ByteArrayOutputStream vtBuf = new ByteArrayOutputStream();
+                    while (!disposed.get()) {
+                        Frame sf = readFrame(in);
+                        if (sf.type == FRAME_SNAP_CHUNK) {
+                            if (vtBuf.size() + sf.payload.length > MAX_INBOUND_FRAME)
+                                throw new IOException("Compat snapshot too large");
+                            vtBuf.write(sf.payload);
+                        } else if (sf.type == FRAME_SNAP_END) {
+                            byte[] bytes = vtBuf.toByteArray();
+                            main.post(() -> { if (!disposed.get()) target.onCompatVtSnapshot(meta, bytes, this); });
+                            break;
+                        } else if (sf.type == FRAME_ERROR) {
+                            JSONObject err = new JSONObject(new String(sf.payload, StandardCharsets.UTF_8));
+                            throw new IOException(err.optString("message", "Compat snapshot error"));
+                        }
+                    }
+                }
+
+                current.setSoTimeout(0);
+                while (!disposed.get()) {
+                    Frame ef = readFrame(in);
+                    if (ef.type == FRAME_STREAM_EVT) {
+                        if (ef.payload.length < 13) throw new IOException("Truncated STREAM_EVT");
+                        int evtGen = readI32LE(ef.payload, 0);
+                        if (evtGen != attachGen) continue;
+                        long startSeq = readU64LE(ef.payload, 4);
+                        int kind = ef.payload[12] & 0xff;
+                        if (startSeq != expectedNext) {
+                            main.post(() -> { if (!disposed.get()) target.onResnapshotNeeded(attachGen, "seq_gap"); });
+                            return;
+                        }
+                        if (kind == EVT_BYTES) {
+                            int bodyLen = ef.payload.length - 13;
+                            expectedNext += bodyLen;
+                            if (bodyLen > 0) {
+                                byte[] data = Arrays.copyOfRange(ef.payload, 13, ef.payload.length);
+                                main.post(() -> { if (!disposed.get()) target.onBytes(attachGen, data); });
+                            }
+                        } else if (kind == EVT_RESIZE_APPLIED && ef.payload.length >= 21) {
+                            expectedNext += 1;
+                            int c = readU16LE(ef.payload, 13);
+                            int r = readU16LE(ef.payload, 15);
+                            int cw = readU16LE(ef.payload, 17);
+                            int ch = readU16LE(ef.payload, 19);
+                            main.post(() -> { if (!disposed.get()) target.onResizeApplied(attachGen, c, r, cw, ch); });
+                        } else if (kind == EVT_APPEARANCE_APPLIED && ef.payload.length >= 22) {
+                            expectedNext += 1;
+                            int fg = readI32LE(ef.payload, 13);
+                            int bg = readI32LE(ef.payload, 17);
+                            boolean dark = ef.payload[21] != 0;
+                            main.post(() -> { if (!disposed.get()) target.onAppearanceApplied(attachGen, fg, bg, dark); });
+                        } else if (kind == EVT_EXIT && ef.payload.length >= 17) {
+                            expectedNext += 1;
+                            int code = readI32LE(ef.payload, 13);
+                            main.post(() -> { if (!disposed.get()) target.onExit(attachGen, code); });
+                        }
+                    } else if (ef.type == FRAME_RESNAP_REQUIRED) {
+                        JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
+                        String reason = obj.optString("reason", "resnap");
+                        main.post(() -> { if (!disposed.get()) target.onResnapshotNeeded(attachGen, reason); });
+                        return;
+                    } else if (ef.type == FRAME_ERROR) {
+                        JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
+                        String msg = obj.optString("message", "VTD stream error");
+                        main.post(() -> { if (!disposed.get()) target.onError(attachGen, msg); });
+                        return;
+                    }
+                }
+            } catch (Exception e) {
+                if (!disposed.get()) {
+                    String msg = e.getMessage() == null ? "VTD connection closed" : e.getMessage();
+                    main.post(() -> { if (!disposed.get()) target.onError(attachGen, msg); });
+                }
+            } finally {
+                if (snapPipe != 0) {
+                    releaseUiPipe();
+                    releaseReaderPipe();
+                }
+                close();
+            }
+        }
+
+        @Override public void close() {
+            if (!disposed.compareAndSet(false, true)) return;
+            liveInputEnabled = false;
+            synchronized (writeLock) {
+                LocalSocket c = sock;
+                sock = null;
+                out = null;
+                if (c != null) try { c.close(); } catch (IOException ignored) {}
+            }
+            outExec.shutdownNow();
+        }
+    }
+
+    private void disconnectSocket() {
+        LocalSocket current;
+        synchronized (outputLock) {
+            current = socket;
+            socket = null;
+            output = null;
+        }
+        writer.getQueue().clear();
+        if (current != null) try { current.close(); } catch (IOException ignored) {}
+    }
+
+    @Override public void close() {
+        closed = true;
+        disconnectSocket();
+        for (CompatControl c : new ArrayList<>(compatControls.values())) c.close();
+        compatControls.clear();
+        writer.shutdownNow();
+    }
+}

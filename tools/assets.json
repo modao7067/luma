@@ -331,14 +331,6 @@
     "bytes": 4147,
     "sha256": "176d858ceaf8e04f94a8176ce4138e3182f183f529e658bf65291f76d14ffa6b"
   },
-  "backend/root/daemon.py": {
-    "bytes": 21998,
-    "sha256": "043083934a6b50b19abc54ab2898650b0c76fc77d8de04ea235ebd973a4526ad"
-  },
-  "backend/root/mode_state.py": {
-    "bytes": 14480,
-    "sha256": "54b1340315d8e090599e0a83f65530cf7f53ba4ee797c3eb063b37ac90d606be"
-  },
   "runtime/noroot/src/main/assets/JetBrainsMono-NerdFont-OFL.txt": {
     "bytes": 4399,
     "sha256": "30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad"
@@ -2439,6 +2431,10 @@
     "bytes": 83880,
     "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
+  "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
+    "bytes": 2024976,
+    "sha256": "9357ca092719dcd094329856c887379ecc5e2c7876e5faaeec36603276666839"
+  },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
     "bytes": 11128,
     "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
@@ -2448,7 +2444,15 @@
     "sha256": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-    "bytes": 11284464,
-    "sha256": "a7c9b402788e3d26ed775230d1adbfa787d75f84a2fb2b8c81a69db91862e1f3"
+    "bytes": 11334624,
+    "sha256": "c8ce1eb830e838b17194afc0f13aa7bb35b700987492e1ee4fc710366dd4fb68"
+  },
+  "backend/root/daemon.py": {
+    "bytes": 21998,
+    "sha256": "043083934a6b50b19abc54ab2898650b0c76fc77d8de04ea235ebd973a4526ad"
+  },
+  "backend/root/mode_state.py": {
+    "bytes": 14480,
+    "sha256": "54b1340315d8e090599e0a83f65530cf7f53ba4ee797c3eb063b37ac90d606be"
   }
 }

@@ -43,6 +43,7 @@ ORIGIN_RULES = [
     ('runtime/noroot/src/main/assets/native-sources/*.tgz', 'fetch:native-src', 'tools/fetch-native-sources.py (unmodified upstream talloc-2.4.3 source)'),
     ('runtime/noroot/src/main/assets/pnpm/*', 'fetch:pnpm', 'tools/fetch-pnpm.py (pnpm + @pnpm/exe.linux-arm64 from the npm registry)'),
     ('*/libluma_vt_jni.so', 'build:ghostty', 'shared/terminal-ghostty/build-native.py'),
+    ('*/libluma_vtd.so', 'build:ghostty', 'shared/terminal-ghostty/build-native.py'),
     ('*/libproot_exec.so', 'build:proot', 'tools/build-native-proot.py'),
     ('*/libproot_loader.so', 'build:proot', 'tools/build-native-proot.py'),
     ('*/libluma_compute.so', 'build:compute', 'runtime/noroot/scripts/build-compute-check.sh'),

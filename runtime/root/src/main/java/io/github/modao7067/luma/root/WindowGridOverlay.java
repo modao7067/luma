@@ -371,9 +371,11 @@ final class WindowGridOverlay extends FrameLayout {
         private final SquareFrame square;
         private final TerminalLiveThumbnailView surface;
         private final TextView endedBadge;
+        private final TextView statusPill;
         private final TextView nameView;
         private final float radius;
         private Boolean appliedCurrentStyle;
+        private int appliedPillState = -1;
 
         Tile(Context context, TerminalSession session, boolean isCurrent) {
             super(context);
@@ -404,6 +406,19 @@ final class WindowGridOverlay extends FrameLayout {
             endedBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
             endedBadge.setBackground(LumaUi.roundedRect(0xb81a1a19, dp(10), keyStrokePx(), 0x26ffffff));
             square.addView(endedBadge, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+            statusPill = new TextView(context);
+            statusPill.setTextColor(LumaUi.TEXT_PRIMARY);
+            statusPill.setTextSize(10.5f);
+            statusPill.setTypeface(LumaUi.MEDIUM);
+            statusPill.setSingleLine(true);
+            statusPill.setIncludeFontPadding(false);
+            statusPill.setEllipsize(TextUtils.TruncateAt.END);
+            statusPill.setPadding(dp(8), dp(4), dp(8), dp(4));
+            statusPill.setVisibility(View.GONE);
+            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+            pillLp.setMargins(dp(7), 0, dp(7), dp(7));
+            square.addView(statusPill, pillLp);
 
             ImageButton closeBtn = new ImageButton(context);
             closeBtn.setImageDrawable(new ToolbarIcon(ToolbarIcon.Kind.CLOSE));
@@ -460,9 +475,10 @@ final class WindowGridOverlay extends FrameLayout {
             nameView.setText(RootTerminalHeader.label(session));
             nameView.setTextColor(isCurrent ? LumaUi.ACCENT : running ? LumaUi.TEXT_PRIMARY : LumaUi.TEXT_MUTED);
             dot.setActivityActive(active && open);
-            dot.showSession(session);
+            dot.showSession(session, session.getProgramStatusKind(), session.getProgramStatusMessage());
             endedBadge.setVisibility(running ? View.GONE : View.VISIBLE);
             surface.setAlpha(running ? 1f : 0.48f);
+            refreshStatusPill(running);
             if (appliedCurrentStyle == null || appliedCurrentStyle != isCurrent) {
                 appliedCurrentStyle = isCurrent;
                 int stroke = isCurrent ? dp(1.8f) : keyStrokePx();
@@ -470,6 +486,55 @@ final class WindowGridOverlay extends FrameLayout {
                 square.setForeground(LumaUi.rippleSurface(Color.TRANSPARENT, 0x20ffffff, radius, stroke, strokeColor));
             }
             surface.requestRepaint();
+        }
+
+        private void refreshStatusPill(boolean running) {
+            if (!running) {
+                statusPill.setVisibility(View.GONE);
+                return;
+            }
+            int cmd = session.getCommandState();
+            int kind = session.getProgramStatusKind();
+            int progress = session.getProgramStatusProgress();
+            String msg = session.getProgramStatusMessage();
+            String text = formatStatusPill(cmd, kind, progress, msg);
+            if (text == null) {
+                statusPill.setVisibility(View.GONE);
+                return;
+            }
+            statusPill.setText(text);
+            statusPill.setVisibility(View.VISIBLE);
+            if (appliedPillState != cmd) {
+                appliedPillState = cmd;
+                int fill = cmd == TerminalSession.COMMAND_BLOCKED ? 0xd9261712
+                    : cmd == TerminalSession.COMMAND_FAILED ? 0xd4221313 : 0xc8141413;
+                int border = cmd == TerminalSession.COMMAND_BLOCKED ? 0x99d97757
+                    : cmd == TerminalSession.COMMAND_SUCCESS ? 0x669fdf91
+                    : cmd == TerminalSession.COMMAND_FAILED ? 0x77f87171 : 0x33ffffff;
+                int fg = cmd == TerminalSession.COMMAND_BLOCKED ? LumaUi.BRAND_ACTIVE
+                    : cmd == TerminalSession.COMMAND_FAILED ? LumaUi.DANGER : LumaUi.TEXT_PRIMARY;
+                statusPill.setTextColor(fg);
+                statusPill.setBackground(LumaUi.roundedRect(fill, dp(8), keyStrokePx(), border));
+            }
+        }
+
+        private String formatStatusPill(int cmd, int kind, int progress, String msg) {
+            String clean = msg == null ? "" : msg.trim();
+            if (cmd == TerminalSession.COMMAND_BLOCKED) {
+                String prefix = kind == TerminalSession.STATUS_KIND_PERMISSION
+                    ? com.termux.terminal.LumaLang.tr("审批", "Approve")
+                    : kind == TerminalSession.STATUS_KIND_QUESTION
+                        ? com.termux.terminal.LumaLang.tr("提问", "Question")
+                        : kind == TerminalSession.STATUS_KIND_AUTH
+                            ? com.termux.terminal.LumaLang.tr("登录", "Auth")
+                            : com.termux.terminal.LumaLang.tr("待确认", "Waiting");
+                return clean.isEmpty() ? prefix : (prefix + " · " + clean);
+            }
+            if (cmd == TerminalSession.COMMAND_RUNNING && progress >= 0) {
+                String pct = progress + "%";
+                return clean.isEmpty() ? pct : (pct + " · " + clean);
+            }
+            return clean.isEmpty() ? null : clean;
         }
 
         void release() {

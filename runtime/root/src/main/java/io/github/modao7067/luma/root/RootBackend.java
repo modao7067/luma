@@ -17,6 +17,7 @@ final class RootBackend implements AutoCloseable {
     interface Listener {
         void onEvent(JSONObject event);
         void onDisconnected(String message);
+        default void onProbeFinished() {}
     }
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Listener listener;
@@ -55,6 +56,36 @@ final class RootBackend implements AutoCloseable {
 
     void start() {
         Thread thread=new Thread(this::connectLoop,"LumaRootBackend");thread.setDaemon(true);thread.start();
+    }
+    void startExistingOnly() {
+        bootstrapAllowed=false;
+        Thread thread=new Thread(this::connectExistingLoop,"LumaRootLegacyProbe");thread.setDaemon(true);thread.start();
+    }
+    private void connectExistingLoop() {
+        LocalSocket current=null;
+        boolean probeNotified=false;
+        try {
+            current=connect();
+            synchronized(outputLock){
+                if(closed){current.close();return;}
+                socket=current;
+                output=new BufferedWriter(new OutputStreamWriter(current.getOutputStream(),StandardCharsets.UTF_8));
+                write(new JSONObject().put("op","hello").put("token",token).put("lang",com.termux.terminal.LumaLang.code()));
+            }
+            try(BufferedReader input=new BufferedReader(new InputStreamReader(current.getInputStream(),StandardCharsets.UTF_8))) {
+                String line;
+                while(!closed && (line=input.readLine())!=null) {
+                    if(line.length()>128*1024)break;
+                    JSONObject event=new JSONObject(line);
+                    deliver(()->listener.onEvent(event));
+                    if(!probeNotified){probeNotified=true;deliver(listener::onProbeFinished);}
+                }
+            }
+        } catch(Exception ignored) {
+        } finally {
+            if(!probeNotified)deliver(listener::onProbeFinished);
+            disconnectSocket();
+        }
     }
     void retryStartup(){bootstrapAllowed=true;disconnectSocket();}
 

@@ -55,6 +55,8 @@ public abstract class TerminalEmulator {
     public abstract int getViewportTopRow();
     public abstract void setViewportTopRow(int topRow);
     public abstract void scrollViewportBottom();
+    public boolean hasPendingViewportRestore() { return false; }
+    public boolean consumeViewportRestored() { return false; }
     public abstract int getViewportHistoryRows();
     public abstract int getViewportTotalRows();
     public abstract String getViewportText(int topRow);

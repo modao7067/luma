@@ -853,6 +853,14 @@ public final class TerminalView extends View {
     /** Process scroll logic without triggering invalidation. */
     private void onScreenUpdatedInternal(boolean skipScrolling) {
         if (mEmulator.usesNativeViewport()) {
+            if (mEmulator.hasPendingViewportRestore()) {
+                mFollowBottom = false;
+            }
+            if (mEmulator.consumeViewportRestored()) {
+                int history = mEmulator.getViewportHistoryRows();
+                mTopRow = Math.max(-history, Math.min(0, mEmulator.getViewportTopRow()));
+                mFollowBottom = mTopRow == 0;
+            }
             // The native engine owns the viewport anchor. While the user is at the bottom, follow new
             // output even if the engine kept an absolute top-row offset from an empty/short screen.
             if (mFollowBottom && !mEmulator.isAlternateBufferActive()) {
@@ -1139,6 +1147,7 @@ public final class TerminalView extends View {
                     mTopRow = Math.max(-mEmulator.getViewportHistoryRows(),
                         Math.min(0, mEmulator.getViewportTopRow()));
                     mFollowBottom = mTopRow == 0;
+                    if (mTermSession != null) mTermSession.notifyViewportScroll(mTopRow);
                     if (!awakenScrollBars()) invalidate();
                     if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
                 }
@@ -1796,6 +1805,7 @@ public final class TerminalView extends View {
         if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)
                 || (int) mRenderer.getFontWidth() != mEmulator.getCellWidthPixels()
                 || mRenderer.getFontLineSpacing() != mEmulator.getCellHeightPixels()) {
+            boolean emulatorWasNull = (mEmulator == null);
             mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
             mEmulator = mTermSession.getEmulator();
             if(mEmulator==null)return;
@@ -1807,9 +1817,19 @@ public final class TerminalView extends View {
                 mTerminalCursorBlinkerRunnable.setEmulator(mEmulator);
 
             if (mEmulator != null && mEmulator.usesNativeViewport()) {
-                mEmulator.setViewportTopRow(oldTopRow);
-                int history = mEmulator.getViewportHistoryRows();
-                mTopRow = Math.max(-history, Math.min(0, mEmulator.getViewportTopRow()));
+                if (mEmulator.hasPendingViewportRestore()) {
+                    int history = mEmulator.getViewportHistoryRows();
+                    mTopRow = Math.max(-history, Math.min(0, mEmulator.getViewportTopRow()));
+                    mFollowBottom = false;
+                } else if (emulatorWasNull) {
+                    int history = mEmulator.getViewportHistoryRows();
+                    mTopRow = Math.max(-history, Math.min(0, mEmulator.getViewportTopRow()));
+                    mFollowBottom = mTopRow == 0;
+                } else {
+                    mEmulator.setViewportTopRow(oldTopRow);
+                    int history = mEmulator.getViewportHistoryRows();
+                    mTopRow = Math.max(-history, Math.min(0, mEmulator.getViewportTopRow()));
+                }
             } else {
                 mTopRow = 0;
             }
@@ -1912,6 +1932,7 @@ public final class TerminalView extends View {
             mTopRow = Math.max(-mEmulator.getViewportHistoryRows(), Math.min(0, mEmulator.getViewportTopRow()));
             mFollowBottom = true;
             mScrollRemainder = 0;
+            if (mTermSession != null) mTermSession.notifyViewportScroll(mTopRow);
             invalidate();
             if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
             return;
@@ -1920,6 +1941,7 @@ public final class TerminalView extends View {
         mTopRow = 0;
         mFollowBottom = true;
         mScrollRemainder = 0;
+        if (mTermSession != null) mTermSession.notifyViewportScroll(0);
         invalidate();
         if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
     }
@@ -1935,6 +1957,7 @@ public final class TerminalView extends View {
             this.mTopRow = mTopRow;
             mFollowBottom = mTopRow == 0;
         }
+        if (mTermSession != null) mTermSession.notifyViewportScroll(this.mTopRow);
     }
 
 

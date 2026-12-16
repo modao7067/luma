@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 COMMAND_DESCRIPTION = """Build the pinned Android ARM64 Ghostty core and Luma JNI; no network or App installation."""
 from pathlib import Path
-import argparse, os, shutil, subprocess
+import argparse, hashlib, os, shutil, struct, subprocess
 
 HERE=Path(__file__).resolve().parent
+REPO=HERE.parents[1]
+GHOSTTY_COMMIT='0e6afb2600d4'
+VTD_PROTO_VERSION=4
+VTD_PROTO_REV=2
 parser=argparse.ArgumentParser(description=COMMAND_DESCRIPTION)
 parser.add_argument('--source',type=Path,required=True,help='Clean Ghostty 0e6afb2600d4 source (with offline Zig dependencies)')
 parser.add_argument('--zig',type=Path,required=True,help='Zig 0.16.0 executable')
@@ -17,10 +21,13 @@ zig=args.zig.resolve();ndk=args.ndk.resolve()
 version=subprocess.check_output([str(zig),'version'],text=True).strip()
 if version != '0.16.0':parser.error('This adapter requires Zig 0.16.0, got '+version)
 if not (ORIGINAL/'src/lib_vt.zig').is_file():parser.error('Missing Ghostty source')
+patch_file=HERE/'patches/scrollclear-e257bb4-functional-backport.patch'
+abi_hash=hashlib.sha256(f'{GHOSTTY_COMMIT}:v{VTD_PROTO_VERSION}.{VTD_PROTO_REV}:'.encode()+patch_file.read_bytes()).hexdigest()[:8]
+ABI_ID=f'{GHOSTTY_COMMIT}-{abi_hash}'
 BUILD.mkdir(parents=True,exist_ok=True)
 if not SRC.exists():shutil.copytree(ORIGINAL,SRC,ignore=shutil.ignore_patterns('.zig-cache','zig-out','.git','result','result-*'))
 shutil.copy2(ORIGINAL/'src/terminal/Screen.zig',SRC/'src/terminal/Screen.zig')
-subprocess.run(['patch','--batch','-p1','-i',str(HERE/'patches/scrollclear-e257bb4-functional-backport.patch')],cwd=SRC,check=True)
+subprocess.run(['patch','--batch','-p1','-i',str(patch_file)],cwd=SRC,check=True)
 shutil.copy2(HERE/'zig/luma.zig',SRC/'src/terminal/c/luma.zig')
 exports={'checkpoint':'luma_ghostty_checkpoint','keyboardCheckpoint':'luma_ghostty_keyboard_checkpoint','keyboardRestore':'luma_ghostty_keyboard_restore','animationTick':'luma_ghostty_animation_tick','enableInlineImages':'luma_ghostty_inline_enable','addInlineImage':'luma_ghostty_inline_add','selectionValid':'luma_ghostty_selection_valid','touchCompression':'luma_ghostty_compression_touch','stateFlags':'luma_ghostty_state_flags','readColors':'luma_ghostty_read_colors','colorScheme':'luma_ghostty_color_scheme'}
 f=SRC/'src/terminal/c/main.zig';s=(ORIGINAL/'src/terminal/c/main.zig').read_text()
@@ -59,6 +66,28 @@ sysroot=sysroots[0];crt=sysroot/'usr/lib/aarch64-linux-android/29'
 libc=BUILD/'libc-android-29.txt'
 libc.write_text('include_dir='+str(sysroot/'usr/include')+'\nsys_include_dir='+str(sysroot/'usr/include/aarch64-linux-android')+'\ncc_dir='+str(crt)+'\ncrt_dir='+str(crt)+'\nmsvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=\n')
 out=BUILD/'out/libluma_vt_jni.so';out.parent.mkdir(exist_ok=True)
-subprocess.run([str(zig),'build-lib','-dynamic','-lc','-ljnigraphics','-O','ReleaseSafe','-target','aarch64-linux-android','-z','max-page-size=16384','--libc',str(libc),'-I',str(BUILD/'ghostty/include'),'-I',str(sysroot/'usr/include'),'-L',str(crt),'-femit-bin='+str(out),str(HERE/'jni/luma_vt_jni.c'),str(BUILD/'ghostty/lib/libghostty-vt.a')],env=env,check=True)
-package=HERE/'jniLibs/arm64-v8a/libluma_vt_jni.so';package.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(out,package)
+subprocess.run([str(zig),'build-lib','-dynamic','-lc','-ljnigraphics','-O','ReleaseSafe','-target','aarch64-linux-android','-z','max-page-size=16384','--libc',str(libc),f'-DLUMA_VTD_ABI_ID="{ABI_ID}"','-I',str(BUILD/'ghostty/include'),'-I',str(sysroot/'usr/include'),'-L',str(crt),'-femit-bin='+str(out),str(HERE/'jni/luma_vt_jni.c'),str(BUILD/'ghostty/lib/libghostty-vt.a')],env=env,check=True)
+package=HERE/'jniLibs/arm64-v8a/libluma_vt_jni.so';package.parent.mkdir(parents=True,exist_ok=True);tmp_jni=package.with_suffix('.so.tmp');shutil.copy2(out,tmp_jni);os.replace(tmp_jni,package)
 print('Built and staged',package)
+
+vtd_src=REPO/'backend/root/luma_vtd.c'
+if vtd_src.is_file():
+ vtd_prefix=BUILD/'ghostty-musl'
+ subprocess.run([str(zig),'build','-Demit-lib-vt','-Doptimize=ReleaseFast','-Dtarget=aarch64-linux-musl','--prefix',str(vtd_prefix)],cwd=SRC,env=env,check=True)
+ vtd_out=BUILD/'out/libluma_vtd.so'
+ subprocess.run([str(zig),'cc','-target','aarch64-linux-musl','-O2','-fPIE','-Wl,-z,max-page-size=16384','-Wl,-z,noexecstack','-Wl,--gc-sections','-Wl,-s',f'-DLUMA_VTD_ABI_ID="{ABI_ID}"','-I',str(vtd_prefix/'include'),str(vtd_src),str(vtd_prefix/'lib/libghostty-vt.a'),'-o',str(vtd_out)],env=env,check=True)
+ data=vtd_out.read_bytes()
+ if len(data)<0x40 or data[:4]!=b'\x7fELF' or data[4]!=2 or data[5]!=1 or struct.unpack_from('<HH',data,16)!=(3,183):raise SystemExit('libluma_vtd.so must be AArch64 ELF64 PIE')
+ phoff=struct.unpack_from('<Q',data,32)[0];phentsize,phnum=struct.unpack_from('<HH',data,54)
+ loads=0
+ for i in range(phnum):
+  p_type,p_flags,_off,_va,_pa,_fs,_ms,p_align=struct.unpack_from('<IIQQQQQQ',data,phoff+i*phentsize)
+  if p_type==3:raise SystemExit('libluma_vtd.so must be statically linked')
+  if p_type==1:
+   loads+=1
+   if p_align<0x4000:raise SystemExit('libluma_vtd.so PT_LOAD align < 16KB')
+  if p_type==0x6474E551 and (p_flags&1):raise SystemExit('libluma_vtd.so GNU_STACK executable')
+ if loads==0:raise SystemExit('libluma_vtd.so has no PT_LOAD')
+ vtd_pkg=REPO/'runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so'
+ vtd_pkg.parent.mkdir(parents=True,exist_ok=True);tmp_vtd=vtd_pkg.with_suffix('.so.tmp');shutil.copy2(vtd_out,tmp_vtd);os.chmod(tmp_vtd,0o755);os.replace(tmp_vtd,vtd_pkg)
+ print('Built and staged',vtd_pkg,'abi',ABI_ID)

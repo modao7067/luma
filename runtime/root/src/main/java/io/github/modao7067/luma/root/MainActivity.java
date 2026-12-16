@@ -85,6 +85,7 @@ public final class MainActivity extends Activity {
                 public void onScreenChanged(TerminalSession session) {
                     TerminalView view = terminalViews.get(session);
                     if (view != null) view.onScreenUpdated();
+                    if (terminalHeader != null) terminalHeader.onSessionOutput(session);
                     if (windowOverlay != null) windowOverlay.onSessionOutput(session);
                     if (session == displayedSession()) scheduleBackdropUpdate();
                 }
@@ -431,6 +432,7 @@ public final class MainActivity extends Activity {
             terminal.setTerminalCursorBlinkerState(false, true);
             terminal.setVisibility(View.GONE);
         }
+        service.flushViewportScrollStates();
         service.selectSession(session);
         TerminalView selected = terminalViews.get(session);
         if (selected == null) {
@@ -863,6 +865,7 @@ public final class MainActivity extends Activity {
         if(managedWorkspace())openManagedTerminalIfReady();
         syncForegroundTerminal();
         syncClipboardForeground();
+        if (terminalHeader != null) terminalHeader.setActivityActive(true);
         if (windowOverlay != null) windowOverlay.setActivityActive(true);
         updateTitle();
         if (cursorTrail != null) {
@@ -881,7 +884,9 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         syncClipboardForeground();
+        if (service != null) service.flushViewportScrollStates();
         if (cursorTrail != null) cursorTrail.setActive(false);
+        if (terminalHeader != null) terminalHeader.setActivityActive(false);
         if (windowOverlay != null) windowOverlay.setActivityActive(false);
         if (extraKeys != null) extraKeys.cancelPendingPresses();
         if (terminal != null) terminal.setTerminalCursorBlinkerState(false, true);

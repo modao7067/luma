@@ -67,4 +67,15 @@ public final class GhosttyNative {
     public static native long[] memoryUsage(long handle);
     public static native long compressionActivity(long handle);
     public static native int compressStep(long handle);
+    public static native String abiId();
+    public static native long snapStreamCreate();
+    public static native int snapStreamPush(long pipeHandle, byte[] data, int offset, int length);
+    public static native boolean snapStreamHasNextStep(long pipeHandle);
+    public static native void snapStreamRelease(long pipeHandle);
+    public static native void setSuppressPtyReplies(long handle, boolean suppress);
+    public static native int restoreSnapshotReady(long handle, long pipeHandle, boolean suppressReplies);
+    public static native long restoreSnapshotStep(long handle);
+    public static native void cancelSnapshot(long handle);
+    public static native int applyVtCompatSnapshot(long handle, byte[] vtBytes, boolean suppressReplies);
+    public static native void applyAppearance(long handle, int fg, int bg);
 }

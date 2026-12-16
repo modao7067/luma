@@ -100,6 +100,16 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return rc;
     }
 
+    public void syncRestoredDimensions(int cols, int rows) {
+        this.cols = cols;
+        this.rows = rows;
+        this.buffer = null;
+        cells = new int[0];
+        clusters = new int[0];
+        paletteValid = false;
+        atBottom = true;
+    }
+
     public int paste(byte[] text, boolean allowUnsafe) {
         if (handle == 0) return -1;
         jniCalls++;

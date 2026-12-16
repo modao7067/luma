@@ -20,6 +20,13 @@
 #include <ghostty/vt/key/encoder.h>
 #include <ghostty/vt/key/event.h>
 
+#ifndef LUMA_VTD_ABI_ID
+#define LUMA_VTD_ABI_ID "0e6afb2600d4-dev"
+#endif
+
+typedef struct SnapPipe SnapPipe;
+static void snap_pipe_release_ptr(SnapPipe *pipe);
+
 static int frame_directory_fd=-1;
 static char frame_directory[PATH_MAX];
 
@@ -100,6 +107,18 @@ int luma_open_frame_file(const uint8_t *path,size_t len) {
 #define PASTE_OUT_CAP (PASTE_MAX_BYTES + 16u)
 #define GRAPHEME_CAP 4096u
 #define MAX_HANDLES 64
+#define MAX_STATUS_RECS 64
+
+typedef struct {
+    char id[129];
+    char app[65];
+    char title[129];
+    char msg[193];
+    GhosttyProgramStatusState state;
+    GhosttyProgramStatusKind kind;
+    int8_t progress;
+    uint64_t seq;
+} LumaStatusRec;
 
 typedef struct {
     GhosttyTerminal terminal;
@@ -132,8 +151,17 @@ typedef struct {
     bool hold_ignored;
     uint64_t hold_deadline_ms;
     GhosttyTerminalScrollbar hold_bar;
-    int metadata_events[14];
+    int metadata_events[16];
     size_t metadata_count;
+    LumaStatusRec status_recs[MAX_STATUS_RECS];
+    size_t status_rec_count;
+    uint64_t status_seq;
+    bool prog_active;
+    int prog_state;
+    int prog_kind;
+    int prog_progress;
+    char prog_msg[193];
+    char prog_app[65];
     uint8_t *clipboard;
     size_t clipboard_len;
     uint8_t *iterm_data;
@@ -150,6 +178,10 @@ typedef struct {
     bool paste_failed;
     GhosttyKeyEncoder key_encoder;
     GhosttyKeyEvent key_event;
+    bool suppress_pty_replies;
+    bool suppress_side_effects;
+    GhosttySnapshotDecoder snap_decoder;
+    SnapPipe *snap_pipe;
 } LumaVT;
 
 typedef struct {
@@ -252,6 +284,7 @@ static void on_write_pty(GhosttyTerminal terminal, void *userdata, const uint8_t
     (void)terminal;
     LumaVT *vt = (LumaVT *)userdata;
     if (vt->paste_active) { append_paste(vt, data, len); return; }
+    if (vt->suppress_pty_replies) return;
     append_reply(vt, data, len);
 }
 
@@ -291,7 +324,7 @@ static uint64_t monotonic_ms(void) {
 }
 
 static void queue_event(LumaVT *vt, int kind, int value) {
-    if (kind < 1 || kind > 6) return;
+    if (kind < 1 || kind > 7) return;
     for (size_t i = 0; i < vt->metadata_count;) {
         if (vt->metadata_events[i] != kind ||
             (kind == 4 && value >= 0 && vt->metadata_events[i + 1] < 0)) { i += 2; continue; }
@@ -299,8 +332,201 @@ static void queue_event(LumaVT *vt, int kind, int value) {
             (vt->metadata_count - i - 2) * sizeof(vt->metadata_events[0]));
         vt->metadata_count -= 2;
     }
+    if (vt->metadata_count + 2 > sizeof(vt->metadata_events) / sizeof(vt->metadata_events[0])) return;
     vt->metadata_events[vt->metadata_count++] = kind;
     vt->metadata_events[vt->metadata_count++] = value;
+}
+
+static void sanitize_status_utf8(const uint8_t *src, size_t src_len, char *dst, size_t dst_cap) {
+    if (dst_cap == 0) return;
+    size_t out = 0, i = 0;
+    bool prev_space = true;
+    while (i < src_len && out + 1 < dst_cap) {
+        uint8_t b = src[i];
+        if (b < 0x80) {
+            i++;
+            if (b == '\r' || b == '\n' || b == '\t' || b == ' ') {
+                if (!prev_space && out + 1 < dst_cap) { dst[out++] = ' '; prev_space = true; }
+            } else if (b >= 0x20 && b != 0x7f) {
+                dst[out++] = (char)b;
+                prev_space = false;
+            }
+            continue;
+        }
+        size_t clen = 0;
+        uint32_t cp = 0;
+        if ((b & 0xe0) == 0xc0 && i + 1 < src_len && (src[i + 1] & 0xc0) == 0x80) {
+            clen = 2;
+            cp = ((uint32_t)(b & 0x1f) << 6) | (uint32_t)(src[i + 1] & 0x3f);
+            if (cp < 0x80) { i++; continue; }
+        } else if ((b & 0xf0) == 0xe0 && i + 2 < src_len &&
+                   (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80) {
+            clen = 3;
+            cp = ((uint32_t)(b & 0x0f) << 12) | ((uint32_t)(src[i + 1] & 0x3f) << 6) |
+                 (uint32_t)(src[i + 2] & 0x3f);
+            if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) { i++; continue; }
+        } else if ((b & 0xf8) == 0xf0 && i + 3 < src_len &&
+                   (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80 &&
+                   (src[i + 3] & 0xc0) == 0x80) {
+            clen = 4;
+            cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(src[i + 1] & 0x3f) << 12) |
+                 ((uint32_t)(src[i + 2] & 0x3f) << 6) | (uint32_t)(src[i + 3] & 0x3f);
+            if (cp < 0x10000 || cp > 0x10ffff) { i++; continue; }
+        } else {
+            i++;
+            continue;
+        }
+        bool invisible = (cp >= 0x0080 && cp <= 0x009f) || cp == 0x061c ||
+                         cp == 0x200e || cp == 0x200f || cp == 0xfeff ||
+                         (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+        if (!invisible) {
+            if (out + clen >= dst_cap) break;
+            memcpy(dst + out, src + i, clen);
+            out += clen;
+            prev_space = false;
+        }
+        i += clen;
+    }
+    while (out > 0 && dst[out - 1] == ' ') out--;
+    dst[out] = '\0';
+}
+
+static const char *luma_resolve_app(const LumaVT *vt, const LumaStatusRec *rec) {
+    if (rec->app[0]) return rec->app;
+    char probe[129];
+    snprintf(probe, sizeof(probe), "%s", rec->id);
+    while (probe[0]) {
+        char *slash = strrchr(probe, '/');
+        if (slash) *slash = '\0';
+        else probe[0] = '\0';
+        for (size_t i = 0; i < vt->status_rec_count; i++) {
+            if (strcmp(vt->status_recs[i].id, probe) == 0 && vt->status_recs[i].app[0]) {
+                return vt->status_recs[i].app;
+            }
+        }
+    }
+    return "";
+}
+
+static int luma_status_priority(GhosttyProgramStatusState st) {
+    switch (st) {
+        case GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED: return 5;
+        case GHOSTTY_PROGRAM_STATUS_STATE_ERROR: return 4;
+        case GHOSTTY_PROGRAM_STATUS_STATE_WORKING: return 3;
+        case GHOSTTY_PROGRAM_STATUS_STATE_DONE: return 2;
+        case GHOSTTY_PROGRAM_STATUS_STATE_IDLE: return 1;
+        default: return 0;
+    }
+}
+
+static void recompute_program_status(LumaVT *vt, bool emit) {
+    const LumaStatusRec *best = NULL;
+    int best_prio = 0;
+    for (size_t i = 0; i < vt->status_rec_count; i++) {
+        int p = luma_status_priority(vt->status_recs[i].state);
+        if (p > best_prio || (p == best_prio && best && vt->status_recs[i].seq > best->seq)) {
+            best = &vt->status_recs[i];
+            best_prio = p;
+        }
+    }
+    if (!best) {
+        vt->prog_active = false;
+        vt->prog_state = 0;
+        vt->prog_kind = 0;
+        vt->prog_progress = -1;
+        vt->prog_msg[0] = '\0';
+        vt->prog_app[0] = '\0';
+        if (emit) queue_event(vt, 7, 0);
+        return;
+    }
+    vt->prog_active = true;
+    vt->prog_kind = 0;
+    vt->prog_progress = -1;
+    const char *app = luma_resolve_app(vt, best);
+    const char *text = best->msg[0] ? best->msg : best->title;
+    snprintf(vt->prog_app, sizeof(vt->prog_app), "%s", app);
+    switch (best->state) {
+        case GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED:
+            vt->prog_state = 4;
+            vt->prog_kind = (int)best->kind;
+            vt->prog_progress = (int)best->progress;
+            snprintf(vt->prog_msg, sizeof(vt->prog_msg), "%s", text);
+            break;
+        case GHOSTTY_PROGRAM_STATUS_STATE_ERROR:
+            vt->prog_state = 3;
+            snprintf(vt->prog_msg, sizeof(vt->prog_msg), "%s", text);
+            break;
+        case GHOSTTY_PROGRAM_STATUS_STATE_WORKING:
+            vt->prog_state = 1;
+            vt->prog_progress = (int)best->progress;
+            snprintf(vt->prog_msg, sizeof(vt->prog_msg), "%s", text);
+            break;
+        case GHOSTTY_PROGRAM_STATUS_STATE_DONE:
+            vt->prog_state = 2;
+            snprintf(vt->prog_msg, sizeof(vt->prog_msg), "%s", text);
+            break;
+        default:
+            vt->prog_state = 0;
+            vt->prog_msg[0] = '\0';
+            break;
+    }
+    if (emit) {
+        int packed = (1 << 16) | (((vt->prog_progress + 1) & 0xff) << 8) |
+                     ((vt->prog_kind & 0xf) << 4) | (vt->prog_state & 0xf);
+        queue_event(vt, 7, packed);
+    }
+}
+
+static void clear_program_status_prefix(LumaVT *vt, const char *id) {
+    if (!id || !id[0]) { vt->status_rec_count = 0; return; }
+    size_t id_len = strlen(id), dst = 0;
+    for (size_t i = 0; i < vt->status_rec_count; i++) {
+        const char *rid = vt->status_recs[i].id;
+        bool drop = strcmp(rid, id) == 0 || (strncmp(rid, id, id_len) == 0 && rid[id_len] == '/');
+        if (!drop) {
+            if (dst != i) vt->status_recs[dst] = vt->status_recs[i];
+            dst++;
+        }
+    }
+    vt->status_rec_count = dst;
+}
+
+static void on_program_status(GhosttyTerminal terminal, void *userdata, const GhosttyTerminalProgramStatus *report) {
+    (void)terminal;
+    LumaVT *vt = (LumaVT *)userdata;
+    if (!vt || !report) return;
+    char id[129];
+    sanitize_status_utf8((const uint8_t *)report->id.ptr, report->id.len, id, sizeof(id));
+    if (report->state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR) {
+        clear_program_status_prefix(vt, id);
+        recompute_program_status(vt, true);
+        return;
+    }
+    size_t idx = vt->status_rec_count;
+    for (size_t i = 0; i < vt->status_rec_count; i++) {
+        if (strcmp(vt->status_recs[i].id, id) == 0) { idx = i; break; }
+    }
+    if (idx == vt->status_rec_count) {
+        if (vt->status_rec_count < MAX_STATUS_RECS) {
+            vt->status_rec_count++;
+        } else {
+            idx = 0;
+            for (size_t i = 1; i < vt->status_rec_count; i++) {
+                if (vt->status_recs[i].seq < vt->status_recs[idx].seq) idx = i;
+            }
+        }
+    }
+    LumaStatusRec *rec = &vt->status_recs[idx];
+    memset(rec, 0, sizeof(*rec));
+    snprintf(rec->id, sizeof(rec->id), "%s", id);
+    sanitize_status_utf8((const uint8_t *)report->app.ptr, report->app.len, rec->app, sizeof(rec->app));
+    sanitize_status_utf8((const uint8_t *)report->title.ptr, report->title.len, rec->title, sizeof(rec->title));
+    sanitize_status_utf8((const uint8_t *)report->message.ptr, report->message.len, rec->msg, sizeof(rec->msg));
+    rec->state = report->state;
+    rec->kind = report->kind;
+    rec->progress = report->progress;
+    rec->seq = ++vt->status_seq;
+    recompute_program_status(vt, true);
 }
 static void on_title(GhosttyTerminal terminal, void *userdata) {
     (void)terminal; queue_event(userdata, 1, 0);
@@ -309,13 +535,28 @@ static void on_pwd(GhosttyTerminal terminal, void *userdata) {
     (void)terminal; queue_event(userdata, 2, 0);
 }
 static void on_bell(GhosttyTerminal terminal, void *userdata) {
-    (void)terminal; queue_event(userdata, 3, 0);
+    (void)terminal;
+    if (((LumaVT *)userdata)->suppress_side_effects) return;
+    queue_event(userdata, 3, 0);
 }
 static void on_semantic(GhosttyTerminal terminal, void *userdata, const GhosttyTerminalSemanticPrompt *event) {
     (void)terminal;
-    if (event->kind == GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START) queue_event(userdata, 4, -1);
+    LumaVT *vt = (LumaVT *)userdata;
+    if (event->kind == GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START) queue_event(vt, 4, -1);
     else if (event->kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END)
-        queue_event(userdata, 4, event->has_exit_code && event->exit_code != 0 ? 1 : 0);
+        queue_event(vt, 4, event->has_exit_code && event->exit_code != 0 ? 1 : 0);
+    else if (event->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START && vt && vt->status_rec_count > 0) {
+        size_t prev = vt->status_rec_count, dst = 0;
+        for (size_t i = 0; i < vt->status_rec_count; i++) {
+            GhosttyProgramStatusState st = vt->status_recs[i].state;
+            if (st == GHOSTTY_PROGRAM_STATUS_STATE_DONE || st == GHOSTTY_PROGRAM_STATUS_STATE_ERROR) {
+                if (dst != i) vt->status_recs[dst] = vt->status_recs[i];
+                dst++;
+            }
+        }
+        vt->status_rec_count = dst;
+        if (dst != prev) recompute_program_status(vt, true);
+    }
 }
 static void on_inline_image(GhosttyTerminal terminal, void *userdata, const GhosttyTerminalUnknownSequence *sequence);
 extern void luma_ghostty_inline_enable(GhosttyTerminal terminal);
@@ -327,6 +568,8 @@ static void on_reset(GhosttyTerminal terminal, void *userdata) {
     vt->iterm_args[0]=0; vt->iterm_invalid=false; vt->last_compressed_pages=0;
     vt->hold_active=0; vt->hold_deadline_ms=0; vt->hold_ignored=false;
     vt->maybe_restored_cold_page=false; vt->force_full_snapshot=true; vt->palette_valid=false;
+    vt->status_rec_count=0; vt->prog_active=false; vt->prog_state=0; vt->prog_kind=0;
+    vt->prog_progress=-1; vt->prog_msg[0]='\0'; vt->prog_app[0]='\0';
     queue_event(userdata, 5, 0);
 }
 static void on_clipboard(GhosttyTerminal terminal, void *userdata, const GhosttyClipboardWrite *write) {
@@ -334,6 +577,10 @@ static void on_clipboard(GhosttyTerminal terminal, void *userdata, const Ghostty
     LumaVT *vt = userdata;
     GhosttyClipboardWriteReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
     reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
+    if (vt->suppress_side_effects) {
+        write->reply(write, &reply);
+        return;
+    }
     for (size_t i = 0; i < write->contents_len; i++) {
         const GhosttyClipboardContent *content = &write->contents[i];
         if (content->mime.len < 10 || memcmp(content->mime.ptr, "text/plain", 10) != 0) continue;
@@ -432,6 +679,49 @@ JNIEXPORT jstring JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_bu
     return (*env)->NewStringUTF(env, buf);
 }
 
+static void release_snapshot_decoder(LumaVT *vt) {
+    if (!vt) return;
+    if (vt->snap_decoder) {
+        ghostty_snapshot_decoder_free(vt->snap_decoder);
+        vt->snap_decoder = NULL;
+    }
+    if (vt->snap_pipe) {
+        snap_pipe_release_ptr(vt->snap_pipe);
+        vt->snap_pipe = NULL;
+    }
+}
+
+static void bind_terminal_callbacks(LumaVT *vt, bool suppress_replies, size_t continuation_limit) {
+    vt->suppress_pty_replies = suppress_replies;
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, vt);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)on_write_pty);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)on_size_report);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void *)on_color_scheme);
+    GhosttyString terminfo_name = {.ptr = (const uint8_t *)"xterm-256color", .len = 14};
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &terminfo_name);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void *)on_render_hold);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)on_title);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (const void *)on_pwd);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_BELL, (const void *)on_bell);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (const void *)on_semantic);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (const void *)on_program_status);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_RESET, (const void *)on_reset);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, (const void *)on_inline_image);
+    size_t unknown_limit = 1024;
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES, &unknown_limit);
+    luma_ghostty_inline_enable(vt->terminal);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void *)on_clipboard);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, &continuation_limit);
+    bool disable_medium = false;
+    bool file_medium = frame_directory_fd >= 0;
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &file_medium);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &disable_medium);
+    GhosttyString frame_dir = {.ptr = (const uint8_t *)frame_directory, .len = strlen(frame_directory)};
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, file_medium ? &frame_dir : NULL);
+    uint64_t image_limit = 48u * 1024u * 1024u;
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_limit);
+}
+
 JNIEXPORT jlong JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_create(
         JNIEnv *env, jclass cls, jint cols, jint rows, jint scrollbackLines,
         jintArray palette, jint foreground, jint background) {
@@ -450,39 +740,12 @@ JNIEXPORT jlong JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_crea
     vt->cell_size_valid = false;
     vt->call_env = env;
     ghostty_terminal_resize(vt->terminal, (uint16_t)cols, (uint16_t)rows, 1, 1);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, vt);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)on_write_pty);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)on_size_report);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void *)on_color_scheme);
-    GhosttyString terminfo_name = {.ptr = (const uint8_t *)"xterm-256color", .len = 14};
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &terminfo_name);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void *)on_render_hold);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)on_title);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (const void *)on_pwd);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_BELL, (const void *)on_bell);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (const void *)on_semantic);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_RESET, (const void *)on_reset);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, (const void *)on_inline_image);
-    size_t unknown_limit=1024;
-    ghostty_terminal_set(vt->terminal,GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES,&unknown_limit);
-    luma_ghostty_inline_enable(vt->terminal);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void *)on_clipboard);
-    size_t continuation_limit = 1024;
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, &continuation_limit);
+    bind_terminal_callbacks(vt, false, 1024);
 
     size_t bytes = 50u * 1024u * 1024u;
     size_t lines = scrollbackLines < 0 ? 0 : (size_t)(scrollbackLines > 10000 ? 10000 : scrollbackLines);
     ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
     ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
-
-    bool disable_medium = false;
-    bool file_medium = frame_directory_fd >= 0;
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &file_medium);
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &disable_medium);
-    GhosttyString frame_dir={.ptr=frame_directory,.len=strlen(frame_directory)};
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, file_medium ? &frame_dir : NULL);
-    uint64_t image_limit = 48u * 1024u * 1024u;
-    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_limit);
 
     jint local[256];
     (*env)->GetIntArrayRegion(env, palette, 0, 256, local);
@@ -534,6 +797,7 @@ JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_destr
     if (vt->render) ghostty_render_state_free(vt->render);
     if (vt->key_encoder) ghostty_key_encoder_free(vt->key_encoder);
     if (vt->key_event) ghostty_key_event_free(vt->key_event);
+    release_snapshot_decoder(vt);
     if (vt->terminal) ghostty_terminal_free(vt->terminal);
     free(vt->replies);
     free(vt->graphemes);
@@ -1170,7 +1434,14 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_reset
     (void)env; (void)cls;
     LumaVT *vt = registry_get(handle);
     if (!vt) return -1;
-    vt->metadata_count = 0; vt->reply_len = 0; vt->reply_overflow = false;
+    vt->metadata_count = 0;
+    vt->status_rec_count = 0;
+    vt->prog_active = false;
+    vt->prog_state = 0;
+    vt->prog_kind = 0;
+    vt->prog_progress = -1;
+    vt->prog_msg[0] = '\0';
+    vt->prog_app[0] = '\0'; vt->reply_len = 0; vt->reply_overflow = false;
     vt->call_env = env; ghostty_terminal_reset(vt->terminal); vt->call_env = NULL;
     vt->last_compressed_pages = 0; vt->maybe_restored_cold_page = false;
     vt->force_full_snapshot = true; vt->palette_valid = false; vt->cluster_bulk_ready = false;
@@ -1200,6 +1471,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_destr
     if (vt->render) ghostty_render_state_free(vt->render);
     if (vt->key_encoder) ghostty_key_encoder_free(vt->key_encoder);
     if (vt->key_event) ghostty_key_event_free(vt->key_event);
+    release_snapshot_decoder(vt);
     if (vt->terminal) ghostty_terminal_free(vt->terminal);
     free(vt->replies); free(vt->graphemes); free(vt->cluster_bulk); free(vt->snap_buf); free(vt->clipboard); free(vt->iterm_data); free(vt->paste_out); free(vt);
     return 0;
@@ -1371,6 +1643,8 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
     (void)cls; LumaVT *vt = registry_get(handle); if (!vt) return NULL;
     GhosttyString value = {0};
     if (kind == 6) { value.ptr = (const char *)vt->clipboard; value.len = vt->clipboard_len; }
+    else if (kind == 7) { value.ptr = vt->prog_msg; value.len = strlen(vt->prog_msg); }
+    else if (kind == 8) { value.ptr = vt->prog_app; value.len = strlen(vt->prog_app); }
     else if (ghostty_terminal_get(vt->terminal, kind == 1 ? GHOSTTY_TERMINAL_DATA_TITLE : GHOSTTY_TERMINAL_DATA_PWD, &value) != GHOSTTY_SUCCESS)
         return NULL;
     if (value.len > REPLY_CAP) return NULL;
@@ -1864,4 +2138,395 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_compr
     if (ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, &usage) == GHOSTTY_SUCCESS)
         vt->last_compressed_pages = usage.primary_compressed_pages;
     return (jint)result;
+}
+
+#define MAX_SNAP_PIPES 64
+#define SNAP_PIPE_MAX_BYTES (64u * 1024u * 1024u)
+
+struct SnapPipe {
+    pthread_mutex_t lock;
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    size_t read_off;
+    size_t parse_off;
+    bool header_checked;
+    bool ready_seen;
+    bool ready_reported;
+    bool finish_seen;
+    bool eof;
+    bool malformed;
+    int refcount;
+};
+
+typedef struct {
+    uint64_t id;
+    SnapPipe *pipe;
+} SnapSlot;
+
+static pthread_mutex_t g_snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static SnapSlot g_snaps[MAX_SNAP_PIPES];
+static uint64_t g_next_snap_id = 1;
+
+static void snap_pipe_release_ptr(SnapPipe *pipe) {
+    if (!pipe) return;
+    pthread_mutex_lock(&pipe->lock);
+    int left = --pipe->refcount;
+    pthread_mutex_unlock(&pipe->lock);
+    if (left <= 0) {
+        pthread_mutex_destroy(&pipe->lock);
+        free(pipe->buf);
+        free(pipe);
+    }
+}
+
+static SnapPipe *snap_registry_retain(jlong handle) {
+    if (handle <= 0) return NULL;
+    SnapPipe *found = NULL;
+    pthread_mutex_lock(&g_snap_lock);
+    for (int i = 0; i < MAX_SNAP_PIPES; i++) {
+        if (g_snaps[i].id == (uint64_t)handle && g_snaps[i].pipe) {
+            found = g_snaps[i].pipe;
+            pthread_mutex_lock(&found->lock);
+            found->refcount++;
+            pthread_mutex_unlock(&found->lock);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_snap_lock);
+    return found;
+}
+
+static bool snap_pipe_read(void *userdata, uint8_t *dst, size_t cap, size_t *out_read) {
+    SnapPipe *p = (SnapPipe *)userdata;
+    if (!p || !dst || !out_read) return false;
+    pthread_mutex_lock(&p->lock);
+    size_t avail = p->len - p->read_off;
+    if (avail == 0) {
+        bool eof = p->eof;
+        pthread_mutex_unlock(&p->lock);
+        *out_read = 0;
+        return eof;
+    }
+    size_t take = avail < cap ? avail : cap;
+    memcpy(dst, p->buf + p->read_off, take);
+    p->read_off += take;
+    pthread_mutex_unlock(&p->lock);
+    *out_read = take;
+    return true;
+}
+
+static void snap_pipe_compact_locked(SnapPipe *p) {
+    if (p->read_off < 256u * 1024u || p->read_off > p->parse_off) return;
+    size_t drop = p->read_off;
+    size_t remain = p->len - drop;
+    if (remain > 0) memmove(p->buf, p->buf + drop, remain);
+    p->len = remain;
+    p->read_off = 0;
+    p->parse_off -= drop;
+}
+
+JNIEXPORT jstring JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_abiId(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, LUMA_VTD_ABI_ID);
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snapStreamCreate(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    SnapPipe *p = (SnapPipe *)calloc(1, sizeof(SnapPipe));
+    if (!p) return 0;
+    pthread_mutex_init(&p->lock, NULL);
+    p->refcount = 1;
+    uint64_t id = 0;
+    pthread_mutex_lock(&g_snap_lock);
+    for (int i = 0; i < MAX_SNAP_PIPES; i++) {
+        if (!g_snaps[i].pipe) {
+            id = g_next_snap_id++;
+            g_snaps[i].id = id;
+            g_snaps[i].pipe = p;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_snap_lock);
+    if (!id) {
+        snap_pipe_release_ptr(p);
+        return 0;
+    }
+    return (jlong)id;
+}
+
+JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snapStreamPush(
+        JNIEnv *env, jclass cls, jlong pipeHandle, jbyteArray data, jint off, jint len) {
+    (void)cls;
+    if (!data || off < 0 || len < 0) return -1;
+    jsize total = (*env)->GetArrayLength(env, data);
+    if (off > total || len > total - off) return -1;
+    SnapPipe *p = snap_registry_retain(pipeHandle);
+    if (!p) return -1;
+    jint flags = 0;
+    pthread_mutex_lock(&p->lock);
+    if (p->malformed || p->eof) {
+        pthread_mutex_unlock(&p->lock);
+        snap_pipe_release_ptr(p);
+        return -2;
+    }
+    if (len > 0) {
+        snap_pipe_compact_locked(p);
+        if ((size_t)len > SNAP_PIPE_MAX_BYTES - p->len) {
+            p->malformed = true;
+            pthread_mutex_unlock(&p->lock);
+            snap_pipe_release_ptr(p);
+            return -3;
+        }
+        size_t need = p->len + (size_t)len;
+        if (need > p->cap) {
+            size_t ncap = p->cap ? p->cap * 2u : 32768u;
+            while (ncap < need) ncap *= 2u;
+            if (ncap > SNAP_PIPE_MAX_BYTES) ncap = SNAP_PIPE_MAX_BYTES;
+            uint8_t *grown = (uint8_t *)realloc(p->buf, ncap);
+            if (!grown) {
+                p->malformed = true;
+                pthread_mutex_unlock(&p->lock);
+                snap_pipe_release_ptr(p);
+                return -4;
+            }
+            p->buf = grown;
+            p->cap = ncap;
+        }
+        (*env)->GetByteArrayRegion(env, data, off, len, (jbyte *)(p->buf + p->len));
+        p->len += (size_t)len;
+    }
+    if (!p->header_checked && p->len >= 10u) {
+        if (memcmp(p->buf, "GHOSTSNP", 8) != 0) {
+            p->malformed = true;
+            pthread_mutex_unlock(&p->lock);
+            snap_pipe_release_ptr(p);
+            return -5;
+        }
+        p->header_checked = true;
+        p->parse_off = 10u;
+    }
+    while (p->header_checked && !p->finish_seen && p->parse_off + 10u <= p->len) {
+        const uint8_t *hdr = p->buf + p->parse_off;
+        uint16_t tag = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+        uint32_t plen = (uint32_t)hdr[2] | ((uint32_t)hdr[3] << 8) |
+                        ((uint32_t)hdr[4] << 16) | ((uint32_t)hdr[5] << 24);
+        if ((size_t)plen > SNAP_PIPE_MAX_BYTES || p->parse_off + 10u + (size_t)plen > p->len) break;
+        p->parse_off += 10u + (size_t)plen;
+        if (tag == 5) p->ready_seen = true;
+        else if (tag == 6) p->finish_seen = true;
+    }
+    if (p->ready_seen && !p->ready_reported) {
+        p->ready_reported = true;
+        flags |= 1;
+    }
+    if (p->finish_seen) flags |= 2;
+    pthread_mutex_unlock(&p->lock);
+    snap_pipe_release_ptr(p);
+    return flags;
+}
+
+JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snapStreamHasNextStep(
+        JNIEnv *env, jclass cls, jlong pipeHandle) {
+    (void)env; (void)cls;
+    SnapPipe *p = snap_registry_retain(pipeHandle);
+    if (!p) return JNI_FALSE;
+    bool ready = false;
+    pthread_mutex_lock(&p->lock);
+    if (p->finish_seen || p->eof) {
+        ready = true;
+    } else if (p->header_checked && p->read_off < p->parse_off) {
+        size_t pos = p->read_off;
+        while (pos + 10u <= p->parse_off) {
+            const uint8_t *hdr = p->buf + pos;
+            uint16_t tag = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+            uint32_t plen = (uint32_t)hdr[2] | ((uint32_t)hdr[3] << 8) |
+                            ((uint32_t)hdr[4] << 16) | ((uint32_t)hdr[5] << 24);
+            pos += 10u + (size_t)plen;
+            if (tag == 3 || tag == 6) {
+                ready = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    snap_pipe_release_ptr(p);
+    return ready ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snapStreamRelease(
+        JNIEnv *env, jclass cls, jlong pipeHandle) {
+    (void)env; (void)cls;
+    if (pipeHandle <= 0) return;
+    SnapPipe *found = NULL;
+    pthread_mutex_lock(&g_snap_lock);
+    for (int i = 0; i < MAX_SNAP_PIPES; i++) {
+        if (g_snaps[i].id == (uint64_t)pipeHandle && g_snaps[i].pipe) {
+            found = g_snaps[i].pipe;
+            g_snaps[i].pipe = NULL;
+            g_snaps[i].id = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_snap_lock);
+    if (found) {
+        pthread_mutex_lock(&found->lock);
+        found->eof = true;
+        pthread_mutex_unlock(&found->lock);
+        snap_pipe_release_ptr(found);
+    }
+}
+
+JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_setSuppressPtyReplies(
+        JNIEnv *env, jclass cls, jlong handle, jboolean suppress) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (vt) vt->suppress_pty_replies = suppress == JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_restoreSnapshotReady(
+        JNIEnv *env, jclass cls, jlong handle, jlong pipeHandle, jboolean suppressReplies) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt) return -1;
+    SnapPipe *pipe = snap_registry_retain(pipeHandle);
+    if (!pipe) return -2;
+
+    release_snapshot_decoder(vt);
+
+    GhosttyReader reader = { .read = snap_pipe_read, .userdata = pipe };
+    GhosttySnapshotDecoder dec = NULL;
+    if (ghostty_snapshot_decoder_new(NULL, &dec, reader) != GHOSTTY_SUCCESS) {
+        snap_pipe_release_ptr(pipe);
+        return -3;
+    }
+    const bool compress = true;
+    ghostty_snapshot_decoder_set(dec, GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY, &compress);
+
+    GhosttyTerminal restored = NULL;
+    if (ghostty_snapshot_decoder_ready(dec, &restored) != GHOSTTY_SUCCESS || !restored) {
+        ghostty_snapshot_decoder_free(dec);
+        snap_pipe_release_ptr(pipe);
+        return -4;
+    }
+
+    if (vt->terminal) ghostty_terminal_free(vt->terminal);
+    vt->terminal = restored;
+    vt->snap_decoder = dec;
+    vt->snap_pipe = pipe;
+
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(restored, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(restored, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    vt->cols = cols;
+    vt->rows = rows;
+    if (vt->cell_width > 0 && vt->cell_height > 0) {
+        ghostty_terminal_resize(restored, cols, rows, vt->cell_width, vt->cell_height);
+    }
+    bind_terminal_callbacks(vt, suppressReplies == JNI_TRUE, 0);
+
+    vt->reply_len = 0;
+    vt->reply_overflow = false;
+    vt->metadata_count = 0;
+    vt->status_rec_count = 0;
+    vt->prog_active = false;
+    vt->prog_state = 0;
+    vt->prog_kind = 0;
+    vt->prog_progress = -1;
+    vt->prog_msg[0] = '\0';
+    vt->prog_app[0] = '\0';
+    vt->hold_active = 0;
+    vt->hold_deadline_ms = 0;
+    vt->hold_ignored = false;
+    vt->last_compressed_pages = 0;
+    vt->maybe_restored_cold_page = false;
+    vt->force_full_snapshot = true;
+    vt->palette_valid = false;
+    vt->cluster_bulk_ready = false;
+    queue_event(vt, 1, 0);
+    queue_event(vt, 2, 0);
+    return 0;
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_restoreSnapshotStep(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt) return -1L;
+    if (!vt->snap_decoder) return 0L;
+
+    GhosttyResult rc = ghostty_snapshot_decoder_next(vt->snap_decoder);
+    if (rc == GHOSTTY_NO_VALUE) {
+        release_snapshot_decoder(vt);
+        GhosttyTerminalMemoryUsage usage = GHOSTTY_INIT_SIZED(GhosttyTerminalMemoryUsage);
+        if (ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, &usage) == GHOSTTY_SUCCESS)
+            vt->last_compressed_pages = usage.primary_compressed_pages;
+        return 0L;
+    }
+    if (rc != GHOSTTY_SUCCESS) {
+        release_snapshot_decoder(vt);
+        return -2L;
+    }
+    size_t applied_rows = 0;
+    ghostty_snapshot_decoder_get(vt->snap_decoder, GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_ROWS, &applied_rows);
+    jlong status = (applied_rows == 0) ? 2L : 1L;
+    return (status << 32) | ((jlong)applied_rows & 0xffffffffL);
+}
+
+JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_cancelSnapshot(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (vt) release_snapshot_decoder(vt);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_applyVtCompatSnapshot(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray vtBytes, jboolean suppressReplies) {
+    (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt || !vtBytes) return -1;
+    release_snapshot_decoder(vt);
+    jsize len = (*env)->GetArrayLength(env, vtBytes);
+    uint8_t *copy = NULL;
+    if (len > 0) {
+        copy = (uint8_t *)malloc((size_t)len);
+        if (!copy) return -2;
+        (*env)->GetByteArrayRegion(env, vtBytes, 0, len, (jbyte *)copy);
+    }
+    vt->suppress_pty_replies = suppressReplies == JNI_TRUE;
+    vt->suppress_side_effects = true;
+    vt->call_env = env;
+    ghostty_terminal_reset(vt->terminal);
+    if (copy && len > 0) ghostty_terminal_vt_write(vt->terminal, copy, (size_t)len);
+    vt->call_env = NULL;
+    vt->suppress_side_effects = false;
+    free(copy);
+    vt->reply_len = 0;
+    vt->metadata_count = 0;
+    vt->status_rec_count = 0;
+    vt->prog_active = false;
+    vt->prog_state = 0;
+    vt->prog_kind = 0;
+    vt->prog_progress = -1;
+    vt->prog_msg[0] = '\0';
+    vt->prog_app[0] = '\0';
+    vt->force_full_snapshot = true;
+    vt->palette_valid = false;
+    vt->cluster_bulk_ready = false;
+    queue_event(vt, 1, 0);
+    queue_event(vt, 2, 0);
+    return 0;
+}
+
+JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_applyAppearance(
+        JNIEnv *env, jclass cls, jlong handle, jint fg, jint bg) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt || !vt->terminal) return;
+    GhosttyColorRgb f = {(uint8_t)((fg >> 16) & 0xff), (uint8_t)((fg >> 8) & 0xff), (uint8_t)(fg & 0xff)};
+    GhosttyColorRgb b = {(uint8_t)((bg >> 16) & 0xff), (uint8_t)((bg >> 8) & 0xff), (uint8_t)(bg & 0xff)};
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &f);
+    ghostty_terminal_set(vt->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &b);
+    vt->palette_valid = false;
+    vt->force_full_snapshot = true;
 }

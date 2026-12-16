@@ -34,23 +34,90 @@ public final class TerminalSession extends TerminalOutput {
 
     private static final int MSG_NEW_INPUT = 1;
     private static final int MSG_PROCESS_EXITED = 4;
-    public static final int COMMAND_NONE = 0, COMMAND_RUNNING = 1, COMMAND_SUCCESS = 2, COMMAND_FAILED = 3;
+    public static final int COMMAND_NONE = 0, COMMAND_RUNNING = 1, COMMAND_SUCCESS = 2, COMMAND_FAILED = 3, COMMAND_BLOCKED = 4;
+    public static final int STATUS_KIND_NONE = 0, STATUS_KIND_PERMISSION = 1, STATUS_KIND_QUESTION = 2, STATUS_KIND_AUTH = 3;
     private int mCommandState = COMMAND_NONE;
+    private int mOsc133State = COMMAND_NONE;
+    private boolean mProgramStatusActive;
+    private int mProgramStatusKind = STATUS_KIND_NONE;
+    private int mProgramStatusProgress = -1;
+    private String mProgramStatusMessage = "";
+    private String mProgramStatusApp = "";
+    private String mFallbackTitle;
     private volatile boolean mEmulatorDisposed;
 
     public int getCommandState() { return mCommandState; }
+    public int getProgramStatusKind() { return mProgramStatusKind; }
+    public int getProgramStatusProgress() { return mProgramStatusProgress; }
+    public String getProgramStatusMessage() { return mProgramStatusMessage; }
+    public String getProgramStatusApp() { return mProgramStatusApp; }
+
+    public void setFallbackTitle(String title) {
+        String normalized = (title == null || title.isEmpty()) ? null : title;
+        if (java.util.Objects.equals(mFallbackTitle, normalized)) return;
+        mFallbackTitle = normalized;
+        if (mEmulator == null || mEmulator.getTitle() == null) mClient.onTitleChanged(this);
+    }
+
     public void restoreCommandState(int state) {
-        if(state<COMMAND_NONE||state>COMMAND_FAILED)throw new IllegalArgumentException("Invalid command state");
-        mCommandState=state;mClient.onCommandStateChanged(this);
+        if(state<COMMAND_NONE||state>COMMAND_BLOCKED)throw new IllegalArgumentException("Invalid command state");
+        mCommandState=state;
+        mOsc133State=state==COMMAND_BLOCKED?COMMAND_NONE:state;
+        mProgramStatusActive=state==COMMAND_BLOCKED;
+        mProgramStatusKind=STATUS_KIND_NONE;
+        mProgramStatusProgress=-1;
+        mProgramStatusMessage="";
+        mProgramStatusApp="";
+        mClient.onCommandStateChanged(this);
+    }
+
+    public void restoreSemanticState(int state, int kind, int progress, String message, String app) {
+        int clampedState = (state < COMMAND_NONE || state > COMMAND_BLOCKED) ? COMMAND_NONE : state;
+        int clampedKind = (kind < STATUS_KIND_NONE || kind > STATUS_KIND_AUTH) ? STATUS_KIND_NONE : kind;
+        int clampedProgress = (progress < 0 || progress > 100) ? -1 : progress;
+        String safeMsg = message == null ? "" : message;
+        String safeApp = app == null ? "" : app;
+        boolean hasRich = clampedState == COMMAND_BLOCKED || clampedKind != STATUS_KIND_NONE
+            || clampedProgress >= 0 || !safeMsg.isEmpty() || !safeApp.isEmpty();
+        boolean changed = clampedState != mCommandState || clampedKind != mProgramStatusKind
+            || clampedProgress != mProgramStatusProgress || !safeMsg.equals(mProgramStatusMessage)
+            || !safeApp.equals(mProgramStatusApp) || hasRich != mProgramStatusActive;
+        mCommandState = clampedState;
+        mProgramStatusActive = hasRich;
+        if (!hasRich) mOsc133State = clampedState;
+        mProgramStatusKind = clampedKind;
+        mProgramStatusProgress = clampedProgress;
+        mProgramStatusMessage = safeMsg;
+        mProgramStatusApp = safeApp;
+        if (changed) mClient.onCommandStateChanged(this);
     }
 
     @Override public void onCommandState(int exitStatus) {
-        if (exitStatus >= 0 && mCommandState != COMMAND_RUNNING) return;
+        if (exitStatus >= 0 && mOsc133State != COMMAND_RUNNING && mCommandState != COMMAND_RUNNING) return;
         int state = exitStatus < 0 ? COMMAND_RUNNING : (exitStatus == 0 ? COMMAND_SUCCESS : COMMAND_FAILED);
-        if (state != mCommandState) {
+        mOsc133State = state;
+        if (!mProgramStatusActive && state != mCommandState) {
             mCommandState = state;
             mClient.onCommandStateChanged(this);
         }
+    }
+
+    @Override public void onProgramStatus(boolean active, int state, int kind, int progress, String message, String app) {
+        if (!active) {
+            boolean changed = mProgramStatusActive || mCommandState != mOsc133State
+                || mProgramStatusKind != STATUS_KIND_NONE || mProgramStatusProgress != -1
+                || !mProgramStatusMessage.isEmpty() || !mProgramStatusApp.isEmpty();
+            mProgramStatusActive = false;
+            mCommandState = mOsc133State;
+            mProgramStatusKind = STATUS_KIND_NONE;
+            mProgramStatusProgress = -1;
+            mProgramStatusMessage = "";
+            mProgramStatusApp = "";
+            if (changed) mClient.onCommandStateChanged(this);
+            return;
+        }
+        restoreSemanticState(state, kind, progress, message, app);
+        mProgramStatusActive = true;
     }
 
     public final String mHandle = UUID.randomUUID().toString();
@@ -115,11 +182,18 @@ public final class TerminalSession extends TerminalOutput {
         void resize(int columns, int rows, int cellWidth, int cellHeight);
         void closeWindow();
         void detach();
+        default boolean defersLocalResize() { return false; }
+        default void onViewportScrollChanged(int scrollBackRows) {}
+    }
+    public interface ManagedTransport {
+        boolean write(byte[] data, int offset, int count);
+        void close();
     }
     private PtyProvider mPtyProvider;
     private TerminalEmulatorFactory mEmulatorFactory;
     private InputStream mExternalInput;
     private java.io.OutputStream mExternalOutput;
+    private volatile ManagedTransport mManagedTransport;
     private volatile boolean mExternalDetached;
 
     public TerminalSession(PtyProvider provider, Integer transcriptRows, TerminalSessionClient client) {
@@ -182,10 +256,40 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     /** Detach this frontend only; the provider keeps the actual shell alive. */
+    public void bindManagedTransport(int pid, ManagedTransport transport) {
+        if (mPtyProvider == null || mExternalDetached) throw new IllegalStateException("Managed transport unavailable");
+        ManagedTransport previous = mManagedTransport;
+        mManagedTransport = transport;
+        if (previous != null && previous != transport) previous.close();
+        mShellPid = pid;
+        mClient.setTerminalShellPid(this, pid);
+        mClient.onSessionFinished(this);
+    }
+
+    public void deliverManagedBytes(byte[] data, int offset, int count) {
+        if (mEmulatorDisposed || mEmulator == null || data == null || count <= 0) return;
+        byte[] slice = (offset == 0 && count == data.length) ? data : java.util.Arrays.copyOfRange(data, offset, offset + count);
+        mEmulator.append(slice, slice.length);
+        mClient.onTextChanged(this);
+    }
+
+    public void applyManagedResize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
+        if (mEmulatorDisposed || mEmulator == null) return;
+        mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
+        mClient.onTextChanged(this);
+    }
+
+    public void notifyViewportScroll(int topRow) {
+        if (mPtyProvider != null) mPtyProvider.onViewportScrollChanged(topRow < 0 ? -topRow : 0);
+    }
+
     public void detachExternalPty() {
         if (mPtyProvider == null || mExternalDetached) return;
         mExternalDetached = true;
         mShellPid = -1;
+        ManagedTransport managed = mManagedTransport;
+        mManagedTransport = null;
+        if (managed != null) managed.close();
         mProcessToTerminalIOQueue.close();
         mTerminalToProcessIOQueue.close();
         try { if (mExternalInput != null) mExternalInput.close(); } catch (IOException ignored) {}
@@ -251,7 +355,7 @@ public final class TerminalSession extends TerminalOutput {
         if (mEmulator == null) {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else if (mPtyProvider != null) {
-            mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
+            if (!mPtyProvider.defersLocalResize()) mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
             mPtyProvider.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
             int fd = mTerminalFileDescriptor;
@@ -262,7 +366,8 @@ public final class TerminalSession extends TerminalOutput {
 
     /** The terminal title as set through escape sequences or null if none set. */
     public String getTitle() {
-        return (mEmulator == null) ? null : mEmulator.getTitle();
+        String live = (mEmulator == null) ? null : mEmulator.getTitle();
+        return live != null ? live : mFallbackTitle;
     }
 
     /**
@@ -377,6 +482,8 @@ public final class TerminalSession extends TerminalOutput {
     @Override
     public boolean writeChecked(byte[] data, int offset, int count) {
         if (data == null || count <= 0 || mShellPid <= 0) return false;
+        ManagedTransport managed = mManagedTransport;
+        if (managed != null) return managed.write(data, offset, count);
         return mTerminalToProcessIOQueue.writeNonBlocking(data, offset, count);
     }
 

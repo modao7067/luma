@@ -42,6 +42,7 @@ final class RootTerminalHeader extends LinearLayout {
     private TabActions actions;
     private boolean locked;
     private boolean tabsVisible;
+    private boolean activityActive = true;
 
     RootTerminalHeader(Context context,boolean managed){
         super(context);setGravity(Gravity.CENTER_VERTICAL);setBaselineAligned(false);
@@ -87,6 +88,16 @@ final class RootTerminalHeader extends LinearLayout {
     void setOfflineAction(View.OnClickListener listener){offline.setOnClickListener(listener);}
 
     void setBackendConnected(boolean connected){offline.setVisibility(connected||locked?View.GONE:View.VISIBLE);}
+
+    void setActivityActive(boolean active){
+        activityActive=active;
+        for(Tab tab:tabs.values())tab.dot.setActivityActive(active);
+    }
+
+    void onSessionOutput(TerminalSession session){
+        Tab tab=tabs.get(session);
+        if(tab!=null)tab.dot.onOutput(session);
+    }
 
     void setSessionLocked(boolean value){
         locked=value;
@@ -171,6 +182,7 @@ final class RootTerminalHeader extends LinearLayout {
 
     private final class Tab extends LinearLayout {
         private final TerminalSession window;
+        final StatusDot dot;
         private final TextView text;
         private final Paint underline=new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean current;
@@ -180,6 +192,12 @@ final class RootTerminalHeader extends LinearLayout {
             setGravity(Gravity.CENTER_VERTICAL);setBaselineAligned(false);setWillNotDraw(false);
             setPadding(dp(10),0,dp(10),0);
             setBackground(LumaUi.rippleSurface(Color.TRANSPARENT,0x14ffffff,dp(8),0,0));
+            dot=new StatusDot(c);
+            dot.setCompact(true);
+            dot.setActivityActive(activityActive);
+            LinearLayout.LayoutParams dotLp=new LinearLayout.LayoutParams(-2,-2);
+            dotLp.rightMargin=dp(4);
+            addView(dot,dotLp);
             text=new TextView(c);text.setText(label);text.setSingleLine(true);text.setIncludeFontPadding(false);
             text.setEllipsize(TextUtils.TruncateAt.END);text.setMaxWidth(dp(132));text.setTextSize(12.5f);
             addView(text,new LinearLayout.LayoutParams(-2,-2));
@@ -200,6 +218,8 @@ final class RootTerminalHeader extends LinearLayout {
         void refresh(boolean isCurrent){
             current=isCurrent;
             boolean running=window.isRunning();
+            dot.setActivityActive(activityActive);
+            dot.showSession(window,window.getProgramStatusKind(),window.getProgramStatusMessage());
             text.setTypeface(isCurrent?LumaUi.MEDIUM:Typeface.DEFAULT);
             text.setTextColor(isCurrent?LumaUi.TEXT_PRIMARY:running?LumaUi.TEXT_MUTED:0x80898781);
             invalidate();
