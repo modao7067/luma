@@ -73,4 +73,24 @@ class FileBrowserInteractionTest {
         rule.onNodeWithText("引用 1 项").performClick()
         rule.runOnIdle {assertEquals(listOf(listOf("/workspace/app/Main.kt")),referenced)}
     }
+
+    @Test fun pickDirectoryModeShowsFoldersOnlyAndConfirmsCurrentPath() {
+        val browsed = mutableListOf<String>()
+        val selectedWorkspaces = mutableListOf<String>()
+        val actions = object : CockpitActions by previewActions {
+            override fun browseFiles(path: String) { browsed += path }
+            override fun selectWorkspace(path: String) { selectedWorkspaces += path }
+        }
+        rule.setContent { MaterialTheme { FileBrowserScreen(FileBrowser("/workspace/app", entries, pickingDirectory = true), actions) } }
+        rule.onNodeWithText("选择工作区").assertIsDisplayed()
+        rule.onNodeWithText("src").assertIsDisplayed()
+        rule.onNodeWithText("Main.kt").assertDoesNotExist()
+        rule.onNodeWithText("README.md").assertDoesNotExist()
+        rule.onNodeWithText("src").performClick()
+        rule.onNodeWithTag("file-browser-select-workspace").performClick()
+        rule.runOnIdle {
+            assertEquals(listOf("/workspace/app/src"), browsed)
+            assertEquals(listOf("/workspace/app"), selectedWorkspaces)
+        }
+    }
 }

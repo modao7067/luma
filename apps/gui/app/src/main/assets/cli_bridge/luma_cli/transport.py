@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -32,6 +33,14 @@ def _process_spawner():
 threading.Thread(target=_process_spawner, daemon=True, name="LumaProcessHost").start()
 
 def spawn_process(*args, **kwargs):
+    cwd = kwargs.get("cwd")
+    if isinstance(cwd, (str, os.PathLike)):
+        cwd_str = os.fspath(cwd)
+        if cwd_str:
+            base_env = kwargs.get("env")
+            merged = dict(os.environ if base_env is None else base_env)
+            merged["PWD"] = cwd_str
+            kwargs = {**kwargs, "env": merged}
     result = queue.Queue(maxsize=1)
     _SPAWN_QUEUE.put((lambda: subprocess.Popen(*args, **kwargs), result))
     ok, value = result.get()

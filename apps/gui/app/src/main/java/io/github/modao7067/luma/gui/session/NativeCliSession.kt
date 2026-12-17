@@ -502,6 +502,10 @@ internal class NativeCliSession(
             }
         }
     }
+    suspend fun applyInitialConfig(body: JSONObject) {
+        if (body.length() == 0 || !view.connected || view.activeTurnId != null || view.queue.isNotEmpty() || SubmissionLedger.pending(record)) return
+        action("configure", body)
+    }
     fun configure(body: JSONObject) {
         if (view.configuring) return
         run {

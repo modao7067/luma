@@ -46,6 +46,7 @@ internal fun MenuIcon(
         MenuSymbol.BROWSER -> R.drawable.ic_menu_language
         MenuSymbol.SEARCH -> R.drawable.luma_menu_search
         MenuSymbol.FOLDER -> R.drawable.ic_menu_folder
+        MenuSymbol.FOLDER_FILLED -> R.drawable.ic_menu_folder_filled
         MenuSymbol.SKILL -> R.drawable.ic_menu_extension_rounded
         MenuSymbol.PLUGINS -> R.drawable.ic_menu_widgets_rounded
         MenuSymbol.MCP -> R.drawable.ic_menu_hub_rounded

@@ -15,7 +15,7 @@ import org.json.JSONObject
 import java.io.File
 
 data class SessionRecord(
-    val id: String, var title: String, val environment: String, val cwd: String,
+    val id: String, var title: String, val environment: String, var cwd: String,
     var model: String = "", var effort: String = "", var threadId: String? = null,
     var draft: String = "", var creationUnknown: Boolean = false,
     var submissionId: String? = null, var submissionText: String? = null,
@@ -51,8 +51,8 @@ data class SessionRecord(
     var lastActiveAt: Long = 0L,
     var unread: Boolean = false,
     val processDurations: MutableMap<String, Long> = linkedMapOf(),
-    val initialPermission: String = "",
-    val initialPreset: String = "",
+    var initialPermission: String = "",
+    var initialPreset: String = "",
 )
 data class StoredSubmission(
     val id: String, val text: String, val images: List<StoredImage> = emptyList(), val skills: List<DraftSkill> = emptyList(),

@@ -43,7 +43,9 @@ class ProductEnvironmentInteractionTest {
     }
     @Test fun firstScreenCreatesInItsProductEnvironmentWithoutAnInstallerOrEnvironmentPicker() {
         content()
-        rule.onNodeWithText("想做点什么？").assertIsDisplayed()
+        rule.onNodeWithText("想做点什么？").assertDoesNotExist()
+        rule.onNodeWithTag("workspace-selected").assertIsDisplayed()
+        rule.onNodeWithText("workspace").assertIsDisplayed()
         rule.onNodeWithContentDescription("消息草稿").performTextInput("first task")
         rule.onNodeWithContentDescription("发送").performClick()
         rule.runOnIdle { assertEquals(listOf("send:Codex:${GuiProduct.environment}"), calls) }

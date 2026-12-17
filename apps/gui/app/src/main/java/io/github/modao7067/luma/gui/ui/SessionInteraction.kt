@@ -40,6 +40,8 @@ internal class CurrentSessionActions(
     override fun openShell(environment: String, cwd: String) = dispatch { openShell(environment, cwd) }
     override fun browseFiles(path: String) = dispatch { browseFiles(path) }
     override fun pickFiles(path: String) = dispatch { pickFiles(path) }
+    override fun pickWorkspace(path: String) = dispatch { pickWorkspace(path) }
+    override fun selectWorkspace(path: String) = dispatch { selectWorkspace(path) }
     override fun closeFiles() = dispatch { closeFiles() }
     override fun referenceFile(path: String) = dispatch { referenceFile(path) }
     override fun referenceFiles(paths: List<String>) = dispatch { referenceFiles(paths) }

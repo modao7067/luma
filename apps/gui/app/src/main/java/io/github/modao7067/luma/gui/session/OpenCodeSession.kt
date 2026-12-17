@@ -904,6 +904,49 @@ internal class OpenCodeSession(
             finally { view = view.copy(stopping = false) }
         }
     }
+    suspend fun applyInitialConfig(model: String, effort: String, permission: String) {
+        if (!view.connected || view.activeTurnId != null || view.queue.isNotEmpty() || SubmissionLedger.pending(record)) return
+        val api = client ?: return
+        val needsModelCatalog = model.isNotBlank() && models.isEmpty()
+        val needsAgentCatalog = permission.isNotBlank() && view.permissions.isEmpty()
+        if (needsModelCatalog || needsAgentCatalog) {
+            repeat(6) {
+                if ((model.isBlank() || models.isNotEmpty()) && (permission.isBlank() || nativeAgents.length() > 0)) return@repeat
+                delay(250)
+                try { loadModels() }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { }
+            }
+            if (nativeAgents.length() > 0 && view.permissions.isEmpty()) {
+                val permissions = OpenCodeProjection.agents(nativeAgents)
+                val activeAgent = nativeSession.stringOrNull("agent")?.takeIf { it.isNotBlank() }
+                val selectedPermission = activeAgent ?: if (permissions.any { it.id == "build" }) "build" else permissions.firstOrNull()?.id.orEmpty()
+                view = view.copy(permission = selectedPermission, permissions = permissions)
+            }
+        }
+        var changed = false
+        val nativeModel = nativeSession.optJSONObject("model")
+        val currentModel = nativeModel?.let(OpenCodeProjection::modelKey).orEmpty()
+        val currentEffort = nativeModel?.stringOrNull("variant").orEmpty()
+        if (model.isNotBlank() && (model != currentModel || effort != currentEffort)) {
+            val option = models.find { it.id == model }
+            if (option != null) {
+                val effectiveEffort = if (effort.isNotEmpty() && effort in option.efforts) effort else ""
+                api.call(path + "/model", "POST", obj("model" to OpenCodeProjection.modelRef(model, effectiveEffort)))
+                changed = true
+            }
+        }
+        val activeAgent = nativeSession.stringOrNull("agent")?.takeIf { it.isNotBlank() }.orEmpty()
+        val currentPermission = activeAgent.ifEmpty { view.permission }
+        if (permission.isNotBlank() && permission != currentPermission && view.permissions.any { it.id == permission }) {
+            api.call(path + "/agent", "POST", obj("agent" to permission))
+            changed = true
+        }
+        if (changed) {
+            refresh(all = true)
+            publish()
+        }
+    }
     fun configure(model: String, effort: String) {
         if (view.configuring) return
         run {

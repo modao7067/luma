@@ -9,6 +9,8 @@ import androidx.activity.compose.PredictiveBackHandler
 import kotlinx.coroutines.CancellationException
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
@@ -557,6 +559,15 @@ private fun SessionDetailContent(
     val sheetBlocking = displaySheetRequest != null && liveSheetRequest != null
     val parentInteractive = isCurrentSession && !detailOpen && !state.browserOpen && !sheetBlocking
     val headerError = view.error ?: state.error
+    val hasStartedChat = !view.workspaceMutable && (
+        view.messages.isNotEmpty() ||
+            view.activeTurnId != null ||
+            view.queue.isNotEmpty() ||
+            view.subAgents.isNotEmpty() ||
+            view.preparingFirstSend ||
+            view.sending ||
+            !view.summary.threadId.isNullOrBlank()
+        )
     val headerState = remember(
         view.summary,
         view.connection,
@@ -569,6 +580,7 @@ private fun SessionDetailContent(
         view.cliServiceUpdateRequired,
         view.cliServiceUpdateAvailable,
         view.cliServiceUpdateImpact,
+        hasStartedChat,
         headerError,
     ) {
         conversationHeaderState(
@@ -639,7 +651,7 @@ private fun SessionDetailContent(
             error = null,
         )
     }
-    val onTerminal = remember(actions) { { actions.openShell(actions.environment, "/workspace") } }
+    val onTerminal = remember(actions, view.summary.cwd) { { actions.openShell(actions.environment, view.summary.cwd) } }
     val onDismissError = remember(actions) { actions::dismissError }
     val onOpenBrowser = remember(actions) { actions::openBrowser }
     val onQueueCollapsingChanged = remember(view.summary.id) { { collapsing: Boolean -> queueCollapsing = collapsing } }
@@ -790,6 +802,20 @@ private fun SessionDetailContent(
                     wrapTop = false,
                     wrapBottom = false,
                     overlay = { padding ->
+                        AnimatedVisibility(
+                            visible = view.workspaceMutable,
+                            enter = fadeIn(MaterialStandardMotion.fastEffectsSpec()),
+                            exit = fadeOut(MaterialStandardMotion.fastEffectsSpec()),
+                        ) {
+                            EmptySessionWorkspacePicker(
+                                cwd = view.summary.cwd,
+                                recentWorkspaces = state.recentWorkspaces,
+                                overlayPadding = padding,
+                                onSelectWorkspace = actions::selectWorkspace,
+                                onPickMore = { actions.pickWorkspace(view.summary.cwd) },
+                                composerHasContent = view.draft.isNotEmpty() || view.attachments.isNotEmpty() || view.skills.isNotEmpty(),
+                            )
+                        }
                         ConversationScrollOverlay(
                             visible = !tailFollow.atTail,
                             padding = padding,

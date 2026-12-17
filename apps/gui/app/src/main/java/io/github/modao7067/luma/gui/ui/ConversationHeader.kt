@@ -42,6 +42,7 @@ internal data class ConversationHeaderState(
     val connected: Boolean = false,
     val connection: String = tr("未连接", "Disconnected"),
     val isRunning: Boolean = false,
+    val hasStartedChat: Boolean = false,
     val canOpenTui: Boolean = false,
     val cliServiceUpdateRequired: Boolean = false,
     val cliServiceUpdateAvailable: Boolean = false,
@@ -66,12 +67,21 @@ internal fun conversationHeaderState(
 ): ConversationHeaderState {
     val effectiveError = errorText?.takeIf { it.isNotBlank() } ?: view?.error?.takeIf { it.isNotBlank() }
     val summary = view?.summary
+    val hasStartedChat = view != null && !view.workspaceMutable && (
+        view.messages.isNotEmpty() ||
+            view.activeTurnId != null ||
+            view.queue.isNotEmpty() ||
+            view.subAgents.isNotEmpty() ||
+            view.preparingFirstSend ||
+            view.sending ||
+            !summary?.threadId.isNullOrBlank()
+        )
     return ConversationHeaderState(
         hasSession = view != null,
         sessionId = summary?.id,
         title = summary?.title,
         environment = summary?.environment.orEmpty(),
-        cwd = summary?.cwd ?: "/workspace",
+        cwd = summary?.cwd ?: DEFAULT_WORKSPACE,
         model = summary?.model.orEmpty(),
         modelLabel = summary?.modelLabel.orEmpty(),
         cli = summary?.cli ?: blankCli,
@@ -79,6 +89,7 @@ internal fun conversationHeaderState(
         connected = view?.connected == true,
         connection = view?.connection.orEmpty(),
         isRunning = view?.activeTurnId != null,
+        hasStartedChat = hasStartedChat,
         canOpenTui = view?.canOpenTui == true,
         cliServiceUpdateRequired = view?.cliServiceUpdateRequired == true,
         cliServiceUpdateAvailable = view?.cliServiceUpdateAvailable == true,
@@ -248,10 +259,14 @@ private fun ConversationHeaderContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val subtitle = modelEffortLabel(
-                            if (header.hasSession) header.modelLabel.ifBlank { header.model } else "",
-                            header.effort,
-                        ).ifBlank { cliDisplayLabel(if (header.hasSession) header.cli else header.blankCli) }
+                        val subtitle = if (header.hasSession && header.hasStartedChat) {
+                            workspaceDisplayName(header.cwd)
+                        } else {
+                            modelEffortLabel(
+                                if (header.hasSession) header.modelLabel.ifBlank { header.model } else "",
+                                header.effort,
+                            ).ifBlank { cliDisplayLabel(if (header.hasSession) header.cli else header.blankCli) }
+                        }
                         Text(
                             subtitle,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 14.sp),
@@ -357,25 +372,32 @@ private fun ConversationHeaderContent(
                 }
                 if (header.hasSession) {
                     val visibleMetrics = dashboardMetrics(header.metrics)
-                    if (visibleMetrics.isNotEmpty()) {
-                        Surface(
-                            color = colors.surfaceContainer.copy(alpha = 0.55f),
-                            shape = LumaCardShape(22.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                    Surface(
+                        color = colors.surfaceContainer.copy(alpha = 0.55f),
+                        shape = LumaCardShape(22.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Column(
+                            Modifier.heightIn(max = 240.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                Modifier.heightIn(max = 240.dp)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                visibleMetrics.forEach { metric ->
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(metric.label, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                                        Text(metric.value, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
-                                    }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(tr("工作区", "Workspace"), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                                Text(
+                                    header.cwd,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.MiddleEllipsis,
+                                )
+                            }
+                            visibleMetrics.forEach { metric ->
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(metric.label, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                                    Text(metric.value, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
                                 }
                             }
                         }

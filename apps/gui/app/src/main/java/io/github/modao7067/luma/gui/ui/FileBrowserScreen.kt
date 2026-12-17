@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import io.github.modao7067.luma.gui.session.CockpitActions
 import io.github.modao7067.luma.gui.session.FileBrowser
 import io.github.modao7067.luma.gui.session.FileEntry
+import io.github.modao7067.luma.gui.session.normalizeWorkspacePath
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -54,9 +55,10 @@ internal fun fileReferenceText(paths: Collection<String>): String = paths
 @Composable
 internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
     val colors = MaterialTheme.colorScheme
+    val pickingDirectory = browser.pickingDirectory
     val history = remember { mutableStateListOf<String>() }
     val selected = remember { mutableStateListOf<String>() }
-    var selecting by remember { mutableStateOf(browser.picking) }
+    var selecting by remember(browser.picking, pickingDirectory) { mutableStateOf(browser.picking && !pickingDirectory) }
     var showHidden by rememberSaveable { mutableStateOf(false) }
     var editingPath by remember { mutableStateOf(false) }
     var typedPath by remember(browser.path) { mutableStateOf(browser.path) }
@@ -71,7 +73,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
     fun back() {
         when {
             editingPath -> editingPath = false
-            !browser.picking && selecting -> { selecting = false; selected.clear() }
+            !browser.picking && !pickingDirectory && selecting -> { selecting = false; selected.clear() }
             history.isNotEmpty() -> actions.browseFiles(history.removeAt(history.lastIndex))
             else -> actions.closeFiles()
         }
@@ -79,7 +81,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
     val scope = rememberCoroutineScope()
     val internalBackProgress = remember { Animatable(0f) }
     val interactive = LocalSessionInteractive.current
-    val hasInternalBack = editingPath || (!browser.picking && selecting) || history.isNotEmpty()
+    val hasInternalBack = editingPath || (!browser.picking && !pickingDirectory && selecting) || history.isNotEmpty()
     PredictiveBackHandler(enabled = interactive && hasInternalBack) { progress ->
         try {
             progress.collect { event ->
@@ -93,10 +95,13 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
         }
     }
 
-    val shown = remember(browser.entries, showHidden) {
-        if (showHidden) browser.entries else browser.entries.filterNot { it.name.startsWith('.') }
+    val visibleEntries = remember(browser.entries, pickingDirectory) {
+        if (pickingDirectory) browser.entries.filter { it.directory } else browser.entries
     }
-    val hiddenCount = browser.entries.size - shown.size
+    val shown = remember(visibleEntries, showHidden) {
+        if (showHidden) visibleEntries else visibleEntries.filterNot { it.name.startsWith('.') }
+    }
+    val hiddenCount = visibleEntries.size - shown.size
 
     val density = LocalDensity.current
     val contentBottomInset = maxOf(
@@ -110,6 +115,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
             NativeDetailTopBar(
                 onBack = ::back,
                 title = when {
+                    pickingDirectory -> tr("选择工作区", "Select workspace")
                     browser.picking -> tr("引用文件", "Reference files")
                     selecting -> tr("选择要引用的项目", "Select items to reference")
                     else -> tr("文件", "Files")
@@ -194,7 +200,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
                     TextButton(onClick = { showHidden = !showHidden }, contentPadding = PaddingValues(horizontal = 10.dp)) {
                         Text(if (showHidden) tr("隐藏 . 开头的项", "Hide dotfiles") else tr("显示隐藏项", "Show hidden"), style = MaterialTheme.typography.labelMedium)
                     }
-                    if (!browser.picking && !selecting) {
+                    if (!browser.picking && !pickingDirectory && !selecting) {
                         TextButton(onClick = { selecting = true }, contentPadding = PaddingValues(horizontal = 10.dp)) {
                             Text(tr("选择", "Select"), style = MaterialTheme.typography.labelMedium)
                         }
@@ -208,7 +214,7 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
                         start = 12.dp,
                         end = 12.dp,
                         top = 4.dp,
-                        bottom = 16.dp + if (selecting) 0.dp else contentBottomInset,
+                        bottom = 16.dp + if (selecting || pickingDirectory) 0.dp else contentBottomInset,
                     ),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -240,17 +246,49 @@ internal fun FileBrowserScreen(browser: FileBrowser, actions: CockpitActions) {
                                     else -> actions.previewFile(file.path)
                                 }
                             },
-                            onLongClick = if (browser.picking) null else ({ selecting = true; if (file.path !in selected) selected.add(file.path) }),
+                            onLongClick = if (browser.picking || pickingDirectory) null else ({ selecting = true; if (file.path !in selected) selected.add(file.path) }),
                             onCheck = { toggle(file.path) },
                         )
                     }
                     if (!browser.loading && browser.error == null && shown.isEmpty()) item(key = "empty") {
-                        Text(if (hiddenCount > 0) tr("只有隐藏项", "Only hidden items") else tr("目录为空", "Empty folder"), Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        Text(
+                            if (pickingDirectory) {
+                                if (hiddenCount > 0) tr("只有隐藏文件夹", "Only hidden folders") else tr("无子文件夹", "No subfolders")
+                            } else {
+                                if (hiddenCount > 0) tr("只有隐藏项", "Only hidden items") else tr("目录为空", "Empty folder")
+                            },
+                            Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
                     }
                 }
-                if (selecting) {
+                if (pickingDirectory) {
+                    Surface(color = colors.surfaceContainer, tonalElevation = 2.dp) {
+                        Row(
+                            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                browser.path,
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.MiddleEllipsis,
+                            )
+                            Button(
+                                onClick = { actions.selectWorkspace(browser.path) },
+                                enabled = !browser.loading && browser.error == null && normalizeWorkspacePath(browser.path) != null,
+                                modifier = Modifier.testTag("file-browser-select-workspace"),
+                            ) {
+                                Text(tr("使用此目录", "Use this folder"))
+                            }
+                        }
+                    }
+                } else if (selecting) {
                     Surface(color = colors.surfaceContainer, tonalElevation = 2.dp) {
                         Row(
                             Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 10.dp),

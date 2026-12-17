@@ -56,7 +56,7 @@ data class UserRequest(
     val submitChoice: String? = "submit", val skipChoice: String? = null,
 )
 data class FileEntry(val name: String, val path: String, val directory: Boolean, val size: Long? = null, val modified: Long? = null)
-data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false)
+data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false, val pickingDirectory: Boolean = false)
 data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null, val description: String = "")
 data class ResolvedMedia(
     val uri: String,
@@ -175,6 +175,7 @@ data class SessionView(
     val awaitingHandshake: Boolean = false,
     val processDurations: Map<String, Long> = emptyMap(),
     val taskPlan: TaskPlan? = null,
+    val workspaceMutable: Boolean = false,
 )
 data class BlankSessionView(
     val key: String = "blank", val cli: String = "Codex", val cwd: String = "/workspace", val draft: String = "",
@@ -188,6 +189,7 @@ data class CockpitState(
     val inventory: Inventory? = null, val error: String? = null, val fileBrowser: FileBrowser? = null, val filePreview: FilePreview? = null,
     val browserOpen: Boolean = false,
     val blank: BlankSessionView = BlankSessionView(),
+    val recentWorkspaces: List<String> = emptyList(),
 )
 interface CockpitActions {
     val environment: String get() = io.github.modao7067.luma.gui.GuiProduct.environment
@@ -218,6 +220,8 @@ interface CockpitActions {
     fun openShell(environment: String, cwd: String)
     fun browseFiles(path: String)
     fun pickFiles(path: String) = browseFiles(path)
+    fun pickWorkspace(path: String) = browseFiles(path)
+    fun selectWorkspace(path: String) {}
     fun closeFiles()
     fun referenceFile(path: String)
     fun referenceFiles(paths: List<String>) = paths.forEach(::referenceFile)

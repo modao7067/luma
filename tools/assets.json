@@ -164,8 +164,8 @@
     "sha256": "6bc2269e537f3fcb885c81e922e110c7b55c2db2694dc3e674ce30b425fdca0a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/transport.py": {
-    "bytes": 10798,
-    "sha256": "42a67b65063788ce4a68afa82369dccbdeed73462b9416c7cc5a232c2fb7cdd8"
+    "bytes": 11129,
+    "sha256": "2bbb0791147141482031e461a4127240e3747f01bec36c912562efcffde57014"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/__init__.py": {
     "bytes": 0,
