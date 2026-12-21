@@ -171,7 +171,7 @@ class PermissionPresentationTest {
     }
 
     @Test fun multilineCommandPermissionTitlesCompactHeaderAndDeduplicateSingleCommandJsonBody() {
-        val multilineCmd = "python3 -c '\nimport json\npath = \"/root/.gemini/antigravity-cli/brain/31246312/transcript.jsonl\"\nprint(path)\n'"
+        val multilineCmd = "python3 -c '\nimport json\npath = \"/tmp/demo/transcript.jsonl\"\nprint(path)\n'"
         val rawInputJson = org.json.JSONObject().put("CommandLine", multilineCmd).toString()
         val (header, detailBody) = requestDialogPresentation(multilineCmd, rawInputJson)
         assertEquals("python3 -c '…", header)

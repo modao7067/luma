@@ -207,13 +207,13 @@ class GlobalUsageTest {
         assertEquals("950", formatCompactTokens(950L))
         assertEquals("12.5K", formatCompactTokens(12_500L))
         assertEquals("4.2M", formatCompactTokens(4_200_000L))
-        assertEquals("5.64B", formatCompactTokens(5_639_446_293L))
+        assertEquals("5.64B", formatCompactTokens(5_640_000_000L))
 
         assertEquals("$0.00", formatUsdCost(0.0))
         assertEquals("<$0.01", formatUsdCost(0.004))
         assertEquals("<~$0.01", formatUsdCost(0.004, approximate = true))
-        assertEquals("~$38.19", formatUsdCost(38.1924, approximate = true))
-        assertEquals("$159.81", formatUsdCost(159.8109, approximate = false))
+        assertEquals("~$12.34", formatUsdCost(12.3424, approximate = true))
+        assertEquals("$45.67", formatUsdCost(45.6709, approximate = false))
 
         val nowMs = 1_700_000_000_000L
         val in95Mins = java.time.Instant.ofEpochMilli(nowMs + 95L * 60_000L).toString()
@@ -316,7 +316,7 @@ class GlobalUsageTest {
                 JSONArray().put(
                     JSONObject()
                         .put("cli", "Antigravity")
-                        .put("model", "gemini-4-argon-trial")
+                        .put("model", "model-alpha-trial")
                         .put("events", 2)
                         .put("totalTokens", 15_000L)
                         .put("inputTokens", 10_000L)
@@ -324,7 +324,7 @@ class GlobalUsageTest {
                         .put("costUsd", 1.15)
                         .put("costSource", "modelPriced")
                         .put("isVariantEndpoint", true)
-                        .put("uiLabels", JSONArray().put("Gemini 4 Argon (High)")),
+                        .put("uiLabels", JSONArray().put("Model Alpha (High)")),
                 ),
             )
             .put(
@@ -354,9 +354,9 @@ class GlobalUsageTest {
         assertEquals(0.48, summary.byProvider.single().cacheSavingsUsd, 1e-6)
 
         val model = summary.byModel.single()
-        assertEquals("gemini-4-argon-trial", model.model)
+        assertEquals("model-alpha-trial", model.model)
         assertTrue(model.isVariantEndpoint)
-        assertEquals(listOf("Gemini 4 Argon (High)"), model.uiLabels)
+        assertEquals(listOf("Model Alpha (High)"), model.uiLabels)
 
         assertEquals(12, summary.activity.activeDays)
         assertEquals(5, summary.activity.currentStreak)

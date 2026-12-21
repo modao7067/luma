@@ -2,7 +2,6 @@ package io.github.modao7067.luma.gui.session
 
 import android.app.Application
 import android.os.Looper
-import android.util.AtomicFile
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -173,15 +172,15 @@ class LegacyNativeQueueIntegrationTest {
             return native
         }
         fun poll(bound: Bound) { (field(bound.live, "nativeCli") as NativeCliSession).refreshDashboard(); pump() }
-        fun blockStore(): AtomicFile {
+        fun blockStore(): File {
             (field(controller, "saveJob") as? Job)?.cancel()
             val store = field(controller, "store") as SessionStore
-            val original = field(store, "file") as AtomicFile
+            val original = field(store, "baseFile") as File
             val blocker = File(app.filesDir, "save-blocker"); blocker.writeText("not a directory")
-            set(store, "file", AtomicFile(File(blocker, "sessions.json")))
+            set(store, "baseFile", File(blocker, "sessions.json"))
             return original
         }
-        fun restoreStore(file: AtomicFile) { set(field(controller, "store")!!, "file", file) }
+        fun restoreStore(file: File) { set(field(controller, "store")!!, "baseFile", file) }
         fun checkpoint() { persist() }
         fun stored(): List<SessionRecord> = (field(controller, "store") as SessionStore).load()
         fun restoreObservation(bound: Bound) {

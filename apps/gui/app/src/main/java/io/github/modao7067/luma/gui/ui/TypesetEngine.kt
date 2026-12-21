@@ -973,13 +973,13 @@ internal object TypesetEngine {
                     continue
                 }
 
-                val cp = Character.codePointAt(text, i)
+                val cp = codePointAtBounded(text, i, rEnd)
                 val cls = classifyCodePoint(cp)
                 if (cls == AtomClass.LATIN) {
                     val wStart = i
-                    while (i < rEnd && isLatinWordContinuation(text, i, rEnd)) {
+                    do {
                         i = nextGraphemeEnd(text, i, rEnd)
-                    }
+                    } while (i < rEnd && isLatinWordContinuation(text, i, rEnd))
                     val wEnd = i
                     visibleChars += (wEnd - wStart)
                     emitLatinToken(
@@ -2158,11 +2158,12 @@ internal object TypesetEngine {
 
     private fun isLatinWordStart(ch: Char): Boolean =
         ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
-            ch in '\u00C0'..'\u024F' || ch == '#' || ch == '$' || ch == '¥' || ch == '€' || ch == '£' ||
+            ch in '\u00C0'..'\u024F' || ch == '#' || ch == '$' || ch == '\u00A5' || ch == '\u20AC' || ch == '\u00A3' ||
             ch == '@' || ch == '+' || ch == '~'
 
     private fun isLatinWordContinuation(text: String, index: Int, limit: Int): Boolean {
         val ch = text[index]
+        if (isLatinWordStart(ch)) return true
         if (ch == ' ' || ch == '\t' || ch == '\n') return false
         if (isCjkIdeograph(ch) || isCjkOpenPunct(ch) || isCjkClosePunct(ch) || isCjkStopPunct(ch) || isCjkMidPunct(ch)) return false
         if (ch == '(' || ch == '[' || ch == '{' || ch == ')' || ch == ']' || ch == '}') return false

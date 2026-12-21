@@ -4,7 +4,7 @@ from types import SimpleNamespace
 ROOT=pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'apps/gui/app/src/main/assets/cli_bridge'))
 from luma_cli.server import Manager
-from new_native_live import isolate
+from new_native_live import isolate,DEFAULT_MODEL,DEFAULT_OPENAI_URL,DEFAULT_ANTHROPIC_URL
 
 def run(a):
     key=pathlib.Path(a.key_file).read_text().strip()
@@ -12,8 +12,8 @@ def run(a):
     evidence=pathlib.Path(a.evidence);evidence.mkdir(parents=True,exist_ok=True)
     temporary=tempfile.TemporaryDirectory(prefix='luma-subagents-'+a.cli+'-')
     home=pathlib.Path(temporary.name);work=home/'work';work.mkdir()
-    home,work=isolate(SimpleNamespace(home=str(home),work=str(work),cli='claude',claude=shutil.which('claude') or '/usr/bin/claude',key_file=a.key_file))
-    report={'cli':a.cli,'model':'mimo-v2.6-flash','provider':'https://api.xiaomimimo.com','events':[],'snapshots':[]}
+    home,work=isolate(SimpleNamespace(home=str(home),work=str(work),cli='claude',claude=shutil.which('claude') or '/usr/bin/claude',key_file=a.key_file,base_url=a.base_url,anthropic_url=a.anthropic_url,model=a.model))
+    report={'cli':a.cli,'model':a.model,'provider':a.base_url,'events':[],'snapshots':[]}
     manager=Manager(home/'bridge');s=None;started=time.monotonic()
     def snapshot(label):report['snapshots'].append({'label':label,'seconds':round(time.monotonic()-started,3),'view':s.snapshot()})
     try:
@@ -27,7 +27,7 @@ def run(a):
         s.peer.event=observe
         marker='LUMA_'+a.cli.upper()+'_CHILD_DONE'
         instruction='Use your native Agent tool exactly ONCE with subagent_type=general-purpose and run_in_background=false. '
-        instruction+=f'The child task is: Reply exactly {marker}; do not call tools, read files, inspect environment or configuration, or delegate. Use only the current configured mimo-v2.6-flash model/provider for child and parent. Do not create any other child or use other tools. After the child finishes, reply briefly LUMA_PARENT_DONE. This is an isolated lifecycle acceptance test.'
+        instruction+=f'The child task is: Reply exactly {marker}; do not call tools, read files, inspect environment or configuration, or delegate. Use only the current configured {a.model} model/provider for child and parent. Do not create any other child or use other tools. After the child finishes, reply briefly LUMA_PARENT_DONE. This is an isolated lifecycle acceptance test.'
         s.submit({'submissionId':str(uuid.uuid4()),'text':instruction})
         revision=-1;deadline=time.monotonic()+150
         while time.monotonic()<deadline:
@@ -64,4 +64,5 @@ def run(a):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('cli',choices=['claude']);p.add_argument('--key-file',required=True);p.add_argument('--evidence',required=True)
+    p.add_argument('--base-url',default=DEFAULT_OPENAI_URL);p.add_argument('--anthropic-url',default=DEFAULT_ANTHROPIC_URL);p.add_argument('--model',default=DEFAULT_MODEL)
     run(p.parse_args())

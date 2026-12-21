@@ -46,7 +46,7 @@ class ConversationTailFollowTest {
         val settledRowIds = HashSet<String>()
         val rowHeights = HashMap<String, Int>()
         val measuredRowHeights = HashMap<String, Int>()
-        val u1 = ConversationItem("9d679487-9c7e-4195-8a12-e451b6153bfa", "user", text = "第一条")
+        val u1 = ConversationItem("00000000-0000-4000-8000-000000000001", "user", text = "第一条")
         val u2 = ConversationItem("b28f1122-1111-4222-8333-abcdef012345", "user", text = "第二条")
         val step1 = conversationRows(listOf(u1))
         val keys1 = resolveCanonicalRowKeys(step1, emptyList(), canonicalRowIds, settledRowIds, rowHeights, measuredRowHeights)

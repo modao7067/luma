@@ -192,13 +192,13 @@ class CodexCapabilitiesTest {
             obj(
                 "rollout" to obj(
                     "hasUsage" to true,
-                    "costUsd" to 14.0579852,
+                    "costUsd" to 10.0,
                     "priced" to true,
                     "totals" to obj("inputTokens" to 600_000, "cachedInputTokens" to 0, "cacheWriteInputTokens" to 0, "outputTokens" to 0, "reasoningOutputTokens" to 0),
                     "last" to obj("total_tokens" to 150_000),
                 ),
             ),
         )
-        assertEquals(14.0599852, reconciled.costUsd, 1e-9)
+        assertEquals(10.002, reconciled.costUsd, 1e-9)
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.sp
+import com.termux.view.BundledTerminalFonts
 
 internal const val TABULAR_NUMS_FEATURE = "'tnum' 1"
 
@@ -28,6 +29,18 @@ private fun assetFont(path: String): FontFamily {
 
 @Composable
 internal fun terminalFont(): FontFamily = assetFont("LumaGuiHan-Regular.ttf")
+
+internal fun terminalTextStyle(
+    base: TextStyle,
+    fontFamily: FontFamily,
+    additionalFontFeatures: String? = null,
+): TextStyle = base.copy(
+    fontFamily = fontFamily,
+    fontFeatureSettings = listOfNotNull(
+        BundledTerminalFonts.FEATURE_SETTINGS,
+        additionalFontFeatures?.takeIf { it.isNotBlank() },
+    ).joinToString(", "),
+)
 
 internal fun uiSansFont(): FontFamily = FontFamily.SansSerif
 

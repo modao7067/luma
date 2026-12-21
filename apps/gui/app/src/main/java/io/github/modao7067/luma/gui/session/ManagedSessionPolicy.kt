@@ -39,7 +39,8 @@ internal object ManagedSessionPolicy {
             threadId = threadId, needsName = externalSocket == null && (threadId == null || !nativeTitle),
             requireLoaded = threadId != null, cli = cli, useNativeTitle = nativeTitle,
             manualTitle = title.trim().takeIf { it.isNotEmpty() }, nativeProtocol = protocol, externalSocket = externalSocket,
-            initialPermission = normalizedPermission, initialPreset = normalizedPreset)
+            initialPermission = normalizedPermission, initialPreset = normalizedPreset,
+            boundCwd = cwd.trim())
     }
 
     fun acceptLoaded(record: SessionRecord, loaded: Set<String>) {

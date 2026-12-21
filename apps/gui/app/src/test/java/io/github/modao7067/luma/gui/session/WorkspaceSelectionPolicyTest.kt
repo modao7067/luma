@@ -1,6 +1,7 @@
 package io.github.modao7067.luma.gui.session
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -68,5 +69,79 @@ class WorkspaceSelectionPolicyTest {
         val seeded = seedRecentWorkspacesFromRecords(records, "noroot")
         assertEquals(listOf("/workspace/new", "/workspace/old"), seeded)
         assertTrue(decodeRecentWorkspaces("invalid-json").isEmpty())
+    }
+
+    @Test fun boundWorkspaceTrackingPersistsSeparatelyFromTargetCwd() {
+        val record = SessionRecord("1", "a", "noroot", "/workspace/b", threadId = "t1", boundCwd = "/workspace/a")
+        assertTrue(needsWorkspaceRebind(record))
+        assertFalse(isWorkspaceConfirmedForSend(record))
+        assertEquals("/workspace/a", effectiveConnectCwd(record))
+
+        val decoded = decodeSessionIndex(encodeSessionIndex(listOf(record))).single()
+        assertEquals("/workspace/b", decoded.cwd)
+        assertEquals("/workspace/a", decoded.boundCwd)
+        assertTrue(needsWorkspaceRebind(decoded))
+        assertFalse(isWorkspaceConfirmedForSend(decoded))
+
+        decoded.cwd = "/workspace/a"
+        assertFalse(needsWorkspaceRebind(decoded))
+        assertTrue(isWorkspaceConfirmedForSend(decoded))
+
+        val unboundWithThread = SessionRecord("2", "b", "noroot", "/workspace/b", threadId = "t2", boundCwd = null)
+        assertTrue(needsWorkspaceRebind(unboundWithThread))
+        assertFalse(isWorkspaceConfirmedForSend(unboundWithThread))
+        val encodedUnbound = encodeSessionIndex(listOf(unboundWithThread))
+        val rawUnbound = encodedUnbound.getJSONArray("sessions").getJSONObject(0)
+        assertTrue(rawUnbound.has("boundCwd"))
+        assertTrue(rawUnbound.isNull("boundCwd"))
+        val decodedUnbound = decodeSessionIndex(encodedUnbound).single()
+        assertNull(decodedUnbound.boundCwd)
+        assertEquals("/workspace/b", decodedUnbound.cwd)
+        assertTrue(needsWorkspaceRebind(decodedUnbound))
+        assertFalse(isWorkspaceConfirmedForSend(decodedUnbound))
+    }
+
+    @Test fun legacySessionIndexWithoutBoundCwdInfersFromThreadId() {
+        val json = org.json.JSONObject(
+            """{"version":1,"sessions":[
+                {"id":"s1","title":"t","environment":"noroot","cwd":"/workspace/a","threadId":"th1"},
+                {"id":"s2","title":"t","environment":"noroot","cwd":"/workspace/b"}
+            ]}"""
+        )
+        val records = decodeSessionIndex(json)
+        assertEquals("/workspace/a", records[0].boundCwd)
+        assertEquals("/workspace/b", records[1].boundCwd)
+    }
+
+    @Test fun pendingRebindRoundTripsThroughSessionIndexAndBlocksIdleRelease() {
+        val pending = StoredPendingRebind(
+            targetCwd = "/workspace/b",
+            previousThreadId = "old-thread",
+            previousBoundCwd = "/workspace/a",
+            stage = StoredPendingRebind.STAGE_APPLY_CONFIG,
+            model = "gpt-5",
+            effort = "high",
+            speed = "fast",
+            permission = "strict",
+            permissionGroups = linkedMapOf("fs" to "read-only"),
+            planMode = true,
+            preset = "planner",
+        )
+        val record = SessionRecord(
+            id = "s-rebind",
+            title = "t",
+            environment = "noroot",
+            cwd = "/workspace/b",
+            threadId = "new-thread",
+            boundCwd = "/workspace/b",
+            pendingRebind = pending,
+        )
+        val decoded = decodeSessionIndex(encodeSessionIndex(listOf(record))).single()
+        assertEquals(pending, decoded.pendingRebind)
+        val copied = decoded.snapshot()
+        assertEquals(pending, copied.pendingRebind)
+        assertTrue(SessionIdlePolicy.restoreObservation(decoded, emptyList()))
+        val connectedView = SessionView(SessionSummary(decoded.id, decoded.title, decoded.environment, decoded.cwd), connected = true)
+        assertFalse(SessionIdlePolicy.eligible(decoded, connectedView))
     }
 }

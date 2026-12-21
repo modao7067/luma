@@ -36,10 +36,16 @@ class ModelSpeedMenuTest {
     @get:Rule val rule = createComposeRule()
     private fun SemanticsNodeInteraction.clickAction() = performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
 
-    private fun idleView(speed: String) = sampleView().copy(activeTurnId = null, queue = emptyList(), draft = "", speed = speed)
+    private fun idleView(speed: String) = sampleView().copy(
+        summary = sampleView().summary.copy(model = "gpt-sample"),
+        activeTurnId = null,
+        queue = emptyList(),
+        draft = "",
+        speed = speed,
+    )
 
     @Test fun speedRowStaysHiddenWhenTheModelDeclaresNone() {
-        val model = ModelOption("gpt-6-astra", "GPT-6-Astra", listOf("medium", "high"))
+        val model = ModelOption("gpt-sample", "GPT Sample", listOf("medium", "high"))
         rule.setContent { MaterialTheme { Box(Modifier.size(360.dp, 700.dp)) {
             ModelMenu(true, {}, CockpitState(models = listOf(model)), idleView(""), previewActions)
         } } }
@@ -51,7 +57,7 @@ class ModelSpeedMenuTest {
 
     @Test fun speedRowShowsTheNativeLabelAndSelectsBlankAsDefault() {
         val speeds = listOf(RequestChoice("default", "Default"), RequestChoice("priority", "Fast"))
-        val model = ModelOption("gpt-6-astra", "GPT-6-Astra", listOf("medium", "high"), speeds = speeds)
+        val model = ModelOption("gpt-sample", "GPT Sample", listOf("medium", "high"), speeds = speeds)
         var view by mutableStateOf(idleView(""))
         val calls = mutableListOf<String>()
         val actions = object : CockpitActions by previewActions {

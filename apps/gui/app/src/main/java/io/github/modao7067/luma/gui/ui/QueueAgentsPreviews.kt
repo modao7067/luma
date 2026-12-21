@@ -20,7 +20,7 @@ internal fun queueAgentsFixture(queue: Boolean = true, agents: Boolean = true): 
     ),
     queue = if (queue) listOf(
         QueueEntry("q1", "完成后补充窄屏和长消息验收", "排队 · 下一轮"),
-        QueueEntry("q2", "先保留日志，不要安装到手机", "插话 · 等待接收", canEdit = false, canSteer = false, canRemove = false),
+        QueueEntry("q2", "先保留运行日志", "插话 · 等待接收", canEdit = false, canSteer = false, canRemove = false),
     ) else emptyList(),
     subAgents = if (agents) listOf(
         SubAgentState("agent-protocol", "协议检查", "explorer", "turn-1", "spawn", "核对真实队列、插话与子代理原生状态。", "running"),

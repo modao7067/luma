@@ -61,14 +61,14 @@ class CodexCommandBlocksInteractionTest {
     }
 
     @Test fun wrappedCatThroughHeadUsesTheFileReadCard() {
-        val base = read("head-read", "CodexContractTest.kt", "package sample\nclass CodexContractTest\n")
-        val item = base.copy(input = "/bin/bash -lc \"cat src/CodexContractTest.kt | head -n 135\"", text = "read")
+        val base = read("head-read", "SampleA.kt", "package sample\nclass SampleA\n")
+        val item = base.copy(input = "/bin/bash -lc \"cat src/SampleA.kt | head -n 135\"", text = "read")
         rule.setContent { MaterialTheme {
             Box(Modifier.width(350.dp)) {
                 ProcessGroup(listOf(item), cli = "Codex", initiallyExpanded = true, initiallyOpenItem = item.id)
             }
         } }
-        rule.onNodeWithText("CodexContractTest.kt", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("SampleA.kt", useUnmergedTree = true).assertIsDisplayed()
         rule.onNodeWithText("L1-2", useUnmergedTree = true).assertIsDisplayed()
         rule.onAllNodesWithText("Parameters").assertCountEquals(0)
         rule.onAllNodesWithText("Output").assertCountEquals(0)
@@ -76,10 +76,10 @@ class CodexCommandBlocksInteractionTest {
     }
 
     @Test fun compositeNativeReadsUseOneReadCardInsteadOfParametersAndOutputBlocks() {
-        val command = "/bin/bash -lc \"cat src/CodexContractTest.kt | head -n 135; cat src/ContentBlocksInteractionTest.kt | head -n190; sed -n '660,730p' src/ProcessTimeline.kt; sed -n '440,470p' src/ProcessTimeline.kt\""
-        val body = "package sample\nclass CodexContractTest\npackage sample\nclass ContentBlocksInteractionTest\nlast read line"
+        val command = "/bin/bash -lc \"cat src/SampleA.kt | head -n 135; cat src/SampleB.kt | head -n190; sed -n '660,730p' src/SampleC.kt; sed -n '440,470p' src/SampleC.kt\""
+        val body = "package sample\nclass SampleA\npackage sample\nclass SampleB\nlast read line"
         val actions = JSONArray().apply {
-            listOf("CodexContractTest.kt", "ContentBlocksInteractionTest.kt", "ProcessTimeline.kt", "ProcessTimeline.kt").forEach {
+            listOf("SampleA.kt", "SampleB.kt", "SampleC.kt", "SampleC.kt").forEach {
                 put(obj("type" to "read", "command" to "", "path" to "src/$it", "name" to it))
             }
         }

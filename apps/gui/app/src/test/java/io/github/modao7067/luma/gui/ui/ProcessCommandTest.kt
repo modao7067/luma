@@ -90,18 +90,18 @@ class ProcessCommandTest {
         assertEquals(ProcessCategory.Search, processCategory(search))
     }
 
-    @Test fun wrappedCompositeReadFromTheScreenshotKeepsItsCombinedOutputWithoutInventedFileBoundaries() {
-        val cmd = "/bin/bash -lc \"cat src/CodexContractTest.kt | head -n 135; cat src/ContentBlocksInteractionTest.kt | head -n190; sed -n '660,730p' src/ProcessTimeline.kt; sed -n '440,470p' src/ProcessTimeline.kt\""
-        val actions = listOf("CodexContractTest.kt", "ContentBlocksInteractionTest.kt", "ProcessTimeline.kt", "ProcessTimeline.kt").map {
+    @Test fun wrappedCompositeReadKeepsItsCombinedOutputWithoutInventedFileBoundaries() {
+        val cmd = "/bin/bash -lc \"cat src/SampleA.kt | head -n 135; cat src/SampleB.kt | head -n190; sed -n '660,730p' src/SampleC.kt; sed -n '440,470p' src/SampleC.kt\""
+        val actions = listOf("SampleA.kt", "SampleB.kt", "SampleC.kt", "SampleC.kt").map {
             CommandAction("read", "", "src/$it", it)
         }
-        val item = command(cmd, "package sample\nclass CodexContractTest\npackage sample\nclass ContentBlocksInteractionTest\nlast read line\n", actions)
+        val item = command(cmd, "package sample\nclass SampleA\npackage sample\nclass SampleB\nlast read line\n", actions)
         assertEquals(ProcessCategory.Read, processCategory(item))
         assertTrue(hasProcessReadPreview(item))
         assertFalse(hasSingleFileReadPreview(item))
         val preview = parseProcessReadPreview(item, "Codex")
         assertEquals(item.detail.removeSuffix("\n"), preview.cleanText)
-        assertEquals("CodexContractTest.kt · ContentBlocksInteractionTest.kt · ProcessTimeline.kt", preview.parentDir)
+        assertEquals("SampleA.kt · SampleB.kt · SampleC.kt", preview.parentDir)
         assertEquals("", preview.filePath)
         assertEquals("", preview.rangeLabel)
         assertFalse(preview.sourceLinesKnown)

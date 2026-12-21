@@ -77,7 +77,7 @@ Full OFL texts, pinned revisions, hashes and subset ranges are retained in the r
 
 ## Shared native terminal engine
 
-libghostty-vt is pinned to `0e6afb2600d4` under MIT, Copyright (c) 2024 Mitchell Hashimoto and Ghostty contributors. The full license is in `shared/terminal-ghostty/assets/Ghostty-LICENSE.txt`. Upstream security fix `e257bb4` (GHSA-w9q4-5jvv-mcv4) is backported as a local patch. Luma's JNI, Android rendering and lifecycle glue are GPL-3.0-only.
+libghostty-vt is pinned to v1.1.0 (`58deb5fb92503433c9da25047f9e7932b0ef1a2c`) under MIT, Copyright (c) 2024 Mitchell Hashimoto and Ghostty contributors. The full license is in `shared/terminal-ghostty/assets/Ghostty-LICENSE.txt`. Luma's JNI (`libluma_vt_jni.so`), Root persistent VT daemon (`libluma_vtd.so`, statically linked with musl libc), Android rendering and lifecycle glue are GPL-3.0-only; packaged musl notices are in `runtime/root/src/main/assets/licenses/musl-COPYRIGHT.txt`.
 
 ## GUI libraries and adapted sources
 

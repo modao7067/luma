@@ -4,7 +4,7 @@ import io.github.modao7067.luma.gui.i18n.tr
 import org.json.JSONObject
 
 internal object NativeCliRuntimePolicy {
-    const val revision = "cli-bridge-v120"
+    const val revision = "cli-bridge-v123"
     private const val minimumGrokCarrier = 18
     val restartWarning: String
         get() = tr(
@@ -34,6 +34,14 @@ internal object NativeCliRuntimePolicy {
         val running = carrierVersion(health) ?: return false
         val bundled = Regex("cli-bridge-v([0-9]+)").matchEntire(revision)?.groupValues?.get(1)?.toIntOrNull() ?: return false
         return running < bundled
+    }
+
+    fun supportsConditionalDestroy(health: JSONObject): Boolean =
+        health.optInt("protocol") == 1 && health.optInt("conditionalDestroyProtocol") >= 1
+
+    fun requireConditionalDestroy(health: JSONObject) {
+        check(health.optInt("protocol") == 1) { tr("CLI 服务协议不兼容", "Incompatible CLI service protocol") }
+        if (!supportsConditionalDestroy(health)) throw CarrierUpdateRequired()
     }
 
     fun acceptHealth(cli: String, health: JSONObject) {

@@ -2,14 +2,26 @@
 import sys as _sys, pathlib as _pl; _sys.path.insert(0, str(next(_p for _p in _pl.Path(__file__).resolve().parents if (_p/'toolenv.py').is_file()))); import toolenv
 import json,os,pathlib,sys,tempfile
 sys.dont_write_bytecode=True
-root=pathlib.Path('/proc/1/root'+toolenv.DEVICE_REPO)
+env_repo=os.environ.get('LUMA_MAGICLINK_REPO')
+if env_repo:
+ root=pathlib.Path(env_repo)
+else:
+ candidate=pathlib.Path('/proc/1/root'+toolenv.DEVICE_REPO)
+ if not candidate.is_dir():
+  print(json.dumps({'skipped':True}))
+  raise SystemExit(0)
+ root=candidate
 sys.path.insert(0,str(root/'apps/gui/app/src/main/assets/cli_bridge'))
 from luma_cli import dsh
 from luma_cli.server import Manager
 module=pathlib.Path(dsh.__file__).with_name('dsh_acp.mjs')
-assert str(module).startswith('/proc/1/root/') and module.is_file()
+if not module.is_file():
+ print(json.dumps({'skipped':True}))
+ raise SystemExit(0)
 old=module.resolve()
-assert not old.is_file(), 'This probe requires the actual distinct Android/Ubuntu path domains'
+if old.is_file():
+ print(json.dumps({'skipped':True}))
+ raise SystemExit(0)
 with tempfile.TemporaryDirectory(prefix='luma-dsh-magiclink-') as tmp:
  os.environ.clear();os.environ.update(HOME=tmp,DSH_HOME=tmp+'/dsh',PATH='/usr/bin:/bin',LANG='C.UTF-8',DEEPSEEK_API_KEY='public-no-inference-fixture',DEEPSEEK_BASE_URL='http://127.0.0.1:1',DSH_TELEMETRY_MODE='OFF')
  manager=Manager(pathlib.Path(tmp)/'bridge')

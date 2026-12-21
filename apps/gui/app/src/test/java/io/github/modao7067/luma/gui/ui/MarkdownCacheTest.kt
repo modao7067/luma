@@ -34,10 +34,10 @@ class MarkdownCacheTest {
         val withSizeAndDesc = io.github.modao7067.luma.gui.session.MediaResource(
             "/workspace/app.apk",
             name = "app.apk",
-            sizeBytes = 43_201_331L,
-            description = "  最新\ndogfood   安装包 ",
+            sizeBytes = 1_048_576L,
+            description = "  Sample\nbuild   package ",
         )
-        assertEquals("41.2 MB · 最新 dogfood 安装包", mediaFileSubtitle(withSizeAndDesc))
+        assertEquals("1.0 MB · Sample build package", mediaFileSubtitle(withSizeAndDesc))
         val withoutSizeWithDesc = io.github.modao7067.luma.gui.session.MediaResource(
             "/workspace/app.apk",
             name = "app.apk",
@@ -69,7 +69,7 @@ class MarkdownCacheTest {
             appendLine("- 构建、校验与覆盖安装流程：")
             appendLine("  ```bash")
             appendLine("  cd /workspace/project")
-            appendLine("  ./luma assets check")
+            appendLine("  ./tool check")
             appendLine("  ```")
             appendLine("- 说明：示例保留已有菜单选项。")
             append("```")

@@ -149,16 +149,16 @@ private fun SupportingContentBlocksFixture(dark: Boolean) = LumaTheme(seedArgb =
     SessionTypography { ConversationTypography {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                val file = "CodexContractTest.kt"
+                val file = "ParserTest.kt"
                 val headCommand = "/bin/bash -lc \"cat src/$file | head -n 135\""
                 val head = ConversationItem("head-read", "tool", kind = "commandExecution", outcome = "succeeded", text = headCommand,
-                    input = headCommand, detail = "package sample\n\nclass CodexContractTest {\n    val input = \"hello\"\n}", commandCwd = "/project",
+                    input = headCommand, detail = "package sample\n\nclass ParserTest {\n    val input = \"hello\"\n}", commandCwd = "/project",
                     commandActions = listOf(CommandAction("read", "cat src/$file | head -n 135", "src/$file", file)))
                 ProcessGroup(listOf(head), cli = "Codex", initiallyExpanded = true, initiallyOpenItem = head.id,
                     previewDetailFraction = 1f, previewGroupFraction = 1f)
-                val second = "ContentBlocksInteractionTest.kt"
+                val second = "LayoutTest.kt"
                 val composite = head.copy(id = "composite-read", input = "/bin/bash -lc \"cat src/$file | head -n 135; cat src/$second | head -n190\"",
-                    text = "cat src/$file | head -n 135; cat src/$second | head -n190", detail = head.detail + "\n\npackage sample\n\nclass ContentBlocksInteractionTest {\n    val width = 350.dp\n}",
+                    text = "cat src/$file | head -n 135; cat src/$second | head -n190", detail = head.detail + "\n\npackage sample\n\nclass LayoutTest {\n    val width = 350.dp\n}",
                     commandActions = head.commandActions + CommandAction("read", "cat src/$second | head -n190", "src/$second", second))
                 ProcessGroup(listOf(composite), cli = "Codex", initiallyExpanded = true, initiallyOpenItem = composite.id,
                     previewDetailFraction = 1f, previewGroupFraction = 1f)

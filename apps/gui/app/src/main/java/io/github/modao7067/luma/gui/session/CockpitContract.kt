@@ -57,7 +57,7 @@ data class UserRequest(
 )
 data class FileEntry(val name: String, val path: String, val directory: Boolean, val size: Long? = null, val modified: Long? = null)
 data class FileBrowser(val path: String, val entries: List<FileEntry> = emptyList(), val loading: Boolean = false, val error: String? = null, val picking: Boolean = false, val pickingDirectory: Boolean = false)
-data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null, val description: String = "")
+data class MediaResource(val source: String, val name: String = "", val mimeType: String = "", val sessionId: String? = null, val cwd: String? = null, val sizeBytes: Long? = null, val description: String = "", val inspectionId: String? = null)
 data class ResolvedMedia(
     val uri: String,
     val mimeType: String,
@@ -190,6 +190,8 @@ data class CockpitState(
     val browserOpen: Boolean = false,
     val blank: BlankSessionView = BlankSessionView(),
     val recentWorkspaces: List<String> = emptyList(),
+    val startupRestoreFallback: SessionSummary? = null,
+    val awaitingStartupRestoreSessionId: String? = null,
 )
 interface CockpitActions {
     val environment: String get() = io.github.modao7067.luma.gui.GuiProduct.environment
@@ -233,6 +235,8 @@ interface CockpitActions {
     fun previewFile(path: String, focusLine: Int?, focusEndLine: Int? = null, diffOverlay: String? = null) { previewFile(path) }
     fun retryPreview() {}
     suspend fun inspectMedia(resource: MediaResource): MediaResource = resource
+    suspend fun <T> withInspectionImage(resource: MediaResource, decode: (ResolvedMedia) -> T): T =
+        decode(resolveMedia(resource, forceRefresh = true))
     suspend fun resolveMedia(resource: MediaResource): ResolvedMedia = throw java.io.IOException(tr("无法读取", "Unable to read"))
     suspend fun resolveMedia(resource: MediaResource, forceRefresh: Boolean): ResolvedMedia = resolveMedia(resource)
     suspend fun openMediaExternally(resource: MediaResource): Unit = throw java.io.IOException(tr("无法打开", "Unable to open"))
@@ -257,5 +261,8 @@ interface CockpitActions {
     fun openBrowser() {}
     fun closeBrowser() {}
     fun command(id: String) {}
+    fun markSessionRestoreRendered(sessionId: String) {}
+    fun reopenStartupFallback() {}
+    fun dismissStartupFallback() {}
     fun dismissError()
 }

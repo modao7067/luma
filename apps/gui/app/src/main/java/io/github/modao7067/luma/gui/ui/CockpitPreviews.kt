@@ -341,7 +341,7 @@ internal fun CockpitSevenLinePreview() = LumaTheme(seedArgb = 0xFF6750A4.toInt()
 @Preview(name = "Cockpit · CLI drawer", widthDp = 393, heightDp = 852)
 @Composable
 internal fun CockpitDrawerPreview() = LumaTheme(seedArgb = 0xFF6750A4.toInt(), darkTheme = false) {
-    CockpitScreen(CockpitState(selected = sampleView(), sessions = listOf(sampleSession, SessionSummary("second", "整理脚本", "noroot", "/workspace"), SessionSummary("legacy-root", "旧 Root 记录不可作为 NoRoot 显示", "root", "/workspace"))), previewActions, previewDrawerOpen = true)
+    CockpitScreen(CockpitState(selected = sampleView(), sessions = listOf(sampleSession, SessionSummary("second", "整理脚本", "noroot", "/workspace"), SessionSummary("legacy-root", "不同环境会话示例", "root", "/workspace"))), previewActions, previewDrawerOpen = true)
 }
 
 @Preview(name = "Resting empty", widthDp = 365, heightDp = 796)

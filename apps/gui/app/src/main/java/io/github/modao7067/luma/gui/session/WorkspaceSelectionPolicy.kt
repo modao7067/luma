@@ -34,6 +34,29 @@ internal fun normalizeWorkspacePath(raw: String): String? {
     return if (collapsed.length > 1) collapsed.trimEnd('/') else collapsed
 }
 
+internal fun needsWorkspaceRebind(record: SessionRecord, connectTargetCwd: String? = null): Boolean {
+    val target = normalizeWorkspacePath(record.cwd) ?: return false
+    val bound = record.boundCwd?.let(::normalizeWorkspacePath)
+    if (bound != null) return bound != target
+    if (record.threadId != null) return true
+    val connecting = connectTargetCwd?.let(::normalizeWorkspacePath)
+    return connecting != null && connecting != target
+}
+
+internal fun isWorkspaceConfirmedForSend(record: SessionRecord): Boolean {
+    val target = normalizeWorkspacePath(record.cwd) ?: return false
+    val bound = record.boundCwd?.let(::normalizeWorkspacePath) ?: return false
+    return bound == target
+}
+
+internal fun effectiveConnectCwd(record: SessionRecord): String {
+    val bound = record.boundCwd?.let(::normalizeWorkspacePath)
+    if (bound != null && (record.threadId != null || record.creationUnknown || record.cli in CliCatalog.bridged)) {
+        return bound
+    }
+    return normalizeWorkspacePath(record.cwd) ?: record.cwd
+}
+
 internal fun workspaceDisplayName(raw: String): String {
     val normalized = normalizeWorkspacePath(raw) ?: raw.trim().ifBlank { DEFAULT_WORKSPACE }
     return if (normalized == "/") "/" else normalized.substringAfterLast('/')

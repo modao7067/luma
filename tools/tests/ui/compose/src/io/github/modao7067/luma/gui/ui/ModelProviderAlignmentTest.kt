@@ -45,7 +45,7 @@ class ModelProviderAlignmentTest {
         rule.setContent { GuiScale { MaterialTheme {
             density = LocalDensity.current.density
             Column(Modifier.width(280.dp).testTag("options")) {
-                ActionMenuItem("GPT-6-Astra", MenuSymbol.MODEL, badge = "openai", selected = chosen, selectionAtStart = true) { chosen = !chosen }
+                ActionMenuItem("GPT Sample", MenuSymbol.MODEL, badge = "openai", selected = chosen, selectionAtStart = true) { chosen = !chosen }
                 ActionMenuItem("Claude", MenuSymbol.MODEL, badge = "anthropic", selectionAtStart = true) {}
             }
         } } }
@@ -53,9 +53,9 @@ class ModelProviderAlignmentTest {
         val before = textBounds("openai")
         assertEquals(shell.right - 25 * density, before.right, 1f)
         assertEquals(before.right, textBounds("anthropic").right, 1f)
-        rule.onNodeWithText("GPT-6-Astra").assertIsSelected().clickAction().assertIsNotSelected()
+        rule.onNodeWithText("GPT Sample").assertIsSelected().clickAction().assertIsNotSelected()
         assertEquals(before, textBounds("openai"))
-        rule.onNodeWithText("GPT-6-Astra").clickAction().assertIsSelected()
+        rule.onNodeWithText("GPT Sample").clickAction().assertIsSelected()
         assertEquals(before, textBounds("openai"))
         println("PASS provider edge=$before shell=$shell density=$density; selection toggle has no shift")
     }

@@ -28,7 +28,7 @@ class NativeCliRuntimePolicyTest {
     }
 
     @Test fun newAcpPeersHaveAnIndependentStableTaskWithoutMovingExistingCliTasks() {
-        assertEquals("cli-bridge-v120", NativeCliRuntimePolicy.revision)
+        assertEquals("cli-bridge-v123", NativeCliRuntimePolicy.revision)
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v38"}""")))
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v55"}""")))
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v56"}""")))
@@ -92,7 +92,10 @@ class NativeCliRuntimePolicyTest {
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v116"}""")))
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v117"}""")))
         assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v118"}""")))
-        assertFalse(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v120"}""")))
+        assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v120"}""")))
+        assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v121"}""")))
+        assertTrue(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v122"}""")))
+        assertFalse(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject("""{"carrierRevision":"cli-bridge-v123"}""")))
         assertFalse(NativeCliRuntimePolicy.hasCarrierUpdate(JSONObject()))
         assertTrue(NativeCliRuntimePolicy.isolatedAcpClis.contains("Grok Build"))
         NativeCliRuntimePolicy.isolatedAcpClis.forEach { assertEquals("luma-acp-cli-gui", NativeCliRuntimePolicy.task(it)) }
@@ -165,6 +168,25 @@ class NativeCliRuntimePolicyTest {
         assertEquals("CLI service update required; restart after the current task finishes", enFailure.message)
         assertTrue(NativeCliRuntimePolicy.restartWarning.contains("active tasks"))
         assertTrue(NativeCliRuntimePolicy.restartWarning.contains("Session history and drafts are preserved"))
+    }
+
+    @Test fun conditionalDestroyRequiresExplicitProtocolCapabilityOnRunningService() {
+        val oldV120 = JSONObject("""{"protocol":1,"deliveryProtocol":2,"queueTakebackProtocol":1,"clis":["pi"],"carrierRevision":"cli-bridge-v120"}""")
+        val oldV121 = JSONObject("""{"protocol":1,"deliveryProtocol":2,"queueTakebackProtocol":1,"clis":["pi"],"carrierRevision":"cli-bridge-v121"}""")
+        assertFalse(NativeCliRuntimePolicy.supportsConditionalDestroy(oldV120))
+        assertFalse(NativeCliRuntimePolicy.supportsConditionalDestroy(oldV121))
+        assertThrows(NativeCliRuntimePolicy.CarrierUpdateRequired::class.java) {
+            NativeCliRuntimePolicy.requireConditionalDestroy(oldV120)
+        }
+        assertThrows(NativeCliRuntimePolicy.CarrierUpdateRequired::class.java) {
+            NativeCliRuntimePolicy.requireConditionalDestroy(oldV121)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            NativeCliRuntimePolicy.requireConditionalDestroy(JSONObject("""{"protocol":2,"conditionalDestroyProtocol":1}"""))
+        }
+        val current = JSONObject("""{"protocol":1,"deliveryProtocol":2,"queueTakebackProtocol":1,"conditionalDestroyProtocol":1,"clis":["pi"],"carrierRevision":"cli-bridge-v123"}""")
+        assertTrue(NativeCliRuntimePolicy.supportsConditionalDestroy(current))
+        NativeCliRuntimePolicy.requireConditionalDestroy(current)
     }
 
 }

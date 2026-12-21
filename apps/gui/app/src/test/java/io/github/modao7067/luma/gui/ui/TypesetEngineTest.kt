@@ -62,8 +62,160 @@ class TypesetEngineTest {
 
     private val measurer = FixedMetricMeasurer()
 
+    @Test fun currencyWordsConsumeNonEmptyGraphemesInEveryMode() {
+        val checked = object : TypesetMeasurer by measurer {
+            override fun measureWidth(text: String, start: Int, end: Int, styleId: Int): Float {
+                assertTrue("Empty token at $start", end > start)
+                return measurer.measureWidth(text, start, end, styleId)
+            }
+        }
+        for (mode in TypesetMode.entries) {
+            for (text in listOf("\u20AC", "\u20AC5.99", "5\u20AC", "\u20AC\uFE0F5", "\u00A55", "\u00A35")) {
+                val runs = listOf(TypesetRunInput(0, text.length, 0))
+                val layout = TypesetEngine.layout(text, runs, 320f, mode, checked)
+                val piece = layout.lines.single().pieces.single()
+                assertEquals(0, piece.charStart)
+                assertEquals(text.length, piece.charEnd)
+            }
+        }
+    }
+
+    private class GuardedMeasurer(private val base: TypesetMeasurer, private val label: String, textLength: Int) : TypesetMeasurer by base {
+        private val budget = 400 * (textLength + 8)
+        private var calls = 0
+        override fun measureWidth(text: String, start: Int, end: Int, styleId: Int): Float {
+            calls++
+            if (end <= start) throw AssertionError("$label: empty measure range [$start, $end)")
+            if (start < 0 || end > text.length) throw AssertionError("$label: out-of-bounds measure range [$start, $end) of ${text.length}")
+            if (calls > budget) throw AssertionError("$label: runaway measurement, $calls calls for ${text.length} chars")
+            return base.measureWidth(text, start, end, styleId)
+        }
+    }
+
+    private val latinWordStarts: List<Char> =
+        ('A'..'Z') + ('a'..'z') + ('0'..'9') + ('\u00C0'..'\u024F') + listOf('#', '$', '\u00A5', '\u20AC', '\u00A3', '@', '+', '~')
+
+    private fun guardedLayout(
+        label: String,
+        text: String,
+        runs: List<TypesetRunInput>,
+        width: Float,
+        mode: TypesetMode,
+        previousLayout: TypesetLayout? = null,
+        previousRuns: List<TypesetRunInput>? = null,
+    ): TypesetLayout = TypesetEngine.layout(text, runs, width, mode, GuardedMeasurer(measurer, label, text.length), previousLayout, previousRuns)
+
+    private fun assertCoversTextOnce(label: String, text: String, layout: TypesetLayout) {
+        val cover = IntArray(text.length)
+        for (line in layout.lines) {
+            for (piece in line.pieces) {
+                assertTrue("$label: empty piece $piece", piece.charStart < piece.charEnd)
+                assertTrue("$label: piece out of bounds $piece", piece.charStart >= 0 && piece.charEnd <= text.length)
+                assertTrue("$label: non-finite piece width $piece", piece.width.isFinite())
+                for (k in piece.charStart until piece.charEnd) cover[k]++
+            }
+        }
+        for (k in text.indices) {
+            assertTrue("$label: char $k (U+${"%04X".format(text[k].code)}) placed ${cover[k]} times", cover[k] <= 1)
+            if (!text[k].isWhitespace()) {
+                assertEquals("$label: char $k (U+${"%04X".format(text[k].code)}) dropped", 1, cover[k])
+            }
+        }
+        assertTrue("$label: non-finite layout size", layout.width.isFinite() && layout.height.isFinite())
+    }
+
+    @Test fun everyLatinWordStartAdvancesAndKeepsTextInAllModesAndContexts() {
+        for (c in latinWordStarts) {
+            val contexts = listOf(
+                "$c", "${c}5.99", "5$c", "5$c 99", "价格${c}5/月", "Price: $c 5", "ab\n${c}cd",
+                "${c}\u0301x", "${c}\uFE0F5", "($c)", "$c-$c/$c", "${c}\uD83D\uDE00", "e\u0301$c",
+            )
+            for (mode in TypesetMode.entries) {
+                for (text in contexts) {
+                    val label = "U+${"%04X".format(c.code)} $mode \"$text\""
+                    assertCoversTextOnce(label, text, guardedLayout(label, text, listOf(TypesetRunInput(0, text.length, 0)), 320f, mode))
+                }
+                val long = "$c".repeat(40)
+                val label = "U+${"%04X".format(c.code)} $mode long"
+                assertCoversTextOnce(label, long, guardedLayout(label, long, listOf(TypesetRunInput(0, long.length, 0)), 60f, mode))
+            }
+        }
+    }
+
+    @Test fun everyBmpCharAloneAndBetweenLettersAdvances() {
+        for (code in 0..0xFFFF) {
+            val c = code.toChar()
+            if (Character.isSurrogate(c)) continue
+            for (text in listOf("$c", "a${c}a")) {
+                val label = "U+${"%04X".format(code)} \"$text\""
+                val layout = guardedLayout(label, text, listOf(TypesetRunInput(0, text.length, 0)), 320f, TypesetMode.BALANCED_LEFT)
+                assertTrue("$label: non-finite layout size", layout.width.isFinite() && layout.height.isFinite())
+            }
+        }
+    }
+
+    @Test fun currencyAcrossStyleRunBoundariesKeepsTextOnce() {
+        val cases = listOf(
+            "示例\u20AC5.00/件" to listOf(2, 3),
+            "示例\u20AC5.00/件" to listOf(2),
+            "示例\u20AC5.00/件" to listOf(3),
+            "5\u20AC99" to listOf(1, 2),
+            "\u20AC\u20AC\u20AC" to listOf(1, 2),
+            "\u20AC\uFE0F5" to listOf(1),
+            "Total \u20AC 5 and 6\u20AC" to listOf(6, 7, 15),
+        )
+        for ((text, cuts) in cases) {
+            val bounds = listOf(0) + cuts + text.length
+            val runs = bounds.zipWithNext().mapIndexed { index, (s, e) -> TypesetRunInput(s, e, if (index % 2 == 0) 0 else 2) }
+            for (mode in TypesetMode.entries) {
+                for (width in listOf(320f, 40f)) {
+                    val label = "\"$text\" cuts=$cuts $mode w=$width"
+                    assertCoversTextOnce(label, text, guardedLayout(label, text, runs, width, mode))
+                }
+            }
+        }
+    }
+
+    @Test fun currencyCombiningAndJoinerGraphemesKeepTextOnce() {
+        val samples = listOf("\u20AC\u0301", "e\u0301\u20AC", "\u20AC\u200D\u20AC", "\u20AC\uFE0F", "\u20AC\uFE0F\u20AC5", "1\u20AC\u20E3", "\u20AC\uD83D\uDC4D\uD83C\uDFFD")
+        for (text in samples) {
+            for (mode in TypesetMode.entries) {
+                val label = "\"$text\" $mode"
+                assertCoversTextOnce(label, text, guardedLayout(label, text, listOf(TypesetRunInput(0, text.length, 0)), 320f, mode))
+            }
+        }
+    }
+
+    @Test fun streamingAppendThroughCurrencyMatchesFreshLayout() {
+        val sample = ("示例清单：\u20AC5.00/件，2 组；合计 \u20AC50.00，含 \u20AC\uFE0F 标记与 5\u20AC 尾随。\n" +
+            "Price \u20AC1 / \u20AC2 / 3\u20AC, total\u20AC\u20AC end.").repeat(2)
+        for (width in listOf(160f, 72f)) {
+            var prevLayout: TypesetLayout? = null
+            var prevRuns: List<TypesetRunInput>? = null
+            for (len in 1..sample.length) {
+                val prefix = sample.substring(0, len)
+                val runs = listOf(TypesetRunInput(0, len, 0))
+                val label = "w=$width len=$len"
+                val inc = guardedLayout("$label inc", prefix, runs, width, TypesetMode.STREAMING, prevLayout, prevRuns)
+                val fresh = guardedLayout("$label fresh", prefix, runs, width, TypesetMode.STREAMING)
+                assertCoversTextOnce(label, prefix, inc)
+                assertEquals("$label line count", fresh.lines.size, inc.lines.size)
+                for (lineIdx in fresh.lines.indices) {
+                    assertEquals("$label line $lineIdx", fresh.lines[lineIdx], inc.lines[lineIdx])
+                }
+                assertArrayEquals("$label charLine", fresh.charLine, inc.charLine)
+                prevLayout = inc
+                prevRuns = runs
+            }
+            for (mode in listOf(TypesetMode.JUSTIFY, TypesetMode.BALANCED_LEFT)) {
+                val label = "final w=$width $mode"
+                assertCoversTextOnce(label, sample, guardedLayout(label, sample, listOf(TypesetRunInput(0, sample.length, 0)), width, mode))
+            }
+        }
+    }
+
     @Test fun justifiedCjkLatinParagraphAlignsNonFinalLinesFlushToRightEdge() {
-        val text = "相比 Telari（macOS 宽屏、静态文章），Luma 是手机窄屏对话客户端，需要在有限宽度里把中英文混排、标点挤压和换行平衡同时做好，才能让段落边缘像书本一样齐整。"
+        val text = "相比宽屏静态文章阅读器，移动端窄屏阅读界面需要在有限宽度里把中英文混排、标点挤压和换行平衡同时做好，才能让段落边缘像书本一样齐整。"
         val width = 320f
         val layout = TypesetEngine.layout(
             text = text,
@@ -85,7 +237,7 @@ class TypesetEngineTest {
 
     @Test fun lineBeforeUnfittableTokenStaysRaggedInsteadOfOpeningHoles() {
         val prefix = "这一行后面紧跟一个很长的标识符 "
-        val code = "SEMIBOLDFALLBACKWEIGHT"
+        val code = "LONGIDENTIFIERSAMPLETOKEN"
         val suffix = " 它放不进第一行，所以第一行只能留下空位，而不应该把字距拉开去硬凑两端对齐的效果。"
         val text = prefix + code + suffix
         val runs = listOf(
@@ -114,7 +266,7 @@ class TypesetEngineTest {
     }
 
     @Test fun balancedHeadingPreventsSingleCharacterOrphanLine() {
-        val heading = "三、Luma 场景下最值得先想透的 4 个发散点"
+        val heading = "三、窄屏排版需要验证的 4 个设计要点"
         val naturalWidth = measurer.measureWidth(heading, 0, heading.length, 0)
         val tightWidth = naturalWidth - 10f
         val balanced = TypesetEngine.layout(
@@ -464,7 +616,7 @@ class TypesetEngineTest {
     }
 
     @Test fun tightFinalLineEndingWithFullStopDoesNotEmitPhantomEmptyLineOrJustify() {
-        val text = "非同一控制下合并（购买法）是市场买卖观：花多少钱（对价公允价值）买东西，成本就是多少。"
+        val text = "移动端多段落排版（测试法）是基础布局观：放多少字（常规中文字符）排一行，行宽就是多少。"
         val openIdx1 = text.indexOf('（')
         val openIdx2 = text.indexOf('（', openIdx1 + 1)
         for (w in 280..360 step 4) {

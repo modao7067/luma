@@ -275,6 +275,50 @@ class SessionMediaResolverTempFileTest {
     }
 
     @Test
+    fun inspectionReadsOriginalAndReleasesCopyOnSuccessFailureAndDisappearance() = withTempDir { dir ->
+        val source = File(dir, "sample.jpg").apply { writeText("first") }
+        val cache = File(dir, "cache")
+        val resolver = SessionMediaResolver.forTest(cache, System::currentTimeMillis, originalReader = { _, _, file, _ ->
+            source.inputStream().use { MediaByteReader.copy(it, file) }
+            ResolvedMedia(file.toURI().toString(), "image/jpeg")
+        })
+        val resource = MediaResource(source.path, inspectionId = "read")
+        runBlocking {
+            assertEquals("first", resolver.withInspectionImage("root", resource) { File(URI(it.uri)).readText() })
+            assertTrue(cache.listFiles()!!.isEmpty())
+            source.writeText("second")
+            val failed = runCatching {
+                resolver.withInspectionImage("root", resource) {
+                    assertEquals("second", File(URI(it.uri)).readText())
+                    throw java.io.IOException("decode failed")
+                }
+            }
+            assertEquals("decode failed", failed.exceptionOrNull()?.message)
+            assertTrue(cache.listFiles()!!.isEmpty())
+            assertTrue(source.delete())
+            val missing = runCatching { resolver.withInspectionImage("root", resource) { it.uri } }
+            assertTrue(missing.exceptionOrNull() is java.io.FileNotFoundException)
+            assertTrue(cache.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test
+    fun inlineKeysStaySmallAndScopedEvenForCollidingStrings() {
+        val source = "data:image/png;base64," + "A".repeat(8192)
+        val first = MediaResource(source + "Aa", sessionId = "s1", cwd = "/one")
+        val second = first.copy(source = source + "BB")
+        assertEquals(first.source.hashCode(), second.source.hashCode())
+        fun key(resource: MediaResource) = SessionMediaResolver.resolveCacheKey("root", resource)
+        val original = key(first)
+        assertTrue(original.all { it.length < 64 })
+        assertEquals(original, key(first.copy(source = String(first.source.toCharArray()))))
+        assertFalse(original == key(second))
+        assertFalse(original == key(first.copy(sessionId = "s2")))
+        assertFalse(original == key(first.copy(cwd = "/two")))
+        assertFalse(original == SessionMediaResolver.resolveCacheKey("noroot", first))
+    }
+
+    @Test
     fun asyncCleanupCoalescerDeduplicatesWithinWindowWithoutSuppressingStricterOrSeparateInstances() {
         var now = 10_000L
         val first = AsyncCleanupCoalescer(clockMs = { now }, windowMs = 5_000L)
@@ -534,6 +578,54 @@ class SessionMediaResolverTempFileTest {
             now += 10L
             resolver.resolve("root", MediaResource("batch-16.bin", name = "16.bin", sessionId = "s1", cwd = "/w1"))
             assertEquals(0L, delays.last())
+        }
+    }
+
+    @Test fun publishedRemoteGenerationIndexStaysBoundedAndBlocksStaleConcurrentOverwrite() = runBlocking {
+        withTempDir { dir ->
+            var now = 1_000_000L
+            val slowStarted = java.util.concurrent.CountDownLatch(1)
+            val releaseSlow = java.util.concurrent.CountDownLatch(1)
+            val sharedUrl = "https://cdn.example.com/concurrent-shared.bin"
+            val sharedAttempt = java.util.concurrent.atomic.AtomicInteger(0)
+            val resolver = SessionMediaResolver.forTest(
+                directory = dir,
+                clockMs = { now },
+                cacheBudgetBytes = 64L * 1024L * 1024L,
+                originalReader = { _, res, file, _ ->
+                    if (res.source == sharedUrl) {
+                        val idx = sharedAttempt.incrementAndGet()
+                        if (idx == 1) {
+                            slowStarted.countDown()
+                            releaseSlow.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            file.writeBytes(byteArrayOf(1, 1, 1, 1))
+                        } else {
+                            file.writeBytes(byteArrayOf(2, 2, 2, 2))
+                        }
+                    } else {
+                        file.writeBytes(byteArrayOf(9, 9, 9, 9))
+                    }
+                    ResolvedMedia(file.toURI().toString(), "application/octet-stream", res.name, 4L)
+                },
+            )
+
+            val slowJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                resolver.resolve("root", MediaResource(sharedUrl, name = "shared.bin", sessionId = "s1", cwd = "/w1"), forceRefresh = false)
+            }
+            assertTrue(slowStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            val fresh = resolver.resolve("root", MediaResource(sharedUrl, name = "shared.bin", sessionId = "s1", cwd = "/w1"), forceRefresh = true)
+
+            for (i in 0 until SessionMediaResolver.MEMORY_ENTRY_LIMIT + 80) {
+                now += 1L
+                val url = "https://cdn.example.com/evict-$i.bin?pad=" + "x".repeat(64)
+                resolver.resolve("root", MediaResource(url, name = "e-$i.bin", sessionId = "s1", cwd = "/w1"))
+            }
+
+            releaseSlow.countDown()
+            val slowResult = slowJob.await()
+            assertEquals(fresh.uri, slowResult.uri)
+            assertTrue(resolver.publishedRemoteGenerationCount <= SessionMediaResolver.MEMORY_ENTRY_LIMIT)
         }
     }
 }

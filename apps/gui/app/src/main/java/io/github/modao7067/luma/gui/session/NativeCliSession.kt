@@ -85,7 +85,7 @@ internal class NativeCliSession(
         if (s.optBoolean("unchanged") || s.optLong("revision", -1) < revision) return
         revision = s.optLong("revision", -1); snapshot = s
         val oldRequests = view.requests.map { it.id }.toSet()
-        val before = listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)
+        val before = listOf(record.threadId, record.boundCwd, record.creationUnknown, record.pendingRebind?.stage, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)
         if (record.nativeProtocol != null) check(s.stringOrNull("nativeProtocol") == record.nativeProtocol) { tr("服务未确认同一原生协议，已拒绝同步", "Service did not confirm matching native protocol; sync refused") }
         s.stringOrNull("nativeProtocol")?.takeIf { it.isNotBlank() }?.let {
             check(record.nativeProtocol == null || record.nativeProtocol == it) { tr("原生协议身份改变，已拒绝同步", "Native protocol identity changed; sync refused") }
@@ -95,6 +95,18 @@ internal class NativeCliSession(
             check(record.threadId == null || record.threadId == it) { tr("原生会话身份改变，已拒绝同步", "Native session identity changed; sync refused") }
             if (record.threadId == null) bindBrowser(it)
             record.threadId = it
+        }
+        if (s.has("creationUnknown")) {
+            record.creationUnknown = s.optBoolean("creationUnknown")
+        }
+        val snapshotCwd = s.stringOrNull("cwd")?.let(::normalizeWorkspacePath)
+        if (snapshotCwd != null) {
+            record.boundCwd = snapshotCwd
+        } else if (record.boundCwd.isNullOrBlank() && (s.optBoolean("connected") || !record.threadId.isNullOrBlank())) {
+            record.boundCwd = connectedRequestCwd ?: normalizeWorkspacePath(record.cwd) ?: record.cwd
+        }
+        if (record.pendingRebind?.stage == StoredPendingRebind.STAGE_CONNECT_NEW && !record.threadId.isNullOrBlank() && isWorkspaceConfirmedForSend(record)) {
+            record.pendingRebind = record.pendingRebind!!.copy(stage = StoredPendingRebind.STAGE_APPLY_CONFIG)
         }
         NativeCliStatePolicy.settings(s, record.model, record.effort).let { (model, effort) ->
             record.model = model; record.effort = effort
@@ -195,7 +207,7 @@ internal class NativeCliSession(
         } }
         s.optJSONObject("consumedSubmissions")?.let { consumed -> consumed.keys().forEach { id -> if (consumed.optBoolean(id)) SubmissionLedger.consumed(record, id) } }
         HostQueueTakeback.reconcile(record, s)?.let { view = view.copy(error = it) }
-        if (titleChanged || messageTitleChanged || before != listOf(record.threadId, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)) persist()
+        if (titleChanged || messageTitleChanged || before != listOf(record.threadId, record.boundCwd, record.creationUnknown, record.pendingRebind?.stage, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)) persist()
         val currentPendingIds = record.submissions.asSequence().filter { !it.dismissed && it.state == "pending" }.map { it.id }.toSet()
         if (view.activeTurnId != null || currentPendingIds.isEmpty()) {
             fastPollDeadlineNs = 0L
@@ -312,6 +324,7 @@ internal class NativeCliSession(
             }
         }
     }
+    private var connectedRequestCwd: String? = null
     internal suspend fun connectClient(client: NativeCliClient) {
         val prefetched = endpoint?.initialHealth
         if (prefetched != null) endpoint = endpoint?.copy(initialHealth = null)
@@ -319,8 +332,14 @@ internal class NativeCliSession(
         reliableDelivery = health.optInt("deliveryProtocol") >= 2
         if (NativeCliRuntimePolicy.requiresHealthValidation(record.cli)) NativeCliRuntimePolicy.acceptHealth(record.cli, health)
         ManagedSessionPolicy.acceptNativeProtocol(record, health)
-        view = view.copy(cliServiceUpdateAvailable = health.optInt("queueTakebackProtocol") < 1 || NativeCliRuntimePolicy.hasCarrierUpdate(health))
-        apply(client.call("/sessions/connect", obj("id" to record.id, "cli" to record.cli, "cwd" to record.cwd,
+        view = view.copy(
+            cliServiceUpdateAvailable = health.optInt("queueTakebackProtocol") < 1 ||
+                !NativeCliRuntimePolicy.supportsConditionalDestroy(health) ||
+                NativeCliRuntimePolicy.hasCarrierUpdate(health),
+        )
+        val connectCwd = effectiveConnectCwd(record)
+        connectedRequestCwd = connectCwd
+        apply(client.call("/sessions/connect", obj("id" to record.id, "cli" to record.cli, "cwd" to connectCwd,
             "nativeId" to record.threadId, "model" to record.model, "initialTitle" to record.initialNativeTitle.takeIf { record.needsName && !record.requireLoaded && !record.useNativeTitle }, "browserConfig" to bindBrowser(record.threadId)).also {
             record.nativeProtocol?.let { protocol -> it.put("nativeProtocol", protocol) }
             if (record.threadId == null && record.initialPermission.isNotBlank()) it.put("permission", record.initialPermission)
@@ -503,7 +522,11 @@ internal class NativeCliSession(
         }
     }
     suspend fun applyInitialConfig(body: JSONObject) {
-        if (body.length() == 0 || !view.connected || view.activeTurnId != null || view.queue.isNotEmpty() || SubmissionLedger.pending(record)) return
+        if (body.length() == 0) return
+        val hasDispatchedPending = record.submissions.any { !it.dismissed && it.state in setOf("pending", "unknown") }
+        check(view.connected && view.activeTurnId == null && view.queue.isEmpty() && !hasDispatchedPending) {
+            tr("会话当前无法恢复设置，输入已保留", "Session cannot restore settings right now; input preserved")
+        }
         action("configure", body)
     }
     fun configure(body: JSONObject) {

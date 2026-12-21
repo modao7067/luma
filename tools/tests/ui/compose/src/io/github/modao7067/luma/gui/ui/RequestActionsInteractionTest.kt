@@ -200,11 +200,11 @@ class RequestActionsInteractionTest {
         rule.onNodeWithText("README.md").assertDoesNotExist()
     }
     @Test fun longShellCommandWithJsonBodyAndSyntheticCancelRendersCleanCodeWithoutLatexOrDuplicateCancel() {
-        val cmd="f=\$(mktemp /tmp/agy-perm-test.XXXXXX) && rm -f \"\$f\" && echo \"perm-approval-ok\""
+        val cmd="f=\$(mktemp /tmp/sample-perm-check.XXXXXX) && rm -f \"\$f\" && echo \"perm-approval-ok\""
         request=UserRequest(
             id="agy-cmd",
             title=cmd,
-            body="{\"CommandLine\": \"f=\$(mktemp /tmp/agy-perm-test.XXXXXX) && rm -f \\\"\$f\\\" && echo \\\"perm-approval-ok\\\"\", \"WaitMsBeforeAsync\": 5000, \"toolSummary\": \"Permission approval probe\"}",
+            body="{\"CommandLine\": \"f=\$(mktemp /tmp/sample-perm-check.XXXXXX) && rm -f \\\"\$f\\\" && echo \\\"perm-approval-ok\\\"\", \"WaitMsBeforeAsync\": 5000, \"toolSummary\": \"Permission approval probe\"}",
             choices=listOf(RequestChoice("allow","Allow"),RequestChoice("reject","Reject"),RequestChoice("cancel","取消")),
         )
         show()

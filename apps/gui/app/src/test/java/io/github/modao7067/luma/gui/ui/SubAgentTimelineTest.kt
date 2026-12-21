@@ -26,16 +26,16 @@ class SubAgentTimelineTest {
     }
 
     @Test fun namelessAgentsDoNotShareTheirRoleAsTheirOnlyIdentity() {
-        val first = SubAgentState("019a4100-7b31-75dd-bb19-26344622aa53", role = "worker")
-        val second = first.copy(id = "019a4100-7b31-75dd-bb19-26344622bb64")
+        val first = SubAgentState("00000000-0000-4000-8000-000000000001", role = "worker")
+        val second = first.copy(id = "00000000-0000-4000-8000-000000000002")
         withLocale(Locale.CHINA) {
             assertNotEquals(subAgentTitle(first), subAgentTitle(second))
-            assertEquals("子代理 · 4622aa53", subAgentTitle(first))
+            assertEquals("子代理 · 00000001", subAgentTitle(first))
             assertEquals("LumaChild", subAgentTitle(first.copy(id = "LumaChild")))
         }
         withLocale(Locale.US) {
             assertNotEquals(subAgentTitle(first), subAgentTitle(second))
-            assertEquals("Sub-agent · 4622aa53", subAgentTitle(first))
+            assertEquals("Sub-agent · 00000001", subAgentTitle(first))
             assertEquals("LumaChild", subAgentTitle(first.copy(id = "LumaChild")))
         }
     }
@@ -79,12 +79,12 @@ class SubAgentTimelineTest {
     }
 
     @Test fun subAgentProcessItemUsesLocalizedNamelessTitle() {
-        val nameless = SubAgentState("019a4100-7b31-75dd-bb19-26344622aa53", role = "swarm")
+        val nameless = SubAgentState("00000000-0000-4000-8000-000000000001", role = "swarm")
         withLocale(Locale.CHINA) {
-            assertEquals("子代理 · 4622aa53", subAgentProcessItem(nameless).text)
+            assertEquals("子代理 · 00000001", subAgentProcessItem(nameless).text)
         }
         withLocale(Locale.US) {
-            assertEquals("Sub-agent · 4622aa53", subAgentProcessItem(nameless).text)
+            assertEquals("Sub-agent · 00000001", subAgentProcessItem(nameless).text)
         }
     }
 }

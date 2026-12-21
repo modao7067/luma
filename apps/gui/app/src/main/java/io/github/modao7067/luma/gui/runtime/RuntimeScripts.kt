@@ -102,6 +102,7 @@ try:
                     if len(b)==8192 and e.start>=len(b)-3:m='text/plain'
         except OSError:pass
     print(json.dumps({'size':s.st_size,'mime':m}))
+except FileNotFoundError:print(json.dumps({'missing':True}))
 except (OSError,ValueError) as error:raise SystemExit(str(error))
 finally:
     if fd>=0:

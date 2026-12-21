@@ -64,7 +64,7 @@ class CodexStopPermissionsIntegrationTest {
             paused.cancel(); set(controller, "scope", scope); publish()
         }
         fun apply(event: JSONObject) {
-            controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java).apply { isAccessible = true }.invoke(controller, live, event)
+            controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java, Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(controller, live, event, false)
             publish()
         }
         fun publish() { controller.javaClass.getDeclaredMethod("publish").apply { isAccessible = true }.invoke(controller) }

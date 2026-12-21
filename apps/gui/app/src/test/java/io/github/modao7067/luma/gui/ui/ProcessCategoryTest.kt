@@ -233,13 +233,13 @@ class ProcessCategoryTest {
 
         val e1 = named("edit").copy(
             id = "e1",
-            input = """{"path":"/w/cli_bridge/luma_cli/base.py","oldString":"a","newString":"b"}""",
-            detail = "--- a/base.py\n+++ b/base.py\n@@ -60,2 +60,3 @@\n keep\n-a\n+b\n+c",
+            input = """{"path":"/w/pkg/module.py","oldString":"a","newString":"b"}""",
+            detail = "--- a/module.py\n+++ b/module.py\n@@ -60,2 +60,3 @@\n keep\n-a\n+b\n+c",
         )
         val e2 = named("edit").copy(
             id = "e2",
-            input = """{"path":"/w/cli_bridge/luma_cli/base.py","oldString":"x","newString":"y"}""",
-            detail = "--- a/base.py\n+++ b/base.py\n@@ -402,2 +403,2 @@\n-x\n+y\n end",
+            input = """{"path":"/w/pkg/module.py","oldString":"x","newString":"y"}""",
+            detail = "--- a/module.py\n+++ b/module.py\n@@ -402,2 +403,2 @@\n-x\n+y\n end",
         )
         val e3MultiHunk = named("edit").copy(
             id = "e3",
@@ -251,7 +251,7 @@ class ProcessCategoryTest {
 
         val first = merged[0]
         assertEquals("e1", first.id)
-        assertEquals("base.py", first.fileName)
+        assertEquals("module.py", first.fileName)
         assertEquals(2, first.editCount)
         assertEquals(3, first.addedCount)
         assertEquals(2, first.removedCount)
@@ -295,10 +295,10 @@ class ProcessCategoryTest {
 
         val vertexThought = ConversationItem(
             "pi-think", "tool", text = "思考",
-            detail = "Thinking Process:\n\n1. **Analyze the Request:**\n\n**Assessing the pi setup objectively**\n\nI gathered a complete view.",
+            detail = "Thinking Process:\n\n1. **Analyze the Request:**\n\n**Reviewing the sample setup**\n\nI gathered a complete view.",
             kind = "reasoning", outcome = "succeeded",
         )
-        assertEquals("Assessing the pi setup objectively", processEntryContext(vertexThought, "pi"))
+        assertEquals("Reviewing the sample setup", processEntryContext(vertexThought, "pi"))
     }
 
     @Test fun largeEditFileUsesPatienceAnchorsSplitsHunksAndExtractsStartLine() {
@@ -442,11 +442,11 @@ class ProcessCategoryTest {
     @Test fun terminalToolSummariesDriveRowContextAndShellPresentation() {
         val piBash = named("bash").copy(
             text = "bash · CANDIDATES=(",
-            input = """{"command":"CANDIDATES=(\n  node-a\n)\necho done","displaySummary":"复测多个节点确认可用性稳定性"}""",
+            input = """{"command":"TARGETS=(\n  alpha\n)\necho done","displaySummary":"Check sample targets"}""",
         )
-        assertEquals("复测多个节点确认可用性稳定性", processEntryContext(piBash, "pi"))
+        assertEquals("Check sample targets", processEntryContext(piBash, "pi"))
         assertEquals(
-            ProcessInputPresentation("CANDIDATES=(\n  node-a\n)\necho done", "shell", "shell"),
+            ProcessInputPresentation("TARGETS=(\n  alpha\n)\necho done", "shell", "shell"),
             processInputPresentation(piBash, "pi"),
         )
 

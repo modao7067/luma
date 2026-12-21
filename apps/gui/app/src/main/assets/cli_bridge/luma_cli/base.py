@@ -302,14 +302,14 @@ class Session:
         self.terminate_on_close = False
         self.action_leases = 0
         self.last_activity = time.monotonic()
-        self.release_snapshot_state = (False, False, False, False)
+        self.release_snapshot_state = (False, False, False, False, bool(config.get("creationUnknown")))
         self._probe_lock = threading.Lock()
         self._probe_cache = {}
         self._snapshot_probe_tls = threading.local()
         self._watch_notify = None
         for delivery in config.get("deliveries", {}).values():
             if delivery["state"] == "dispatching": delivery["state"] = "unknown"
-        self.data = {"cli": config["cli"], "nativeId": config.get("nativeId", ""), "title": "",
+        self.data = {"cli": config["cli"], "cwd": config.get("cwd", ""), "nativeId": config.get("nativeId", ""), "title": "",
                      "connected": False, "running": False, "model": config.get("model", ""), "effort": "",
                      "models": [], "permissions": [], "permission": "", "presets": [], "preset": "", "presetChangeable": False,
                      "queue": [], "requests": [],
@@ -715,7 +715,8 @@ class Session:
         threading.Thread(target=run, daemon=True, name="LumaReleaseProbe").start()
 
     def _build_snapshot_locked(self, since, mode, releasable):
-        release_state = (bool(mode), releasable, self.released, self.close_pending)
+        creation_unknown = bool(self.config.get("creationUnknown"))
+        release_state = (bool(mode), releasable, self.released, self.close_pending, creation_unknown)
         if release_state != self.release_snapshot_state:
             self.release_snapshot_state = release_state
             self.seq += 1
@@ -737,6 +738,7 @@ class Session:
             **data_copy, **observer,
             "capabilities": {**self.data["capabilities"], "release": bool(mode)},
             "releasable": releasable, "released": self.released, "releasePending": self.close_pending,
+            "creationUnknown": creation_unknown,
             "error": self.delivery_storage_error or self.close_error or self.data.get("error"),
             "messages": messages_copy, "subAgents": subagents_copy, "revision": self.seq,
             "receipts": dict(self.config.get("receipts", {})),

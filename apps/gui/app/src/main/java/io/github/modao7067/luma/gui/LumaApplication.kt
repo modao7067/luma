@@ -11,7 +11,19 @@ import io.github.modao7067.luma.gui.session.SessionManagementServer
 class LumaApplication : Application() {
     val browser by lazy { io.github.modao7067.luma.gui.browser.AgentBrowser(this) }
     @Volatile private var sessionsReady = false
-    val sessions: SessionController by lazy { SessionController(this).also { sessionsReady = true } }
+    @Volatile private var uiStartupRestorePending = false
+    val sessions: SessionController by lazy {
+        val armUi = uiStartupRestorePending
+        uiStartupRestorePending = false
+        SessionController(this, armStartupUiRestore = armUi).also { sessionsReady = true }
+    }
+    internal fun armUiStartupRestore() {
+        if (sessionsReady) {
+            sessions.beginStartupUiRestore()
+        } else {
+            uiStartupRestorePending = true
+        }
+    }
     private val managementScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val management by lazy {
         SessionManagementBinding(this) { token -> SessionManagementServer(token, { sessions.manage(it) }, managementScope) }

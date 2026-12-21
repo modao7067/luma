@@ -2,7 +2,6 @@ package io.github.modao7067.luma.gui.session
 
 import android.app.Application
 import android.os.Looper
-import android.util.AtomicFile
 import kotlinx.coroutines.*
 import io.github.modao7067.luma.gui.agent.*
 import org.json.JSONArray
@@ -84,8 +83,8 @@ class QueueDismissalIntegrationTest {
         }
         fun client(f:JSONObject)=f.getJSONObject("params").getString("clientUserMessageId")
         fun send(text:String="input") { controller.draft(text); controller.send(); pump() }
-        fun event(item:JSONObject) { controller.javaClass.getDeclaredMethod("event",live.javaClass,JSONObject::class.java).apply { isAccessible=true }.invoke(controller,live,
-            obj("method" to "item/started","params" to obj("threadId" to "native","turnId" to "turn","item" to item))); publish(); pump() }
+        fun event(item:JSONObject) { controller.javaClass.getDeclaredMethod("event",live.javaClass,JSONObject::class.java,Boolean::class.javaPrimitiveType).apply { isAccessible=true }.invoke(controller,live,
+            obj("method" to "item/started","params" to obj("threadId" to "native","turnId" to "turn","item" to item)),false); publish(); pump() }
         fun nativeQueue(rows:List<JSONObject>) { controller.javaClass.getDeclaredMethod("applyQueue",live.javaClass,List::class.java).apply { isAccessible=true }.invoke(controller,live,rows); publish(); pump() }
         fun publish() { controller.javaClass.getDeclaredMethod("publish").apply { isAccessible=true }.invoke(controller) }
         fun pump() { Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(40)) }
@@ -107,13 +106,13 @@ class QueueDismissalIntegrationTest {
             rpc=bind(native); set(live,"observing",true)
             set(live,"view",view().copy(connected=true,loading=false)); nativeQueue(native.queue.toList())
         }
-        fun blockStore():AtomicFile {
+        fun blockStore():File {
             (field(controller,"saveJob") as? Job)?.cancel()
-            val store=field(controller,"store")!!; val original=field(store,"file") as AtomicFile
+            val store=field(controller,"store")!!; val original=field(store,"baseFile") as File
             val blocked=File(app.filesDir,"dismiss-blocker"); blocked.writeText("not directory")
-            set(store,"file",AtomicFile(File(blocked,"sessions.json"))); return original
+            set(store,"baseFile",File(blocked,"sessions.json")); return original
         }
-        fun restoreStore(file:AtomicFile) { set(field(controller,"store")!!,"file",file) }
+        fun restoreStore(file:File) { set(field(controller,"store")!!,"baseFile",file) }
         override fun close() { controller.disconnectAll(); paused.cancel(); running.cancel(); rpc.close(); assertTrue(uncaught.toString(),uncaught.isEmpty()) }
     }
     private class OpenCodeCarrier(val mode:String="truncated"):AutoCloseable {

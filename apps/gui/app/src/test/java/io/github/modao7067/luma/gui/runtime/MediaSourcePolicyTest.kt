@@ -78,10 +78,10 @@ class MediaSourcePolicyTest {
         try {
             val rootAgent = java.io.File(filesDir, "runtime/agent/root")
             val mediaCache = java.io.File(rootAgent, "cli-sessions/media-cache").apply { mkdirs() }
-            val cachedJpg = java.io.File(mediaCache, "5c868dec-5635-475f-a971-51684d63d6d9.jpg").apply { writeText("jpg") }
+            val cachedJpg = java.io.File(mediaCache, "00000000-0000-4000-8000-000000000001.jpg").apply { writeText("jpg") }
             val browserDir = java.io.File(rootAgent, "browser").apply { mkdirs() }
-            val browserShot = java.io.File(browserDir, "0ac8a749-f5bb-4d6f-9f0f-cac4c52b96bb.png").apply { writeText("png") }
-            val browserToken = java.io.File(browserDir, "79cf21dc-7096-4455-8268-01ecd7726fb1.json").apply { writeText("{}") }
+            val browserShot = java.io.File(browserDir, "00000000-0000-4000-8000-000000000002.png").apply { writeText("png") }
+            val browserToken = java.io.File(browserDir, "00000000-0000-4000-8000-000000000003.json").apply { writeText("{}") }
             val bridgeToken = java.io.File(rootAgent, "cli-bridge-token").apply { writeText("secret") }
             val skillDoc = java.io.File(rootAgent, "skills/luma-browser/SKILL.md").apply { parentFile?.mkdirs(); writeText("# Skill") }
 
@@ -129,7 +129,7 @@ class MediaSourcePolicyTest {
         val filesDir = java.nio.file.Files.createTempDirectory("luma-root-protected").toFile()
         try {
             val rootAgent = java.io.File(filesDir, "runtime/agent/root")
-            val mediaCachePath = "${rootAgent.absolutePath}/cli-sessions/media-cache/5c868dec-5635-475f-a971-51684d63d6d9.jpg"
+            val mediaCachePath = "${rootAgent.absolutePath}/cli-sessions/media-cache/00000000-0000-4000-8000-000000000001.jpg"
             val browserShotPath = "${rootAgent.absolutePath}/browser/shot.png"
             val skillPath = "${rootAgent.absolutePath}/skills/luma-browser/SKILL.md"
 

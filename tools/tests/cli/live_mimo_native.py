@@ -15,22 +15,26 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
-MODEL = 'mimo-v2.6-flash'
-BASE = 'https://api.xiaomimimo.com'
+MODEL = os.environ.get('LUMA_LIVE_MODEL', 'sample-model')
+BASE = os.environ.get('LUMA_LIVE_OPENAI_URL', 'https://api.example.invalid')
+ANTHROPIC_BASE = os.environ.get('LUMA_LIVE_ANTHROPIC_URL', 'https://api.example.invalid/anthropic')
 CLIS = {'pi': 'pi', 'dsh': 'DeepSeek Harness'}
 
 class LiveRun:
-    def __init__(self, cli, key, output, scratch=None, environment='Ubuntu 26.04.1 ARM64 chroot (not App NoRoot PRoot)'):
+    def __init__(self, cli, key, output, scratch=None, environment='Linux ARM64 host', base_url=None, anthropic_url=None, model=None):
         self.cli, self.key, self.output = cli, key, output
-        self.tmp = tempfile.TemporaryDirectory(prefix='luma-mimo-' + cli + '-', dir=scratch)
+        self.base_url = (base_url or BASE).rstrip('/')
+        self.anthropic_url = (anthropic_url or ANTHROPIC_BASE).rstrip('/')
+        self.model = model or MODEL
+        self.tmp = tempfile.TemporaryDirectory(prefix='luma-live-' + cli + '-', dir=scratch)
         self.home = Path(self.tmp.name)
         self.work = self.home / 'work'
         self.work.mkdir()
         self.token = secrets.token_urlsafe(40)
         (self.home / 'token').write_text(self.token)
         (self.home / 'token').chmod(0o600)
-        self.result = {'cli': CLIS[cli], 'model': MODEL, 'environment': environment,
-                       'provider': BASE, 'stages': [], 'snapshots': [], 'usage': [], 'nativeStderr': []}
+        self.result = {'cli': CLIS[cli], 'model': self.model, 'environment': environment,
+                       'provider': self.base_url, 'stages': [], 'snapshots': [], 'usage': [], 'nativeStderr': []}
         self.proc = None
         self.logs = []
         self.configure_home()
@@ -42,34 +46,34 @@ class LiveRun:
     def configure_home(self):
         agent = self.home / 'agent'
         agent.mkdir()
-        model = {'id': MODEL, 'name': 'MiMo V2.6 Flash live', 'reasoning': False, 'input': ['text'],
+        model = {'id': self.model, 'name': self.model, 'reasoning': False, 'input': ['text'],
                  'contextWindow': 1000000, 'maxTokens': 2048,
                  'compat': {'supportsDeveloperRole': False, 'maxTokensField': 'max_tokens', 'supportsStore': False}}
-        (agent / 'models.json').write_text(json.dumps({'providers': {'mimo-live': {
-            'baseUrl': BASE + '/v1', 'apiKey': '$MIMO_API_KEY' if self.cli == 'pi' else 'MIMO_API_KEY', 'authHeader': True, 'api': 'openai-completions', 'models': [model]}}}))
+        (agent / 'models.json').write_text(json.dumps({'providers': {'live': {
+            'baseUrl': self.base_url + '/v1', 'apiKey': '$LIVE_API_KEY' if self.cli == 'pi' else 'LIVE_API_KEY', 'authHeader': True, 'api': 'openai-completions', 'models': [model]}}}))
         (agent / 'settings.json').write_text(json.dumps({'thinkingLevel': 'off'}))
         dsh = self.home / 'dsh'
         dsh.mkdir()
-        (dsh / 'cordis.patch.yml').write_text('''- id: llm-deepseek
+        (dsh / 'cordis.patch.yml').write_text(f'''- id: llm-deepseek
   config:
-    baseURL: https://api.xiaomimimo.com/anthropic
-    apiKeyEnv: MIMO_API_KEY
+    baseURL: {self.anthropic_url}
+    apiKeyEnv: LIVE_API_KEY
     reasoningEffort: off
     maxTokens: 2048
     models:
-      - id: mimo-v2.6-flash
-        name: MiMo V2.6 Flash live
+      - id: {self.model}
+        name: {self.model}
         contextWindow: 1000000
         maxTokens: 2048
         inputModalities: [text]
 - id: acp
   config:
-    provider: deepseek-official
-    model: mimo-v2.6-flash
+    provider: custom
+    model: {self.model}
 - id: agent-default-model
   config:
-    provider: deepseek-official
-    model: mimo-v2.6-flash
+    provider: custom
+    model: {self.model}
 - id: session-persistence-jsonl
   config:
     root: !!js dshHomePath('sessions')
@@ -82,7 +86,7 @@ class LiveRun:
         self.env = {'HOME': str(self.home), 'PATH': path_value,
                     'LANG': 'C.UTF-8', 'PI_CODING_AGENT_DIR': str(agent), 'DSH_HOME': str(dsh),
                     'XDG_CONFIG_HOME': str(self.home / 'config'), 'XDG_DATA_HOME': str(self.home / 'data'),
-                    'XDG_CACHE_HOME': str(self.home / 'cache'), 'MIMO_API_KEY': self.key,
+                    'XDG_CACHE_HOME': str(self.home / 'cache'), 'LIVE_API_KEY': self.key,
                     'NO_COLOR': '1', 'PI_NO_TITLE': '1', 'DO_NOT_TRACK': '1', 'DSH_TELEMETRY_MODE': 'OFF'}
         self.secret = 'luma-owned-' + secrets.token_hex(5)
         (self.work / 'input.txt').write_text(self.secret + '\n')
@@ -168,7 +172,7 @@ class LiveRun:
 
     def connect(self, native=None):
         data = {'id': 'owned', 'cli': CLIS[self.cli], 'cwd': str(self.work)}
-        if self.cli != 'dsh': data['model'] = 'mimo-live/' + MODEL
+        if self.cli != 'dsh': data['model'] = 'live/' + self.model
         if native: data['nativeId'] = native
         status, value = self.call('/sessions/connect', data)
         assert status == 200, value
@@ -194,8 +198,8 @@ class LiveRun:
         try:
             self.start()
             value = self.connect(); native = value['nativeId']
-            assert MODEL in value['model'], value['model']
-            assert value['models'] and any(MODEL in m['id'] for m in value['models'])
+            assert self.model in value['model'], value['model']
+            assert value['models'] and any(self.model in m['id'] for m in value['models'])
             self.record('initialized', nativeId=native, model=value['model'], capabilities=value['capabilities'],
                         permissions=value['permissions'], notice=value['notice'])
             self.action('configure', {'model': value['model']})
@@ -205,7 +209,7 @@ class LiveRun:
                 self.action('configure', {'permission': 'danger-full-access'}, expected=422)
             else:
                 self.action('configure', {'permission': 'full-access'}, expected=422)
-                self.action('rename', {'title': 'MiMo isolated acceptance'})
+                self.action('rename', {'title': 'Live isolated acceptance'})
             self.record('native_settings', efforts=efforts)
             prompt = ('This is an isolated acceptance test. Use your actual file tools to read input.txt, then write output.txt '
                       'containing that exact line followed by one newline character (not literal backslash-n). Use a command tool to run `printf LUMA_COMMAND_OK`. '
@@ -280,10 +284,13 @@ def main():
     parser.add_argument('--key-file', required=True, type=Path)
     parser.add_argument('--scratch-root', type=Path)
     parser.add_argument('--environment', default='Linux ARM64 host')
+    parser.add_argument('--base-url', default=BASE)
+    parser.add_argument('--anthropic-url', default=ANTHROPIC_BASE)
+    parser.add_argument('--model', default=MODEL)
     parser.add_argument('--output', type=Path, default=ROOT / 'artifacts/test-runs/cli-live-native')
     args = parser.parse_args()
     key = args.key_file.read_text().strip()
     if not key: parser.error('Empty key file')
-    return 0 if LiveRun(args.cli, key, args.output, args.scratch_root, args.environment).run() else 1
+    return 0 if LiveRun(args.cli, key, args.output, args.scratch_root, args.environment, args.base_url, args.anthropic_url, args.model).run() else 1
 
 if __name__ == '__main__': sys.exit(main())

@@ -306,7 +306,7 @@ for raw in sys.stdin:
                 f.write(json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "PRETTY_NAME=Ubuntu"}) + "\n")
                 f.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Sent OS summary to parent."}) + "\n")
             with parent_log.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-06T00:00:05Z sender=" + child1 + " priority=MESSAGE_PRIORITY_HIGH content=Ubuntu 26.04.1 LTS\n</SYSTEM_MESSAGE>"}) + "\n")
+                f.write(json.dumps({"step_index": 4, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-06T00:00:05Z sender=" + child1 + " priority=MESSAGE_PRIORITY_HIGH content=Linux Test Host\n</SYSTEM_MESSAGE>"}) + "\n")
             state = json.loads((store / f"{sid}.json").read_text())
             state["turns"].append({
                 "user": prompt_text,
@@ -955,7 +955,7 @@ class AntigravityAgyAcpTests(unittest.TestCase):
             self.assertEqual(s.subagents[c2]["status"], "succeeded")
 
             (self.store / "release-subagents").touch()
-            self.wait(lambda: not s.data["running"] and s.subagents[c1]["status"] == "succeeded" and s.subagents[c1]["detail"] == "Ubuntu 26.04.1 LTS")
+            self.wait(lambda: not s.data["running"] and s.subagents[c1]["status"] == "succeeded" and s.subagents[c1]["detail"] == "Linux Test Host")
             native_id = s.data["nativeId"]
 
             manager.release("sub", {"nativeId": native_id, "nativeProtocol": AGY_ACP_PROTOCOL})
@@ -971,7 +971,7 @@ class AntigravityAgyAcpTests(unittest.TestCase):
             by_id = {a["id"]: a for a in snap["subAgents"]}
             self.assertEqual(by_id[c1]["itemId"], "tool-call_sub_1")
             self.assertEqual(by_id[c1]["status"], "succeeded")
-            self.assertEqual(by_id[c1]["detail"], "Ubuntu 26.04.1 LTS")
+            self.assertEqual(by_id[c1]["detail"], "Linux Test Host")
             self.assertEqual(by_id[c2]["itemId"], "tool-call_sub_2")
             self.assertEqual(by_id[c2]["model"], "flash")
 
@@ -1166,11 +1166,11 @@ class AntigravityAgyAcpTests(unittest.TestCase):
             self.wait(lambda: not s.data["running"])
             native_id = s.data["nativeId"]
             bg = f"{native_id}/bg-1"
-            timer = f"{native_id}/task-164"
+            timer = f"{native_id}/task-1"
             parent_log = self.root / ".gemini" / "antigravity-cli" / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
 
             def sysmsg(sender, content, priority="HIGH"):
-                return ("\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-06T18:01:42Z "
+                return ("\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:00:00Z "
                         f"sender={sender} priority=MESSAGE_PRIORITY_{priority} content={content}\n</SYSTEM_MESSAGE>")
 
             steps = [
@@ -2198,14 +2198,14 @@ class SwarmProjectionAcpTests(unittest.TestCase):
             s.event({"method": "session/update", "params": {"update": {
                 "sessionUpdate": "tool_call", "toolCallId": "early-post-1", "name": "post_message",
                 "title": "Run post_message", "kind": "other", "status": "completed",
-                "rawInput": {"text": "notify @worker. Check email user@worker.com."},
+                "rawInput": {"text": "notify @worker. Check email user@example.test."},
                 "rawOutput": [{"type": "content", "content": {"type": "text", "text": '{"status":"posted","seq":1}'}}],
             }}})
             self.assertNotIn("tool-early-post-1", s.handled_swarm_rows)
             self._write_steps(parent_id, [
                 {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
                     {"name": "swarm", "args": {"action": "add", "name": "worker", "brief": "Audit"}},
-                    {"name": "post_message", "args": {"text": "notify @worker. Check email user@worker.com."}},
+                    {"name": "post_message", "args": {"text": "notify @worker. Check email user@example.test."}},
                 ]},
                 {"step_index": 1, "type": "GENERIC", "status": "DONE", "content": json.dumps({"status": "added", "name": "worker", "conversation_id": w1})},
                 {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": '{"status":"posted","seq":1}'},

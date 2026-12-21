@@ -1488,18 +1488,19 @@ private fun rememberViewerCodeTextStyle(fontSizeSp: Int): TextStyle {
     val colors = MaterialTheme.colorScheme
     val termFont = terminalFont()
     return remember(colors.onSurface, termFont, fontSizeSp) {
-        TextStyle(
-            color = colors.onSurface,
-            fontFamily = termFont,
-            fontFeatureSettings = com.termux.view.BundledTerminalFonts.FEATURE_SETTINGS,
-            fontSize = fontSizeSp.sp,
-            lineHeight = codeLineHeightSp(fontSizeSp),
-            letterSpacing = 0.sp,
-            platformStyle = PlatformTextStyle(includeFontPadding = false),
-            lineHeightStyle = LineHeightStyle(
-                alignment = LineHeightStyle.Alignment.Center,
-                trim = LineHeightStyle.Trim.None,
+        terminalTextStyle(
+            base = TextStyle(
+                color = colors.onSurface,
+                fontSize = fontSizeSp.sp,
+                lineHeight = codeLineHeightSp(fontSizeSp),
+                letterSpacing = 0.sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.None,
+                ),
             ),
+            fontFamily = termFont,
         )
     }
 }
@@ -2774,8 +2775,11 @@ private fun LazyDiffDocumentView(
                                     ) {
                                         Text(
                                             text = "⋯  ${row.label}",
-                                            fontFamily = termFont,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                                            style = terminalTextStyle(
+                                                base = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                                                fontFamily = termFont,
+                                                additionalFontFeatures = TABULAR_NUMS_FEATURE,
+                                            ),
                                             color = viewerMutedPivot,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,

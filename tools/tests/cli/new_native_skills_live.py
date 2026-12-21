@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-import argparse,json,pathlib,sys,time,uuid
-from new_native_live import isolate,Manager
+import argparse,json,os,pathlib,sys,time,uuid
+from new_native_live import isolate,Manager,DEFAULT_MODEL,DEFAULT_OPENAI_URL,DEFAULT_ANTHROPIC_URL
 
 def run(a):
     home,work=isolate(a)
@@ -12,7 +12,7 @@ description: Return the fixed marker for the isolated native Skill integration t
 ---
 Reply exactly LUMA_NATIVE_SKILL_OK. Do not use tools, delegate, or add explanation.
 ''')
-    report={'cli':a.cli,'model':'mimo-v2.6-flash','phases':{}};s=None;manager=Manager(home/'bridge')
+    report={'cli':a.cli,'model':a.model,'phases':{}};s=None;manager=Manager(home/'bridge')
     def snapshot(phase):report['phases'][phase]=s.snapshot()
     def wait(predicate):
         deadline=time.monotonic()+90
@@ -53,4 +53,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('cli',choices=['kimi','claude'])
     for field in ('key-file','home','work','output'):p.add_argument('--'+field,required=True)
     p.add_argument('--kimi',default='kimi');p.add_argument('--claude',default='claude')
+    p.add_argument('--base-url',default=DEFAULT_OPENAI_URL);p.add_argument('--anthropic-url',default=DEFAULT_ANTHROPIC_URL);p.add_argument('--model',default=DEFAULT_MODEL)
     run(p.parse_args())

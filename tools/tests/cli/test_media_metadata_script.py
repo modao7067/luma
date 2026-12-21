@@ -25,6 +25,12 @@ class MediaMetadata(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {'size': 5, 'mime': 'text/plain'})
 
+    def test_removed_file_is_distinct_from_unreadable_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = run(Path(folder) / 'missing.jpg')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {'missing': True})
+
     def test_directory_reports_inode_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             result = run(folder)

@@ -27,7 +27,7 @@ internal fun UserMessageBubble(item: ConversationItem, actions: CockpitActions) 
         Modifier.fillMaxWidth().testTag("user-message:${item.id}"),
         horizontalAlignment = Alignment.End,
     ) {
-        val media = messageMedia(item)
+        val media = remember(item.media, item.images) { messageMedia(item) }
         var mediaVisible by remember(item.id, media) { mutableStateOf(media.isNotEmpty()) }
         if (media.isNotEmpty()) {
             MessageMedia(media, user = true, onVisibilityChanged = { visible -> mediaVisible = visible })

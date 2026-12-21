@@ -44,6 +44,14 @@ class MediaProjectionTest {
         assertEquals("/child",child.media.single().cwd)
         assertEquals("other",raw.withMediaContext("other","/other").media.single().sessionId)
     }
+    @Test fun scopePreservesInlineDataAndRejectsMixedCaseLocalSchemes() {
+        val source = "data:image/jpeg;base64," + "AaBB".repeat(16_384)
+        val raw = ConversationItem("id", "user", images = listOf(source, source, "  CoNtEnT://private", "\tAndroid.Resource://private"))
+        val scoped = raw.withMediaContext("s", "/work")
+        assertSame(source, scoped.media.single().source)
+        assertEquals(scoped, scoped.withMediaContext("s", "/work"))
+    }
+
     @Test fun rawCommandOutputIsNotAnAttachmentAndDisplayDoesNotDuplicateLargeBase64() {
         assertTrue(MediaProjection.codex(obj("type" to "commandExecution","aggregatedOutput" to "wrote /tmp/x.png")).isEmpty())
         val data="A".repeat(2048)

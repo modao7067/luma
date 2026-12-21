@@ -58,7 +58,7 @@ class TypesetMarkdownInteractionTest {
     }
 
     @Test fun justifiedParagraphAlignsNonFinalLinesFlushToContainerEdge() {
-        val base = "相比 Telari（macOS 宽屏、静态文章），Luma 是手机窄屏对话客户端，需要在有限宽度里把中英文混排、标点挤压和换行平衡同时做好，才能让段落边缘像书本一样齐整。"
+        val base = "相比宽屏桌面端的静态文章排版，移动端窄屏对话界面需要在有限宽度里把中英文混排、标点挤压和换行平衡同时做好，才能让段落边缘像书本一样齐整。"
         val paragraph = base + base + base
         val doc = MarkdownDocumentParser().parse(paragraph, complete = true)
         rule.setContent {
@@ -280,7 +280,7 @@ class TypesetMarkdownInteractionTest {
     }
 
     @Test fun justifiedInlineCodeSelectionMatchesGlyphBoundsAndWordBoundaryIncludesUnderscore() {
-        val source = "新增 `MAX_LIVE_WEBVIEWS = 4` LRU 回收，超过上限时销毁最久未使用的闲置后台 `WebView` 并保留 URL/标题元数据；"
+        val source = "配置 `MAX_CACHE_ENTRIES = 8` LRU 回收，超过上限时销毁最久未使用的闲置后台 `CacheEntry` 并保留 URL/标题元数据；"
         val doc = MarkdownDocumentParser().parse(source, complete = true)
         rule.setContent {
             MaterialTheme {
@@ -292,11 +292,11 @@ class TypesetMarkdownInteractionTest {
             }
         }
         val layouts = mutableListOf<TextLayoutResult>()
-        rule.onNodeWithText("MAX_LIVE_WEBVIEWS", substring = true)
+        rule.onNodeWithText("MAX_CACHE_ENTRIES", substring = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         val layout = layouts.single()
         val raw = layout.layoutInput.text.text
-        val ident = "MAX_LIVE_WEBVIEWS"
+        val ident = "MAX_CACHE_ENTRIES"
         val start = raw.indexOf(ident)
         val end = start + ident.length
         assertTrue(start > 0)
@@ -322,9 +322,9 @@ class TypesetMarkdownInteractionTest {
             override fun measurePunctuationTrim(ch: Char, styleId: Int): PunctuationTrim = PunctuationTrim()
             override fun baseLineMetrics(): TypesetLineMetrics = TypesetLineMetrics(24f, 18f, 18f, 6f)
         }
-        val plain = "新增 MAX_LIVE_WEBVIEWS = 4 LRU 回收，超过上限时销毁最久未使用的闲置后台 WebView 并保留元数据。"
-        val codeStart = plain.indexOf("MAX_LIVE_WEBVIEWS = 4")
-        val codeEnd = codeStart + "MAX_LIVE_WEBVIEWS = 4".length
+        val plain = "配置 MAX_CACHE_ENTRIES = 8 LRU 回收，超过上限时销毁最久未使用的闲置后台 CacheEntry 并保留元数据。"
+        val codeStart = plain.indexOf("MAX_CACHE_ENTRIES = 8")
+        val codeEnd = codeStart + "MAX_CACHE_ENTRIES = 8".length
         val runs = listOf(
             TypesetRunInput(0, codeStart, 0, TypesetSpanKind.NORMAL),
             TypesetRunInput(codeStart, codeEnd, 1, TypesetSpanKind.CODE),
@@ -375,5 +375,75 @@ class TypesetMarkdownInteractionTest {
             .fetchSemanticsNode()
             .config[androidx.compose.ui.semantics.SemanticsProperties.HorizontalScrollAxisRange]
         assertEquals(0f, scrollRange.maxValue(), 0.5f)
+    }
+
+    @Test fun currencyGlyphsRenderAcrossMarkdownConstructs() {
+        val euro = "\u20AC"
+        val forms = listOf(
+            "Amount: ${euro}5.00",
+            "Entities: &euro;5 / &#8364;6 / &#x20AC;7",
+            "**${euro}5 bold** and *6$euro italic*",
+            "[${euro}9 link](https://example.com)",
+            "Unclosed `${euro}5 open",
+            "Closed `${euro}5` ok",
+            "- ${euro}1\n- 2$euro",
+            "| Col | Val |\n|---|---|\n| A | ${euro}5 |",
+            "# Head ${euro}8",
+            "> Quote ${euro}3",
+        )
+        val markers = listOf("5.00", "Entities", "bold", "link", "Unclosed", "Closed", "1", "Col", "Head", "Quote")
+        var doc by mutableStateOf(MarkdownDocumentParser().parse(forms.first(), complete = true))
+        rule.setContent {
+            MaterialTheme {
+                ConversationTypography {
+                    Box(Modifier.width(340.dp)) {
+                        NativeMarkdown(doc.source, presentation = MarkdownPresentation(doc, Int.MAX_VALUE))
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        forms.forEachIndexed { index, text ->
+            rule.runOnIdle { doc = MarkdownDocumentParser().parse(text, complete = true) }
+            rule.waitForIdle()
+            assertTrue("form $index not rendered", rule.onAllNodesWithText(markers[index], substring = true).fetchSemanticsNodes().isNotEmpty())
+        }
+    }
+
+    @Test fun streamingMarkdownGrowsThroughCurrencyGlyphsAndSettles() {
+        val euro = "\u20AC"
+        val reply = listOf(
+            "Amount: ${euro}5.00",
+            "Entities: &euro;5 / &#8364;6 / &#x20AC;7",
+            "**${euro}5 bold** and *6$euro italic*",
+            "[${euro}9 link](https://example.com)",
+            "Unclosed `${euro}5 open",
+            "Closed `${euro}5` ok",
+            "- ${euro}1\n- 2$euro",
+            "| Col | Val |\n|---|---|\n| A | ${euro}5 |",
+            "# Head ${euro}8",
+            "> Quote ${euro}3",
+        ).joinToString("\n\n")
+        var doc by mutableStateOf(MarkdownDocumentParser().parse(reply.substring(0, 3), complete = false))
+        rule.setContent {
+            MaterialTheme {
+                ConversationTypography {
+                    Box(Modifier.width(340.dp)) {
+                        NativeMarkdown(doc.source, presentation = MarkdownPresentation(doc, Int.MAX_VALUE))
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        var len = 3
+        while (len < reply.length) {
+            len = minOf(reply.length, len + 3)
+            val partial = reply.substring(0, len)
+            rule.runOnIdle { doc = MarkdownDocumentParser().parse(partial, complete = false) }
+            rule.waitForIdle()
+        }
+        rule.runOnIdle { doc = MarkdownDocumentParser().parse(reply, complete = true) }
+        rule.waitForIdle()
+        assertTrue(rule.onAllNodesWithText("5.00", substring = true).fetchSemanticsNodes().isNotEmpty())
     }
 }

@@ -2,7 +2,6 @@ package io.github.modao7067.luma.gui.session
 
 import android.app.Application
 import android.os.Looper
-import android.util.AtomicFile
 import kotlinx.coroutines.*
 import io.github.modao7067.luma.gui.agent.NativeCliClient
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
@@ -86,7 +85,7 @@ class BlankSessionIntegrationTest {
     @Test fun failedLocalPersistenceRestoresTheBlankDraftWithoutCreatingAReference() = Fixture().use { f ->
         f.controller.draft("磁盘失败也保留")
         val blocked = java.io.File(f.app.filesDir, "blocked").apply { writeText("not a directory") }
-        set(f.store, "file", AtomicFile(java.io.File(blocked, "index.json")))
+        set(f.store, "baseFile", java.io.File(blocked, "index.json"))
         f.controller.send()
         assertTrue(f.controller.state.value.sessions.isEmpty()); assertNull(f.controller.state.value.selected)
         assertNull(f.store.navigation.selectedId)
@@ -95,7 +94,7 @@ class BlankSessionIntegrationTest {
     @Test fun failedArchivePersistenceKeepsTheOriginalSelectionAndReference() = Fixture().use { f ->
         val id = f.create("keep", "Claude Code"); f.controller.openSession(id)
         val blocked = java.io.File(f.app.filesDir, "blocked").apply { writeText("not a directory") }
-        set(f.store, "file", AtomicFile(java.io.File(blocked, "index.json")))
+        set(f.store, "baseFile", java.io.File(blocked, "index.json"))
         f.controller.archiveSession(id)
         assertEquals(id, f.controller.state.value.selected!!.summary.id)
         assertEquals(id, f.store.navigation.selectedId)

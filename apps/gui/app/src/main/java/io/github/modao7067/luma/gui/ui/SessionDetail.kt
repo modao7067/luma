@@ -7,6 +7,7 @@ import io.github.modao7067.luma.gui.i18n.tr
 
 import androidx.activity.compose.PredictiveBackHandler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -253,12 +254,33 @@ internal fun SessionDetail(
         if (hasTakePhoto) ({ if (ownsSessionCheck()) latestTakePhoto?.invoke() }) else null
     }
     val mediaContext = remember(view.summary.id, view.summary.cwd) { MediaContext(view.summary.id, view.summary.cwd) }
+    val awaitingRestoreFrame = ownsCurrentSession && state.awaitingStartupRestoreSessionId == sessionId
+    val restoreScope = rememberCoroutineScope()
+    var restoreFramePosted by remember(sessionId, awaitingRestoreFrame) { mutableStateOf(false) }
+    val inspectionTurnActive = view.activeTurnId != null
+    val inspectionTurnHolder = rememberInspectionTurnActiveHolder(inspectionTurnActive)
     CompositionLocalProvider(
         LocalSessionInteractive provides interactive,
         LocalMediaContext provides mediaContext,
+        LocalInspectionTurnActive provides inspectionTurnActive,
+        LocalInspectionTurnActiveHolder provides inspectionTurnHolder,
         LocalProcessViewerActions provides processViewerActions,
     ) {
-        Box(Modifier.fillMaxSize().then(if (ownsCurrentSession) Modifier else Modifier
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    if (!awaitingRestoreFrame) Modifier else Modifier.onPlaced {
+                        if (!restoreFramePosted) {
+                            restoreFramePosted = true
+                            restoreScope.launch {
+                                withFrameNanos { }
+                                if (ownsSessionCheck()) guardedActions.markSessionRestoreRendered(sessionId)
+                            }
+                        }
+                    },
+                )
+                .then(if (ownsCurrentSession) Modifier else Modifier
             .clearAndSetSemantics {}
             .pointerInput(Unit) {
                 awaitPointerEventScope {

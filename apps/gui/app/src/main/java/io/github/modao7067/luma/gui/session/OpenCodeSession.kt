@@ -331,31 +331,40 @@ internal class OpenCodeSession(
             finally { publish() }
         }
     }
-    private suspend fun createNativeSession(api: OpenCodeClient) {
+    private suspend fun createNativeSession(api: OpenCodeClient, targetCwd: String) {
         try {
             api.call("/api/session", "POST", obj("id" to record.threadId, "title" to record.initialNativeTitle.takeUnless { record.useNativeTitle },
-                "location" to obj("directory" to record.cwd)))
+                "location" to obj("directory" to targetCwd)))
+            record.boundCwd = normalizeWorkspacePath(targetCwd) ?: targetCwd
+            if (record.pendingRebind?.stage == StoredPendingRebind.STAGE_CONNECT_NEW && isWorkspaceConfirmedForSend(record)) {
+                record.pendingRebind = record.pendingRebind!!.copy(stage = StoredPendingRebind.STAGE_APPLY_CONFIG)
+            }
             record.creationUnknown = false; record.needsName = false; persist()
         } catch (e: OpenCodeRejected) {
             if (e.status in listOf(400, 401, 403, 404, 422)) {
-                record.threadId = null; record.creationUnknown = false; persist()
+                record.threadId = null; record.boundCwd = null; record.creationUnknown = false; persist()
             }
             throw e
         }
     }
     internal suspend fun ensureNativeSessionCreated(api: OpenCodeClient) {
         if (record.threadId == null) {
+            val targetCwd = normalizeWorkspacePath(record.cwd) ?: record.cwd
             record.threadId = "ses_" + UUID.randomUUID().toString().replace("-", "")
+            record.boundCwd = targetCwd
             record.creationUnknown = true; persist()
-            createNativeSession(api)
+            createNativeSession(api, targetCwd)
         } else if (record.creationUnknown) {
             try {
                 val native = api.call(path).getJSONObject("data")
                 check(native.getString("id") == record.threadId) { tr("OpenCode 返回了不同会话", "OpenCode returned a different session") }
+                native.optJSONObject("location")?.stringOrNull("directory")?.let(::normalizeWorkspacePath)?.let { record.boundCwd = it }
+                if (record.boundCwd.isNullOrBlank()) record.boundCwd = normalizeWorkspacePath(record.cwd) ?: record.cwd
                 record.creationUnknown = false; record.needsName = false; persist()
             } catch (e: OpenCodeRejected) {
                 if (e.status == 404) {
-                    createNativeSession(api)
+                    val targetCwd = record.boundCwd?.takeIf { it.isNotBlank() } ?: normalizeWorkspacePath(record.cwd) ?: record.cwd
+                    createNativeSession(api, targetCwd)
                 } else {
                     throw e
                 }
@@ -438,13 +447,13 @@ internal class OpenCodeSession(
         }
     }
     private suspend fun loadModels() {
-        nativeModels = client!!.call("/api/model?location[directory]=" + encode(record.cwd)).getJSONArray("data")
+        nativeModels = client!!.call("/api/model?location[directory]=" + encode(effectiveConnectCwd(record))).getJSONArray("data")
         models = OpenCodeProjection.models(nativeModels)
         loadAgents()
         catalogInitialized = true
     }
     private suspend fun loadAgents() {
-        nativeAgents = client!!.call("/api/agent?location[directory]=" + encode(record.cwd)).getJSONArray("data")
+        nativeAgents = client!!.call("/api/agent?location[directory]=" + encode(effectiveConnectCwd(record))).getJSONArray("data")
     }
     private fun invalidate(event: JSONObject) {
         val type = event.optString("type")
@@ -574,6 +583,12 @@ internal class OpenCodeSession(
             val native = api.call(path).getJSONObject("data")
             check(native.getString("id") == record.threadId) { tr("OpenCode 返回了不同会话", "OpenCode returned a different session") }
             nativeSession = native
+            val confirmedDirectory = native.optJSONObject("location")?.stringOrNull("directory")?.let(::normalizeWorkspacePath)
+            if (confirmedDirectory != null) {
+                record.boundCwd = confirmedDirectory
+            } else if (record.boundCwd.isNullOrBlank()) {
+                record.boundCwd = normalizeWorkspacePath(record.cwd) ?: record.cwd
+            }
             record.creationUnknown = false; record.requireLoaded = false; record.needsName = false
             val nativeUpdated = native.optJSONObject("time")?.optLong("updated", 0L) ?: 0L
             if (record.lastActiveAt < MIN_SESSION_EPOCH_MS && nativeUpdated >= MIN_SESSION_EPOCH_MS) {
@@ -905,17 +920,26 @@ internal class OpenCodeSession(
         }
     }
     suspend fun applyInitialConfig(model: String, effort: String, permission: String) {
-        if (!view.connected || view.activeTurnId != null || view.queue.isNotEmpty() || SubmissionLedger.pending(record)) return
-        val api = client ?: return
+        val hasDispatchedPending = record.submissions.any { !it.dismissed && it.state in setOf("pending", "unknown") }
+        check(view.connected && view.activeTurnId == null && view.queue.isEmpty() && !hasDispatchedPending) {
+            tr("OpenCode 会话当前无法恢复设置，输入已保留", "OpenCode session cannot restore settings right now; input preserved")
+        }
+        val api = client ?: error(tr("OpenCode 连接尚未就绪，输入已保留", "OpenCode connection is not ready; input preserved"))
         val needsModelCatalog = model.isNotBlank() && models.isEmpty()
         val needsAgentCatalog = permission.isNotBlank() && view.permissions.isEmpty()
+        var lastCatalogError: Exception? = null
         if (needsModelCatalog || needsAgentCatalog) {
             repeat(6) {
                 if ((model.isBlank() || models.isNotEmpty()) && (permission.isBlank() || nativeAgents.length() > 0)) return@repeat
                 delay(250)
-                try { loadModels() }
-                catch (e: CancellationException) { throw e }
-                catch (_: Exception) { }
+                try {
+                    loadModels()
+                    lastCatalogError = null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastCatalogError = e
+                }
             }
             if (nativeAgents.length() > 0 && view.permissions.isEmpty()) {
                 val permissions = OpenCodeProjection.agents(nativeAgents)
@@ -937,14 +961,32 @@ internal class OpenCodeSession(
             }
         }
         val activeAgent = nativeSession.stringOrNull("agent")?.takeIf { it.isNotBlank() }.orEmpty()
-        val currentPermission = activeAgent.ifEmpty { view.permission }
-        if (permission.isNotBlank() && permission != currentPermission && view.permissions.any { it.id == permission }) {
-            api.call(path + "/agent", "POST", obj("agent" to permission))
-            changed = true
+        if (permission.isNotBlank()) {
+            val available = view.permissions.any { it.id == permission }
+            if (!available && activeAgent != permission) {
+                val reason = lastCatalogError?.message?.let { "（$it）" }.orEmpty()
+                error(tr(
+                    "目标工作目录未提供原权限/Agent（$permission）$reason，当前为 ${activeAgent.ifBlank { "默认" }}；输入已保留，请切换或再次发送以当前配置执行",
+                    "Target workspace does not provide requested agent ($permission)$reason; currently ${activeAgent.ifBlank { "default" }}. Input preserved; adjust settings or send again to use actual config",
+                ))
+            }
+            if (permission != activeAgent) {
+                api.call(path + "/agent", "POST", obj("agent" to permission))
+                changed = true
+            }
         }
         if (changed) {
             refresh(all = true)
             publish()
+        }
+        if (permission.isNotBlank()) {
+            val confirmedAgent = nativeSession.stringOrNull("agent")?.takeIf { it.isNotBlank() }.orEmpty()
+            check(confirmedAgent == permission) {
+                tr(
+                    "未能确认目标权限/Agent（$permission），当前为 ${confirmedAgent.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                    "Could not confirm requested agent ($permission); currently ${confirmedAgent.ifBlank { "default" }}. Input preserved; verify before sending",
+                )
+            }
         }
     }
     fun configure(model: String, effort: String) {

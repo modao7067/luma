@@ -58,6 +58,10 @@ internal class CurrentSessionActions(
     override suspend fun inspectMedia(resource: MediaResource): MediaResource {
         check(isCurrent()) { tr("会话已切换", "Session switched") }; return target.inspectMedia(resource)
     }
+    override suspend fun <T> withInspectionImage(resource: MediaResource, decode: (ResolvedMedia) -> T): T {
+        check(isCurrent()) { tr("会话已切换", "Session switched") }
+        return target.withInspectionImage(resource, decode)
+    }
     override suspend fun resolveMedia(resource: MediaResource): ResolvedMedia {
         check(isCurrent()) { tr("会话已切换", "Session switched") }
         return target.resolveMedia(resource)
@@ -94,5 +98,8 @@ internal class CurrentSessionActions(
     override fun openBrowser() = dispatch { openBrowser() }
     override fun closeBrowser() = dispatch { closeBrowser() }
     override fun command(id: String) = dispatch { command(id) }
+    override fun markSessionRestoreRendered(sessionId: String) = dispatch { markSessionRestoreRendered(sessionId) }
+    override fun reopenStartupFallback() = dispatch { reopenStartupFallback() }
+    override fun dismissStartupFallback() = dispatch { dismissStartupFallback() }
     override fun dismissError() = dispatch { dismissError() }
 }

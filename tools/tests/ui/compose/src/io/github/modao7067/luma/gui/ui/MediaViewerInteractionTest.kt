@@ -19,6 +19,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import io.github.modao7067.luma.gui.agent.CodexProjection
+import io.github.modao7067.luma.gui.agent.obj
 import io.github.modao7067.luma.gui.session.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -42,7 +44,7 @@ class MediaViewerInteractionTest {
     private val calls = mutableListOf<MediaResource>()
     private lateinit var back: OnBackPressedDispatcher
     private var scrollPosition = 0
-    private val image = MediaResource("image.png", "长文件名-9ee768c2-37dd-4ce6-a7ed-57cb28f18319.png", "image/png")
+    private val image = MediaResource("image.png", "长文件名-00000000-0000-4000-8000-000000000001.png", "image/png")
     private fun fixture(frame: Boolean = true) {
         rule.setContent {
             back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
@@ -159,16 +161,16 @@ class MediaViewerInteractionTest {
         rule.runOnIdle { println("LEGACY touch counts rounded/generic-rect/miuix = ${clicks.toList()}"); assertEquals(1, clicks[0]) }
     }
     @Test fun headingWithResourceLinkStacksCardBelowHeadingWithoutOverlap() {
-        val uri = "file:///workspace/project/apps/gui/app/src/main/assets/browser/luma-browser"
+        val uri = "file:///workspace/project/tools/sample-tool"
         rule.setContent {
             MaterialTheme {
                 MediaViewerHost("A", previewActions, MediaContext("A", "/workspace/project")) {
-                    NativeMarkdown("#### 3. 给 [luma-browser]($uri) 加上零转义极简命令")
+                    NativeMarkdown("#### 3. 更新 [sample-tool]($uri) 参数说明")
                 }
             }
         }
         rule.waitForIdle()
-        val headingBounds = rule.onNodeWithText("3. 给 ", substring = true).fetchSemanticsNode().boundsInRoot
+        val headingBounds = rule.onNodeWithText("3. 更新 ", substring = true).fetchSemanticsNode().boundsInRoot
         val cardBounds = rule.onNodeWithTag("media-card:$uri").fetchSemanticsNode().boundsInRoot
         assertTrue("Expected card (${cardBounds.top}) below heading (${headingBounds.bottom})", cardBounds.top >= headingBounds.bottom)
     }
@@ -242,6 +244,135 @@ class MediaViewerInteractionTest {
         rule.waitForIdle()
         assertFalse(browserOpen)
         rule.onNodeWithTag("browser-floating-preview").assertIsDisplayed()
+    }
+
+    @Test fun inspectionPreviewExpiresAtTurnEndWithoutHidingUserOrGeneratedImages() {
+        val path = "scratch/preview.jpg"
+        val inspect = CodexProjection.item(obj("id" to "read", "type" to "imageView", "path" to path))
+        val generated = CodexProjection.item(obj("id" to "generate", "type" to "imageGeneration", "savedPath" to "output.png"))
+        val bitmap = mediaFixtureBitmap()
+        var active by mutableStateOf(true)
+        val checks = mutableListOf<String>()
+        val actions = object : CockpitActions by previewActions {
+            override suspend fun inspectMedia(resource: MediaResource): MediaResource {
+                checks += resource.source
+                throw java.io.FileNotFoundException()
+            }
+        }
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(
+                    LocalMediaActions provides actions,
+                    LocalInspectionTurnActive provides active,
+                    LocalMediaFrameLoader provides { resource, _, _ ->
+                        calls += resource
+                        MediaFrame(bitmap)
+                    },
+                ) {
+                    Column {
+                        ProcessGroup(listOf(inspect, generated))
+                        UserMessageBubble(ConversationItem("user", "user", images = listOf(path)), previewActions)
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(path, inspect.detail)
+        rule.onAllNodesWithTag("media-card:$path").assertCountEquals(2)
+        rule.runOnIdle { active = false }
+        rule.waitForIdle()
+        assertEquals(listOf(path), checks)
+        rule.onAllNodesWithTag("media-card:$path").assertCountEquals(1)
+        rule.onNodeWithTag("media-card:$path:retry").assertDoesNotExist()
+        rule.onNodeWithTag("media-card:output.png").assertExists()
+        assertEquals(3, calls.size)
+    }
+
+    @Test fun missingInspectionCollapsesButOtherFailuresAndDeliveriesStillOfferRetry() {
+        fun view(path: String) = CodexProjection.item(obj("id" to path, "type" to "imageView", "path" to path))
+        val output = CodexProjection.item(obj("id" to "out", "type" to "imageGeneration", "savedPath" to "out.jpg"))
+        val entries = listOf(view("gone.jpg"), view("denied.jpg"), view("out.jpg"), output)
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMediaFrameLoader provides { resource, _, _ ->
+                    calls += resource
+                    if (resource.source == "denied.jpg") throw java.io.IOException("Permission denied")
+                    throw java.io.FileNotFoundException("Missing")
+                }) { ProcessGroup(entries) }
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(3, calls.size)
+        rule.onNodeWithTag("media-card:gone.jpg").assertDoesNotExist()
+        rule.onNodeWithTag("media-card:gone.jpg:retry").assertDoesNotExist()
+        rule.onNodeWithTag("media-card:denied.jpg:retry").assertExists()
+        rule.onNodeWithTag("media-card:out.jpg:retry").assertExists()
+    }
+
+    @Test fun scrollingPastMissingInspectionDoesNotProbeAgainButNewStepCanReusePath() {
+        val path = "scratch/reused.jpg"
+        var id by mutableStateOf("old")
+        val bitmap = mediaFixtureBitmap()
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMediaFrameLoader provides { resource, _, _ ->
+                    calls += resource
+                    if (resource.inspectionId == "old") throw java.io.FileNotFoundException()
+                    MediaFrame(bitmap)
+                }) {
+                    MediaViewerHost("session", previewActions, MediaContext("session", "/work")) {
+                        LazyColumn(Modifier.height(240.dp).testTag("history")) {
+                            item {
+                                val item = CodexProjection.item(obj("id" to id, "type" to "imageView", "path" to path))
+                                ProcessGroup(listOf(item))
+                            }
+                            items(20) { Text("Row $it", Modifier.height(80.dp)) }
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(listOf("old"), calls.map { it.inspectionId })
+        val list = rule.onNodeWithTag("history")
+        list.performScrollToIndex(18)
+        list.performScrollToIndex(0)
+        rule.waitForIdle()
+        rule.onNodeWithTag("media-card:$path").assertDoesNotExist()
+        assertEquals(1, calls.size)
+        rule.runOnIdle { id = "new" }
+        rule.waitForIdle()
+        rule.onNodeWithTag("media-card:$path").assertExists()
+        assertEquals(listOf("old", "new"), calls.map { it.inspectionId })
+    }
+
+    @Test fun gridBoundsColdLoadsAndLetsEveryImageFinish() {
+        val images = List(15) { "frame-$it.jpg" }
+        val bitmap = mediaFixtureBitmap()
+        var active = 0
+        var peak = 0
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMediaFrameLoader provides { resource, _, _ ->
+                    active++
+                    peak = maxOf(peak, active)
+                    try {
+                        kotlinx.coroutines.delay(32)
+                        calls += resource
+                        MediaFrame(bitmap)
+                    } finally {
+                        active--
+                    }
+                }) {
+                    UserMessageBubble(ConversationItem("grid", "user", images = images), previewActions)
+                }
+            }
+        }
+        rule.mainClock.advanceTimeUntil(2_000) { calls.size == images.size && active == 0 }
+        rule.waitForIdle()
+        assertEquals(3, peak)
+        assertEquals(images.toSet(), calls.map { it.source }.toSet())
+        assertEquals(0, active)
     }
 
     @Test fun scrollingBackToImageReusesTheSameThumbnail() {
@@ -365,5 +496,56 @@ class MediaViewerInteractionTest {
         assertTrue("Badge B height (${bBounds.height}) should stay compact", bBounds.height <= 30f)
         assertTrue("Badge B (${bBounds.left}) should flow beside Badge A (${aBounds.right})", bBounds.left >= aBounds.right)
         assertEquals(aBounds.top, bBounds.top, 2f)
+    }
+
+    @Test fun fullscreenInspectionViewerExitsAndSyncsThumbnailWhenTurnEndsWithoutBackgrounding() {
+        val path = "scratch/fullscreen-temp.jpg"
+        val inspect = CodexProjection.item(obj("id" to "inspect-fs", "type" to "imageView", "path" to path))
+        val bitmap = mediaFixtureBitmap()
+        var active by mutableStateOf(true)
+        var deleted by mutableStateOf(false)
+        val checks = mutableListOf<String>()
+        val actions = object : CockpitActions by previewActions {
+            override suspend fun inspectMedia(resource: MediaResource): MediaResource {
+                checks += resource.source
+                if (deleted) throw java.io.FileNotFoundException()
+                return resource
+            }
+        }
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(
+                    LocalMediaFrameLoader provides { resource, _, _ ->
+                        if (deleted) throw java.io.FileNotFoundException()
+                        calls += resource
+                        MediaFrame(bitmap)
+                    },
+                ) {
+                    MediaViewerHost("session-fs", actions, MediaContext("session-fs", "/workspace")) {
+                        val turnHolder = rememberInspectionTurnActiveHolder(active)
+                        CompositionLocalProvider(
+                            LocalInspectionTurnActive provides active,
+                            LocalInspectionTurnActiveHolder provides turnHolder,
+                        ) {
+                            ProcessGroup(listOf(inspect))
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("media-card:$path").assertExists()
+        rule.onNodeWithTag("media-card:$path").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        rule.waitForIdle()
+        rule.onNodeWithTag("media-viewer").assertIsDisplayed()
+
+        rule.runOnIdle {
+            deleted = true
+            active = false
+        }
+        rule.waitForIdle()
+        assertTrue(checks.contains(path))
+        rule.onNodeWithTag("media-viewer").assertDoesNotExist()
+        rule.onNodeWithTag("media-card:$path").assertDoesNotExist()
     }
 }

@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import hmac
 import importlib
@@ -150,6 +151,7 @@ class Manager:
             ensure_root_media_cache_access(self.directory)
         self.sessions = {}
         self.save_locks = {}
+        self.save_tokens = {}
         self.lock = threading.RLock()
         self.reap_lock = threading.Lock()
         self.active_connects = 0
@@ -545,8 +547,11 @@ class Manager:
             elif cli == "Antigravity" and self._agy_standby_enabled:
                 self._agy_standby_last_client_ts = time.monotonic()
             save_lock = self.save_locks.setdefault(key, threading.RLock())
+            save_token = self.save_tokens.setdefault(key, object())
             def save():
                 with save_lock:
+                    if self.save_tokens.get(key) is not save_token:
+                        raise Conflict(tr("会话连接已失效，已拒绝写回旧状态", "Session connection is stale; refused to write back old state"))
                     _write_json_atomic(path, config)
             def _register_session_locked():
                 try:
@@ -914,37 +919,133 @@ class Manager:
         self.notify_watch()
         return result
 
+    @staticmethod
+    def _normalize_cwd(value):
+        if not isinstance(value, str):
+            return ""
+        text = value.strip()
+        if not text:
+            return ""
+        collapsed = re.sub(r"/+", "/", text)
+        return collapsed.rstrip("/") if len(collapsed) > 1 else collapsed
+
     def destroy(self, key, payload=None):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", key): raise Rejected(tr("无效本地会话标识", "Invalid local session ID"))
-        delete_state = bool((payload or {}).get("deleteState"))
+        body = payload if isinstance(payload, dict) else {}
+        delete_state = bool(body.get("deleteState"))
+        check_native = "expectedNativeId" in body
+        raw_expected_native = body.get("expectedNativeId") if check_native else ""
+        if check_native and raw_expected_native is not None and not isinstance(raw_expected_native, str):
+            raise Rejected(tr("无效预期原生会话标识", "Invalid expected native session ID"))
+        expected_native = (raw_expected_native or "") if check_native else ""
+        check_cwd = "expectedCwd" in body and body.get("expectedCwd") is not None
+        expected_cwd = ""
+        if check_cwd:
+            raw_expected_cwd = body.get("expectedCwd")
+            expected_cwd = self._normalize_cwd(raw_expected_cwd) if isinstance(raw_expected_cwd, str) else ""
+            if not expected_cwd:
+                raise Rejected(tr("无效预期工作目录", "Invalid expected workspace"))
+        reject_creation_unknown = bool(body.get("rejectCreationUnknown"))
+        guarded = check_native or check_cwd or reject_creation_unknown
         path = self.directory / (key + ".json")
         reap_handle = None
         had_session = False
+        removed_session = False
+        destroyed = False
         session = None
         with self.lock:
             self.touch()
             if self.shutting_down or key in self.destroying or key in self.retiring:
                 raise Conflict(tr("会话正在关闭或销毁，请重试", "Session is closing or being destroyed; retry"))
             self.destroying.add(key)
-            session = self.sessions.pop(key, None)
+            session = self.sessions.get(key)
             had_session = session is not None or key in self.observer_locks
         try:
             if not had_session:
                 reap_handle = self._open_and_flock(key, fcntl.LOCK_EX, retries=3, delay=0.002)
                 if reap_handle is None:
                     raise Conflict(tr("该会话正由另一 CLI 桥服务观察", "Session is currently observed by another CLI bridge service"))
+            @contextlib.contextmanager
+            def _lock_guard_scope(sess, s_lock):
+                if sess is not None:
+                    with sess.lock:
+                        if s_lock is not None:
+                            with s_lock:
+                                yield
+                        else:
+                            yield
+                elif s_lock is not None:
+                    with s_lock:
+                        yield
+                else:
+                    yield
+            def _read_recorded_state():
+                try:
+                    raw = path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    return False, None, None
+                except OSError as exc:
+                    return True, None, exc
+                try:
+                    parsed = json.loads(raw)
+                except ValueError as exc:
+                    return True, None, exc
+                if not isinstance(parsed, dict):
+                    return True, None, ValueError("invalid session state")
+                return True, parsed, None
+            def _check_guard(cfg):
+                if not isinstance(cfg, dict):
+                    raise Conflict(tr("原会话状态文件损坏或无法读取，已拒绝销毁原会话状态", "Session state file is unreadable or corrupt; refused to destroy session state"))
+                if reject_creation_unknown and bool(cfg.get("creationUnknown")):
+                    raise Conflict(tr("上次原生创建结果未知，已拒绝销毁原会话状态", "Previous native creation result is unknown; refused to destroy session state"))
+                if check_native:
+                    raw_native = cfg.get("nativeId")
+                    if raw_native is not None and not isinstance(raw_native, str):
+                        raise Conflict(tr("原会话状态文件损坏或无法读取，已拒绝销毁原会话状态", "Session state file is unreadable or corrupt; refused to destroy session state"))
+                    actual_native = raw_native or ""
+                    if actual_native != expected_native:
+                        raise Conflict(tr("原生会话身份已变化，已拒绝销毁原会话状态", "Native session identity changed; refused to destroy session state"))
+                if check_cwd:
+                    raw_cwd = cfg.get("cwd")
+                    actual_cwd = self._normalize_cwd(raw_cwd) if isinstance(raw_cwd, str) else ""
+                    if not actual_cwd or actual_cwd != expected_cwd:
+                        raise Conflict(tr("原会话工作目录缺失或已变化，已拒绝销毁原会话状态", "Session workspace is missing or changed; refused to destroy session state"))
+            def _verify_guarded_state():
+                exists, state_cfg, read_err = _read_recorded_state()
+                if exists and read_err is not None:
+                    raise Conflict(tr("原会话状态文件损坏或无法读取，已拒绝销毁原会话状态", "Session state file is unreadable or corrupt; refused to destroy session state"))
+                if not exists and session is None and (self.directory / (key + ".native")).exists():
+                    raise Conflict(tr("仅剩原生会话残留，无法核验归属，已拒绝销毁", "Only native session residue remains and ownership cannot be verified; refused to destroy"))
+                if session is not None:
+                    _check_guard(session.config)
+                if exists:
+                    _check_guard(state_cfg)
+                return exists, state_cfg
             recorded = None
-            if path.exists():
-                try: recorded = json.loads(path.read_text())
-                except (OSError, ValueError): recorded = None
+            if guarded:
+                with self.lock:
+                    guard_lock = self.save_locks.setdefault(key, threading.RLock())
+                with _lock_guard_scope(session, guard_lock):
+                    _, recorded = _verify_guarded_state()
+            else:
+                _, recorded, _ = _read_recorded_state()
+            with self.lock:
+                self.save_tokens.pop(key, None)
+                if session is not None and self.sessions.get(key) is session:
+                    self.sessions.pop(key, None)
+                    removed_session = True
+                elif had_session and key in self.observer_locks and key not in self.sessions:
+                    removed_session = True
             if session is not None:
                 session.destroy_resources()
             elif recorded:
                 stop_recorded_owner(recorded)
             with self.lock:
-                save_lock = self.save_locks.pop(key, None) if delete_state else self.save_locks.setdefault(key, threading.RLock())
+                save_lock = self.save_locks.get(key) if (delete_state and not guarded) else self.save_locks.setdefault(key, threading.RLock())
             if delete_state:
-                def _unlink_state():
+                with _lock_guard_scope(session if guarded else None, save_lock):
+                    if guarded:
+                        _verify_guarded_state()
                     path.unlink(missing_ok=True)
                     path.with_suffix(".tmp").unlink(missing_ok=True)
                     for tmp_file in self.directory.glob(f".{path.name}.*.tmp"):
@@ -952,31 +1053,31 @@ class Manager:
                             tmp_file.unlink(missing_ok=True)
                         except OSError:
                             pass
-                if save_lock:
-                    with save_lock:
-                        _unlink_state()
-                else:
-                    _unlink_state()
+                with self.lock:
+                    if self.save_locks.get(key) is save_lock:
+                        self.save_locks.pop(key, None)
                 native_dir = self.directory / (key + ".native")
                 if not native_dir.is_symlink():
                     import shutil
                     shutil.rmtree(native_dir, ignore_errors=True)
-            elif path.exists() and isinstance(recorded, dict) and "nativeOwner" in recorded:
-                with save_lock:
-                    try:
-                        latest = json.loads(path.read_text()) if path.exists() else None
-                    except (OSError, ValueError):
-                        latest = None
-                    target_cfg = latest if isinstance(latest, dict) else recorded
-                    if isinstance(target_cfg, dict) and "nativeOwner" in target_cfg:
-                        target_cfg.pop("nativeOwner", None)
-                        _write_json_atomic(path, target_cfg)
+            elif (guarded or isinstance(recorded, dict)) and path.exists():
+                with _lock_guard_scope(session if guarded else None, save_lock):
+                    if guarded:
+                        exists, latest = _verify_guarded_state()
+                    else:
+                        exists, latest, read_err = _read_recorded_state()
+                        if read_err is not None:
+                            latest = None
+                    if exists and isinstance(latest, dict) and "nativeOwner" in latest:
+                        latest.pop("nativeOwner", None)
+                        _write_json_atomic(path, latest)
+            destroyed = True
             return {"destroyed": True, "id": key}
         finally:
-            if had_session:
-                self._release_observer_lock(key, unlink=delete_state)
+            if removed_session:
+                self._release_observer_lock(key, unlink=delete_state and destroyed)
             elif reap_handle is not None:
-                self._release_flock_handle(key, reap_handle, unlink=delete_state)
+                self._release_flock_handle(key, reap_handle, unlink=delete_state and destroyed)
             with self.lock:
                 self.destroying.discard(key)
                 self.touch()
@@ -1039,8 +1140,8 @@ def serve(port, password_file, directory):
                     manager.touch()
             try:
                 if self.command == "GET" and path == "/health":
-                    self.reply(200, {"protocol": 1, "deliveryProtocol": 2, "queueTakebackProtocol": 1, "clis": list(ADAPTERS),
-                        "nativeProtocols": NATIVE_PROTOCOLS, "carrierRevision": carrier_revision()}); return
+                    self.reply(200, {"protocol": 1, "deliveryProtocol": 2, "queueTakebackProtocol": 1, "conditionalDestroyProtocol": 1,
+                        "clis": list(ADAPTERS), "nativeProtocols": NATIVE_PROTOCOLS, "carrierRevision": carrier_revision()}); return
                 if self.command == "GET" and path == "/watch/events":
                     self.close_connection = True
                     self.send_response(200)

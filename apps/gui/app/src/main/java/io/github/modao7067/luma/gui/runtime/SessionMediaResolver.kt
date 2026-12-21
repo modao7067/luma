@@ -54,6 +54,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -295,6 +296,7 @@ internal class AsyncCleanupCoalescer(
 internal class KeyCharBoundedCache<V>(
     private val maxEntries: Int,
     private val maxKeyChars: Long,
+    private val onRemoved: ((List<String>) -> Unit)? = null,
 ) {
     private val map = linkedMapOf<List<String>, V>()
     var totalKeyChars: Long = 0L
@@ -324,6 +326,7 @@ internal class KeyCharBoundedCache<V>(
             val oldest = map.keys.first()
             map.remove(oldest)
             totalKeyChars = (totalKeyChars - keyChars(oldest)).coerceAtLeast(0L)
+            onRemoved?.invoke(oldest)
         }
     }
 
@@ -331,19 +334,25 @@ internal class KeyCharBoundedCache<V>(
         if (map[key] !== expected) return false
         map.remove(key)
         totalKeyChars = (totalKeyChars - keyChars(key)).coerceAtLeast(0L)
+        onRemoved?.invoke(key)
         return true
     }
 
     fun removeMatching(predicate: (V) -> Boolean): Int {
         var removed = 0
+        val removedKeys = mutableListOf<List<String>>()
         val iterator = map.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
             if (predicate(entry.value)) {
                 iterator.remove()
                 totalKeyChars = (totalKeyChars - keyChars(entry.key)).coerceAtLeast(0L)
+                removedKeys.add(entry.key)
                 removed++
             }
+        }
+        if (onRemoved != null) {
+            removedKeys.forEach(onRemoved)
         }
         return removed
     }
@@ -423,10 +432,29 @@ internal class SessionMediaResolver internal constructor(
     private val openLock = Mutex()
     private val remoteFetchPermits = Semaphore(REMOTE_FETCH_CONCURRENCY)
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cached = KeyCharBoundedCache<CachedEntry>(MEMORY_ENTRY_LIMIT, MAX_CACHED_KEY_CHARS)
+    private val cached = KeyCharBoundedCache<CachedEntry>(MEMORY_ENTRY_LIMIT, MAX_CACHED_KEY_CHARS) { removedKey ->
+        if (removedKey.size == 2 && removedKey[0] == "remote") {
+            prunePublishedRemoteGenerationLocked(removedKey[1])
+        }
+    }
     private val inFlight = hashMapOf<List<String>, InFlightTask>()
     private val publishedRemoteGeneration = hashMapOf<String, Long>()
+    private val activeRemoteFetches = hashMapOf<String, Int>()
     private val writingFiles = hashMapOf<String, Int>()
+    internal val publishedRemoteGenerationCount: Int
+        get() = synchronized(stateLock) { publishedRemoteGeneration.size }
+
+    private fun prunePublishedRemoteGenerationLocked(source: String) {
+        if (cached[listOf("remote", source)] == null && (activeRemoteFetches[source] ?: 0) <= 0) {
+            publishedRemoteGeneration.remove(source)
+        }
+    }
+
+    private fun releaseActiveRemoteFetchLocked(source: String) {
+        val left = (activeRemoteFetches[source] ?: 0) - 1
+        if (left <= 0) activeRemoteFetches.remove(source) else activeRemoteFetches[source] = left
+        prunePublishedRemoteGenerationLocked(source)
+    }
     private val recentWriteProtectedUntil = hashMapOf<String, Long>()
     private var writesSinceLastTrim = 0
     private var lastTrimAtMs = Long.MIN_VALUE
@@ -880,6 +908,23 @@ internal class SessionMediaResolver internal constructor(
         }
     }
 
+    suspend fun <T> withInspectionImage(
+        environment: String,
+        resource: MediaResource,
+        decode: (ResolvedMedia) -> T,
+    ): T = runInterruptible(Dispatchers.IO) {
+        val file = File(directory, "media-${UUID.randomUUID()}")
+        val pin = pinFile(file)
+        try {
+            val media = readOriginal(environment, resource, file, MediaSourcePolicy.MAX_BYTES)
+            val mime = validateImageBounds(file, media.mimeType, requireSniffable = true)
+            decode(media.copy(uri = fileUriOf(file), mimeType = mime, sizeBytes = file.length()))
+        } finally {
+            file.delete()
+            unpinPath(pin)
+        }
+    }
+
     suspend fun resolve(environment: String, resource: MediaResource, forceRefresh: Boolean = false): ResolvedMedia {
         val effectiveSource = MediaSourcePolicy.relativeHttp(resource.source, resource.cwd)
         val isRemote = isRemoteHttpSource(effectiveSource)
@@ -922,6 +967,9 @@ internal class SessionMediaResolver internal constructor(
             } else {
                 val created = InFlightTask(generation = ++nextGeneration, forceRefresh = forceRefresh)
                 inFlight[key] = created
+                if (isRemote) {
+                    activeRemoteFetches[effectiveSource] = (activeRemoteFetches[effectiveSource] ?: 0) + 1
+                }
                 val job = resolverScope.launch(start = CoroutineStart.LAZY) {
                     if (isRemote && !forceRefresh) {
                         val diskHit = runCatching {
@@ -957,7 +1005,7 @@ internal class SessionMediaResolver internal constructor(
                     try {
                         val fetchAction: suspend () -> Triple<ResolvedMedia, Pair<Long?, Long?>, Long> = {
                             runInterruptible(Dispatchers.IO) {
-                                val importedBefore = if (isRemote) null else runtime?.importedImageFile(environment, resource.source)
+                                val importedBefore = if (isRemote || effectiveSource.startsWith("data:")) null else runtime?.importedImageFile(environment, resource.source)
                                 val sourceLength = importedBefore?.length()
                                 val sourceLastModified = importedBefore?.lastModified()
                                 val result = readOriginal(environment, resource, file, MediaSourcePolicy.MAX_BYTES)
@@ -1068,6 +1116,13 @@ internal class SessionMediaResolver internal constructor(
                     } finally {
                         val triggerTrim = synchronized(stateLock) { removeWritingPathLocked(filePath) }
                         if (triggerTrim) scheduleFollowUpTrim(0L)
+                    }
+                }
+                if (isRemote) {
+                    job.invokeOnCompletion {
+                        synchronized(stateLock) {
+                            releaseActiveRemoteFetchLocked(effectiveSource)
+                        }
                     }
                 }
                 created.workerJob = job
@@ -1767,6 +1822,14 @@ internal class SessionMediaResolver internal constructor(
         internal fun isRemoteHttpSource(source: String): Boolean =
             source.startsWith("https:", ignoreCase = true) || source.startsWith("http:", ignoreCase = true)
 
+        private val inlineIds = WeakHashMap<String, Long>()
+        private var nextInlineId = 0L
+
+        internal fun inlineCacheId(source: String): Long? {
+            if (source.length <= 512 || !source.startsWith("data:")) return null
+            return synchronized(inlineIds) { inlineIds.getOrPut(source) { ++nextInlineId } }
+        }
+
         internal fun resolveCacheKey(
             environment: String,
             resource: MediaResource,
@@ -1774,7 +1837,9 @@ internal class SessionMediaResolver internal constructor(
         ): List<String> = if (isRemoteHttpSource(effectiveSource)) {
             listOf("remote", effectiveSource)
         } else {
-            listOf(environment, resource.sessionId.orEmpty(), resource.cwd.orEmpty(), resource.source)
+            val id = inlineCacheId(resource.source)
+            if (id == null) listOf(environment, resource.sessionId.orEmpty(), resource.cwd.orEmpty(), resource.source)
+            else listOf(environment, resource.sessionId.orEmpty(), resource.cwd.orEmpty(), "inline", id.toString())
         }
 
         internal fun remoteCacheFile(directory: File, normalizedUrl: String): File {

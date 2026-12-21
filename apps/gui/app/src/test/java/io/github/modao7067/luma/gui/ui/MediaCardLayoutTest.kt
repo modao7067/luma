@@ -256,6 +256,36 @@ class MediaCardLayoutTest {
         assertNull(store.preview(thumbKey))
     }
 
+    @Test fun largeInlineGridReusesThumbnailsAcrossFullHistoryPasses() = runBlocking {
+        val store = BoundedFrameStore<FakeFrame>(
+            frameSizeBytes = { it.bytes },
+            isFrameValid = { true },
+            intrinsicSizeOf = { IntSize(it.width, it.height) },
+        )
+        val sources = List(120) { "data:image/jpeg;base64," + it.toString().padStart(4, '0') + "A".repeat(600_000) }
+        fun key(source: String) = mediaFrameKey("root:s", "s", "/work", source, MEDIA_GRID_DIMENSION, 0)
+        var decodes = 0
+        for (indices in listOf(sources.indices, sources.indices.reversed(), sources.indices)) {
+            for (i in indices) {
+                val frameKey = key(sources[i])
+                assertTrue(frameKey.source.isEmpty())
+                val frame = store.preview(frameKey) ?: store.getOrDecode(frameKey, ResolvedMedia("file:///cache/$i", "image/jpeg")) {
+                    decodes++
+                    FakeFrame("frame-$i", 256, 256, 256 * 256 * 4)
+                }
+                assertEquals("frame-$i", frame.tag)
+            }
+            assertEquals(sources.size, decodes)
+        }
+        val a = key(sources.first())
+        assertEquals(a, key(String(sources.first().toCharArray())))
+        assertNull(store.preview(a.copy(sessionId = "other")))
+        assertNull(store.preview(a.copy(maxDimension = MEDIA_VIEWER_DIMENSION)))
+        assertNull(store.preview(a.copy(page = 1)))
+        store.clear()
+        assertNull(store.preview(a))
+    }
+
     @Test fun dimensionCacheSkipsLargeDataUrisEnforcesCharBudgetAndClearsOnLowMemory() {
         val store = BoundedFrameStore<FakeFrame>(
             thumbnailBudgetBytes = 4096,
@@ -301,5 +331,123 @@ class MediaCardLayoutTest {
         assertNull(store.dimensions(inserted.last()))
         assertEquals(0, store.dimensionEntryCount)
         assertEquals(0L, store.dimensionKeyChars)
+    }
+
+    @Test fun remoteLatestIndexEvictsWithPoolAndStillBlocksStaleConcurrentDecode() = runBlocking {
+        val store = BoundedFrameStore<FakeFrame>(
+            thumbnailBudgetBytes = 256,
+            fullscreenBudgetBytes = 256,
+            frameSizeBytes = { it.bytes },
+            isFrameValid = { true },
+            intrinsicSizeOf = { IntSize(it.width, it.height) },
+        )
+
+        for (i in 0 until 40) {
+            val url = "https://cdn.example.com/unique-$i.png"
+            val key = mediaFrameKey("root:s1", "s1", "/w1", url, MEDIA_CARD_DIMENSION, 0)
+            val media = ResolvedMedia("file:///cache/u-$i", "image/png", "u-$i.png", 64, version = i.toLong() + 1L)
+            store.getOrDecode(key, media) { FakeFrame("u-$i", 100, 100, bytes = 64) }
+        }
+        assertTrue(store.remoteLatestEntryCount <= 4)
+
+        val sharedUrl = "https://cdn.example.com/shared-race.png"
+        val sharedKey = mediaFrameKey("root:s1", "s1", "/w1", sharedUrl, MEDIA_CARD_DIMENSION, 0)
+        val startedSlow = java.util.concurrent.CountDownLatch(1)
+        val releaseSlow = java.util.concurrent.CountDownLatch(1)
+
+        val slowJob = async(kotlinx.coroutines.Dispatchers.IO) {
+            store.getOrDecode(
+                sharedKey,
+                ResolvedMedia("file:///cache/shared-v1", "image/png", "shared.png", 64, version = 1L),
+            ) {
+                startedSlow.countDown()
+                releaseSlow.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                FakeFrame("stale-v1", 100, 100, bytes = 64)
+            }
+        }
+        assertTrue(startedSlow.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        store.getOrDecode(
+            sharedKey,
+            ResolvedMedia("file:///cache/shared-v2", "image/png", "shared.png", 64, version = 2L),
+            forceDecode = true,
+        ) {
+            FakeFrame("fresh-v2", 120, 120, bytes = 64)
+        }
+        assertEquals("fresh-v2", store.preview(sharedKey)?.tag)
+
+        releaseSlow.countDown()
+        slowJob.await()
+        assertEquals("fresh-v2", store.preview(sharedKey)?.tag)
+
+        for (i in 0 until 10) {
+            val url = "https://cdn.example.com/after-$i.png"
+            val key = mediaFrameKey("root:s1", "s1", "/w1", url, MEDIA_CARD_DIMENSION, 0)
+            val media = ResolvedMedia("file:///cache/a-$i", "image/png", "a-$i.png", 64, version = 100L + i)
+            store.getOrDecode(key, media) { FakeFrame("a-$i", 100, 100, bytes = 64) }
+        }
+        assertNull(store.preview(sharedKey))
+        assertTrue(store.remoteLatestEntryCount <= 4)
+        assertEquals(store.cachedRemoteSources(), store.remoteLatestKeys())
+    }
+
+    @Test fun singleSlotPoolSerializesAddAndEvictionCallbacksAcrossConcurrentThreads() {
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val enteredAddA = java.util.concurrent.CountDownLatch(1)
+        val releaseAddA = java.util.concurrent.CountDownLatch(1)
+        val pool = ByteBoundedLruPool<String, Int>(
+            budgetBytes = 64,
+            sizeOf = { _, _ -> 64 },
+            onAdded = { k ->
+                if (k == "K") {
+                    enteredAddA.countDown()
+                    assertTrue(releaseAddA.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                events.add("add:$k")
+            },
+            onRemoved = { k ->
+                events.add("remove:$k")
+            },
+        )
+        val threadA = Thread { pool.put("K", 1) }
+        val threadBStarted = java.util.concurrent.CountDownLatch(1)
+        val threadB = Thread {
+            threadBStarted.countDown()
+            pool.put("B", 2)
+        }
+        threadA.start()
+        assertTrue(enteredAddA.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        threadB.start()
+        assertTrue(threadBStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(30)
+        assertTrue(events.isEmpty())
+        releaseAddA.countDown()
+        threadA.join(5000)
+        threadB.join(5000)
+        assertEquals(listOf("add:K", "add:B", "remove:K"), events)
+    }
+
+    @Test fun singleSlotFrameStoreRemoteIndexMatchesLiveCacheAfterConcurrentEvictions() = runBlocking {
+        val store = BoundedFrameStore<FakeFrame>(
+            thumbnailBudgetBytes = 64,
+            fullscreenBudgetBytes = 64,
+            frameSizeBytes = { it.bytes },
+            isFrameValid = { true },
+            intrinsicSizeOf = { IntSize(it.width, it.height) },
+        )
+        val workers = (0 until 8).map { worker ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                for (i in 0 until 40) {
+                    val url = "https://cdn.example.com/race-$worker-$i.png"
+                    val key = mediaFrameKey("root:s1", "s1", "/w1", url, MEDIA_CARD_DIMENSION, 0)
+                    val media = ResolvedMedia("file:///cache/r-$worker-$i", "image/png", "r.png", 64, version = (worker * 100 + i + 1).toLong())
+                    store.getOrDecode(key, media) { FakeFrame("r-$worker-$i", 64, 64, bytes = 64) }
+                }
+            }
+        }
+        workers.forEach { it.await() }
+        val cached = store.cachedRemoteSources()
+        assertEquals(1, cached.size)
+        assertEquals(cached, store.remoteLatestKeys())
     }
 }

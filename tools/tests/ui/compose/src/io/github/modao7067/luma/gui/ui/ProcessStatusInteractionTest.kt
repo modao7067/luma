@@ -218,22 +218,22 @@ class ProcessStatusInteractionTest {
     @Test fun editGroupAlignsWithSiblingToolsAndAnimatesFrameAndNeighborDockingWithoutJitter() {
         val entries = listOf(
             ConversationItem("g1", "tool", text = "carrierRevision", kind = "tool", toolName = "grep", outcome = "succeeded"),
-            ConversationItem("r1", "tool", input = """{"path":"/w/luma_cli/base.py","offset":1,"limit":40}""", kind = "tool", toolName = "read", outcome = "succeeded"),
-            ConversationItem("r2", "tool", input = """{"path":"/w/luma_cli/base.py","offset":41,"limit":40}""", kind = "tool", toolName = "read", outcome = "succeeded"),
+            ConversationItem("r1", "tool", input = """{"path":"/w/sample/module.py","offset":1,"limit":40}""", kind = "tool", toolName = "read", outcome = "succeeded"),
+            ConversationItem("r2", "tool", input = """{"path":"/w/sample/module.py","offset":41,"limit":40}""", kind = "tool", toolName = "read", outcome = "succeeded"),
             ConversationItem(
                 "e1", "tool", kind = "tool", toolName = "edit", outcome = "succeeded",
-                input = """{"path":"/w/cli_bridge/luma_cli/base.py","oldString":"a","newString":"b"}""",
-                detail = "--- a/base.py\n+++ b/base.py\n@@ -60,2 +60,3 @@\n keep\n-a\n+b\n+c",
+                input = """{"path":"/w/sample/module.py","oldString":"a","newString":"b"}""",
+                detail = "--- a/module.py\n+++ b/module.py\n@@ -60,2 +60,3 @@\n keep\n-a\n+b\n+c",
             ),
             ConversationItem(
                 "e2", "tool", kind = "tool", toolName = "edit", outcome = "succeeded",
-                input = """{"path":"/w/cli_bridge/luma_cli/base.py","oldString":"x","newString":"y"}""",
-                detail = "--- a/base.py\n+++ b/base.py\n@@ -402,2 +403,2 @@\n-x\n+y\n tail",
+                input = """{"path":"/w/sample/module.py","oldString":"x","newString":"y"}""",
+                detail = "--- a/module.py\n+++ b/module.py\n@@ -402,2 +403,2 @@\n-x\n+y\n tail",
             ),
             ConversationItem(
                 "e3", "tool", kind = "tool", toolName = "edit", outcome = "succeeded",
-                input = """{"path":"/w/io/github/modao7067/luma/gui/session/NativeCliSession.kt","oldString":"old","newString":"new"}""",
-                detail = "--- a/NativeCliSession.kt\n+++ b/NativeCliSession.kt\n@@ -321,2 +321,2 @@\n-old\n+new\n done",
+                input = """{"path":"/w/sample/Feature.kt","oldString":"old","newString":"new"}""",
+                detail = "--- a/Feature.kt\n+++ b/Feature.kt\n@@ -321,2 +321,2 @@\n-old\n+new\n done",
             ),
         )
         rule.mainClock.autoAdvance = false
@@ -252,13 +252,13 @@ class ProcessStatusInteractionTest {
         val grepTitle = rule.onNodeWithText("grep", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
         rule.onNodeWithText("carrierRevision", useUnmergedTree = true).assertExists()
         val readTitle = rule.onNodeWithText("read", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-        rule.onNodeWithText("base.py ×2", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("module.py ×2", useUnmergedTree = true).assertExists()
         val editLabels = rule.onAllNodesWithText("edit", useUnmergedTree = true).fetchSemanticsNodes()
         assertEquals(2, editLabels.size)
-        val editBaseRow = rule.onNodeWithText("base.py")
-        val editKtRow = rule.onNodeWithText("NativeCliSession.kt")
-        val editBaseNode = rule.onNodeWithText("base.py", useUnmergedTree = true)
-        val editKtNode = rule.onNodeWithText("NativeCliSession.kt", useUnmergedTree = true)
+        val editBaseRow = rule.onNodeWithText("module.py")
+        val editKtRow = rule.onNodeWithText("Feature.kt")
+        val editBaseNode = rule.onNodeWithText("module.py", useUnmergedTree = true)
+        val editKtNode = rule.onNodeWithText("Feature.kt", useUnmergedTree = true)
         val editBaseCollapsed = editBaseNode.fetchSemanticsNode().boundsInRoot
         val editKtCollapsed = editKtNode.fetchSemanticsNode().boundsInRoot
 

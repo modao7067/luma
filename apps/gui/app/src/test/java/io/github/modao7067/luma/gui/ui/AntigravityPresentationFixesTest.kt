@@ -25,8 +25,8 @@ class AntigravityPresentationFixesTest {
     }
 
     @Test fun liveExcerptSkipsTrailingBlankLinesAndKeepsNewestText() {
-        val first = "Initial hypothesis confirmed: `codexRequests` generates the request data in specific scenarios."
-        val second = "Tracking the three adapter types during reconnection and live turns is crucial."
+        val first = "First status line describing the sample scenario."
+        val second = "Second status line following the previous update."
         val detail = "$first\n\n\n$second\n\n\n"
         val excerpt = processLiveExcerpt(detail)
         assertTrue(excerpt.isNotBlank())
@@ -42,7 +42,7 @@ class AntigravityPresentationFixesTest {
         val bgOnly = """
             Created At: 2026-11-10T08:55:00Z
             Tool is running as a background task with task id: bg-42
-            Task logs are available at: file:///root/.gemini/antigravity-cli/brain/abc/.system_generated/tasks/task-bg-42.log
+            Task logs are available at: file:///tmp/tasks/task-bg-42.log
             YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work (if any) or, B) simply update the user with a short message (that you have launched the command and will wait for it to finish) and end the turn.
              DO NOTHING ELSE.
              When updating the user, always respond in the language of the user (defaulting to English). Never mix two or more languages in the same response.
@@ -52,10 +52,10 @@ class AntigravityPresentationFixesTest {
     }
 
     @Test fun duplicatedQuestionHeaderAndPromptShowOnce() {
-        assertEquals("1. 排序的作用范围是什么？" to "", requestQuestionCaption("1. 排序的作用范围是什么？", "1. 排序的作用范围是什么？"))
-        assertEquals("排序" to "", requestQuestionCaption("排序", " 排序 "))
-        assertEquals("1. 范围？" to "", requestQuestionCaption("1. 范围？", "范围？"))
-        assertEquals("范围" to "排序的作用范围是什么？", requestQuestionCaption("范围", "排序的作用范围是什么？"))
+        assertEquals("1. Which scope applies?" to "", requestQuestionCaption("1. Which scope applies?", "1. Which scope applies?"))
+        assertEquals("Scope" to "", requestQuestionCaption("Scope", " Scope "))
+        assertEquals("1. Scope?" to "", requestQuestionCaption("1. Scope?", "Scope?"))
+        assertEquals("Scope" to "Which scope applies to sorting?", requestQuestionCaption("Scope", "Which scope applies to sorting?"))
         assertEquals("" to "问题", requestQuestionCaption("", "问题"))
         assertEquals("标题" to "", requestQuestionCaption("标题", ""))
     }

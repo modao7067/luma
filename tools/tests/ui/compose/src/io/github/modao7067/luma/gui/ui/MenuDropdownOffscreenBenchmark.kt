@@ -55,7 +55,7 @@ class MenuDropdownOffscreenBenchmark {
     @Test fun productionChoicesAndProviderGeometryAlongsideBenchmark() {
         val provider = "google-vertex"
         val longProvider = "organization-" + "very-long-".repeat(8) + "provider-id"
-        val label = "Gemini 4 Argon " + "long-model-name ".repeat(8)
+        val label = "Gemini Sample " + "long-model-name ".repeat(8)
         var width by mutableStateOf(300.dp)
         var scale by mutableFloatStateOf(1f)
         var id by mutableStateOf(provider)

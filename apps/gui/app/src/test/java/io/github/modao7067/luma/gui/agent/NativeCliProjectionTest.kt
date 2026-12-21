@@ -201,13 +201,13 @@ class NativeCliProjectionTest {
         assertTrue(dual.planMode)
         assertTrue(dual.skipPermissionsActive)
 
-        val questionSnapshot = JSONObject("""{"cli":"Kimi Code","messages":[{"id":"th1","role":"tool","kind":"reasoning","text":"Deep reasoning body","status":"completed"}],"requests":[{"id":"ask","title":"Answer","body":"","choices":[{"id":"submit","label":"提交"},{"id":"cancel","label":"终止提问"}],"submitChoice":"submit","skipChoice":"cancel","questions":[{"id":"q_0","header":"Ask测试","prompt":"你看到这个问题了吗？","options":["看到了","没看到"],"optionValues":["opt_0_0","opt_0_1"],"multiple":false,"allowOther":true,"required":true}]}]}""")
+        val questionSnapshot = JSONObject("""{"cli":"Kimi Code","messages":[{"id":"th1","role":"tool","kind":"reasoning","text":"Deep reasoning body","status":"completed"}],"requests":[{"id":"ask","title":"Answer","body":"","choices":[{"id":"submit","label":"提交"},{"id":"cancel","label":"终止提问"}],"submitChoice":"submit","skipChoice":"cancel","questions":[{"id":"q_0","header":"Confirm","prompt":"Continue?","options":["Yes","No"],"optionValues":["opt_0_0","opt_0_1"],"multiple":false,"allowOther":true,"required":true}]}]}""")
         val projectedView = NativeCliProjection.view(questionSnapshot, initial)
         assertEquals("思考", projectedView.messages.single().text)
         assertEquals("Deep reasoning body", projectedView.messages.single().detail)
         val req = projectedView.requests.single()
         assertEquals("Answer", req.title)
-        assertEquals(listOf("看到了", "没看到"), req.questions.single().options)
+        assertEquals(listOf("Yes", "No"), req.questions.single().options)
         assertEquals(listOf("opt_0_0", "opt_0_1"), req.questions.single().optionValues)
     }
 
@@ -247,14 +247,14 @@ class NativeCliProjectionTest {
 
     @Test fun mediaProjectionPreservesTrimmedDescriptionAndDefaultsEmpty() {
         val snapshot = JSONObject(
-            """{"messages":[{"id":"dsh-deliverables-1","role":"assistant","text":"","status":"completed","media":[""" +
-                """{"source":"/workspace/app.apk","name":"app.apk","mimeType":"","sizeBytes":43201331,"description":"  最新 dogfood 安装包  "},""" +
+            """{"messages":[{"id":"msg-media-1","role":"assistant","text":"","status":"completed","media":[""" +
+                """{"source":"/workspace/app.apk","name":"app.apk","mimeType":"","sizeBytes":1048576,"description":"  Sample release package  "},""" +
                 """{"source":"/workspace/notes.pdf","name":"notes.pdf","mimeType":"application/pdf"}]}]}""",
         )
         val media = NativeCliProjection.view(snapshot, initial).messages.single().media
         assertEquals(2, media.size)
-        assertEquals("最新 dogfood 安装包", media[0].description)
-        assertEquals(43201331L, media[0].sizeBytes)
+        assertEquals("Sample release package", media[0].description)
+        assertEquals(1048576L, media[0].sizeBytes)
         assertEquals("", media[1].description)
     }
 

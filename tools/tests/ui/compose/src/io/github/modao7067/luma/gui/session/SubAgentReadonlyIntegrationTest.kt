@@ -74,7 +74,7 @@ class SubAgentReadonlyIntegrationTest {
         }
         fun run() { set(controller, "scope", running); controller.setForeground(true) }
         fun publish() { controller.javaClass.getDeclaredMethod("publish").apply { isAccessible = true }.invoke(controller) }
-        fun emit(live: Any, event: JSONObject) { controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java).apply { isAccessible = true }.invoke(controller, live, event); publish() }
+        fun emit(live: Any, event: JSONObject) { controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java, Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(controller, live, event, false); publish() }
         fun pump() { Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(40)) }
         override fun close() { paused.cancel(); running.cancel(); connections.forEach(CodexRpc::close) }
     }

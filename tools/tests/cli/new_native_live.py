@@ -4,7 +4,14 @@ ROOT=pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'apps/gui/app/src/main/assets/cli_bridge'))
 from luma_cli.server import Manager
 
+DEFAULT_MODEL=os.environ.get('LUMA_LIVE_MODEL','sample-model')
+DEFAULT_OPENAI_URL=os.environ.get('LUMA_LIVE_OPENAI_URL','https://api.example.invalid')
+DEFAULT_ANTHROPIC_URL=os.environ.get('LUMA_LIVE_ANTHROPIC_URL','https://api.example.invalid/anthropic')
+
 def isolate(a):
+    model=getattr(a,'model',None) or DEFAULT_MODEL
+    openai_url=(getattr(a,'base_url',None) or DEFAULT_OPENAI_URL).rstrip('/')
+    anthropic_url=(getattr(a,'anthropic_url',None) or DEFAULT_ANTHROPIC_URL).rstrip('/')
     home=pathlib.Path(a.home).resolve();home.mkdir(parents=True,exist_ok=True)
     work=pathlib.Path(a.work).resolve();work.mkdir(parents=True,exist_ok=True)
     bin_dir=home/'bin';bin_dir.mkdir(exist_ok=True)
@@ -15,32 +22,33 @@ def isolate(a):
     env={'HOME':str(home),'PATH':str(bin_dir)+':/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8',
          'XDG_CONFIG_HOME':str(home/'config'),'XDG_DATA_HOME':str(home/'data'),'XDG_CACHE_HOME':str(home/'cache'),
          'KIMI_CODE_HOME':str(home/'kimi'),'CLAUDE_CONFIG_DIR':str(home/'claude'),
-         'MIMO_API_KEY':key,'ANTHROPIC_API_KEY':key,'ANTHROPIC_BASE_URL':'https://api.xiaomimimo.com/anthropic',
-         'ANTHROPIC_MODEL':'mimo-v2.6-flash','ANTHROPIC_DEFAULT_OPUS_MODEL':'mimo-v2.6-flash',
-         'ANTHROPIC_DEFAULT_SONNET_MODEL':'mimo-v2.6-flash','ANTHROPIC_DEFAULT_HAIKU_MODEL':'mimo-v2.6-flash',
+         'LIVE_API_KEY':key,'ANTHROPIC_API_KEY':key,'ANTHROPIC_BASE_URL':anthropic_url,
+         'ANTHROPIC_MODEL':model,'ANTHROPIC_DEFAULT_OPUS_MODEL':model,
+         'ANTHROPIC_DEFAULT_SONNET_MODEL':model,'ANTHROPIC_DEFAULT_HAIKU_MODEL':model,
          'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC':'1','DISABLE_AUTOUPDATER':'1','NO_COLOR':'1',
          'NO_PROXY':'127.0.0.1,localhost,::1'}
     if os.environ.get('SSL_CERT_FILE'):env['SSL_CERT_FILE']=os.environ['SSL_CERT_FILE']
     os.environ.clear();os.environ.update(env)
     if a.cli=='kimi':
         cfg=home/'kimi';cfg.mkdir(exist_ok=True)
-        (cfg/'config.toml').write_text('''default_model = "mimo-flash"
+        (cfg/'config.toml').write_text(f'''default_model = "live-model"
 telemetry = false
-[providers.mimo]
+[providers.live]
 type = "openai"
-base_url = "https://api.xiaomimimo.com/v1"
-api_key_env = "MIMO_API_KEY"
-[models.mimo-flash]
-provider = "mimo"
-model = "mimo-v2.6-flash"
+base_url = "{openai_url}/v1"
+api_key_env = "LIVE_API_KEY"
+[models.live-model]
+provider = "live"
+model = "{model}"
 max_context_size = 1000000
 capabilities = ["tool_use"]
 ''')
     return home,work
 
 def run(a):
+    model=getattr(a,'model',None) or DEFAULT_MODEL
     home,work=isolate(a)
-    report={'cli':a.cli,'model':'mimo-v2.6-flash','phases':{},'eventCounts':{}}
+    report={'cli':a.cli,'model':model,'phases':{},'eventCounts':{}}
     manager=Manager(home/'bridge');s=None
     def snapshot(phase):report['phases'][phase]=s.snapshot()
     def observe(frame):
@@ -72,7 +80,7 @@ def run(a):
     try:
         s=manager.connect({'id':'fixture','cli':'Kimi Code' if a.cli=='kimi' else 'Claude Code','cwd':str(work)})
         snapshot('connected');native=s.data['nativeId'];original=s.peer.event;s.peer.event=observe
-        models=s.data['models'];selected=next(m['id'] for m in models if m['id'] in ('mimo-flash','mimo-v2.6-flash') or m['label']=='mimo-v2.6-flash')
+        models=s.data['models'];selected=next(m['id'] for m in models if m['id'] in ('live-model',model) or m['label']==model)
         s.configure({'model':selected});snapshot('model-selected')
         s.configure({'permission':'plan'});assert s.data['permission']=='plan';snapshot('native-plan-mode')
         s.configure({'permission':'default'});snapshot('native-default-mode')
@@ -110,4 +118,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('cli',choices=['kimi','claude'])
     p.add_argument('--key-file',required=True);p.add_argument('--home',required=True);p.add_argument('--work',required=True);p.add_argument('--output',required=True)
     p.add_argument('--kimi',default='kimi');p.add_argument('--claude',default='claude')
+    p.add_argument('--base-url',default=DEFAULT_OPENAI_URL);p.add_argument('--anthropic-url',default=DEFAULT_ANTHROPIC_URL);p.add_argument('--model',default=DEFAULT_MODEL)
     run(p.parse_args())

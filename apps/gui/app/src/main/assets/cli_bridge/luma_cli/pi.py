@@ -101,6 +101,39 @@ def _tool_patch_or_text(container):
             return diff
     return text((container or {}).get("content"))
 
+def _feed_partial_tool_args(block, piece):
+    raw = block.get("_argsRaw", "") + piece
+    block["_argsRaw"] = raw
+    in_str, esc, stack = block.get("_argsScan") or (False, False, ())
+    stack = list(stack)
+    for ch in piece:
+        if in_str:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': in_str = False
+        elif ch == '"': in_str = True
+        elif ch == "{": stack.append("}")
+        elif ch == "[": stack.append("]")
+        elif ch in "}]" and stack: stack.pop()
+    block["_argsScan"] = (in_str, esc, tuple(stack))
+    closing = "".join(reversed(stack))
+    candidates = []
+    if in_str:
+        candidates.append((raw[:-1] if esc else raw) + '"' + closing)
+    else:
+        candidates.append(raw + closing)
+        trimmed = raw.rstrip()
+        if trimmed.endswith(","):
+            candidates.append(trimmed[:-1] + closing)
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
 def _stream_snapshot(message):
     content = message.get("content")
     if isinstance(content, list):
@@ -604,6 +637,11 @@ class PiSession(Session):
                         for prev_b in blocks[:n]:
                             if isinstance(prev_b, dict) and prev_b.get("type") in ("thinking", "text"):
                                 prev_b["_done"] = True
+                    elif kind == "toolcall_delta":
+                        piece = delta.get("delta")
+                        if block.get("type") == "toolCall" and isinstance(piece, str) and piece:
+                            parsed = _feed_partial_tool_args(block, piece)
+                            if parsed is not None: block["arguments"] = parsed
                     elif kind == "toolcall_end": blocks[n] = delta.get("toolCall", {})
                 if self.active_message:
                     new_rows = self.project(self.active_message, "stream", done=False)

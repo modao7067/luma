@@ -53,7 +53,28 @@ data class SessionRecord(
     val processDurations: MutableMap<String, Long> = linkedMapOf(),
     var initialPermission: String = "",
     var initialPreset: String = "",
+    var boundCwd: String? = cwd,
+    var pendingRebind: StoredPendingRebind? = null,
 )
+data class StoredPendingRebind(
+    val targetCwd: String,
+    val previousThreadId: String? = null,
+    val previousBoundCwd: String? = null,
+    val stage: String = STAGE_DESTROY_OLD,
+    val model: String = "",
+    val effort: String = "",
+    val speed: String = "",
+    val permission: String = "",
+    val permissionGroups: Map<String, String> = emptyMap(),
+    val planMode: Boolean = false,
+    val preset: String = "",
+) {
+    companion object {
+        const val STAGE_DESTROY_OLD = "destroy_old"
+        const val STAGE_CONNECT_NEW = "connect_new"
+        const val STAGE_APPLY_CONFIG = "apply_config"
+    }
+}
 data class StoredSubmission(
     val id: String, val text: String, val images: List<StoredImage> = emptyList(), val skills: List<DraftSkill> = emptyList(),
     val external: Boolean = false, val draftRevision: Long = 0, var state: String = "pending",
@@ -93,6 +114,7 @@ internal fun SessionRecord.snapshot(): SessionRecord = copy(
     receiptRecoveryRequired = LinkedHashSet(receiptRecoveryRequired),
     dismissedAsyncQuestionItems = LinkedHashSet(dismissedAsyncQuestionItems),
     processDurations = LinkedHashMap(processDurations),
+    pendingRebind = pendingRebind?.let { it.copy(permissionGroups = LinkedHashMap(it.permissionGroups)) },
 )
 internal fun SessionNavigation.snapshot(): SessionNavigation = SessionNavigation(
     initialized = initialized,
@@ -152,7 +174,37 @@ internal fun decodeSessionIndex(root: JSONObject): List<SessionRecord> {
                     !value.optBoolean("useNativeTitle") && it.isNotEmpty()
             },
             initialPermission = value.optString("initialPermission"),
-            initialPreset = value.optString("initialPreset")).also { record ->
+            initialPreset = value.optString("initialPreset"),
+            boundCwd = if (value.has("boundCwd")) value.stringOrNull("boundCwd") else value.getString("cwd"),
+            pendingRebind = value.optJSONObject("pendingRebind")?.let { pr ->
+                val groups = linkedMapOf<String, String>()
+                pr.optJSONObject("permissionGroups")?.let { g ->
+                    g.keys().forEach { k ->
+                        val v = g.optString(k)
+                        if (k.isNotBlank() && v.isNotBlank()) groups[k] = v
+                    }
+                }
+                val rawStage = pr.optString("stage", StoredPendingRebind.STAGE_DESTROY_OLD)
+                val normalizedStage = when (rawStage) {
+                    StoredPendingRebind.STAGE_DESTROY_OLD,
+                    StoredPendingRebind.STAGE_CONNECT_NEW,
+                    StoredPendingRebind.STAGE_APPLY_CONFIG -> rawStage
+                    else -> StoredPendingRebind.STAGE_DESTROY_OLD
+                }
+                StoredPendingRebind(
+                    targetCwd = pr.optString("targetCwd").ifBlank { value.getString("cwd") },
+                    previousThreadId = pr.stringOrNull("previousThreadId"),
+                    previousBoundCwd = pr.stringOrNull("previousBoundCwd"),
+                    stage = normalizedStage,
+                    model = pr.optString("model"),
+                    effort = pr.optString("effort"),
+                    speed = pr.optString("speed"),
+                    permission = pr.optString("permission"),
+                    permissionGroups = groups,
+                    planMode = pr.optBoolean("planMode"),
+                    preset = pr.optString("preset"),
+                )
+            }).also { record ->
                 if (value.has("manualTitle")) record.manualTitle = value.stringOrNull("manualTitle")?.takeIf { it.isNotBlank() }
                 if (value.has("nativeTitle")) record.nativeTitle = SessionTitlePolicy.validNativeTitle(record.cli, value.stringOrNull("nativeTitle"))
                 record.messageTitle = value.stringOrNull("messageTitle")?.takeIf { it.isNotBlank() }
@@ -187,7 +239,22 @@ internal fun decodeSessionIndex(root: JSONObject): List<SessionRecord> {
 }
 internal fun encodeSessionIndex(records: Collection<SessionRecord>): JSONObject {
     return obj("version" to 1, "sessions" to JSONArray(records.map { r ->
-        obj("id" to r.id, "title" to r.title, "environment" to r.environment, "cwd" to r.cwd,
+        obj("id" to r.id, "title" to r.title, "environment" to r.environment, "cwd" to r.cwd, "boundCwd" to (r.boundCwd ?: JSONObject.NULL),
+            "pendingRebind" to r.pendingRebind?.let { pr ->
+                obj(
+                    "targetCwd" to pr.targetCwd,
+                    "previousThreadId" to pr.previousThreadId,
+                    "previousBoundCwd" to pr.previousBoundCwd,
+                    "stage" to pr.stage,
+                    "model" to pr.model,
+                    "effort" to pr.effort,
+                    "speed" to pr.speed,
+                    "permission" to pr.permission,
+                    "permissionGroups" to JSONObject(pr.permissionGroups),
+                    "planMode" to pr.planMode,
+                    "preset" to pr.preset,
+                )
+            },
             "model" to r.model, "effort" to r.effort, "threadId" to r.threadId, "draft" to r.draft,
             "creationUnknown" to r.creationUnknown, "submissionId" to r.submissionId, "submissionText" to r.submissionText,
             "submissionImages" to JSONArray(r.submissionImages), "needsName" to r.needsName, "requireLoaded" to r.requireLoaded, "queueTransfer" to r.queueTransfer, "cli" to r.cli,

@@ -35,8 +35,8 @@ class DashboardMetricTest {
     }
     @Test fun contextAndCacheKeepRatiosAndPercentages() {
         assertEquals(Metric("上下文", "16.2K / 258.4K · 6.3%"), dashboardMetric(Metric("最近请求 / 上下文窗口", "16200 / 258400 · 6.3%")))
-        assertEquals(Metric("缓存命中", "811.48K / 893.42K · 90.8%"), dashboardMetric(Metric("累计输入缓存命中", "811482 / 893422 · 90.8%")))
-        assertEquals(Metric("缓存命中", "305.28K / 306.27K · 99.7%"), dashboardMetric(Metric("缓存命中", "305280 / 306270 · 99.7%")))
+        assertEquals(Metric("缓存命中", "812.34K / 900K · 90.3%"), dashboardMetric(Metric("累计输入缓存命中", "812340 / 900000 · 90.3%")))
+        assertEquals(Metric("缓存命中", "234.56K / 250K · 93.8%"), dashboardMetric(Metric("缓存命中", "234560 / 250000 · 93.8%")))
     }
     @Test fun feesAndBalancesUseUnifiedFourMetricLabels() {
         assertEquals(Metric("费用", "$0.000123"), dashboardMetric(Metric("CLI 记录费用 · USD", "$0.000123")))
@@ -100,7 +100,7 @@ class DashboardMetricTest {
         LumaI18n.overrideLanguage = "en"
 
         assertEquals(Metric("Context", "16.2K / 258.4K · 6.3%"), dashboardMetric(Metric("Last request / Context window", "16200 / 258400 · 6.3%")))
-        assertEquals(Metric("Cache hit", "811.48K / 893.42K · 90.8%"), dashboardMetric(Metric("Total input cache hit", "811482 / 893422 · 90.8%")))
+        assertEquals(Metric("Cache hit", "812.34K / 900K · 90.3%"), dashboardMetric(Metric("Total input cache hit", "812340 / 900000 · 90.3%")))
         assertEquals(Metric("Cost", "$0.000123"), dashboardMetric(Metric("CLI recorded cost · USD", "$0.000123")))
         assertEquals(Metric("Cost", "USD 0.000123"), dashboardMetric(Metric("CLI estimated cost · USD", "0.000123")))
         assertEquals(Metric("Account balance · CNY", "¥1.50"), dashboardMetric(Metric("Account balance · CNY", "¥1.50")))

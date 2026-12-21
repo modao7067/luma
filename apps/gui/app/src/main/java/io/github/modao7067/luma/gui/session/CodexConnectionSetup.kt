@@ -14,6 +14,7 @@ internal object CodexConnectionSetup {
         request: suspend (String, JSONObject) -> JSONObject,
         persist: () -> Unit,
         recoverExternal: Boolean = false,
+        connectCwd: String = effectiveConnectCwd(record),
     ): JSONObject? {
         ExternalCodexPolicy.validateAttachment(record.cli, record.environment, record.threadId, record.externalSocket)
         if ((record.requireLoaded || record.externalSocket != null) && !(recoverExternal && record.externalSocket != null)) {
@@ -22,7 +23,7 @@ internal object CodexConnectionSetup {
         }
         if (record.externalSocket != null) return null
         request("skills/extraRoots/set", obj("extraRoots" to JSONArray(listOf(skillsPath))))
-        val effective = request("config/read", obj("cwd" to record.cwd, "includeLayers" to false)).optJSONObject("config")
+        val effective = request("config/read", obj("cwd" to connectCwd, "includeLayers" to false)).optJSONObject("config")
         val vars = JSONObject(effective?.optJSONObject("shell_environment_policy")?.optJSONObject("set")?.toString() ?: "{}")
         vars.put("LUMA_BROWSER_CONFIG", browserConfig())
         return obj("shell_environment_policy.set" to vars)

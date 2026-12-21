@@ -43,6 +43,7 @@ internal data class MediaFrameKey(
     val source: String,
     val maxDimension: Int,
     val page: Int,
+    val inlineId: Long? = null,
 )
 
 internal fun mediaFrameKey(
@@ -55,7 +56,8 @@ internal fun mediaFrameKey(
 ): MediaFrameKey = if (SessionMediaResolver.isRemoteHttpSource(source)) {
     MediaFrameKey("remote", "", "", source, maxDimension, page)
 } else {
-    MediaFrameKey(cacheOwner, sessionId, cwd, source, maxDimension, page)
+    val inlineId = SessionMediaResolver.inlineCacheId(source)
+    MediaFrameKey(cacheOwner, sessionId, cwd, if (inlineId == null) source else "", maxDimension, page, inlineId)
 }
 
 internal const val MEDIA_GRID_DIMENSION = 256
@@ -143,6 +145,8 @@ internal class InFlightCoalescer<K : Any, V>(
 internal class ByteBoundedLruPool<K : Any, V>(
     budgetBytes: Int,
     private val sizeOf: (K, V) -> Int,
+    private val onAdded: ((K) -> Unit)? = null,
+    private val onRemoved: ((K) -> Unit)? = null,
 ) {
     private val maxBytes = budgetBytes.coerceAtLeast(1).toLong()
     private val lock = Any()
@@ -152,7 +156,7 @@ internal class ByteBoundedLruPool<K : Any, V>(
 
     fun get(key: K): V? = synchronized(lock) { map[key] }
 
-    fun put(key: K, value: V) {
+    fun put(key: K, value: V): Boolean {
         val entrySize = sizeOf(key, value).coerceAtLeast(1).toLong()
         synchronized(lock) {
             val prevSize = sizes.remove(key)
@@ -160,26 +164,33 @@ internal class ByteBoundedLruPool<K : Any, V>(
                 map.remove(key)
                 currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
             }
-            if (entrySize > maxBytes) return
+            if (entrySize > maxBytes) {
+                if (prevSize != null) onRemoved?.invoke(key)
+                return false
+            }
             map[key] = value
             sizes[key] = entrySize
             currentBytes += entrySize
+            if (prevSize == null) onAdded?.invoke(key)
             while (currentBytes > maxBytes && map.isNotEmpty()) {
                 val eldest = map.keys.first()
                 map.remove(eldest)
                 val removedSize = sizes.remove(eldest) ?: 0L
                 currentBytes = (currentBytes - removedSize).coerceAtLeast(0L)
+                onRemoved?.invoke(eldest)
             }
+            return true
         }
     }
 
     fun remove(key: K): V? = synchronized(lock) {
-        val removed = map.remove(key)
+        val value = map.remove(key)
         val prevSize = sizes.remove(key)
         if (prevSize != null) {
             currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
         }
-        removed
+        if (value != null) onRemoved?.invoke(key)
+        value
     }
 
     fun removeMatching(predicate: (K, V) -> Boolean): Int = synchronized(lock) {
@@ -188,20 +199,30 @@ internal class ByteBoundedLruPool<K : Any, V>(
         while (iter.hasNext()) {
             val entry = iter.next()
             if (predicate(entry.key, entry.value)) {
+                val key = entry.key
                 iter.remove()
-                val prevSize = sizes.remove(entry.key) ?: 0L
+                val prevSize = sizes.remove(key) ?: 0L
                 currentBytes = (currentBytes - prevSize).coerceAtLeast(0L)
+                onRemoved?.invoke(key)
                 removed++
             }
         }
         removed
     }
 
-    fun evictAll() = synchronized(lock) {
-        map.clear()
-        sizes.clear()
-        currentBytes = 0L
+    fun evictAll() {
+        synchronized(lock) {
+            val keys = map.keys.toList()
+            map.clear()
+            sizes.clear()
+            currentBytes = 0L
+            if (onRemoved != null) {
+                for (k in keys) onRemoved.invoke(k)
+            }
+        }
     }
+
+    internal fun keysSnapshot(): Set<K> = synchronized(lock) { map.keys.toSet() }
 
     internal val size: Int get() = synchronized(lock) { map.size }
     internal val usedBytes: Long get() = synchronized(lock) { currentBytes }
@@ -235,11 +256,23 @@ internal class BoundedFrameStore<V>(
         return (base + keyBytes).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
     }
 
-    private val thumbnailPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(thumbnailBudgetBytes, ::entrySizeBytes)
-    private val fullscreenPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(fullscreenBudgetBytes, ::entrySizeBytes)
-    private val coalescer = InFlightCoalescer<InFlightKey, V>()
     private val remoteLock = Any()
     private val remoteLatest = HashMap<String, RemoteVersion>()
+    private val remotePoolRefs = HashMap<String, Int>()
+    private val remoteInFlightRefs = HashMap<String, Int>()
+    private val thumbnailPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(
+        thumbnailBudgetBytes,
+        ::entrySizeBytes,
+        onAdded = ::onPoolEntryAdded,
+        onRemoved = ::onPoolEntryRemoved,
+    )
+    private val fullscreenPool = ByteBoundedLruPool<MediaFrameKey, Entry<V>>(
+        fullscreenBudgetBytes,
+        ::entrySizeBytes,
+        onAdded = ::onPoolEntryAdded,
+        onRemoved = ::onPoolEntryRemoved,
+    )
+    private val coalescer = InFlightCoalescer<InFlightKey, V>()
     private val dimensionsLock = Any()
     private val dimensionsMap = LinkedHashMap<String, IntSize>(128, 0.75f, true)
     internal var dimensionKeyChars: Long = 0L
@@ -248,10 +281,46 @@ internal class BoundedFrameStore<V>(
     internal val dimensionEntryCount: Int
         get() = synchronized(dimensionsLock) { dimensionsMap.size }
 
+    internal val remoteLatestEntryCount: Int
+        get() = synchronized(remoteLock) { remoteLatest.size }
+
+    internal fun remoteLatestKeys(): Set<String> = synchronized(remoteLock) { remoteLatest.keys.toSet() }
+
+    internal fun cachedRemoteSources(): Set<String> =
+        (thumbnailPool.keysSnapshot().asSequence() + fullscreenPool.keysSnapshot().asSequence())
+            .map { it.source }
+            .filter(SessionMediaResolver::isRemoteHttpSource)
+            .toSet()
+
+    private fun pruneRemoteLatestLocked(source: String) {
+        if ((remotePoolRefs[source] ?: 0) <= 0 && (remoteInFlightRefs[source] ?: 0) <= 0) {
+            remotePoolRefs.remove(source)
+            remoteInFlightRefs.remove(source)
+            remoteLatest.remove(source)
+        }
+    }
+
+    private fun onPoolEntryAdded(key: MediaFrameKey) {
+        if (!SessionMediaResolver.isRemoteHttpSource(key.source)) return
+        synchronized(remoteLock) {
+            remotePoolRefs[key.source] = (remotePoolRefs[key.source] ?: 0) + 1
+        }
+    }
+
+    private fun onPoolEntryRemoved(key: MediaFrameKey) {
+        if (!SessionMediaResolver.isRemoteHttpSource(key.source)) return
+        synchronized(remoteLock) {
+            val left = (remotePoolRefs[key.source] ?: 0) - 1
+            if (left <= 0) remotePoolRefs.remove(key.source) else remotePoolRefs[key.source] = left
+            pruneRemoteLatestLocked(key.source)
+        }
+    }
+
     private fun poolFor(key: MediaFrameKey): ByteBoundedLruPool<MediaFrameKey, Entry<V>> =
         if (key.maxDimension >= MEDIA_VIEWER_DIMENSION) fullscreenPool else thumbnailPool
 
     private fun dimensionKey(key: MediaFrameKey): String? {
+        if (key.inlineId != null) return null
         if (SessionMediaResolver.isRemoteHttpSource(key.source)) {
             return key.source.takeIf { it.length <= maxSingleDimensionKeyChars }
         }
@@ -345,15 +414,29 @@ internal class BoundedFrameStore<V>(
         expiresAtMs: Long = Long.MAX_VALUE,
         version: Long = 0L,
     ) {
-        if (SessionMediaResolver.isRemoteHttpSource(key.source) &&
-            !recordRemoteResolved(key.source, resolvedUri, version, forceInvalidate = false)
-        ) {
-            return
+        val isRemote = SessionMediaResolver.isRemoteHttpSource(key.source)
+        if (isRemote) {
+            synchronized(remoteLock) {
+                remoteInFlightRefs[key.source] = (remoteInFlightRefs[key.source] ?: 0) + 1
+            }
         }
-        val size = intrinsicSizeOf(frame)
-        recordDimensions(key, size.width, size.height)
-        if (isFrameValid(frame) && clockMs() <= expiresAtMs) {
-            poolFor(key).put(key, Entry(resolvedUri, frame, expiresAtMs))
+        try {
+            if (isRemote && !recordRemoteResolved(key.source, resolvedUri, version, forceInvalidate = false)) {
+                return
+            }
+            val size = intrinsicSizeOf(frame)
+            recordDimensions(key, size.width, size.height)
+            if (isFrameValid(frame) && clockMs() <= expiresAtMs) {
+                poolFor(key).put(key, Entry(resolvedUri, frame, expiresAtMs))
+            }
+        } finally {
+            if (isRemote) {
+                synchronized(remoteLock) {
+                    val left = (remoteInFlightRefs[key.source] ?: 0) - 1
+                    if (left <= 0) remoteInFlightRefs.remove(key.source) else remoteInFlightRefs[key.source] = left
+                    pruneRemoteLatestLocked(key.source)
+                }
+            }
         }
     }
 
@@ -363,31 +446,48 @@ internal class BoundedFrameStore<V>(
         forceDecode: Boolean = false,
         decode: () -> V,
     ): V {
-        val accept = if (SessionMediaResolver.isRemoteHttpSource(key.source)) {
-            recordRemoteResolved(key.source, media.uri, media.version, forceInvalidate = forceDecode)
-        } else {
-            true
+        val isRemote = SessionMediaResolver.isRemoteHttpSource(key.source)
+        if (isRemote) {
+            synchronized(remoteLock) {
+                remoteInFlightRefs[key.source] = (remoteInFlightRefs[key.source] ?: 0) + 1
+            }
         }
-        if (forceDecode) {
-            val gen = coalescer.currentGeneration()
-            return withContext(Dispatchers.IO) {
-                decode().also { frame ->
-                    if (accept && coalescer.currentGeneration() == gen) {
-                        put(key, media.uri, frame, media.expiresAtMs, media.version)
+        return try {
+            val accept = if (isRemote) {
+                recordRemoteResolved(key.source, media.uri, media.version, forceInvalidate = forceDecode)
+            } else {
+                true
+            }
+            if (forceDecode) {
+                val gen = coalescer.currentGeneration()
+                withContext(Dispatchers.IO) {
+                    decode().also { frame ->
+                        if (accept && coalescer.currentGeneration() == gen) {
+                            put(key, media.uri, frame, media.expiresAtMs, media.version)
+                        }
                     }
+                }
+            } else {
+                coalescer.getOrRun(
+                    key = InFlightKey(key, media.uri),
+                    checkCached = { entry(key)?.takeIf { it.resolvedUri == media.uri }?.frame },
+                    onCompleted = { frame, freshGen ->
+                        if (freshGen && accept) {
+                            put(key, media.uri, frame, media.expiresAtMs, media.version)
+                        }
+                    },
+                    work = { decode() },
+                )
+            }
+        } finally {
+            if (isRemote) {
+                synchronized(remoteLock) {
+                    val left = (remoteInFlightRefs[key.source] ?: 0) - 1
+                    if (left <= 0) remoteInFlightRefs.remove(key.source) else remoteInFlightRefs[key.source] = left
+                    pruneRemoteLatestLocked(key.source)
                 }
             }
         }
-        return coalescer.getOrRun(
-            key = InFlightKey(key, media.uri),
-            checkCached = { entry(key)?.takeIf { it.resolvedUri == media.uri }?.frame },
-            onCompleted = { frame, freshGen ->
-                if (freshGen && accept) {
-                    put(key, media.uri, frame, media.expiresAtMs, media.version)
-                }
-            },
-            work = { decode() },
-        )
     }
 
     fun clear() {
@@ -399,6 +499,7 @@ internal class BoundedFrameStore<V>(
             dimensionKeyChars = 0L
         }
         synchronized(remoteLock) {
+            remotePoolRefs.clear()
             remoteLatest.clear()
         }
         onCleared?.invoke()
@@ -425,6 +526,7 @@ internal class BoundedMediaFrameCache(
 
     internal val dimensionKeyChars: Long get() = store.dimensionKeyChars
     internal val dimensionEntryCount: Int get() = store.dimensionEntryCount
+    internal val remoteLatestEntryCount: Int get() = store.remoteLatestEntryCount
 
     fun preview(key: MediaFrameKey): MediaFrame? = store.preview(key)
 

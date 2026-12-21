@@ -257,11 +257,49 @@ class AgentRuntime(context: Context) {
         sessionId: String,
         known: RuntimeEndpoint?,
         deleteState: Boolean = true,
+        requireConfirmed: Boolean = false,
+        expectedThreadId: String? = null,
+        expectedCwd: String? = null,
     ) = withContext(Dispatchers.IO) {
-        val target = resolveExistingBridgeEndpoint(cli, environment, known) ?: return@withContext
+        var freshHealth: JSONObject? = null
+        val target = if (!requireConfirmed) {
+            resolveExistingBridgeEndpoint(cli, environment, known) ?: return@withContext
+        } else if (known?.authToken != null) {
+            known
+        } else {
+            val saved = resolveExistingBridgeEndpoint(cli, environment, null)
+            val probed = if (saved != null) probeNativeCliHealthFast(saved.url, checkNotNull(saved.authToken)) else null
+            if (saved != null && probed != null) {
+                freshHealth = probed
+                saved
+            } else {
+                val directory = privateDirectory(environment)
+                val sessionsDir = File(directory, "cli-sessions")
+                val hasDiskState = File(sessionsDir, "$sessionId.json").exists() ||
+                    File(sessionsDir, "$sessionId.native").exists()
+                val hasTaskState = File(directory, "${NativeCliRuntimePolicy.task(cli)}.json").exists()
+                if (!hasDiskState && !hasTaskState && expectedThreadId.isNullOrBlank()) {
+                    return@withContext
+                }
+                connectNativeCli(cli, environment).also { freshHealth = it.initialHealth }
+            }
+        }
         val client = io.github.modao7067.luma.gui.agent.NativeCliClient(target.url, target.authToken!!)
         try {
-            runCatching { client.call("/sessions/$sessionId/destroy", JSONObject().put("deleteState", deleteState)) }
+            val payload = JSONObject().put("deleteState", deleteState)
+            if (requireConfirmed) {
+                val health = freshHealth ?: client.call("/health")
+                NativeCliRuntimePolicy.requireConditionalDestroy(health)
+                payload.put("expectedNativeId", expectedThreadId ?: JSONObject.NULL)
+                if (!expectedCwd.isNullOrBlank()) payload.put("expectedCwd", expectedCwd)
+                payload.put("rejectCreationUnknown", true)
+                val reply = client.call("/sessions/$sessionId/destroy", payload)
+                check(reply.optBoolean("destroyed")) {
+                    tr("旧 CLI 会话销毁未确认，已保留原绑定", "Previous CLI session destroy was not confirmed; kept original binding")
+                }
+            } else {
+                runCatching { client.call("/sessions/$sessionId/destroy", payload) }
+            }
         } finally {
             client.close()
         }
@@ -471,6 +509,7 @@ class AgentRuntime(context: Context) {
             target.allowedPrefix?.let(::add)
         }
         val result = JSONObject(execute(environment, command))
+        if (result.optBoolean("missing")) throw java.io.FileNotFoundException(tr("找不到文件：$source", "File not found: $source"))
         result.getLong("size") to result.optString("mime")
     }
     suspend fun inspectMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource): io.github.modao7067.luma.gui.session.MediaResource = withContext(Dispatchers.IO) {
@@ -500,6 +539,12 @@ class AgentRuntime(context: Context) {
         mediaResolverInitialized = true
         SessionMediaResolver(app, this)
     }
+    internal suspend fun <T> withInspectionImage(
+        environment: String,
+        resource: io.github.modao7067.luma.gui.session.MediaResource,
+        decode: (io.github.modao7067.luma.gui.session.ResolvedMedia) -> T,
+    ): T = mediaResolver.withInspectionImage(environment, resource, decode)
+
     suspend fun resolveMedia(environment: String, resource: io.github.modao7067.luma.gui.session.MediaResource, forceRefresh: Boolean = false) =
         withContext(Dispatchers.IO) { mediaResolver.resolve(environment, resource, forceRefresh) }
     internal suspend fun readBoundedTextPreview(

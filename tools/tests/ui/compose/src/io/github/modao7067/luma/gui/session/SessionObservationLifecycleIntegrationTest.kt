@@ -2,7 +2,6 @@ package io.github.modao7067.luma.gui.session
 
 import android.app.Application
 import android.os.Looper
-import android.util.AtomicFile
 import kotlinx.coroutines.*
 import io.github.modao7067.luma.gui.agent.*
 import org.json.JSONArray
@@ -304,21 +303,21 @@ class SessionObservationLifecycleIntegrationTest {
             items["keep"] = ConversationItem("keep", "assistant", "Not empty")
             h.controller.openSession(old); h.publish()
             val store = field(h.controller, "store") as SessionStore
-            val original = field(store, "file") as AtomicFile
-            val previousBytes = original.readFully().toList()
+            val original = field(store, "baseFile") as File
+            val previousBytes = original.readBytes().toList()
             val blocked = File(h.app.filesDir, "readonly-save-blocker"); blocked.writeText("not a directory")
-            set(store, "file", AtomicFile(File(blocked, "sessions.json")))
+            set(store, "baseFile", File(blocked, "sessions.json"))
             h.controller.openSession(next)
             assertEquals(old, h.controller.state.value.selected!!.summary.id)
             assertTrue((field(h.controller, "sessions") as Map<*, *>).containsKey(old))
-            assertEquals(previousBytes, original.readFully().toList())
+            assertEquals(previousBytes, original.readBytes().toList())
             assertFalse(h.carriers.first().closed)
             assertTrue(h.controller.state.value.selected!!.error!!.contains("原会话已保留"))
-            set(store, "file", original); h.controller.dismissError(); h.controller.openSession(next)
+            set(store, "baseFile", original); h.controller.dismissError(); h.controller.openSession(next)
             assertEquals(next, h.controller.state.value.selected!!.summary.id)
             assertFalse((field(h.controller, "sessions") as Map<*, *>).containsKey(old))
             assertTrue(h.carriers.first().closed)
-            assertEquals(listOf(next), decodeSessionIndex(JSONObject(String(original.readFully()))).map { it.id })
+            assertEquals(listOf(next), decodeSessionIndex(JSONObject(String(original.readBytes()))).map { it.id })
         }
     }
     @Test fun appBackgroundingReleasesSelectedIdleSessionAndForegroundWakesIt() {

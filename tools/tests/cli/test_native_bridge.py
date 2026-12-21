@@ -327,6 +327,23 @@ console.log(JSON.stringify({{
         s.event({'type':'message_start','message':{'id':'m2','role':'assistant','content':[]}})
         s.event({'type':'message_update','_messageId':'m2','assistantMessageEvent':{'type':'toolcall_start','contentIndex':0,'id':'tc2','toolName':'write'}})
         self.assertEqual(s.rows['tool-tc2']['toolName'],'write');self.assertEqual(s.rows['tool-tc2']['status'],'running')
+    def test_pi_compact_toolcall_delta_streams_partial_arguments(self):
+        s=session()
+        s.event({'type':'message_start','message':{'id':'m3','role':'assistant','content':[]}})
+        s.event({'type':'message_update','_messageId':'m3','assistantMessageEvent':{'type':'toolcall_start','contentIndex':0,'id':'tc3','toolName':'write'}})
+        full='{"path": "src/a.py", "content": "print(\\"hi\\")\\n\\u4e2d"}'
+        seen=[]
+        for i in range(0,len(full),4):
+            s.event({'type':'message_update','_messageId':'m3','assistantMessageEvent':{'type':'toolcall_delta','contentIndex':0,'delta':full[i:i+4]}})
+            seen.append((s.rows['tool-tc3']['text'],json.loads(s.rows['tool-tc3']['input'])))
+            self.assertEqual(s.rows['tool-tc3']['status'],'running')
+        self.assertIn(('write · src/a.py',{'path':'src/a.py'}),seen)
+        self.assertTrue(any(args.get('content','').startswith('print("hi")') and args['content']!='print("hi")\n中' for _,args in seen))
+        self.assertEqual(seen[-1][1],json.loads(full))
+        tc={'type':'toolCall','id':'tc3','name':'write','arguments':json.loads(full)}
+        s.event({'type':'message_update','_messageId':'m3','assistantMessageEvent':{'type':'toolcall_end','contentIndex':0,'toolCall':tc}})
+        self.assertEqual(json.loads(s.rows['tool-tc3']['input']),json.loads(full))
+        self.assertEqual([k for k in s.rows if k.startswith('tool-')],['tool-tc3'])
     def test_pi_refresh_while_running_never_appends_earlier_compaction_into_active_turn(self):
         import subprocess
         from unittest.mock import patch

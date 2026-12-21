@@ -65,7 +65,7 @@ class CodexBusySubmissionIntegrationTest {
             val item = obj("id" to "native-item", "type" to "userMessage", "clientUserMessageId" to first,
                 "content" to org.json.JSONArray().put(obj("type" to "text", "text" to "same")))
             val event = obj("method" to "item/started", "params" to obj("threadId" to "native", "turnId" to "turn", "item" to item))
-            controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java).apply { isAccessible = true }.invoke(controller, live, event)
+            controller.javaClass.getDeclaredMethod("event", live.javaClass, JSONObject::class.java, Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(controller, live, event, false)
             publish()
             assertEquals(1, view().messages.size); assertEquals(1, view().queue.size)
             repeat(4) { publish() }

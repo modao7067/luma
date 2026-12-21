@@ -1734,7 +1734,16 @@ internal fun ProcessGroup(
     }
     val groupMedia = remember(entries) {
         if (entries.none { it.media.isNotEmpty() || it.images.isNotEmpty() }) emptyList()
-        else entries.flatMap(::messageMedia).distinctBy { it.source }
+        else {
+            val bySource = linkedMapOf<String, MediaResource>()
+            for (entry in entries) {
+                for (resource in messageMedia(entry)) {
+                    val previous = bySource[resource.source]
+                    if (previous == null || previous.inspectionId != null) bySource[resource.source] = resource
+                }
+            }
+            bySource.values.toList()
+        }
     }
     Column(Modifier.fillMaxWidth()) {
         if (animateInitialArrival && previewGroupFraction == null) {
@@ -3768,16 +3777,17 @@ private fun StreamingDiffViewer(
     val addEmphasisBg = diffEmphasisBgColor(addBarColor, dark)
     val delEmphasisBg = diffEmphasisBgColor(delBarColor, dark)
     val termFont = terminalFont()
-    val codeStyle = MaterialTheme.typography.bodySmall.copy(
-        fontFamily = termFont,
-        fontFeatureSettings = com.termux.view.BundledTerminalFonts.FEATURE_SETTINGS,
-        letterSpacing = 0.sp,
-        lineHeight = 19.sp,
-        platformStyle = PlatformTextStyle(includeFontPadding = false),
-        lineHeightStyle = LineHeightStyle(
-            alignment = LineHeightStyle.Alignment.Center,
-            trim = LineHeightStyle.Trim.None,
+    val codeStyle = terminalTextStyle(
+        base = MaterialTheme.typography.bodySmall.copy(
+            letterSpacing = 0.sp,
+            lineHeight = 19.sp,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+            lineHeightStyle = LineHeightStyle(
+                alignment = LineHeightStyle.Alignment.Center,
+                trim = LineHeightStyle.Trim.None,
+            ),
         ),
+        fontFamily = termFont,
     )
     val codeFontSizeSp = codeStyle.fontSize.value.takeIf { it > 0f }?.roundToInt() ?: 12
     val gutterNumStyle = codeStyle.copy(
@@ -3850,8 +3860,11 @@ private fun StreamingDiffViewer(
                             ) {
                                 Text(
                                     "⋯  " + hunk.headerLabel,
-                                    fontFamily = termFont,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = terminalTextStyle(
+                                        base = MaterialTheme.typography.labelSmall,
+                                        fontFamily = termFont,
+                                        additionalFontFeatures = TABULAR_NUMS_FEATURE,
+                                    ),
                                     color = cardColors.mutedText,
                                     maxLines = 1,
                                 )

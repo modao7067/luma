@@ -451,7 +451,10 @@ internal fun SubAgentDetailScreen(
             }
         }
     }
+    val subAgentTurnHolder = rememberInspectionTurnActiveHolder(subAgentTurnActive)
     CompositionLocalProvider(
+        LocalInspectionTurnActive provides subAgentTurnActive,
+        LocalInspectionTurnActiveHolder provides subAgentTurnHolder,
         LocalMediaContext provides MediaContext(detail.parentSessionId, detail.cwd.ifBlank { parentMediaContext.cwd.orEmpty() }),
         LocalProcessViewerActions provides processViewerActions,
         LocalConversationScrolling provides isListScrolling,

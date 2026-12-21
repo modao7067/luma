@@ -11,7 +11,8 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 class MiMoLiveIntegrationTest {
-    private val model = "mimo-v2.6-flash"
+    private val model = System.getenv("LUMA_LIVE_MODEL")?.ifBlank { null } ?: "sample-model"
+    private val opencodeModel = System.getenv("LUMA_LIVE_OPENCODE_MODEL")?.ifBlank { null } ?: "luma-live/$model"
     private val evidence get() = File(System.getenv("LUMA_LIVE_EVIDENCE")!!)
     private fun save(name: String, value: Any) { File(evidence, name).writeText(value.toString()) }
     private fun fresh(prefix: String) = prefix + UUID.randomUUID().toString().replace("-", "")
@@ -49,7 +50,7 @@ class MiMoLiveIntegrationTest {
             rpc.request("thread/section/move", obj("threadId" to parent, "sectionId" to JSONObject.NULL))
             rpc.request("thread/resume", obj("threadId" to parent, "excludeTurns" to true))
             rpc.request("thread/queue/add", obj("threadId" to parent, "clientUserMessageId" to fresh("luma-agents-main-"), "input" to input(
-                "This is an isolated native multi-agent acceptance test. Spawn exactly TWO native subagents now, without forked context, using the configured mimo-v2.6-flash model/provider. " +
+                "This is an isolated native multi-agent acceptance test. Spawn exactly TWO native subagents now, without forked context, using the configured $model model/provider. " +
                 "Give one this task: work only in $work; use the shell command tool exactly once with login=false to run sleep 12; printf LUMA_CHILD_A; then reply only LUMA_CHILD_A_DONE. " +
                 "Give the second the same restrictions with sleep 12; printf LUMA_CHILD_B and reply LUMA_CHILD_B_DONE. " +
                 "Both children must run concurrently. Never spawn a third agent. No reading files, environment, configuration, login, network, or other directories. " +
@@ -144,7 +145,7 @@ class MiMoLiveIntegrationTest {
             rpc.request("thread/section/move", obj("threadId" to parent, "sectionId" to JSONObject.NULL))
             rpc.request("thread/resume", obj("threadId" to parent, "excludeTurns" to true))
             rpc.request("thread/queue/add", obj("threadId" to parent, "clientUserMessageId" to fresh("luma-short-"), "input" to JSONArray().put(obj("type" to "text", "text" to
-                "Use the native spawn-agent tool exactly TWICE now, without forked context, using only the configured mimo-v2.6-flash model/provider. First child's entire task: Reply exactly LUMA_SHORT_A. Second child's entire task: Reply exactly LUMA_SHORT_B. Both children must answer directly with NO tools, file/environment/config/login/network reads, or delegation. No third child. After launching both, use the native wait tool until both finish. Do not close agents. Then reply LUMA_SHORT_PARENT_DONE. Keep output minimal; do not use any other tools."))))
+                "Use the native spawn-agent tool exactly TWICE now, without forked context, using only the configured $model model/provider. First child's entire task: Reply exactly LUMA_SHORT_A. Second child's entire task: Reply exactly LUMA_SHORT_B. Both children must answer directly with NO tools, file/environment/config/login/network reads, or delegation. No third child. After launching both, use the native wait tool until both finish. Do not close agents. Then reply LUMA_SHORT_PARENT_DONE. Keep output minimal; do not use any other tools."))))
             await("two short native child replies and parent settlement", 150_000) {
                 drain()
                 check(agents.values().size <= 2) { "Unexpected extra native child" }
@@ -185,7 +186,7 @@ class MiMoLiveIntegrationTest {
         assumeTrue("Explicit isolated live launcher required", url != null)
         val work = System.getenv("LUMA_LIVE_OPENCODE_WORK")!!
         val password = System.getenv("LUMA_LIVE_OPENCODE_PASSWORD")!!
-        val selected = "luma-mimo/$model"
+        val selected = opencodeModel
         val events = CopyOnWriteArrayList<JSONObject>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val api = OpenCodeClient(url!!, password)
@@ -196,7 +197,7 @@ class MiMoLiveIntegrationTest {
                 "location" to obj("directory" to work), "permissions" to JSONArray().put(obj("action" to "subagent", "resource" to "*", "effect" to "ask"))))
             api.call(root + "/model", "POST", obj("model" to OpenCodeProjection.modelRef(selected, "non-thinking")))
             api.call(root + "/prompt", "POST", obj("id" to fresh("msg_"), "delivery" to "queue", "text" to
-                "Use your native subagent tool exactly ONCE, choosing an available non-primary agent and description=Lifecycle check. Child prompt: Reply exactly LUMA_OPENCODE_CHILD_DONE; no tools, files, environment, configuration, network, or further delegation. Use only the current configured mimo-v2.6-flash model/provider for both parent and child. Wait for this one child to finish, then reply LUMA_PARENT_DONE. Do not use any other tool or create another child. This is an isolated lifecycle acceptance test."))
+                "Use your native subagent tool exactly ONCE, choosing an available non-primary agent and description=Lifecycle check. Child prompt: Reply exactly LUMA_OPENCODE_CHILD_DONE; no tools, files, environment, configuration, network, or further delegation. Use only the current configured $model model/provider for both parent and child. Wait for this one child to finish, then reply LUMA_PARENT_DONE. Do not use any other tool or create another child. This is an isolated lifecycle acceptance test."))
             var history = emptyList<JSONObject>()
             await("OpenCode single native child terminal metadata", 150_000) {
                 for (p in api.call(root + "/permission").getJSONArray("data").objects()) {
@@ -269,7 +270,7 @@ class MiMoLiveIntegrationTest {
         val work = File(System.getenv("LUMA_LIVE_OPENCODE_WORK")!!)
         val hostWork = File(System.getenv("LUMA_LIVE_OPENCODE_HOST_WORK") ?: work.path)
         val password = System.getenv("LUMA_LIVE_OPENCODE_PASSWORD")!!
-        val selected = System.getenv("LUMA_LIVE_OPENCODE_MODEL") ?: "luma-mimo/$model"
+        val selected = opencodeModel
         val events = CopyOnWriteArrayList<JSONObject>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var api = OpenCodeClient(url!!, password)
@@ -482,7 +483,7 @@ class MiMoLiveIntegrationTest {
             }
             val after = api.call(root + "/message?order=asc&limit=100").getJSONArray("data")
             assertEquals(before.objects().map { it.getString("id") }, after.objects().map { it.getString("id") })
-            assertEquals("luma-mimo/$model", OpenCodeProjection.modelKey(api.call(root).getJSONObject("data").getJSONObject("model")))
+            assertEquals(opencodeModel, OpenCodeProjection.modelKey(api.call(root).getJSONObject("data").getJSONObject("model")))
             save("opencode-recovery-result.json", obj("outcome" to "passed", "sessionId" to id, "sameIdAfterProcessRestart" to true,
                 "nativeHistoryMessageCount" to after.length(), "scope" to "Production-client recovery read, no additional model call").toString(2))
         } finally { api.close() }
@@ -538,7 +539,7 @@ class MiMoLiveIntegrationTest {
         val work = System.getenv("LUMA_LIVE_OPENCODE_WORK")!!
         val hostWork = File(System.getenv("LUMA_LIVE_OPENCODE_HOST_WORK") ?: work)
         val password = System.getenv("LUMA_LIVE_OPENCODE_PASSWORD")!!
-        val selected = System.getenv("LUMA_LIVE_OPENCODE_MODEL") ?: "luma-mimo/$model"
+        val selected = opencodeModel
         val events = CopyOnWriteArrayList<JSONObject>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         var api = OpenCodeClient(url!!, password)

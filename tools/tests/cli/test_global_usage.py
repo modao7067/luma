@@ -224,15 +224,15 @@ class GlobalUsageTest(unittest.TestCase):
                                     "id": "gemini-weekly",
                                     "name": "Weekly Limit Remaining",
                                     "window": "weekly",
-                                    "remaining_fraction": 0.8868,
-                                    "reset_time": "2026-12-01T00:47:41Z",
+                                    "remaining_fraction": 0.75,
+                                    "reset_time": "2026-01-08T00:00:00Z",
                                 },
                                 {
                                     "id": "gemini-5h",
                                     "name": "Five Hour Limit Remaining",
                                     "window": "5h",
-                                    "remaining_fraction": 0.9096,
-                                    "reset_time": "2026-11-25T08:09:23Z",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2026-01-01T05:00:00Z",
                                 },
                                 {
                                     "id": "gemini-disabled",
@@ -251,7 +251,7 @@ class GlobalUsageTest(unittest.TestCase):
                                     "name": "Weekly Limit Remaining",
                                     "window": "weekly",
                                     "remaining_fraction": 0.65,
-                                    "reset_time": "2026-12-02T10:00:00Z",
+                                    "reset_time": "2026-01-09T00:00:00Z",
                                 },
                             ],
                         },
@@ -262,8 +262,8 @@ class GlobalUsageTest(unittest.TestCase):
                                     "id": "3p-weekly",
                                     "name": "Weekly Limit Remaining",
                                     "window": "weekly",
-                                    "remaining_fraction": 0.0127,
-                                    "reset_time": "2026-12-01T10:25:17Z",
+                                    "remaining_fraction": 0.10,
+                                    "reset_time": "2026-01-10T00:00:00Z",
                                 },
                                 {
                                     "id": "3p-5h",
@@ -285,16 +285,16 @@ class GlobalUsageTest(unittest.TestCase):
             [w["id"] for w in parsed],
             ["gemini-5h", "gemini-weekly", "gemini-argon-wtu-weekly", "3p-5h", "3p-weekly"],
         )
-        self.assertAlmostEqual(by_id["gemini-5h"]["usedPercent"], 9.0, places=1)
+        self.assertAlmostEqual(by_id["gemini-5h"]["usedPercent"], 20.0, places=1)
         self.assertEqual(by_id["gemini-5h"]["label"], f"Gemini · {gu._tr('短期', 'Session')}")
-        self.assertAlmostEqual(by_id["gemini-weekly"]["usedPercent"], 11.3, places=1)
+        self.assertAlmostEqual(by_id["gemini-weekly"]["usedPercent"], 25.0, places=1)
         self.assertEqual(by_id["gemini-weekly"]["label"], f"Gemini · {gu._tr('每周', 'Weekly')}")
         self.assertEqual(by_id["gemini-argon-wtu-weekly"]["label"], f"Gemini 4 Argon · {gu._tr('每周', 'Weekly')}")
         self.assertAlmostEqual(by_id["gemini-argon-wtu-weekly"]["usedPercent"], 35.0, places=1)
         self.assertEqual(by_id["3p-5h"]["usedPercent"], 0.0)
         self.assertIsNone(by_id["3p-5h"]["resetsAt"])
-        self.assertAlmostEqual(by_id["3p-weekly"]["usedPercent"], 98.7, places=1)
-        self.assertEqual(by_id["3p-weekly"]["resetsAt"], "2026-12-01T10:25:17Z")
+        self.assertAlmostEqual(by_id["3p-weekly"]["usedPercent"], 90.0, places=1)
+        self.assertEqual(by_id["3p-weekly"]["resetsAt"], "2026-01-10T00:00:00Z")
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

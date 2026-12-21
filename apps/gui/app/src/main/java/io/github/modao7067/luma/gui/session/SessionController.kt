@@ -24,10 +24,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-class SessionController(private val context: Context) : CockpitActions {
+class SessionController internal constructor(
+    private val context: Context,
+    armStartupUiRestore: Boolean,
+) : CockpitActions {
+    constructor(context: Context) : this(context, armStartupUiRestore = false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val runtime = AgentRuntime(context)
     private val store = SessionStore(context)
+    private val startupGuard = StartupRestoreGuard(context)
     private val basePricingCatalog by lazy { CodexPricingCatalog.fromAssets(context) }
     private val diagnostics = DeliveryDiagnostics(java.io.File(context.filesDir, "${io.github.modao7067.luma.gui.GuiProduct.agentRuntimePath(environment)}/delivery-events.jsonl"))
     private val commands = SessionCommandStore(java.io.File(context.filesDir, "session-commands.json"))
@@ -56,6 +61,10 @@ class SessionController(private val context: Context) : CockpitActions {
     val state: StateFlow<CockpitState> = mutableState
     private var recentWorkspaces: List<String> = emptyList()
     private var selected: String? = null
+    private var startupFallbackSessionId: String? = null
+    private var startupGuardedSessionId: String? = null
+    private var startupGuardPriorFailures: Int = 0
+    private var startupGuardArmed: Boolean = false
     private var storeLoadFailed = false
     private var storeLoadFailureDetail: String? = null
     private val storeError: String?
@@ -258,15 +267,6 @@ class SessionController(private val context: Context) : CockpitActions {
         val lastDelivery: String?,
         val prefixSignature: Int,
     )
-    private data class PendingWorkspaceConfig(
-        val model: String,
-        val effort: String,
-        val speed: String,
-        val permission: String,
-        val permissionGroups: Map<String, String>,
-        val planMode: Boolean,
-        val preset: String,
-    )
     private class Live(val record: SessionRecord) {
         val activity = SessionActivityState(record)
         val durationTracker = io.github.modao7067.luma.gui.ui.SessionProcessDurationTracker()
@@ -332,9 +332,10 @@ class SessionController(private val context: Context) : CockpitActions {
         var takingBack = false
         var firstSendPending = false
         var firstSendScheduled = false
-        var connectedCwd: String = record.cwd
+        var connectTargetCwd: String? = null
         var freshEmpty: Boolean = false
-        var pendingWorkspaceConfig: PendingWorkspaceConfig? = null
+        var rebindPaused: Boolean = false
+        var rebindAwaitingCarrierUpdate: Boolean = false
         var tokens = emptyList<Metric>()
         var limits = emptyList<Metric>()
         var rolloutPath: String? = null
@@ -363,21 +364,38 @@ class SessionController(private val context: Context) : CockpitActions {
             store.load().forEach {
                 activityClock.seed(it.lastActiveAt)
                 sessions[it.id] = Live(it).apply {
-                    freshEmpty = it.threadId == null && it.submissions.isEmpty() && it.externalSocket == null
+                    freshEmpty = it.threadId == null && !it.creationUnknown && it.pendingRebind == null && it.submissions.isEmpty() && it.externalSocket == null
                 }
             }
         }
         catch (failure: Exception) { storeLoadFailed = true; storeLoadFailureDetail = failure.message }
         recentWorkspaces = loadRecentWorkspaces()
-        selected = restoredSelection(store.navigation, sessions.values.map { it.record }, preferences.getString("session", null), environment)
+        val candidateSelected = restoredSelection(store.navigation, sessions.values.map { it.record }, preferences.getString("session", null), environment)
+        val restoreDecision = startupGuard.evaluateStartup(environment, candidateSelected, armImmediately = armStartupUiRestore)
+        selected = restoreDecision.selectedId
+        startupFallbackSessionId = restoreDecision.fallbackSessionId
+        startupGuardedSessionId = restoreDecision.selectedId
+        startupGuardPriorFailures = restoreDecision.priorFailures
+        startupGuardArmed = restoreDecision.armed
+        if (restoreDecision.fallbackSessionId != null) {
+            val fallbackRecord = sessions[restoreDecision.fallbackSessionId]?.record
+            if (fallbackRecord != null && blank.text.isEmpty() && blank.images.isEmpty() && blank.skills.isEmpty()) {
+                blank.cli = fallbackRecord.cli
+            }
+            blankDirty = true
+            preferences.edit().remove("session").apply()
+        }
         store.navigation.initialized = true
         store.navigation.selectedId = selected
+        if (restoreDecision.fallbackSessionId != null && storeError == null) {
+            runCatching { persist() }
+        }
         publish()
         refreshForegroundTerminalSnapshot(force = true)
         current()?.let { live -> startObservation(live) }
         val managedStates = commands.entries.values.groupBy({ it.sessionId }, { it.state })
         sessions.values.filter {
-            it !== current() && it.record.environment == environment &&
+            it !== current() && it.record.id != startupFallbackSessionId && it.record.environment == environment &&
                 SessionIdlePolicy.restoreObservation(it.record, managedStates[it.record.id].orEmpty())
         }.forEach { live -> startObservation(live) }
     }
@@ -462,6 +480,10 @@ class SessionController(private val context: Context) : CockpitActions {
         val (owner, captured) = withContext(Dispatchers.Main.immediate) { mediaOwner(resource) }
         if (captured.sizeBytes != null) return captured
         return runtime.inspectMedia(owner?.record?.environment ?: environment, captured)
+    }
+    override suspend fun <T> withInspectionImage(resource: MediaResource, decode: (ResolvedMedia) -> T): T {
+        val (owner, captured) = withContext(Dispatchers.Main.immediate) { mediaOwner(resource) }
+        return runtime.withInspectionImage(owner?.record?.environment ?: environment, captured, decode)
     }
     override suspend fun resolveMedia(resource: MediaResource): ResolvedMedia = resolveMedia(resource, forceRefresh = false)
     override suspend fun resolveMedia(resource: MediaResource, forceRefresh: Boolean): ResolvedMedia {
@@ -553,6 +575,7 @@ class SessionController(private val context: Context) : CockpitActions {
     private fun inCliMaintenance(s: Live): Boolean = cliMaintenanceJob?.isActive == true && s.record.cli in CliCatalog.bridged
     private fun isRunning(v: SessionView): Boolean = v.connected && !v.loading && v.activeTurnId != null
     private fun canDispatchLocal(s: Live) = !s.releasing && s.observing && s.view.connected && !s.view.loading && !s.view.configuring && !s.dispatchStorageBlocked &&
+        !s.firstSendPending && s.record.pendingRebind == null && isWorkspaceConfirmedForSend(s.record) &&
         (s.record.cli !in CliCatalog.bridged || s.nativeCli?.canDispatchLocal == true)
     private fun cliServiceUpdateImpact(s: Live): String {
         val task = NativeCliRuntimePolicy.task(s.record.cli)
@@ -604,7 +627,7 @@ class SessionController(private val context: Context) : CockpitActions {
         )
     }
     private fun needsLifecycleAttention(s: Live): Boolean {
-        if (s.firstSendPending) return true
+        if (s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) return true
         if (s.record.submissions.isNotEmpty() && !s.dispatchStorageBlocked) {
             if (s.record.draft.isEmpty() && s.record.images.isEmpty() && s.record.skills.isEmpty() &&
                 s.record.submissions.any { it.durablePersisted && HostQueueTakeback.ready(it) && it.takebackDraftRevision == s.record.draftRevision }
@@ -703,11 +726,44 @@ class SessionController(private val context: Context) : CockpitActions {
                 catch (failure: SubmissionPersistenceFailure) { markStorageBlocked(s); s.view = s.view.copy(error = tr("取回内容已保留，但无法保存到输入框；请稍后点击编辑", "Taken-back content is preserved, but could not be saved to composer; tap Edit shortly")) }
             }
             val consumedBefore = s.record.submissions.count { it.nativeConsumed }
-            if (s.firstSendPending && !s.view.loading && !s.view.connected && s.view.error != null) s.firstSendPending = false
-            if (s.firstSendPending && s.observing && s.view.connected && !s.view.loading && s.connectJob?.isActive != true && !s.firstSendScheduled) {
-                val presetBlocked = ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)
+            if (s.firstSendPending && !s.view.loading && !s.view.connected && s.view.error != null) {
+                s.firstSendPending = false
+                if (s.record.pendingRebind != null && s.record.submissions.none(SubmissionLedger::isLocal)) {
+                    s.record.pendingRebind = null
+                    runCatching { persist() }
+                }
+            }
+            if (s.record.pendingRebind?.stage == StoredPendingRebind.STAGE_CONNECT_NEW &&
+                !s.rebindPaused &&
+                s.record.threadId == null &&
+                !s.view.loading &&
+                !s.view.connected &&
+                s.connectJob?.isActive != true &&
+                s.view.error != null
+            ) {
+                if (s.record.submissions.none(SubmissionLedger::isLocal)) {
+                    s.record.pendingRebind = null
+                    runCatching { persist() }
+                } else {
+                    s.rebindPaused = true
+                }
+            }
+            if ((s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) && s.observing && s.view.connected && !s.view.loading && s.connectJob?.isActive != true && !s.firstSendScheduled) {
+                val sendDraft = s.firstSendPending
+                val workspaceBlocked = if (!isWorkspaceConfirmedForSend(s.record)) {
+                    tr("会话工作目录尚未确认重绑，输入已保留；禁止向旧线程发送", "Workspace rebind is not confirmed (input preserved); refusing to send to previous thread")
+                } else null
+                val presetBlocked = workspaceBlocked ?: ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)
                 if (presetBlocked != null) {
                     s.firstSendPending = false
+                    if (s.record.submissions.none(SubmissionLedger::isLocal)) {
+                        if (s.record.pendingRebind != null) {
+                            s.record.pendingRebind = null
+                            runCatching { persist() }
+                        }
+                    } else {
+                        s.rebindPaused = true
+                    }
                     if (s.view.error == null) s.view = s.view.copy(error = presetBlocked)
                 } else {
                     s.firstSendScheduled = true
@@ -715,28 +771,49 @@ class SessionController(private val context: Context) : CockpitActions {
                     s.firstSendJob = scope.launch {
                         yield()
                         try {
-                            if (sessions[s.record.id] !== s || !s.firstSendPending || !s.observing || s.generation != epoch || !s.view.connected) return@launch
-                            ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)?.let { blocked ->
-                                s.firstSendPending = false
-                                if (s.view.error == null) s.view = s.view.copy(error = blocked)
-                                return@launch
+                            if (sessions[s.record.id] !== s || (!s.firstSendPending && (s.record.pendingRebind == null || s.rebindPaused)) || !s.observing || s.generation != epoch || !s.view.connected) return@launch
+                            val activeSendDraft = s.firstSendPending
+                            check(isWorkspaceConfirmedForSend(s.record)) {
+                                tr("会话工作目录尚未确认重绑，输入已保留；禁止向旧线程发送", "Workspace rebind is not confirmed (input preserved); refusing to send to previous thread")
                             }
-                            s.firstSendPending = false
-                            val pendingConfig = s.pendingWorkspaceConfig
-                            s.pendingWorkspaceConfig = null
-                            if (pendingConfig != null) {
-                                applyPendingWorkspaceConfig(s, pendingConfig)
+                            ManagedSessionPolicy.initialPresetBlockError(s.record, s.view)?.let { blocked ->
+                                error(blocked)
+                            }
+                            val pendingRebind = s.record.pendingRebind
+                            if (pendingRebind != null) {
+                                applyPendingWorkspaceConfig(s, pendingRebind)
+                                s.record.pendingRebind = null
+                                s.rebindPaused = false; s.rebindAwaitingCarrierUpdate = false
+                                persist()
                             }
                             if (sessions[s.record.id] !== s || !s.observing || s.generation != epoch || !s.view.connected) return@launch
-                            when {
-                                s.record.cli in CliCatalog.bridged -> s.nativeCli!!.submitFirstDraft()
-                                s.record.cli == "OpenCode" -> s.openCode!!.submitFirstDraft()
-                                else -> submitCodex(s, false)
+                            check(isWorkspaceConfirmedForSend(s.record)) {
+                                tr("会话工作目录尚未确认重绑，输入已保留；禁止向旧线程发送", "Workspace rebind is not confirmed (input preserved); refusing to send to previous thread")
+                            }
+                            if (activeSendDraft) {
+                                when {
+                                    s.record.cli in CliCatalog.bridged -> s.nativeCli!!.submitFirstDraft()
+                                    s.record.cli == "OpenCode" -> s.openCode!!.submitFirstDraft()
+                                    else -> submitCodex(s, false)
+                                }
                             }
                         } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { s.view = s.view.copy(error = e.message ?: tr("首次发送失败，输入已保留", "Initial send failed; input preserved")) }
-                        finally {
-                            if (s.firstSendJob === currentCoroutineContext()[Job]) { s.firstSendScheduled = false; s.firstSendJob = null }
+                        catch (e: Exception) {
+                            if (s.record.submissions.none(SubmissionLedger::isLocal)) {
+                                if (s.record.pendingRebind != null) {
+                                    s.record.pendingRebind = null
+                                    runCatching { persist() }
+                                }
+                            } else {
+                                s.rebindPaused = true
+                            }
+                            s.view = s.view.copy(error = e.message ?: tr("首次发送失败，输入已保留", "Initial send failed; input preserved"))
+                        } finally {
+                            if (s.firstSendJob === currentCoroutineContext()[Job]) {
+                                s.firstSendScheduled = false
+                                s.firstSendJob = null
+                                s.firstSendPending = false
+                            }
                             publish(s.record.id)
                         }
                     }
@@ -1081,6 +1158,23 @@ class SessionController(private val context: Context) : CockpitActions {
             cachedBlankView!!
         }
         val curState = mutableState.value
+        val guardedId = startupGuardedSessionId
+        if (guardedId != null && selected != guardedId) {
+            if (startupGuardArmed) startupGuard.disarmInFlight(environment, guardedId)
+            startupGuardedSessionId = null
+            startupGuardPriorFailures = 0
+            startupGuardArmed = false
+        }
+        if (selected != null && startupFallbackSessionId != null) {
+            startupFallbackSessionId = null
+        }
+        if (startupFallbackSessionId != null && sessions[startupFallbackSessionId]?.record?.environment != environment) {
+            startupFallbackSessionId = null
+        }
+        val nextStartupFallback = startupFallbackSessionId?.let { sessions[it]?.view?.summary }
+        val nextAwaitingRestoreId = startupGuardedSessionId?.takeIf { id ->
+            startupGuardArmed && selected == id && sessions[id]?.let(::isRestoreReadyForHealthyFrame) == true
+        }
         val nextSubAgent = projectSubAgentDetail()
         val nextSelected = sessions[selected]?.view
         val nextModels = sessions[selected]?.models.orEmpty()
@@ -1092,7 +1186,9 @@ class SessionController(private val context: Context) : CockpitActions {
             nextModels !== curState.models ||
             nextBlank !== curState.blank ||
             nextError != curState.error ||
-            nextRecentWorkspaces !== curState.recentWorkspaces
+            nextRecentWorkspaces !== curState.recentWorkspaces ||
+            nextStartupFallback != curState.startupRestoreFallback ||
+            nextAwaitingRestoreId != curState.awaitingStartupRestoreSessionId
         ) {
             mutableState.value = curState.copy(
                 sessions = nextSessions,
@@ -1102,6 +1198,8 @@ class SessionController(private val context: Context) : CockpitActions {
                 blank = nextBlank,
                 error = nextError,
                 recentWorkspaces = nextRecentWorkspaces,
+                startupRestoreFallback = nextStartupFallback,
+                awaitingStartupRestoreSessionId = nextAwaitingRestoreId,
             )
         }
     }
@@ -1384,13 +1482,24 @@ class SessionController(private val context: Context) : CockpitActions {
                 previous?.join(); previousIdle?.join()
                 if (!s.observing || s.generation != intent || sessions[s.record.id] !== s) return@launch
                 beforeConnect()
+                preparePendingRebindBeforeConnect(s)
                 prepared = true
                 connect(s, restoreExternal)
             } catch (failure: CancellationException) { throw failure }
             catch (failure: Exception) {
                 if (s.connectJob === currentCoroutineContext()[Job]) {
-                    if (!prepared) s.observing = false
-                    s.view = s.view.copy(error = s.view.error ?: failure.message ?: tr("连接失败", "Connection failed"), sending = false, loading = false)
+                    if (!prepared) {
+                        s.observing = false
+                    } else if (s.record.pendingRebind?.stage == StoredPendingRebind.STAGE_CONNECT_NEW && s.record.threadId == null) {
+                        s.rebindPaused = true
+                    }
+                    val updateRequired = s.view.cliServiceUpdateRequired || failure is NativeCliRuntimePolicy.CarrierUpdateRequired
+                    s.view = s.view.copy(
+                        error = s.view.error ?: failure.message ?: tr("连接失败", "Connection failed"),
+                        sending = false,
+                        loading = false,
+                        cliServiceUpdateRequired = updateRequired,
+                    )
                 }
             } finally {
                 if (s.connectJob === currentCoroutineContext()[Job]) s.connectJob = null
@@ -1458,21 +1567,69 @@ class SessionController(private val context: Context) : CockpitActions {
                 obj("ok" to true, "session" to managedInfo(s), "reused" to (existing != null || repair != null))
             }
             "send" -> {
-                commands.existing(request)?.let { return commandInfo(it) }
+                commands.existing(request)?.let { existing ->
+                    val live = sessions[existing.sessionId]
+                    if (live != null && live.record.pendingRebind != null &&
+                        existing.state !in setOf("accepted", "rejected") &&
+                        (!live.observing || live.rebindPaused) &&
+                        !live.releasing && !inCliMaintenance(live)
+                    ) {
+                        resumePendingRebind(live, sendFirstDraft = false)
+                        publish(live.record.id)
+                    }
+                    return commandInfo(existing)
+                }
                 val s = managedTarget(request)
-                check(!s.view.configuring && !s.firstSendPending) { tr("会话正在更新设置", "Session is updating settings") }
+                check(!s.view.configuring && !s.firstSendPending && s.record.pendingRebind == null) { tr("会话正在更新设置", "Session is updating settings") }
+                val rebindNeeded = needsWorkspaceRebind(s.record, s.connectTargetCwd)
+                if (rebindNeeded) {
+                    check(canSelectWorkspace(s)) { tr("会话工作目录尚未确认重绑，禁止向旧线程发送", "Workspace rebind is not confirmed; refusing to send to previous thread") }
+                } else if (s.record.threadId != null) {
+                    check(isWorkspaceConfirmedForSend(s.record)) { tr("会话绑定目录与目标目录不一致，禁止向旧线程发送", "Bound workspace does not match target workspace; refusing to send") }
+                }
                 if (s.view.activeTurnId == null) s.userStoppedTurn = false
+                val expectedConfig = capturePendingRebind(s)
+                val expectedSettings = settings(s)
+                val capturedRebind = if (rebindNeeded) expectedConfig else null
+                val expectedGeneration = s.generation
+                val expectedThreadId = s.record.threadId
+                val expectedCwd = s.record.cwd
+                val expectedBoundCwd = s.record.boundCwd
+                val expectedConnectTargetCwd = s.connectTargetCwd
                 val submissionId = if (s.record.cli == "OpenCode") "msg_" + UUID.randomUUID().toString().replace("-", "") else UUID.randomUUID().toString()
                 val entry = commands.reserveDurable(request, s.record.id, submissionId, dispatcher = ioDispatcher)
+                val prevPendingRebind = s.record.pendingRebind
                 try {
                     check(sessions[s.record.id] === s) { tr("会话已不存在", "Session no longer exists") }
+                    check(!s.view.configuring && !s.firstSendPending && s.record.pendingRebind == null) {
+                        tr("会话状态已变更，请重试", "Session state changed; retry")
+                    }
+                    check(
+                        s.generation == expectedGeneration &&
+                            s.record.threadId == expectedThreadId &&
+                            s.record.cwd == expectedCwd &&
+                            s.record.boundCwd == expectedBoundCwd &&
+                            s.connectTargetCwd == expectedConnectTargetCwd &&
+                            needsWorkspaceRebind(s.record, s.connectTargetCwd) == rebindNeeded &&
+                            capturePendingRebind(s) == expectedConfig &&
+                            settings(s) == expectedSettings,
+                    ) {
+                        tr("会话工作目录、连接或配置状态已变更，请重新发送", "Session workspace, connection, or configuration changed; resend")
+                    }
+                    if (rebindNeeded) {
+                        check(canSelectWorkspace(s)) { tr("会话工作目录尚未确认重绑，禁止向旧线程发送", "Workspace rebind is not confirmed; refusing to send to previous thread") }
+                    } else if (s.record.threadId != null) {
+                        check(isWorkspaceConfirmedForSend(s.record)) { tr("会话绑定目录与目标目录不一致，禁止向旧线程发送", "Bound workspace does not match target workspace; refusing to send") }
+                    }
                     SubmissionLedger.checkpoint(s.record, submissionId, ::persistDurable) {
-                        SubmissionLedger.begin(s.record, submissionId, externalText = request.getString("text"), settings = settings(s), busy = true)
+                        if (capturedRebind != null) s.record.pendingRebind = capturedRebind
+                        SubmissionLedger.begin(s.record, submissionId, externalText = request.getString("text"), settings = expectedSettings, busy = true)
                         SubmissionLedger.state(s.record, submissionId, "local")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    s.record.pendingRebind = prevPendingRebind
                     try { commands.updateDurable(entry, "rejected", e.message, dispatcher = ioDispatcher) }
                     catch (ce: CancellationException) { throw ce }
                     catch (_: Exception) { }
@@ -1485,7 +1642,11 @@ class SessionController(private val context: Context) : CockpitActions {
                 } catch (e: Exception) {
                     s.view = s.view.copy(error = tr("无法保存命令状态：${e.message}", "Failed to save command state: ${e.message}"))
                 }
-                if ((!s.view.connected && !s.view.loading && !s.observing) || (s.releasing && !inCliMaintenance(s))) startObservation(s)
+                if (capturedRebind != null) {
+                    resumePendingRebind(s, sendFirstDraft = false)
+                } else if ((!s.view.connected && !s.view.loading && !s.observing) || (s.releasing && !inCliMaintenance(s))) {
+                    startObservation(s)
+                }
                 publish(s.record.id)
                 commandInfo(entry)
             }
@@ -1592,6 +1753,8 @@ class SessionController(private val context: Context) : CockpitActions {
         if (cli == "OpenCode" && knownEndpoint != null) lastOpenCodeEndpoint = knownEndpoint
         s.observing = false
         s.firstSendPending = false
+        s.record.pendingRebind = null
+        s.rebindPaused = false; s.rebindAwaitingCarrierUpdate = false
         s.userStoppedTurn = false
         s.notificationTracker.clear()
         notificationSink.cancel(s.record.id)
@@ -1651,7 +1814,7 @@ class SessionController(private val context: Context) : CockpitActions {
         r.lastActiveAt = activityClock.next()
         if (!prunePreviousIfEmpty(r.id)) return
         val prevSelected = selected
-        val s = Live(r).apply { freshEmpty = threadId == null }; sessions[r.id] = s; selected = r.id
+        val s = Live(r).apply { freshEmpty = threadId == null; connectTargetCwd = normalizedCwd }; sessions[r.id] = s; selected = r.id
         prevSelected?.let(::markSessionDirty)
         sessionsListDirty = true
         previewCoordinator.resetStackOnly()
@@ -1659,14 +1822,64 @@ class SessionController(private val context: Context) : CockpitActions {
         preferences.edit().putString("session", r.id).apply()
         startObservation(s, beforeConnect = ::persist); publish(r.id)
     }
+    private fun isRestoreReadyForHealthyFrame(s: Live): Boolean =
+        (s.observing || s.view.error != null) &&
+            !s.view.loading &&
+            !s.hydrating &&
+            (s.record.cli != "DeepSeek Harness" || !s.view.connected || s.nativeCli?.historyReady != false)
+
+    internal fun beginStartupUiRestore() {
+        val guardedId = startupGuardedSessionId ?: return
+        if (selected != guardedId || startupGuardArmed) return
+        startupGuard.armAttempt(environment, guardedId, startupGuardPriorFailures)
+        startupGuardArmed = true
+        publish(guardedId)
+    }
+
+    override fun markSessionRestoreRendered(sessionId: String) {
+        if (startupGuardedSessionId != sessionId || selected != sessionId) return
+        val s = sessions[sessionId] ?: return
+        if (!isRestoreReadyForHealthyFrame(s)) return
+        startupGuard.markRendered(environment, sessionId)
+        startupGuardedSessionId = null
+        startupGuardPriorFailures = 0
+        startupGuardArmed = false
+        if (mutableState.value.awaitingStartupRestoreSessionId != null) {
+            mutableState.value = mutableState.value.copy(awaitingStartupRestoreSessionId = null)
+        }
+    }
+
+    override fun reopenStartupFallback() {
+        val id = startupFallbackSessionId ?: return
+        if (sessions[id]?.record?.environment != environment) {
+            dismissStartupFallback()
+            return
+        }
+        openSession(id)
+    }
+
+    override fun dismissStartupFallback() {
+        if (startupFallbackSessionId == null) return
+        startupFallbackSessionId = null
+        publishBlank()
+    }
+
     override fun openSession(id: String) {
         val s = sessions[id]?.takeIf { it.record.environment == environment } ?: return
         if (!prunePreviousIfEmpty(id)) return
+        val reopeningFallback = id == startupFallbackSessionId
         clearSubAgentObservation()
         fileGeneration++; previewCoordinator.resetStackOnly(); inventoryGeneration++
         mutableState.value = mutableState.value.copy(fileBrowser = null, filePreview = null, inventory = null, plugins = PluginCatalog(), browserOpen = false)
         val prevSelected = selected
         selected = id
+        if (reopeningFallback) {
+            startupFallbackSessionId = null
+            startupGuardedSessionId = id
+            startupGuardPriorFailures = STARTUP_RESTORE_FAILURE_THRESHOLD - 1
+            startupGuardArmed = true
+            startupGuard.armAttempt(environment, id, startupGuardPriorFailures)
+        }
         prevSelected?.let(::markSessionDirty)
         preferences.edit().putString("session", id).apply(); saveNavigation(); publish(id)
         if (!inCliMaintenance(s) && (s.releasing || (!s.view.connected && !s.view.loading && s.openCode?.recovering != true))) startObservation(s)
@@ -1809,8 +2022,18 @@ class SessionController(private val context: Context) : CockpitActions {
                     s.openCode?.setBackgroundIdlePaused(false)
                     if (s.observing && !s.view.connected && !s.view.loading) s.reconnectDelay = 1000L
                 }
+                val guardedId = startupGuardedSessionId
+                if (guardedId != null && selected == guardedId && !startupGuardArmed) {
+                    startupGuard.armAttempt(environment, guardedId, startupGuardPriorFailures)
+                    startupGuardArmed = true
+                }
                 current()?.let { if ((it.dormant && !it.observing) || (it.releasing && !inCliMaintenance(it))) startObservation(it) }
             } else {
+                val guardedId = startupGuardedSessionId
+                if (guardedId != null && startupGuardArmed) {
+                    startupGuard.disarmInFlight(environment, guardedId)
+                    startupGuardArmed = false
+                }
                 childObservation?.let { it.job?.cancel(); it.job = null; it.started = false; it.detail = it.detail.copy(loading = false) }
             }
         }
@@ -2039,6 +2262,7 @@ class SessionController(private val context: Context) : CockpitActions {
     override fun reconnect() {
         val s = current() ?: return
         if (cliMaintenanceJob?.isActive == true) return
+        s.rebindPaused = false; s.rebindAwaitingCarrierUpdate = false
         startObservation(s, recoverExternal = true) { if (s.dispatchStorageBlocked) persistDurableAsync() }
     }
 
@@ -2054,6 +2278,9 @@ class SessionController(private val context: Context) : CockpitActions {
         val maintenance = scope.launch(start = CoroutineStart.LAZY) {
             val pending = affected.flatMap { s ->
                 s.observing = false; s.generation++; s.firstSendPending = false
+                if (s.record.pendingRebind != null && s.record.submissions.none(SubmissionLedger::isLocal)) {
+                    s.record.pendingRebind = null
+                }
                 s.releasing = true
                 val jobs = listOfNotNull(s.connectJob, s.firstSendJob, s.dispatchJob, s.dismissalJob, s.deliveryTimer, s.idleJob, s.reconnectJob, s.queueRefresh)
                 jobs.forEach { it.cancel() }
@@ -2077,9 +2304,10 @@ class SessionController(private val context: Context) : CockpitActions {
                     s.record.receiptRecoveryRequired.addAll(s.record.submissions.filter { it.state in setOf("pending", "unknown") }.map { it.id })
                 }
                 persist()
-                runtime.restartNativeCliBridge(target.record.cli, target.record.environment, confirmed = true)
+                val restarted = runtime.restartNativeCliBridge(target.record.cli, target.record.environment, confirmed = true)
                 affected.forEach { s ->
                     s.releasing = false
+                    adoptRestartedBridgeEndpoint(s, restarted)
                     if (sessions[s.record.id] === s) {
                         s.view = s.view.copy(loading = false, cliServiceUpdateRequired = false, cliServiceUpdateAvailable = false, connection = tr("CLI 服务已更新 · 待同步", "CLI service updated · Syncing"))
                         if (s.record.id in restore) startObservation(s, recoverExternal = true)
@@ -2098,11 +2326,20 @@ class SessionController(private val context: Context) : CockpitActions {
         cliMaintenanceJob = maintenance; maintenance.start()
     }
 
+    private fun adoptRestartedBridgeEndpoint(s: Live, endpoint: RuntimeEndpoint) {
+        s.endpoint = endpoint
+        if (s.rebindAwaitingCarrierUpdate) {
+            s.rebindAwaitingCarrierUpdate = false
+            s.rebindPaused = false
+        }
+    }
+
     private suspend fun connect(s: Live, recoverExternal: Boolean = false) {
         if (!s.observing || sessions[s.record.id] !== s) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
         currentCoroutineContext().ensureActive()
         s.connectJob = currentCoroutineContext()[Job]
-        s.connectedCwd = s.record.cwd
+        val connectCwd = effectiveConnectCwd(s.record)
+        s.connectTargetCwd = connectCwd
         val epoch = ++s.generation
         s.idleConfirmed = false
         resetConnectionTransientState(s)
@@ -2118,7 +2355,7 @@ class SessionController(private val context: Context) : CockpitActions {
             s.nativeCli?.close()
             val adapter = NativeCliSession(s.record, runtime, ::persist,
                 bindBrowser = { browser.bind(s.record.id, it) },
-                changed = { view, models -> if (s.observing && s.generation == epoch) { s.nativeCli?.endpoint?.let { s.endpoint = it }; s.view = view; s.models = models; publish(s.record.id) } },
+                changed = { view, models -> if (s.observing && s.generation == epoch) { s.nativeCli?.endpoint?.let { s.endpoint = it }; if (s.record.creationUnknown) s.freshEmpty = false; s.view = view; s.models = models; publish(s.record.id) } },
                 initialModels = cachedModels, resetCatalogOnSnapshot = recoverExternal,
                 persistCheckpoint = ::persistDurable,
                 onPermissionConfigured = { permission -> rememberNativePermission(s.record, permission) },
@@ -2129,6 +2366,8 @@ class SessionController(private val context: Context) : CockpitActions {
             adapter.connect()
             currentCoroutineContext().ensureActive()
             if (!s.observing || s.generation != epoch) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
+            if (s.record.creationUnknown) s.freshEmpty = false
+            s.connectTargetCwd = s.record.boundCwd ?: connectCwd
             s.endpoint = adapter.endpoint
             return
         }
@@ -2150,6 +2389,8 @@ class SessionController(private val context: Context) : CockpitActions {
             adapter.connect()
             currentCoroutineContext().ensureActive()
             if (!s.observing || s.generation != epoch) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
+            if (s.record.creationUnknown) s.freshEmpty = false
+            s.connectTargetCwd = s.record.boundCwd ?: connectCwd
             s.endpoint = adapter.endpoint
             adapter.endpoint?.let { lastOpenCodeEndpoint = it }
             return
@@ -2190,7 +2431,7 @@ class SessionController(private val context: Context) : CockpitActions {
             }
             val browserOverrides = CodexConnectionSetup.prepare(s.record, runtime.skillsPath(s.record.environment),
                 browserConfig = { browser.bind(s.record.id, s.record.threadId) }, request = rpc::request, persist = ::persist,
-                recoverExternal = recoverExternal)
+                recoverExternal = recoverExternal, connectCwd = connectCwd)
             var startedThread: JSONObject? = null
             if (s.record.threadId == null) {
                 if (s.record.creationUnknown) {
@@ -2199,13 +2440,18 @@ class SessionController(private val context: Context) : CockpitActions {
                     error(tr("上次创建结果尚未确认，不会自动再建。当前服务未关联的 ID：${candidates.joinToString().ifBlank { "无；可能服务已重启" }}。请保留这些 ID，由支持人员核对托管服务与本地索引；确需另建时再点新建。", "Previous session creation is unconfirmed; will not auto-recreate. Unlinked IDs on service: ${candidates.joinToString().ifBlank { "none (service may have restarted)" }}. Tap New session again if you want a fresh one."))
                 }
                 s.record.creationUnknown = true
+                s.freshEmpty = false
                 try { persist() } catch (e: Exception) { s.record.creationUnknown = false; throw e }
-                val params = obj("cwd" to s.record.cwd, "approvalPolicy" to "on-request", "sandbox" to "workspace-write", "historyMode" to "paginated", "config" to browserOverrides)
+                val params = obj("cwd" to connectCwd, "approvalPolicy" to "on-request", "sandbox" to "workspace-write", "historyMode" to "paginated", "config" to browserOverrides)
                 if (s.record.model.isNotBlank()) params.put("model", s.record.model)
                 try {
                     val result = rpc.request("thread/start", params)
                     startedThread = result.getJSONObject("thread")
                     s.record.threadId = startedThread.getString("id")
+                    s.record.boundCwd = startedThread.stringOrNull("cwd")?.let(::normalizeWorkspacePath) ?: connectCwd
+                    if (s.record.pendingRebind?.stage == StoredPendingRebind.STAGE_CONNECT_NEW && isWorkspaceConfirmedForSend(s.record)) {
+                        s.record.pendingRebind = s.record.pendingRebind!!.copy(stage = StoredPendingRebind.STAGE_APPLY_CONFIG)
+                    }
                     s.record.creationUnknown = false
                     s.record.model = result.optString("model", s.record.model)
                     s.record.effort = result.stringOrNull("reasoningEffort").orEmpty()
@@ -2217,6 +2463,10 @@ class SessionController(private val context: Context) : CockpitActions {
             if (s.record.externalSocket == null) CodexThreadInitialization.finish(s.record, startedThread, rpc::request, ::persist)
             val resumed = rpc.request("thread/resume", CodexConnectionSetup.resumeParams(s.record, browserOverrides))
             check(resumed.getJSONObject("thread").getString("id") == id) { tr("服务返回了不同会话，已停止接入", "Service returned a different session; attach aborted") }
+            s.record.boundCwd = resumed.getJSONObject("thread").stringOrNull("cwd")?.let(::normalizeWorkspacePath)
+                ?: s.record.boundCwd?.let(::normalizeWorkspacePath)
+                ?: connectCwd
+            s.connectTargetCwd = s.record.boundCwd
             s.record.requireLoaded = false
             s.idleConfirmed = resumed.getJSONObject("thread").optJSONObject("status")?.optString("type") == "idle"
             s.rolloutPath = resumed.getJSONObject("thread").stringOrNull("path")
@@ -2243,7 +2493,7 @@ class SessionController(private val context: Context) : CockpitActions {
                 val options = mutableListOf<RequestChoice>(); var next: String? = null
                 val seenPermissionCursors = hashSetOf<String>()
                 do {
-                    val page = rpc.request("permissionProfile/list", obj("cwd" to s.record.cwd, "cursor" to next, "limit" to 100))
+                    val page = rpc.request("permissionProfile/list", obj("cwd" to (s.record.boundCwd ?: connectCwd), "cursor" to next, "limit" to 100))
                     options += CodexCapabilities.permissions(page)
                     val nextCursor = page.stringOrNull("nextCursor")
                     next = if (nextCursor != null && seenPermissionCursors.add(nextCursor)) nextCursor else null
@@ -2764,7 +3014,12 @@ class SessionController(private val context: Context) : CockpitActions {
     }
     fun appendDraft(sessionId: String, text: String) {
         val s = sessions[sessionId]?.takeIf { it.record.environment == environment } ?: return
-        if (s.firstSendPending) return
+        if (s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) return
+        if (s.record.pendingRebind != null && s.rebindPaused) {
+            s.view = s.view.copy(error = s.view.error ?: tr("重绑后的会话设置尚未确认，输入已保留；请重试连接后再发送", "Rebound session settings are not confirmed (input preserved); reconnect to retry"))
+            publish(s.record.id)
+            return
+        }
         val updated = if (s.record.draft.isBlank()) text else s.record.draft.trimEnd() + "\n\n" + text
         if (s.record.draft != updated) s.record.draftRevision++
         s.record.draft = updated
@@ -2792,7 +3047,12 @@ class SessionController(private val context: Context) : CockpitActions {
             }
             return
         }
-        if (s.firstSendPending) return
+        if (s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) return
+        if (s.record.pendingRebind != null && s.rebindPaused) {
+            s.view = s.view.copy(error = s.view.error ?: tr("重绑后的会话设置尚未确认，输入已保留；请重试连接后再发送", "Rebound session settings are not confirmed (input preserved); reconnect to retry"))
+            publish(s.record.id)
+            return
+        }
         val id = UUID.randomUUID().toString()
         s.view = s.view.copy(attachments = s.view.attachments + Attachment(id, uri, tr("导入图片…", "Importing image…"), true)); publish(s.record.id)
         launch(s) {
@@ -2812,10 +3072,21 @@ class SessionController(private val context: Context) : CockpitActions {
     override fun steer() = submit(true)
     private fun submit(steer: Boolean) {
         val s = current() ?: run { if (!steer) sendFromBlank(); return }
-        if (s.firstSendPending) return
+        if (s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) return
+        if (s.record.pendingRebind != null && s.rebindPaused) {
+            s.view = s.view.copy(error = s.view.error ?: tr("重绑后的会话设置尚未确认，输入已保留；请重试连接后再发送", "Rebound session settings are not confirmed (input preserved); reconnect to retry"))
+            publish(s.record.id)
+            return
+        }
         val hasPayload = s.record.draft.isNotBlank() || s.record.images.isNotEmpty() || s.record.skills.isNotEmpty()
-        if (!steer && hasPayload && !s.view.attachments.any { it.busy } && s.record.cwd != s.connectedCwd && canSelectWorkspace(s)) {
+        val rebindNeeded = needsWorkspaceRebind(s.record, s.connectTargetCwd)
+        if (!steer && hasPayload && !s.view.attachments.any { it.busy } && rebindNeeded && canSelectWorkspace(s)) {
             rebindWorkspaceAndSend(s)
+            return
+        }
+        if (hasPayload && (rebindNeeded || (s.record.threadId != null && !isWorkspaceConfirmedForSend(s.record)))) {
+            s.view = s.view.copy(error = tr("会话工作目录尚未确认重绑，输入已保留；不会向旧线程发送", "Workspace rebind is not confirmed (input preserved); will not send to previous thread"))
+            publish(s.record.id)
             return
         }
         if (s.nativeCli?.retryable == false && !s.view.connected) {
@@ -2874,7 +3145,14 @@ class SessionController(private val context: Context) : CockpitActions {
         if (hasPayload) rememberWorkspaceUsed(s.record.cwd)
         launch(s) { submitCodex(s, steer) }
     }
-    private fun settings(s: Live) = mapOf("model" to s.record.model, "effort" to s.record.effort, "permission" to s.view.permission, "speed" to s.view.speed).filterValues { it.isNotBlank() }
+    private fun settings(s: Live) = mapOf(
+        "model" to s.record.model,
+        "effort" to s.record.effort,
+        "permission" to s.view.permission,
+        "speed" to s.view.speed,
+        "planMode" to s.view.planMode.toString(),
+        "preset" to s.view.preset,
+    ).filterValues { it.isNotBlank() }
     private fun sendFromBlank() {
         if (storeError != null || blankImports.isNotEmpty() || (blank.text.isBlank() && blank.images.isEmpty() && blank.skills.isEmpty())) return
         val initialPermission = if (blank.cli == "Antigravity") rememberedAntigravityPermission() else ""
@@ -3491,7 +3769,12 @@ class SessionController(private val context: Context) : CockpitActions {
             }
             return
         }
-        if (s.firstSendPending) return
+        if (s.firstSendPending || (s.record.pendingRebind != null && !s.rebindPaused)) return
+        if (s.record.pendingRebind != null && s.rebindPaused) {
+            s.view = s.view.copy(error = s.view.error ?: tr("重绑后的会话设置尚未确认，输入已保留；请重试连接后再发送", "Rebound session settings are not confirmed (input preserved); reconnect to retry"))
+            publish(s.record.id)
+            return
+        }
         launch(s) {
             if (s.record.skills.any { it.id == skill.id }) s.record.skills.removeAll { it.id == skill.id }
             else {
@@ -3597,9 +3880,10 @@ class SessionController(private val context: Context) : CockpitActions {
         val s = current() ?: return
         launch(s) {
             check(s.view.canOpenTui) { tr("会话尚未准备好，请重新连接", "Session is not ready yet; please reconnect") }
+            check(s.record.pendingRebind == null && !needsWorkspaceRebind(s.record, s.connectTargetCwd)) { tr("工作目录已变更，请先发送首条消息完成重绑后再打开终端", "Workspace changed; send the first message to rebind before opening terminal") }
             val nativeTerminal = s.nativeCli?.terminal()
             persist()
-            runtime.openTerminal(context, s.record.environment, s.endpoint, s.record.threadId, s.record.cwd, false, s.record.cli, nativeTerminal, sessionId = s.record.id)
+            runtime.openTerminal(context, s.record.environment, s.endpoint, s.record.threadId, s.record.boundCwd ?: s.record.cwd, false, s.record.cli, nativeTerminal, sessionId = s.record.id)
         }
     }
     override fun openShell(environment: String, cwd: String) { launch(null) { require(environment == this@SessionController.environment); runtime.openTerminal(context, environment, null, null, cwd, true) } }
@@ -3681,17 +3965,21 @@ class SessionController(private val context: Context) : CockpitActions {
         subAgents: List<SubAgentState> = s.view.subAgents,
         requests: List<UserRequest> = s.view.requests,
     ): Boolean {
-        if (s.record.externalSocket != null || s.hydrating || s.releasing) return false
+        if (s.record.externalSocket != null || s.record.creationUnknown || s.record.pendingRebind != null || s.hydrating || s.releasing) return false
         if (hasSessionStartedChat(s, messages, subAgents, requests)) return false
         if (s.freshEmpty) return true
         val historyReady = s.record.cli != "DeepSeek Harness" || s.nativeCli?.historyReady == true
-        return historyReady && s.view.connected && !s.view.loading && !s.record.creationUnknown
+        return historyReady && s.view.connected && !s.view.loading
     }
-    private fun rebindWorkspaceAndSend(s: Live) {
+    private fun capturePendingRebind(s: Live): StoredPendingRebind {
         val selectedGroups = s.view.permissions
             .filter { it.configId.isNotBlank() && io.github.modao7067.luma.gui.ui.isPermissionSelected(it, s.view.permission) }
             .associate { it.configId to it.id }
-        val captured = PendingWorkspaceConfig(
+        return StoredPendingRebind(
+            targetCwd = normalizeWorkspacePath(s.record.cwd) ?: s.record.cwd,
+            previousThreadId = s.record.threadId,
+            previousBoundCwd = s.record.boundCwd,
+            stage = StoredPendingRebind.STAGE_DESTROY_OLD,
             model = s.record.model.ifBlank { s.view.summary.model },
             effort = s.record.effort.ifBlank { s.view.effort },
             speed = s.view.speed,
@@ -3700,111 +3988,269 @@ class SessionController(private val context: Context) : CockpitActions {
             planMode = s.view.planMode,
             preset = s.view.preset,
         )
+    }
+    private fun rebindWorkspaceAndSend(s: Live) {
+        if (s.record.creationUnknown) {
+            s.view = s.view.copy(error = tr("上次创建结果尚未确认，不能切换目录重建；输入已保留，请先重连核对", "Previous session creation is unconfirmed; cannot rebind workspace (input preserved). Reconnect to verify."))
+            publish(s.record.id)
+            return
+        }
+        s.record.pendingRebind = capturePendingRebind(s)
+        resumePendingRebind(s, sendFirstDraft = true)
+    }
+    private fun resumePendingRebind(s: Live, sendFirstDraft: Boolean) {
+        val rebind = s.record.pendingRebind ?: return
+        if (s.record.creationUnknown) {
+            s.rebindPaused = true
+            s.view = s.view.copy(error = tr("上次创建结果尚未确认，不能切换目录重建；输入已保留，请先重连核对", "Previous session creation is unconfirmed; cannot rebind workspace (input preserved). Reconnect to verify."))
+            publish(s.record.id)
+            return
+        }
+        s.rebindPaused = false; s.rebindAwaitingCarrierUpdate = false
+        s.firstSendPending = sendFirstDraft
+        s.freshEmpty = false
+        s.record.cwd = rebind.targetCwd
+        s.record.lastActiveAt = activityClock.next()
+        rememberWorkspaceUsed(rebind.targetCwd)
+        if (rebind.stage == StoredPendingRebind.STAGE_APPLY_CONFIG &&
+            s.observing &&
+            s.view.connected &&
+            !s.view.loading &&
+            s.connectJob?.isActive != true &&
+            isWorkspaceConfirmedForSend(s.record)
+        ) {
+            publish(s.record.id)
+            return
+        }
+        startObservation(s)
+        publish(s.record.id)
+    }
+    private suspend fun preparePendingRebindBeforeConnect(s: Live) {
+        val rebind = s.record.pendingRebind ?: return
+        s.record.cwd = rebind.targetCwd
+        if (rebind.stage != StoredPendingRebind.STAGE_DESTROY_OLD) {
+            s.connectTargetCwd = rebind.targetCwd
+            return
+        }
+        if (s.record.creationUnknown) {
+            s.rebindPaused = true
+            error(tr("上次创建结果尚未确认，不能切换目录重建；输入已保留，请先重连核对", "Previous session creation is unconfirmed; cannot rebind workspace (input preserved). Reconnect to verify."))
+        }
         val oldCli = s.record.cli
         val oldEnv = s.record.environment
         val oldSessionId = s.record.id
         val oldEndpoint = s.endpoint ?: s.nativeCli?.endpoint
-        s.record.threadId = null
-        s.record.creationUnknown = false
-        s.record.requireLoaded = false
-        s.record.needsName = s.record.externalSocket == null
-        s.rolloutPath = null
-        if (oldCli == "Antigravity" && s.record.nativeProtocol == "antigravity-agy-acp" && captured.permission.isNotBlank() && captured.permission != "plan") {
-            s.record.initialPermission = captured.permission
-        }
-        if (oldCli == "DeepSeek Harness" && captured.preset.isNotBlank()) {
-            s.record.initialPreset = captured.preset
-        }
-        s.pendingWorkspaceConfig = captured
-        s.firstSendPending = true
-        s.freshEmpty = false
-        s.record.lastActiveAt = activityClock.next()
-        rememberWorkspaceUsed(s.record.cwd)
-        startObservation(s, beforeConnect = {
+        val oldThreadId = rebind.previousThreadId ?: s.record.threadId
+        val oldBoundCwd = rebind.previousBoundCwd ?: s.record.boundCwd
+        val oldRequireLoaded = s.record.requireLoaded
+        val oldNeedsName = s.record.needsName
+        val oldRolloutPath = s.rolloutPath
+        val oldInitialPermission = s.record.initialPermission
+        val oldInitialPreset = s.record.initialPreset
+        val oldConnectTargetCwd = s.connectTargetCwd
+        try {
             if (oldCli in CliCatalog.bridged) {
                 withContext(ioDispatcher) {
-                    runCatching { runtime.destroyBridgedSessionIfRunning(oldCli, oldEnv, oldSessionId, oldEndpoint, deleteState = true) }
+                    runtime.destroyBridgedSessionIfRunning(
+                        oldCli,
+                        oldEnv,
+                        oldSessionId,
+                        oldEndpoint,
+                        deleteState = true,
+                        requireConfirmed = true,
+                        expectedThreadId = oldThreadId,
+                        expectedCwd = oldBoundCwd ?: oldConnectTargetCwd,
+                    )
                 }
             }
+            s.record.threadId = null
+            s.record.boundCwd = null
+            s.record.requireLoaded = false
+            s.record.needsName = s.record.externalSocket == null
+            s.rolloutPath = null
+            s.connectTargetCwd = rebind.targetCwd
+            if (oldCli == "Antigravity" && s.record.nativeProtocol == "antigravity-agy-acp" && rebind.permission.isNotBlank() && rebind.permission != "plan") {
+                s.record.initialPermission = rebind.permission
+            }
+            if (oldCli == "DeepSeek Harness" && rebind.preset.isNotBlank()) {
+                s.record.initialPreset = rebind.preset
+            }
+            s.record.pendingRebind = rebind.copy(stage = StoredPendingRebind.STAGE_CONNECT_NEW)
             persist()
-        })
-        publish(s.record.id)
-    }
-    private suspend fun applyPendingWorkspaceConfig(s: Live, config: PendingWorkspaceConfig) {
-        try {
-            when {
-                s.record.cli in CliCatalog.bridged -> {
-                    val native = s.nativeCli ?: return
-                    val body = JSONObject()
-                    if (config.model.isNotBlank() && (config.model != s.record.model || config.effort != s.record.effort)) {
-                        body.put("model", config.model)
-                        body.put("effort", config.effort)
-                    }
-                    if (config.speed.isNotBlank() && config.speed != s.view.speed) {
-                        body.put("speed", config.speed)
-                    }
-                    if (s.view.planModeSupported && config.planMode != s.view.planMode) {
-                        body.put("planMode", config.planMode)
-                    }
-                    if (config.preset.isNotBlank() && config.preset != s.view.preset && s.view.presetChangeable) {
-                        body.put("preset", config.preset)
-                    }
-                    if (config.permissionGroups.isEmpty()) {
-                        if (config.permission.isNotBlank() && config.permission != s.view.permission && s.view.permissions.any { it.id == config.permission }) {
-                            body.put("permission", config.permission)
-                        }
-                    }
-                    if (body.length() > 0) native.applyInitialConfig(body)
-                    for ((configId, value) in config.permissionGroups) {
-                        val valid = s.view.permissions.any { it.configId == configId && it.id == value }
-                        val already = s.view.permissions.any { it.configId == configId && it.id == value && io.github.modao7067.luma.gui.ui.isPermissionSelected(it, s.view.permission) }
-                        if (valid && !already) {
-                            native.applyInitialConfig(obj("permission" to value, "permissionConfigId" to configId))
-                        }
-                    }
-                }
-                s.record.cli == "OpenCode" -> {
-                    s.openCode?.applyInitialConfig(config.model, config.effort, config.permission)
-                }
-                else -> {
-                    val rpc = s.rpc ?: return
-                    val threadId = s.record.threadId ?: return
-                    val params = JSONObject()
-                    val activeModel = config.model.takeIf { id -> id.isNotBlank() && s.models.any { it.id == id } } ?: s.record.model
-                    val modelOption = s.models.firstOrNull { it.id == activeModel }
-                    val validEffort = config.effort.takeIf { it.isNotEmpty() && modelOption?.efforts?.contains(it) == true }.orEmpty()
-                    if (activeModel.isNotBlank() && (activeModel != s.record.model || validEffort != s.record.effort)) {
-                        params.put("model", activeModel)
-                        if (validEffort.isNotEmpty()) params.put("effort", validEffort)
-                    }
-                    if (config.speed.isNotBlank() && config.speed != s.view.speed && modelOption?.speeds?.any { it.id == config.speed } == true) {
-                        params.put("serviceTier", if (config.speed == "default") JSONObject.NULL else config.speed)
-                    }
-                    if (config.permission.isNotBlank() && config.permission != s.view.permission && s.view.permissions.any { it.id == config.permission }) {
-                        params.put("permissions", config.permission)
-                    }
-                    if (s.view.planModeSupported && config.planMode != s.view.planMode && activeModel.isNotBlank()) {
-                        params.put("collaborationMode", codexCollaborationMode(if (config.planMode) "plan" else "default", activeModel, validEffort))
-                    }
-                    if (params.length() > 0) {
-                        val waiter = CompletableDeferred<JSONObject>()
-                        s.settingsWaiter = waiter
-                        s.settingsExpected = params
-                        try {
-                            rpc.request("thread/settings/update", JSONObject(params.toString()).put("threadId", threadId))
-                            withTimeoutOrNull(5000) { waiter.await() }
-                        } finally {
-                            if (s.settingsWaiter === waiter) {
-                                s.settingsWaiter = null
-                                s.settingsExpected = null
-                            }
-                        }
-                    }
-                }
-            }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            s.record.threadId = oldThreadId
+            s.record.boundCwd = oldBoundCwd
+            s.record.requireLoaded = oldRequireLoaded
+            s.record.needsName = oldNeedsName
+            s.rolloutPath = oldRolloutPath
+            s.record.initialPermission = oldInitialPermission
+            s.record.initialPreset = oldInitialPreset
+            s.connectTargetCwd = oldConnectTargetCwd
+            s.firstSendPending = false
+            if (e is NativeCliRuntimePolicy.CarrierUpdateRequired) {
+                s.view = s.view.copy(cliServiceUpdateRequired = true)
+            }
+            if (s.record.submissions.none(SubmissionLedger::isLocal)) {
+                s.record.pendingRebind = null
+                runCatching { persist() }
+            } else {
+                s.record.pendingRebind = rebind
+                s.rebindPaused = true
+                s.rebindAwaitingCarrierUpdate = e is NativeCliRuntimePolicy.CarrierUpdateRequired
+                runCatching { persist() }
+            }
+            throw e
+        }
+    }
+    private suspend fun applyPendingWorkspaceConfig(s: Live, config: StoredPendingRebind) {
+        when {
+            s.record.cli in CliCatalog.bridged -> {
+                val native = s.nativeCli ?: error(tr("CLI 连接尚未就绪，输入已保留", "CLI connection is not ready; input preserved"))
+                val body = JSONObject()
+                if (config.model.isNotBlank() && (config.model != s.record.model || config.effort != s.record.effort)) {
+                    body.put("model", config.model)
+                    body.put("effort", config.effort)
+                }
+                if (config.speed.isNotBlank() && config.speed != s.view.speed) {
+                    body.put("speed", config.speed)
+                }
+                if (config.planMode != s.view.planMode) {
+                    if (config.planMode && !s.view.planModeSupported) {
+                        error(tr("目标工作目录不支持恢复 Plan 模式；输入已保留，请确认后再发送", "Target workspace does not support restoring Plan mode; input preserved"))
+                    }
+                    if (s.view.planModeSupported) {
+                        body.put("planMode", config.planMode)
+                    }
+                }
+                if (config.preset.isNotBlank() && config.preset != s.view.preset) {
+                    check(s.view.presetChangeable && s.view.presets.any { it.id == config.preset }) {
+                        tr(
+                            "目标工作目录无法恢复原 Agent 预设（${config.preset}），当前为 ${s.view.preset.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Target workspace cannot restore agent preset (${config.preset}); currently ${s.view.preset.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                    body.put("preset", config.preset)
+                }
+                if (config.permissionGroups.isEmpty() && config.permission.isNotBlank() && config.permission != s.view.permission) {
+                    check(s.view.permissions.any { it.id == config.permission }) {
+                        tr(
+                            "目标工作目录未提供原权限模式（${config.permission}），当前为 ${s.view.permission.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Target workspace does not provide permission mode (${config.permission}); currently ${s.view.permission.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                    body.put("permission", config.permission)
+                }
+                if (body.length() > 0) native.applyInitialConfig(body)
+                for ((configId, value) in config.permissionGroups) {
+                    check(s.view.permissions.any { it.configId == configId && it.id == value }) {
+                        tr(
+                            "目标工作目录未提供原权限模式组（$configId=$value）；输入已保留，请确认后再发送",
+                            "Target workspace does not provide permission group ($configId=$value); input preserved",
+                        )
+                    }
+                    val already = s.view.permissions.any { it.configId == configId && it.id == value && io.github.modao7067.luma.gui.ui.isPermissionSelected(it, s.view.permission) }
+                    if (!already) {
+                        native.applyInitialConfig(obj("permission" to value, "permissionConfigId" to configId))
+                    }
+                }
+                if (config.planMode) {
+                    check(s.view.planMode) { tr("未能确认 Plan 模式已生效；输入已保留，请确认后再发送", "Could not confirm Plan mode is active; input preserved") }
+                }
+                if (config.preset.isNotBlank()) {
+                    check(s.view.preset == config.preset) {
+                        tr(
+                            "未能确认目标 Agent 预设（${config.preset}），当前为 ${s.view.preset.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Could not confirm target agent preset (${config.preset}); currently ${s.view.preset.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                }
+                if (config.permissionGroups.isEmpty() && config.permission.isNotBlank()) {
+                    check(s.view.permission == config.permission) {
+                        tr(
+                            "未能确认目标权限模式（${config.permission}），当前为 ${s.view.permission.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Could not confirm permission mode (${config.permission}); currently ${s.view.permission.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                }
+                for ((configId, value) in config.permissionGroups) {
+                    check(s.view.permissions.any { it.configId == configId && it.id == value && io.github.modao7067.luma.gui.ui.isPermissionSelected(it, s.view.permission) }) {
+                        tr(
+                            "未能确认目标权限模式组（$configId=$value）；输入已保留，请确认后再发送",
+                            "Could not confirm permission group ($configId=$value); input preserved",
+                        )
+                    }
+                }
+            }
+            s.record.cli == "OpenCode" -> {
+                val oc = s.openCode ?: error(tr("OpenCode 连接尚未就绪，输入已保留", "OpenCode connection is not ready; input preserved"))
+                oc.applyInitialConfig(config.model, config.effort, config.permission)
+            }
+            else -> {
+                val rpc = s.rpc ?: error(tr("Codex 连接尚未就绪，输入已保留", "Codex connection is not ready; input preserved"))
+                val threadId = s.record.threadId ?: error(tr("Codex 会话尚未建立，输入已保留", "Codex thread is not created yet; input preserved"))
+                val params = JSONObject()
+                val activeModel = config.model.takeIf { id -> id.isNotBlank() && s.models.any { it.id == id } } ?: s.record.model
+                val modelOption = s.models.firstOrNull { it.id == activeModel }
+                val validEffort = config.effort.takeIf { it.isNotEmpty() && modelOption?.efforts?.contains(it) == true }.orEmpty()
+                if (activeModel.isNotBlank() && (activeModel != s.record.model || validEffort != s.record.effort)) {
+                    params.put("model", activeModel)
+                    if (validEffort.isNotEmpty()) params.put("effort", validEffort)
+                }
+                if (config.speed.isNotBlank() && config.speed != s.view.speed && modelOption?.speeds?.any { it.id == config.speed } == true) {
+                    params.put("serviceTier", if (config.speed == "default") JSONObject.NULL else config.speed)
+                }
+                if (config.permission.isNotBlank() && config.permission != s.view.permission) {
+                    check(s.view.permissions.any { it.id == config.permission }) {
+                        tr(
+                            "目标工作目录未提供原权限配置（${config.permission}），当前为 ${s.view.permission.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Target workspace does not provide permission profile (${config.permission}); currently ${s.view.permission.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                    params.put("permissions", config.permission)
+                }
+                if (config.planMode != s.view.planMode) {
+                    if (config.planMode) {
+                        check(s.view.planModeSupported && activeModel.isNotBlank()) {
+                            tr("当前会话不支持恢复 Plan 模式；输入已保留，请确认后再发送", "Session does not support restoring Plan mode; input preserved")
+                        }
+                    }
+                    if (s.view.planModeSupported && activeModel.isNotBlank()) {
+                        params.put("collaborationMode", codexCollaborationMode(if (config.planMode) "plan" else "default", activeModel, validEffort))
+                    }
+                }
+                if (params.length() > 0) {
+                    val waiter = CompletableDeferred<JSONObject>()
+                    s.settingsWaiter = waiter
+                    s.settingsExpected = params
+                    try {
+                        rpc.request("thread/settings/update", JSONObject(params.toString()).put("threadId", threadId))
+                        val confirmed = withTimeoutOrNull(5000) { waiter.await() }
+                        check(confirmed != null) {
+                            tr("恢复会话设置超时未收到确认；输入已保留，请核对当前权限/模式后再发送", "Timed out waiting for session settings confirmation; input preserved—verify permission/mode before sending")
+                        }
+                    } finally {
+                        if (s.settingsWaiter === waiter) {
+                            s.settingsWaiter = null
+                            s.settingsExpected = null
+                        }
+                    }
+                }
+                if (config.permission.isNotBlank()) {
+                    check(s.view.permission == config.permission) {
+                        tr(
+                            "未能确认目标权限配置（${config.permission}），当前为 ${s.view.permission.ifBlank { "默认" }}；输入已保留，请确认后再发送",
+                            "Could not confirm permission profile (${config.permission}); currently ${s.view.permission.ifBlank { "default" }}. Input preserved",
+                        )
+                    }
+                }
+                if (config.planMode) {
+                    check(s.view.planMode) {
+                        tr("未能确认 Plan 模式已生效；输入已保留，请确认后再发送", "Could not confirm Plan mode is active; input preserved")
+                    }
+                }
+            }
         }
     }
     private fun openFiles(path: String, picking: Boolean, pickingDirectory: Boolean = false) {

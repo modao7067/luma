@@ -16,8 +16,8 @@ object MediaProjection {
     }
     private val rejectedProjectedSchemes = setOf("content:", "android.resource:")
     internal fun isAllowedProjectedSource(source: String): Boolean {
-        val lower = source.trim().lowercase(java.util.Locale.ROOT)
-        return rejectedProjectedSchemes.none { lower.startsWith(it) }
+        val start = source.indexOfFirst { !it.isWhitespace() }
+        return start < 0 || rejectedProjectedSchemes.none { source.startsWith(it, start, ignoreCase = true) }
     }
     private fun block(b: JSONObject): List<MediaResource> {
         val type = b.optString("type")
@@ -59,7 +59,7 @@ object MediaProjection {
     }
     fun codex(item: JSONObject): List<MediaResource> = when (item.optString("type")) {
         "userMessage" -> blocks(item.opt("content"))
-        "imageView" -> blocks(item)
+        "imageView" -> blocks(item).map { it.copy(inspectionId = item.optString("id")) }
         "dynamicToolCall" -> blocks(item.opt("contentItems"))
         "mcpToolCall" -> item.optJSONObject("result")?.optJSONArray("content")?.objects().orEmpty().flatMap { block ->
             val resources = blocks(block)
@@ -131,7 +131,10 @@ fun ConversationItem.withMediaContext(sessionId: String, cwd: String, nativeThre
     val combined = if (images.isEmpty()) {
         media
     } else {
-        val extra = images.filter { MediaProjection.isAllowedProjectedSource(it) }.filterNot { image -> media.any { it.source == image } }.map { MediaResource(it, mimeType = "image/*") }
+        val existing = media.mapTo(HashSet()) { it.source }
+        val extra = images.mapNotNull { image ->
+            if (existing.add(image) && MediaProjection.isAllowedProjectedSource(image)) MediaResource(image, mimeType = "image/*") else null
+        }
         if (extra.isEmpty()) media else media + extra
     }
     val mapped = combined.map {

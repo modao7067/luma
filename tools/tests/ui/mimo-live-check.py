@@ -16,12 +16,19 @@ import time
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+DEFAULT_BASE_URL = os.environ.get("LUMA_LIVE_OPENAI_URL", "https://api.example.invalid")
+DEFAULT_MODEL = os.environ.get("LUMA_LIVE_MODEL", "sample-model")
 
-def opencode_config():
-    return {"model": "luma-mimo/mimo-v2.6-flash", "providers": {"luma-mimo": {
-        "name": "Official Xiaomi MiMo", "package": "@opencode/ai/providers/openai-compatible",
-        "settings": {"baseURL": "https://api.xiaomimimo.com/v1", "apiKey": "{env:LUMA_MIMO_API_KEY}"},
-        "models": {"mimo-v2.6-flash": {"name": "MiMo V2.6 Flash", "compatibility": {"reasoningField": "reasoning_content"},
+def opencode_model_id(model=None):
+    return "luma-live/" + (model or DEFAULT_MODEL)
+
+def opencode_config(base_url=None, model=None):
+    url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+    chosen = model or DEFAULT_MODEL
+    return {"model": opencode_model_id(chosen), "providers": {"luma-live": {
+        "name": "Configured OpenAI-compatible Provider", "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": url + "/v1", "apiKey": "{env:LUMA_LIVE_API_KEY}"},
+        "models": {chosen: {"name": chosen, "compatibility": {"reasoningField": "reasoning_content"},
             "capabilities": {"tools": True, "input": ["text"], "output": ["text"], "temperature": False},
             "limit": {"context": 1048576, "output": 1024},
             "variants": [{"id": "non-thinking", "body": {"thinking": {"type": "disabled"}}}]}}}}}
@@ -50,9 +57,23 @@ def stop(process):
         if live_group_members(process.pid): os.killpg(process.pid, signal.SIGKILL)
     process.wait(timeout=8)
 
+def build_test_env(evidence, model, java_home=None):
+    chosen = model or DEFAULT_MODEL
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/root",
+        "JAVA_HOME": java_home or toolenv.JAVA_HOME,
+        "LANG": "C.UTF-8",
+        "LUMA_LIVE_EVIDENCE": str(evidence),
+        "LUMA_LIVE_MODEL": chosen,
+        "LUMA_LIVE_OPENCODE_MODEL": opencode_model_id(chosen),
+    }
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--key-file", required=True, type=pathlib.Path)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--evidence", type=pathlib.Path, default=ROOT / "artifacts/test-runs/mimo-live")
     parser.add_argument("--only", choices=["both", "codex", "opencode"], default="both")
     parser.add_argument("--test-method")
@@ -96,7 +117,7 @@ def main():
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "LANG": "C.UTF-8", "TERM": "xterm-256color",
                "XDG_DATA_HOME": str(home / "data"), "XDG_CONFIG_HOME": str(home / "config"),
                "XDG_CACHE_HOME": str(home / "cache"), "XDG_STATE_HOME": str(home / "state"),
-               "LUMA_MIMO_API_KEY": key}
+               "LUMA_LIVE_API_KEY": key}
         return home, work, env
 
     def launch(name, argv, work, env):
@@ -124,8 +145,7 @@ def main():
                 time.sleep(0.1)
         raise TimeoutError("Isolated CLI startup timeout")
 
-    test_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "JAVA_HOME": toolenv.JAVA_HOME,
-                "LANG": "C.UTF-8", "LUMA_LIVE_EVIDENCE": str(args.evidence)}
+    test_env = build_test_env(args.evidence, args.model)
     def watch_restart(name, start):
         control = run / (name + "-control")
         control.mkdir()
@@ -147,21 +167,21 @@ def main():
             codex_home = home / "codex"
             codex_home.mkdir()
             env["CODEX_HOME"] = str(codex_home)
-            config_text = '''model="mimo-v2.6-flash"
-model_provider="luma_mimo"
+            config_text = f'''model="{args.model}"
+model_provider="luma_live"
 web_search="disabled"
-[model_providers.luma_mimo]
-name="Official Xiaomi MiMo"
-base_url="https://api.xiaomimimo.com/v1"
+[model_providers.luma_live]
+name="Configured OpenAI-compatible Provider"
+base_url="{args.base_url.rstrip("/")}/v1"
 wire_api="responses"
-env_key="LUMA_MIMO_API_KEY"
+env_key="LUMA_LIVE_API_KEY"
 requires_openai_auth=false
 supports_websockets=false
 request_max_retries=0
 stream_max_retries=0
 [shell_environment_policy]
 inherit="none"
-exclude=["LUMA_MIMO_API_KEY"]
+exclude=["LUMA_LIVE_API_KEY"]
 '''+ f'''[shell_environment_policy.set]
 HOME="{args.codex_native_home or home}"
 PATH="/usr/local/bin:/usr/bin:/bin"
@@ -182,7 +202,7 @@ PATH="/usr/local/bin:/usr/bin:/bin"
                 test_env["LUMA_LIVE_CODEX_HOST_WORK"] = args.codex_host_work
         if args.only in ("both", "opencode"):
             home, work, env = native_env("opencode")
-            config = opencode_config()
+            config = opencode_config(args.base_url, args.model)
             if args.opencode_launch_config:
                 args.opencode_launch_config.write_text(json.dumps(config))
             env.update(OPENCODE_PASSWORD=password, OPENCODE_CONFIG_CONTENT=json.dumps(config))

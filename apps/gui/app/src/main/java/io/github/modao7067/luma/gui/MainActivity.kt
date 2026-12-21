@@ -29,6 +29,10 @@ class MainActivity : ComponentActivity() {
         )
         window.isStatusBarContrastEnforced = false
         window.isNavigationBarContrastEnforced = false
+        val explicitSessionId = if (savedInstanceState == null) intent.getStringExtra("sessionId") else null
+        if (savedInstanceState == null && explicitSessionId == null) {
+            (application as LumaApplication).armUiStartupRestore()
+        }
         setContent {
             val app = application as LumaApplication
             CompositionLocalProvider(LocalAgentBrowser provides app.browser) {
@@ -37,9 +41,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (savedInstanceState == null) {
-            intent.getStringExtra("sessionId")?.let(sessions::openSession)
-        }
+        explicitSessionId?.let(sessions::openSession)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41)
         }

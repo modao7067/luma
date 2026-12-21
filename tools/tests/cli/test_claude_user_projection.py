@@ -15,9 +15,9 @@ from luma_cli.claude_history import _build_conversation_chain
 from luma_cli.transport import Peer
 
 NATIVE = '11111111-1111-4111-8111-111111111111'
-NOTIFICATION = ('<task-notification>\n<task-id>bmt6sor2r</task-id>\n'
-                '<summary>Monitor event: "8个审计子代理每4分钟心跳"</summary>\n'
-                '<event>audit-heartbeat elapsed=4m</event>\n</task-notification>')
+NOTIFICATION = ('<task-notification>\n<task-id>task-sample-1</task-id>\n'
+                '<summary>Monitor event: "Periodic monitor heartbeat"</summary>\n'
+                '<event>monitor-heartbeat elapsed=1m</event>\n</task-notification>')
 
 def session():
     s = ClaudeSession({'cli': 'Claude Code', 'cwd': '/tmp', 'nativeId': NATIVE,

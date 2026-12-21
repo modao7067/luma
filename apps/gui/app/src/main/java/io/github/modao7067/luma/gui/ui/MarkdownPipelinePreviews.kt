@@ -45,19 +45,19 @@ private val nestedDocumentFixture = buildString {
     appendLine("## 1. 背景与现状")
     appendLine("工作目录：`/workspace/project`")
     appendLine()
-    appendLine("当前模型弹出菜单 `ModelMenu` 无条件固定渲染三行：`模型`、`思考强度`、`速度`：")
-    appendLine("- UI 入口：`apps/gui/app/src/main/java/io/github/modao7067/luma/gui/ui/ModelMenu.kt`（第 44–111 行）")
+    appendLine("当前视图组件 `SampleView` 无条件固定渲染三行：`模型`、`思考强度`、`速度`：")
+    appendLine("- UI 入口：`src/ui/SampleView.kt`（第 12–48 行）")
     appendLine("  ```kotlin")
     appendLine("  listOf(\"模型\" to (model?.label ?: view.summary.model),")
     appendLine("      \"思考强度\" to view.effort, \"速度\" to view.speed)")
     appendLine("  ```")
-    appendLine("- 数据契约：`CockpitContract.kt`")
+    appendLine("- 数据契约：`SampleState.kt`")
     appendLine("  - 第 9 行：`ModelOption(..., val speeds: List<RequestChoice> = emptyList())`")
     appendLine("  - 第 80 行：`SessionView(..., val speed: String = \"\")`")
-    appendLine("- 构建与覆盖安装流程：")
+    appendLine("- 构建与测试流程：")
     appendLine("  ```bash")
-    appendLine("  cd /workspace/project && ./luma assets check")
-    appendLine("  ./luma test-ui io.github.modao7067.luma.gui.ui.MenuDropdownOffscreenBenchmark")
+    appendLine("  cd /workspace/project && ./tool check")
+    appendLine("  ./tool test SampleSuite")
     appendLine("  ```")
     appendLine("```")
     appendLine()
@@ -69,15 +69,15 @@ private val nestedDocumentFixture = buildString {
 internal fun MarkdownPipelineFullPreview() = PipelineFrame(pipelineFixture, Int.MAX_VALUE)
 
 private val typesetEditorialFixture = """
-    ### 三、Luma 场景下最值得先想透的 4 个发散点
+    ### 三、窄屏排版需要验证的 4 个设计要点
 
-    相比 Telari（macOS 宽屏、静态文章），Luma 是**手机窄屏 + 流式生成 + 代码密集**，有几个特别有意思的设计空间：
+    相比桌面宽栏静态文章，移动端是**窄屏 + 流式生成 + 代码密集**场景，有几个值得注意的布局细节：
 
-    1. **窄屏下的「两端对齐悖论」与坏度熔断**
-       - 手机每行 20~24 字，进入嵌套列表后只有 17~19 字。强行每段都两端对齐，遇到代码密集段一定会丑（连宽屏的 Telari 都专门做了「高代码密度段落自动退回左对齐」）。
-       - 一个很爽的组合拳是「Knuth–Plass 全局平衡 + 自适应对齐」：正常文字段两端齐边；一旦某段算出的 `badness` 超过阈值（长代码/URL/窄列表），自动降级为平衡左对齐，既消灭孤词和锯齿阶梯，又绝不拉出大裂缝。
+    1. **窄屏下的两端对齐与坏度熔断**
+       - 手机每行 20~24 字，进入嵌套列表后只有 17~19 字。强行每段两端对齐，遇到代码密集段会拉出明显间距；高代码密度段落通常需要自动退回左对齐。
+       - 结合全局换行平衡与自适应对齐：普通文字段保持齐边；一旦段落计算出的 `badness` 超过阈值（长代码/URL/窄列表），自动降级为左对齐，减少孤词和过大字距。
     2. **行内代码与公式混排**
-       - 核心入口在 `apps/gui/app/src/main/java/io/github/modao7067/luma/gui/ui/NativeMarkdown.kt`，行内公式如 ${'$'}x_i + \frac{a}{b}$ 与正文基线对齐，同时 ~~删除线~~ 仍需双波浪号才生效。
+       - 示例入口在 `src/render/MarkdownView.kt`，行内公式如 ${'$'}x_i + \frac{a}{b}$ 与正文基线对齐，同时 ~~删除线~~ 仍需双波浪号才生效。
 """.trimIndent()
 
 @Preview(name = "Markdown Typeset · Dark", widthDp = 393, heightDp = 820)
