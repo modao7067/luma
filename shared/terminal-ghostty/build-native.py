@@ -18,7 +18,8 @@ parser.add_argument('--global-cache', type=Path)
 args = parser.parse_args()
 ORIGINAL = args.source.resolve()
 BUILD = args.build_dir.resolve()
-SRC = BUILD / 'ghostty-source'
+SRC = BUILD / f'ghostty-source-{GHOSTTY_COMMIT}'
+SRC_STAMP = BUILD / f'.ghostty-source-{GHOSTTY_COMMIT}.stamp'
 zig = args.zig.resolve()
 ndk = args.ndk.resolve()
 version = subprocess.check_output([str(zig), 'version'], text=True).strip()
@@ -26,11 +27,31 @@ if version != '0.17.0':
     parser.error('This adapter requires Zig 0.17.0, got ' + version)
 if not (ORIGINAL / 'src/lib_vt.zig').is_file():
     parser.error('Missing Ghostty source')
+
+
+def source_fingerprint(root):
+    h = hashlib.sha256()
+    h.update(f'{GHOSTTY_COMMIT}\0{root}\0'.encode())
+    for rel in ('build.zig', 'build.zig.zon', 'src/lib_vt.zig', 'src/terminal/c/main.zig'):
+        candidate = root / rel
+        if candidate.is_file():
+            h.update(rel.encode() + b'\0' + candidate.read_bytes() + b'\0')
+    return h.hexdigest()
+
+
 abi_hash = hashlib.sha256(f'{GHOSTTY_COMMIT}:v{VTD_PROTO_VERSION}.{VTD_PROTO_REV}:vt-1.1.0'.encode()).hexdigest()[:8]
 ABI_ID = f'{GHOSTTY_COMMIT}-{abi_hash}'
 BUILD.mkdir(parents=True, exist_ok=True)
-if not SRC.exists():
-    shutil.copytree(ORIGINAL, SRC, ignore=shutil.ignore_patterns('.zig-cache', 'zig-out', '.git', 'result', 'result-*'))
+expected_stamp = source_fingerprint(ORIGINAL)
+if not SRC.is_dir() or not SRC_STAMP.is_file() or SRC_STAMP.read_text().strip() != expected_stamp:
+    tmp_src = BUILD / f'.ghostty-source-{GHOSTTY_COMMIT}.{os.getpid()}.tmp'
+    if tmp_src.exists():
+        shutil.rmtree(tmp_src)
+    shutil.copytree(ORIGINAL, tmp_src, ignore=shutil.ignore_patterns('.zig-cache', 'zig-out', '.git', 'result', 'result-*'))
+    if SRC.exists():
+        shutil.rmtree(SRC)
+    os.replace(tmp_src, SRC)
+    SRC_STAMP.write_text(expected_stamp + '\n')
 shutil.copy2(HERE / 'zig/luma.zig', SRC / 'src/terminal/c/luma.zig')
 exports = {
     'checkpoint': 'luma_ghostty_checkpoint',
@@ -96,7 +117,7 @@ def needs_baseline_maker():
 
 
 def ensure_baseline_maker(env_map):
-    host_dir = BUILD / 'zig-host-baseline'
+    host_dir = BUILD / f'zig-host-baseline-{version}'
     fixed_lib = host_dir / 'lib'
     maker_bin = host_dir / 'maker'
     if not fixed_lib.is_dir():
@@ -174,7 +195,8 @@ def run_zig_build(target_triple, prefix_dir):
     subprocess.run(cmd, cwd=SRC, env=env, check=True)
 
 
-run_zig_build('aarch64-linux-android', BUILD / 'ghostty')
+android_prefix = BUILD / f'ghostty-{GHOSTTY_COMMIT}'
+run_zig_build('aarch64-linux-android', android_prefix)
 sysroots = list((ndk / 'toolchains/llvm/prebuilt').glob('*/sysroot'))
 if len(sysroots) != 1:
     parser.error('Expected one NDK sysroot')
@@ -196,12 +218,12 @@ subprocess.run([
     '-z', 'max-page-size=16384',
     '--libc', str(libc),
     f'-DLUMA_VTD_ABI_ID="{ABI_ID}"',
-    '-I', str(BUILD / 'ghostty/include'),
+    '-I', str(android_prefix / 'include'),
     '-I', str(sysroot / 'usr/include'),
     '-L', str(crt),
     '-femit-bin=' + str(out),
     str(HERE / 'jni/luma_vt_jni.c'),
-    str(BUILD / 'ghostty/lib/libghostty-vt.a'),
+    str(android_prefix / 'lib/libghostty-vt.a'),
 ], env=env, check=True)
 package = HERE / 'jniLibs/arm64-v8a/libluma_vt_jni.so'
 package.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +234,7 @@ print('Built and staged', package)
 
 vtd_src = REPO / 'backend/root/luma_vtd.c'
 if vtd_src.is_file():
-    vtd_prefix = BUILD / 'ghostty-musl'
+    vtd_prefix = BUILD / f'ghostty-musl-{GHOSTTY_COMMIT}'
     run_zig_build('aarch64-linux-musl', vtd_prefix)
     vtd_out = BUILD / 'out/libluma_vtd.so'
     subprocess.run([

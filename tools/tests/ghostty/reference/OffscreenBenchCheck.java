@@ -315,7 +315,7 @@ public final class OffscreenBenchCheck {
 
     static JSONObject runWorkload1CliStream() throws Exception {
         JSONObject res = new JSONObject();
-        String line = "2026-11-01 INFO [build] 编译通过 src/main.zig -> libluma_vt.so 中文✨e\u0301👨\u200d👩\u200d👧\u200d👦 \033[32mOK\033[0m\r\n";
+        String line = "2026-11-01 INFO [build] 编译通过 src/main.zig -> libsample_vt.so 中文✨e\u0301👨\u200d👩\u200d👧\u200d👦 \033[32mOK\033[0m\r\n";
         byte[] lineBytes = line.getBytes(StandardCharsets.UTF_8);
 
         for (int chunkSize : new int[]{512, 4096, 65536}) {
@@ -417,7 +417,7 @@ public final class OffscreenBenchCheck {
                 }
             }
             sb.append("\033[38;1H\033[48;2;48;54;65m\033[2K")
-              .append(String.format(Locale.ROOT, "\033[39;1H\033[38;2;240;244;248m> Ask Codex (step %03d): explain offscreen latency\033[K", f))
+              .append(String.format(Locale.ROOT, "\033[39;1H\033[38;2;240;244;248m> Prompt (step %03d): explain offscreen latency\033[K", f))
               .append("\033[40;1H\033[2K\033[0m\033[39;52H\033[?25h\033[?2026l");
             byte[] full = sb.toString().getBytes(StandardCharsets.UTF_8);
             int chunkSize = 512;

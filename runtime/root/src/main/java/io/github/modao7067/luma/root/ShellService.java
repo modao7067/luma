@@ -687,7 +687,9 @@ public final class ShellService extends Service {
                 applyVtdWindowMetadata(window,body);
                 if(listener!=null)listener.onSessionStateChanged(window.terminal);
             }else if(type==VtdBackend.FRAME_EXIT_EVT){
-                window.ready=false;window.alive=false;window.terminal.externalProcessExited(body.optInt("exit",-1));
+                int exitCode=body.optInt("exit",-1);
+                window.ready=false;window.alive=false;window.lastExitCode=exitCode;
+                window.terminal.externalProcessExited(exitCode);
                 if(managedWorkspace()&&dedicated(window))closeSession(window.terminal,()->{if(listener!=null)listener.onWindowsChanged();});
             }else if(type==VtdBackend.FRAME_CLOSED){
                 completeClose(window);
@@ -709,14 +711,29 @@ public final class ShellService extends Service {
         int serverCols,serverRows,serverCw,serverCh;
         int attachGen;
         int vtdResnapFailures;
+        int lastExitCode;
         boolean pendingResizeAfterHydration;
+        boolean allowExitedFinalResnap;
+        boolean exitedFinalResnapConsumed;
         int serverScrollBack=-1;
         int pendingScrollBack;
         int lastSentScrollBack=-1;
         boolean hasLocalScroll;
         final Runnable scrollSyncTask=this::flushScrollState;
         final Runnable vtdResnapTask=this::runVtdResnapshot;
-        private void runVtdResnapshot(){if(!detached&&alive&&!ready&&!opening&&windows.get(id)==RemoteWindow.this&&isVtdEndpointConnected())attach();}
+        private boolean canResnapshotExitedWindow(){
+            return engineKind==ENGINE_V4&&!detached&&!(managedWorkspace()&&dedicated(this))
+                &&windows.get(id)==RemoteWindow.this&&isVtdEndpointConnected();
+        }
+        private void runVtdResnapshot(){
+            if(detached||ready||opening||windows.get(id)!=RemoteWindow.this||!isVtdEndpointConnected())return;
+            if(!alive){
+                if(!allowExitedFinalResnap||exitedFinalResnapConsumed||!canResnapshotExitedWindow())return;
+                exitedFinalResnapConsumed=true;
+                allowExitedFinalResnap=false;
+            }
+            attach();
+        }
         VtdBackend.Attachment vtdAttachment;
         TerminalModeStore modeStore;
         final Handler repaintHandler=new Handler(Looper.getMainLooper());
@@ -800,6 +817,12 @@ public final class ShellService extends Service {
         boolean needsVtdAttach(){
             return engineKind==ENGINE_V4&&(!ready||vtdAttachment==null||!vtdAttachment.isAlive());
         }
+        private void cancelEmulatorHydration(){
+            TerminalEmulator emu=terminal==null?null:terminal.getEmulator();
+            if(emu instanceof io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator){
+                ((io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator)emu).cancelSnapshotHydration();
+            }
+        }
         void invalidateVtdAttachment(){
             if(engineKind!=ENGINE_V4)return;
             repaintHandler.removeCallbacks(vtdResnapTask);
@@ -807,17 +830,20 @@ public final class ShellService extends Service {
             opening=false;
             ready=false;
             pendingResizeAfterHydration=false;
-            if(vtdAttachment!=null){vtdAttachment.close();vtdAttachment=null;}
-            TerminalEmulator emu=terminal==null?null:terminal.getEmulator();
-            if(emu instanceof io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator){
-                ((io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator)emu).cancelSnapshotHydration();
-            }
+            cancelEmulatorHydration();
+            if(vtdAttachment!=null){vtdAttachment.releaseUiPipe();vtdAttachment.close();vtdAttachment=null;}
         }
         private void scheduleVtdResnapshot(int expectedGen,String reason){
             if(detached||expectedGen!=attachGen||engineKind!=ENGINE_V4)return;
             android.util.Log.i("UbuntuGlass","VTD resnapshot id="+id+" reason="+reason);
             invalidateVtdAttachment();
-            if(!alive||!isVtdEndpointConnected())return;
+            if(!isVtdEndpointConnected())return;
+            if(!alive){
+                if(exitedFinalResnapConsumed||!canResnapshotExitedWindow())return;
+                allowExitedFinalResnap=true;
+            }else if(!exitedFinalResnapConsumed){
+                allowExitedFinalResnap=true;
+            }
             boolean failure="ready_failed".equals(reason)||"decode_error".equals(reason)
                 ||"compat_snapshot_failed".equals(reason)||"compat_emulator_unavailable".equals(reason)
                 ||"emulator_unavailable".equals(reason)||"stream_error".equals(reason);
@@ -837,7 +863,8 @@ public final class ShellService extends Service {
             if(!started||!created||opening||detached||vtdBackend==null)return;
             if(ready&&vtdAttachment!=null&&vtdAttachment.isAlive())return;
             repaintHandler.removeCallbacks(vtdResnapTask);
-            if(vtdAttachment!=null){vtdAttachment.close();vtdAttachment=null;}
+            cancelEmulatorHydration();
+            if(vtdAttachment!=null){vtdAttachment.releaseUiPipe();vtdAttachment.close();vtdAttachment=null;}
             ready=false;
             opening=true;
             pendingResizeAfterHydration=false;
@@ -859,21 +886,21 @@ public final class ShellService extends Service {
                     io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator gEmu=(io.github.modao7067.luma.ghostty.GhosttyTerminalEmulator)emu;
                     int restoreScroll=resolveRestoreScroll(meta);
                     boolean ok=gEmu.applyServerSnapshotReady(snapPipe,serverCols,serverRows,serverCw,serverCh,restoreScroll,
-                        ()->{att.releaseUiPipe();scheduleVtdResnapshot(gen,"history_dropped");},
+                        ()->scheduleVtdResnapshot(gen,"history_dropped"),
                         ()->{
-                            att.releaseUiPipe();
                             if(!detached&&gen==attachGen&&ready&&pendingResizeAfterHydration){
                                 pendingResizeAfterHydration=false;
                                 if(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)att.sendResize(cols,rows,cw,ch);
                             }
                         },
-                        ()->{att.releaseUiPipe();scheduleVtdResnapshot(gen,"decode_error");});
+                        ()->scheduleVtdResnapshot(gen,"decode_error"),
+                        att::releaseUiPipe);
                     if(!ok){att.releaseUiPipe();scheduleVtdResnapshot(gen,"ready_failed");return;}
                     applyVtdWindowMetadata(RemoteWindow.this,meta);
                     rememberEngine(id,TerminalEngines.GHOSTTY);
                     terminal.bindManagedTransport(meta.optInt("pid",1),new TerminalSession.ManagedTransport(){
                         public boolean write(byte[] data,int offset,int count){return att.sendInput(data,offset,count);}
-                        public void close(){att.close();}
+                        public void close(){if(vtdAttachment==att)cancelEmulatorHydration();att.releaseUiPipe();att.close();}
                     });
                     ready=alive;
                     if(ready&&(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)){
@@ -884,7 +911,16 @@ public final class ShellService extends Service {
                             att.sendResize(cols,rows,cw,ch);
                         }
                     }
-                    if(!alive)terminal.externalProcessExited(meta.optInt("exit",0));
+                    if(alive){
+                        exitedFinalResnapConsumed=false;
+                        allowExitedFinalResnap=false;
+                    }else{
+                        exitedFinalResnapConsumed=true;
+                        allowExitedFinalResnap=false;
+                        int exitCode=meta.optInt("exit",lastExitCode);
+                        lastExitCode=exitCode;
+                        terminal.externalProcessExited(exitCode);
+                    }
                     if(listener!=null)listener.onSessionStateChanged(terminal);
                 }
                 public void onSnapshotChunk(){
@@ -932,7 +968,16 @@ public final class ShellService extends Service {
                         att.sendResize(cols,rows,cw,ch);
                     }
                     if(hasLocalScroll&&pendingScrollBack!=lastSentScrollBack)flushScrollState();
-                    if(!alive)terminal.externalProcessExited(meta.optInt("exit",0));
+                    if(alive){
+                        exitedFinalResnapConsumed=false;
+                        allowExitedFinalResnap=false;
+                    }else{
+                        exitedFinalResnapConsumed=true;
+                        allowExitedFinalResnap=false;
+                        int exitCode=meta.optInt("exit",lastExitCode);
+                        lastExitCode=exitCode;
+                        terminal.externalProcessExited(exitCode);
+                    }
                     if(listener!=null)listener.onSessionStateChanged(terminal);
                 }
                 public void onBytes(int evtGen,byte[] data){
@@ -960,16 +1005,24 @@ public final class ShellService extends Service {
                 }
                 public void onExit(int evtGen,int exitCode){
                     if(detached||evtGen!=attachGen)return;
-                    ready=false;alive=false;
+                    ready=false;alive=false;lastExitCode=exitCode;
                     terminal.externalProcessExited(exitCode);
                 }
                 public void onResnapshotNeeded(int evtGen,String reason){
                     scheduleVtdResnapshot(evtGen,reason);
                 }
+                public void onInputRejected(int evtGen,String message){
+                    if(detached||evtGen!=attachGen)return;
+                    String display=(message==null||message.isEmpty())
+                        ?com.termux.terminal.LumaLang.tr("终端输入缓冲区已满，本次输入未写入","Terminal input buffer is full; input was not written")
+                        :message;
+                    if(listener!=null)listener.onBackendError(display);
+                }
                 public void onError(int evtGen,String message){
                     if(detached||evtGen!=attachGen)return;
                     opening=false;ready=false;
-                    if(vtdAttachment!=null){vtdAttachment.close();vtdAttachment=null;}
+                    cancelEmulatorHydration();
+                    if(vtdAttachment!=null){vtdAttachment.releaseUiPipe();vtdAttachment.close();vtdAttachment=null;}
                     if(alive&&isVtdEndpointConnected())scheduleVtdResnapshot(evtGen,"stream_error");
                     else if(listener!=null)listener.onBackendError(message);
                 }
@@ -1105,7 +1158,8 @@ public final class ShellService extends Service {
             repaintHandler.removeCallbacks(vtdResnapTask);
             repaint.cancel();detached=true;ready=false;
             attachGen++;
-            if(vtdAttachment!=null){vtdAttachment.close();vtdAttachment=null;}
+            cancelEmulatorHydration();
+            if(vtdAttachment!=null){vtdAttachment.releaseUiPipe();vtdAttachment.close();vtdAttachment=null;}
             if(terminal.getEmulator()!=null)terminal.getEmulator().setModeChangeListener(null);
             if(modeStore!=null)modeStore.close();
         }

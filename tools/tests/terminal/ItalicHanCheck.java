@@ -56,12 +56,12 @@ public final class ItalicHanCheck {
             Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap").invoke(null);
             AssetManager am=AssetManager.class.getDeclaredConstructor().newInstance();AssetManager.class.getMethod("addAssetPath",String.class).invoke(am,args[0]);BundledTerminalFonts.initialize(am);
             for(int size:new int[]{18,28,40}){
-                scene("拿到主设备先定尺寸申请成为","3",size,"screenshot Han italic");
-                scene("先定尺寸，再 fork 中文 ABC","1;3",size,"bold italic mixed");
-                scene("申请成为控制终端","3;4;9",size,"italic underline/strike");
+                scene("中文斜体字形与背景对齐测试","3",size,"han italic");
+                scene("粗斜体混合渲染示例 ABC","1;3",size,"bold italic mixed");
+                scene("中文斜体下划线删除线","3;4;9",size,"italic underline/strike");
                 scene("普通中文与 English","0",size,"upright control");
                 scene("Italic English only","3",size,"Latin control");
-                scene("拿到主设备先定尺寸","3",size,"Han italic cursor/selection",true);
+                scene("中文斜体光标选区","3",size,"Han italic cursor/selection",true);
             }
             System.out.println("ALL PASS "+checks+" checks: italic Han ink, software/GPU/cache and controls");
         }catch(Throwable e){e.printStackTrace(System.out);System.out.flush();System.exit(1);}

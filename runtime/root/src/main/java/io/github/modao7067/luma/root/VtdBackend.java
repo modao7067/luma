@@ -47,6 +47,16 @@ final class VtdBackend implements AutoCloseable {
     static final int EVT_EXIT = 4;
 
     private static final int MAX_INBOUND_FRAME = 32 * 1024 * 1024;
+    static final int LEGACY_MAX_FRAME_IN = 256 * 1024;
+    static final int MAX_FRAME_IN = 256 * 1024 + 64;
+    static final int MAX_INPUT_PAYLOAD = MAX_FRAME_IN - 4;
+    static final int MAX_COMPAT_INPUT_PAYLOAD = LEGACY_MAX_FRAME_IN - 4;
+    static final int MAX_PENDING_INPUT_BYTES = 512 * 1024;
+    static final int DEFAULT_MAX_UI_QUEUE_BYTES = 4 * 1024 * 1024;
+    private static final int UI_DRAIN_SLICE_BYTES = 512 * 1024;
+    private static final long UI_DRAIN_SLICE_NS = 8_000_000L;
+    volatile int maxUiQueueBytes = DEFAULT_MAX_UI_QUEUE_BYTES;
+    volatile Runnable nextBeforeSnapPipePublishHook;
 
     interface Listener {
         void onControlFrame(String endpointSocket, boolean compatEndpoint, int type, JSONObject body);
@@ -65,6 +75,7 @@ final class VtdBackend implements AutoCloseable {
         void onAppearanceApplied(int attachGen, int fg, int bg, boolean dark);
         void onExit(int attachGen, int exitCode);
         void onResnapshotNeeded(int attachGen, String reason);
+        default void onInputRejected(int attachGen, String message) {}
         void onError(int attachGen, String message);
     }
 
@@ -596,10 +607,41 @@ final class VtdBackend implements AutoCloseable {
         private volatile LocalSocket sock;
         private volatile OutputStream out;
         private volatile boolean liveInputEnabled;
-        private volatile long activeSnapPipe;
-        private final java.util.concurrent.atomic.AtomicInteger pipeOwners = new java.util.concurrent.atomic.AtomicInteger(0);
-        private final AtomicBoolean readerPipeReleased = new AtomicBoolean();
-        private final AtomicBoolean uiPipeReleased = new AtomicBoolean();
+        private volatile int negotiatedMaxInputPayload = MAX_COMPAT_INPUT_PAYLOAD;
+        private final Object pipeLock = new Object();
+        private long activeSnapPipe;
+        private boolean readerOwnsPipe;
+        private boolean uiOwnsPipe;
+        private boolean uiPipeClosed;
+        volatile Runnable beforeSnapPipePublishHook;
+        private final java.util.concurrent.atomic.AtomicInteger pendingInputBytes = new java.util.concurrent.atomic.AtomicInteger(0);
+        private final Object uiQueueLock = new Object();
+        private final ArrayDeque<UiEvent> uiQueue = new ArrayDeque<>();
+        private int uiQueuedBytes;
+        private int peakUiQueuedBytes;
+        private boolean uiDrainScheduled;
+
+        private static final class UiEvent {
+            final int kind;
+            final byte[] data;
+            final int a;
+            final int b;
+            final int c;
+            final int d;
+            final boolean flag;
+
+            UiEvent(byte[] data) {
+                this.kind = EVT_BYTES;
+                this.data = data;
+                this.a = 0; this.b = 0; this.c = 0; this.d = 0; this.flag = false;
+            }
+
+            UiEvent(int kind, int a, int b, int c, int d, boolean flag) {
+                this.kind = kind;
+                this.data = null;
+                this.a = a; this.b = b; this.c = c; this.d = d; this.flag = flag;
+            }
+        }
 
         Attachment(String endpointSocket, boolean compatMode, String windowId, int attachGen,
                    int cols, int rows, int cw, int ch, JSONObject appearance, AttachListener target) {
@@ -613,37 +655,155 @@ final class VtdBackend implements AutoCloseable {
             this.reqCh = ch;
             this.reqAppearance = appearance;
             this.target = target;
+            this.beforeSnapPipePublishHook = nextBeforeSnapPipePublishHook;
         }
 
         void enableLiveInput() { liveInputEnabled = true; }
         boolean isAlive() { return !cancelled.get() && !transportClosed.get(); }
+        int negotiatedMaxInputPayload() { return negotiatedMaxInputPayload; }
 
         void releaseUiPipe() {
-            if (uiPipeReleased.compareAndSet(false, true)) decrementPipeOwner();
+            long toRelease = 0;
+            synchronized (pipeLock) {
+                uiPipeClosed = true;
+                if (uiOwnsPipe) {
+                    uiOwnsPipe = false;
+                    if (!readerOwnsPipe && activeSnapPipe != 0) {
+                        toRelease = activeSnapPipe;
+                        activeSnapPipe = 0;
+                    }
+                }
+            }
+            if (toRelease != 0) GhosttyNative.snapStreamRelease(toRelease);
         }
 
         private void releaseReaderPipe() {
-            if (readerPipeReleased.compareAndSet(false, true)) decrementPipeOwner();
-        }
-
-        private void decrementPipeOwner() {
-            long p = activeSnapPipe;
-            if (p != 0 && pipeOwners.decrementAndGet() == 0) {
-                activeSnapPipe = 0;
-                GhosttyNative.snapStreamRelease(p);
+            long toRelease = 0;
+            synchronized (pipeLock) {
+                if (readerOwnsPipe) {
+                    readerOwnsPipe = false;
+                    if (!uiOwnsPipe && activeSnapPipe != 0) {
+                        toRelease = activeSnapPipe;
+                        activeSnapPipe = 0;
+                    }
+                }
             }
+            if (toRelease != 0) GhosttyNative.snapStreamRelease(toRelease);
         }
 
         boolean sendInput(byte[] data, int off, int len) {
             if (!isAlive() || !liveInputEnabled || data == null || len <= 0) return false;
+            if (off < 0 || off > data.length || len > data.length - off) return false;
+            int framePayloadLimit = negotiatedMaxInputPayload;
+            if (len > framePayloadLimit) return false;
+            while (true) {
+                int current = pendingInputBytes.get();
+                if (current > MAX_PENDING_INPUT_BYTES - len) return false;
+                if (pendingInputBytes.compareAndSet(current, current + len)) break;
+            }
             byte[] payload = new byte[4 + len];
             putU32LE(payload, 0, attachGen);
             System.arraycopy(data, off, payload, 4, len);
             try {
-                outExec.execute(() -> writeRaw(FRAME_INPUT, payload));
+                outExec.execute(() -> {
+                    try {
+                        writeRaw(FRAME_INPUT, payload);
+                    } finally {
+                        pendingInputBytes.addAndGet(-len);
+                    }
+                });
                 return true;
             } catch (RejectedExecutionException full) {
+                pendingInputBytes.addAndGet(-len);
                 return false;
+            }
+        }
+
+        int uiQueuedBytes() {
+            synchronized (uiQueueLock) { return uiQueuedBytes; }
+        }
+
+        int peakUiQueuedBytes() {
+            synchronized (uiQueueLock) { return peakUiQueuedBytes; }
+        }
+
+        private void clearUiQueue() {
+            synchronized (uiQueueLock) {
+                uiQueue.clear();
+                uiQueuedBytes = 0;
+            }
+        }
+
+        private boolean enqueueUiEvent(UiEvent event) {
+            boolean schedule = false;
+            int cap = Math.max(65536, maxUiQueueBytes);
+            synchronized (uiQueueLock) {
+                if (cancelled.get()) return true;
+                if (event.data != null) {
+                    if (event.data.length > cap - uiQueuedBytes) {
+                        uiQueue.clear();
+                        uiQueuedBytes = 0;
+                        return false;
+                    }
+                    uiQueuedBytes += event.data.length;
+                    if (uiQueuedBytes > peakUiQueuedBytes) peakUiQueuedBytes = uiQueuedBytes;
+                }
+                uiQueue.addLast(event);
+                if (!uiDrainScheduled) {
+                    uiDrainScheduled = true;
+                    schedule = true;
+                }
+            }
+            if (schedule) main.post(this::drainUiQueue);
+            return true;
+        }
+
+        private void drainUiQueue() {
+            long deadline = System.nanoTime() + UI_DRAIN_SLICE_NS;
+            int processedBytes = 0;
+            while (true) {
+                UiEvent event;
+                synchronized (uiQueueLock) {
+                    if (cancelled.get()) {
+                        uiQueue.clear();
+                        uiQueuedBytes = 0;
+                        uiDrainScheduled = false;
+                        return;
+                    }
+                    event = uiQueue.pollFirst();
+                    if (event == null) {
+                        uiDrainScheduled = false;
+                        return;
+                    }
+                    if (event.data != null) {
+                        uiQueuedBytes = Math.max(0, uiQueuedBytes - event.data.length);
+                    }
+                }
+                if (event.kind == EVT_BYTES) {
+                    target.onBytes(attachGen, event.data);
+                    processedBytes += event.data.length;
+                } else if (event.kind == EVT_RESIZE_APPLIED) {
+                    target.onResizeApplied(attachGen, event.a, event.b, event.c, event.d);
+                } else if (event.kind == EVT_APPEARANCE_APPLIED) {
+                    target.onAppearanceApplied(attachGen, event.a, event.b, event.flag);
+                } else if (event.kind == EVT_EXIT) {
+                    target.onExit(attachGen, event.a);
+                }
+                if (processedBytes >= UI_DRAIN_SLICE_BYTES || System.nanoTime() >= deadline) {
+                    boolean more;
+                    synchronized (uiQueueLock) {
+                        if (cancelled.get()) {
+                            uiQueue.clear();
+                            uiQueuedBytes = 0;
+                            uiDrainScheduled = false;
+                            return;
+                        }
+                        more = !uiQueue.isEmpty();
+                        if (!more) uiDrainScheduled = false;
+                    }
+                    if (more) main.post(this::drainUiQueue);
+                    return;
+                }
             }
         }
 
@@ -713,6 +873,10 @@ final class VtdBackend implements AutoCloseable {
                 if (hf.type != FRAME_HELLO_OK) throw new IOException("Unexpected VTD hello response");
                 JSONObject hobj = new JSONObject(new String(hf.payload, StandardCharsets.UTF_8));
                 boolean useCompat = compatMode || !hobj.optBoolean("abiMatch", false);
+                int serverMaxFrameIn = hobj.optInt("maxFrameIn", LEGACY_MAX_FRAME_IN);
+                if (serverMaxFrameIn < 64) serverMaxFrameIn = LEGACY_MAX_FRAME_IN;
+                if (serverMaxFrameIn > MAX_FRAME_IN) serverMaxFrameIn = MAX_FRAME_IN;
+                negotiatedMaxInputPayload = Math.max(0, serverMaxFrameIn - 4);
 
                 JSONObject req = new JSONObject()
                     .put("id", windowId)
@@ -736,10 +900,27 @@ final class VtdBackend implements AutoCloseable {
                 String snapMode = meta.optString("snapMode", "ghostsnp");
 
                 if ("ghostsnp".equals(snapMode)) {
-                    snapPipe = GhosttyNative.snapStreamCreate();
-                    if (snapPipe == 0) throw new IOException("Failed to create snapshot stream");
-                    activeSnapPipe = snapPipe;
-                    pipeOwners.set(2);
+                    synchronized (pipeLock) {
+                        if (cancelled.get() || transportClosed.get() || uiPipeClosed) return;
+                    }
+                    long created = GhosttyNative.snapStreamCreate();
+                    if (created == 0) throw new IOException("Failed to create snapshot stream");
+                    Runnable hook = beforeSnapPipePublishHook;
+                    if (hook != null) hook.run();
+                    long aborted = 0;
+                    synchronized (pipeLock) {
+                        if (cancelled.get() || transportClosed.get() || uiPipeClosed) {
+                            aborted = created;
+                        } else {
+                            activeSnapPipe = created;
+                            readerOwnsPipe = true;
+                            snapPipe = created;
+                        }
+                    }
+                    if (aborted != 0) {
+                        GhosttyNative.snapStreamRelease(aborted);
+                        return;
+                    }
                     boolean readyDispatched = false;
                     try {
                         while (isAlive()) {
@@ -748,12 +929,23 @@ final class VtdBackend implements AutoCloseable {
                                 int pushFlags = GhosttyNative.snapStreamPush(snapPipe, sf.payload, 0, sf.payload.length);
                                 if (pushFlags < 0) throw new IOException("Malformed GHOSTSNP stream: " + pushFlags);
                                 if ((pushFlags & 1) != 0 && !readyDispatched) {
-                                    readyDispatched = true;
-                                    final long p = snapPipe;
-                                    main.post(() -> {
-                                        if (cancelled.get()) releaseUiPipe();
-                                        else target.onSnapshotReady(meta, p, this);
-                                    });
+                                    boolean handoff = false;
+                                    synchronized (pipeLock) {
+                                        if (!cancelled.get() && !transportClosed.get() && !uiPipeClosed && activeSnapPipe == snapPipe) {
+                                            uiOwnsPipe = true;
+                                            handoff = true;
+                                        }
+                                    }
+                                    if (handoff) {
+                                        readyDispatched = true;
+                                        final long p = snapPipe;
+                                        main.post(() -> {
+                                            if (cancelled.get()) releaseUiPipe();
+                                            else target.onSnapshotReady(meta, p, this);
+                                        });
+                                    } else {
+                                        break;
+                                    }
                                 } else if (readyDispatched) {
                                     main.post(() -> { if (!cancelled.get()) target.onSnapshotChunk(); });
                                 }
@@ -769,7 +961,6 @@ final class VtdBackend implements AutoCloseable {
                             }
                         }
                     } finally {
-                        if (!readyDispatched) releaseUiPipe();
                         releaseReaderPipe();
                         snapPipe = 0;
                     }
@@ -802,6 +993,7 @@ final class VtdBackend implements AutoCloseable {
                         long startSeq = readU64LE(ef.payload, 4);
                         int kind = ef.payload[12] & 0xff;
                         if (startSeq != expectedNext) {
+                            clearUiQueue();
                             main.post(() -> { if (!cancelled.get()) target.onResnapshotNeeded(attachGen, "seq_gap"); });
                             return;
                         }
@@ -810,7 +1002,10 @@ final class VtdBackend implements AutoCloseable {
                             expectedNext += bodyLen;
                             if (bodyLen > 0) {
                                 byte[] data = Arrays.copyOfRange(ef.payload, 13, ef.payload.length);
-                                main.post(() -> { if (!cancelled.get()) target.onBytes(attachGen, data); });
+                                if (!enqueueUiEvent(new UiEvent(data))) {
+                                    main.post(() -> { if (!cancelled.get()) target.onResnapshotNeeded(attachGen, "ui_backpressure"); });
+                                    return;
+                                }
                             }
                         } else if (kind == EVT_RESIZE_APPLIED && ef.payload.length >= 21) {
                             expectedNext += 1;
@@ -818,26 +1013,33 @@ final class VtdBackend implements AutoCloseable {
                             int r = readU16LE(ef.payload, 15);
                             int cw = readU16LE(ef.payload, 17);
                             int ch = readU16LE(ef.payload, 19);
-                            main.post(() -> { if (!cancelled.get()) target.onResizeApplied(attachGen, c, r, cw, ch); });
+                            enqueueUiEvent(new UiEvent(EVT_RESIZE_APPLIED, c, r, cw, ch, false));
                         } else if (kind == EVT_APPEARANCE_APPLIED && ef.payload.length >= 22) {
                             expectedNext += 1;
                             int fg = readI32LE(ef.payload, 13);
                             int bg = readI32LE(ef.payload, 17);
                             boolean dark = ef.payload[21] != 0;
-                            main.post(() -> { if (!cancelled.get()) target.onAppearanceApplied(attachGen, fg, bg, dark); });
+                            enqueueUiEvent(new UiEvent(EVT_APPEARANCE_APPLIED, fg, bg, 0, 0, dark));
                         } else if (kind == EVT_EXIT && ef.payload.length >= 17) {
                             expectedNext += 1;
                             int code = readI32LE(ef.payload, 13);
-                            main.post(() -> { if (!cancelled.get()) target.onExit(attachGen, code); });
+                            enqueueUiEvent(new UiEvent(EVT_EXIT, code, 0, 0, 0, false));
                         }
                     } else if (ef.type == FRAME_RESNAP_REQUIRED) {
+                        clearUiQueue();
                         JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
                         String reason = obj.optString("reason", "resnap");
                         main.post(() -> { if (!cancelled.get()) target.onResnapshotNeeded(attachGen, reason); });
                         return;
                     } else if (ef.type == FRAME_ERROR) {
                         JSONObject obj = new JSONObject(new String(ef.payload, StandardCharsets.UTF_8));
+                        String code = obj.optString("code", "");
                         String msg = obj.optString("message", "VTD stream error");
+                        if ("input_rejected".equals(code)) {
+                            main.post(() -> { if (!cancelled.get()) target.onInputRejected(attachGen, msg); });
+                            continue;
+                        }
+                        clearUiQueue();
                         main.post(() -> { if (!cancelled.get()) target.onError(attachGen, msg); });
                         return;
                     }
@@ -848,10 +1050,7 @@ final class VtdBackend implements AutoCloseable {
                     main.post(() -> { if (!cancelled.get()) target.onError(attachGen, msg); });
                 }
             } finally {
-                if (snapPipe != 0) {
-                    releaseUiPipe();
-                    releaseReaderPipe();
-                }
+                releaseReaderPipe();
                 closeTransport();
             }
         }
@@ -870,6 +1069,7 @@ final class VtdBackend implements AutoCloseable {
 
         @Override public void close() {
             cancelled.set(true);
+            clearUiQueue();
             closeTransport();
         }
     }

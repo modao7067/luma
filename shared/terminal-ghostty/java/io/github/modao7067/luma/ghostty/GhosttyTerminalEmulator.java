@@ -57,6 +57,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     private Runnable mOnHistoryDropped;
     private Runnable mOnHistoryComplete;
     private Runnable mOnDecodeError;
+    private Runnable mOnHydrationCleanup;
     private int mPendingRestoreScrollBack;
     private long mHydrateObservedHistory;
     private boolean mViewportRestored;
@@ -624,10 +625,24 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     public boolean applyServerSnapshotReady(long pipeHandle, int cols, int rows, int cellWidth, int cellHeight,
                                             int restoreScrollBack,
                                             Runnable onHistoryDropped, Runnable onHistoryComplete, Runnable onDecodeError) {
-        if (mDisposed || mAdapter == null) return false;
+        return applyServerSnapshotReady(pipeHandle, cols, rows, cellWidth, cellHeight, restoreScrollBack,
+            onHistoryDropped, onHistoryComplete, onDecodeError, null);
+    }
+
+    public boolean applyServerSnapshotReady(long pipeHandle, int cols, int rows, int cellWidth, int cellHeight,
+                                            int restoreScrollBack,
+                                            Runnable onHistoryDropped, Runnable onHistoryComplete,
+                                            Runnable onDecodeError, Runnable onCleanup) {
+        if (mDisposed || mAdapter == null) {
+            if (onCleanup != null) onCleanup.run();
+            return false;
+        }
         cancelSnapshotHydration();
         int rc = GhosttyNative.restoreSnapshotReady(mAdapter.handle(), pipeHandle, true);
-        if (rc != 0) return false;
+        if (rc != 0) {
+            if (onCleanup != null) onCleanup.run();
+            return false;
+        }
         mAdapter.syncRestoredDimensions(cols, rows);
         mColumns = cols;
         mRows = rows;
@@ -645,6 +660,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mOnHistoryDropped = onHistoryDropped;
         mOnHistoryComplete = onHistoryComplete;
         mOnDecodeError = onDecodeError;
+        mOnHydrationCleanup = onCleanup;
         mPendingRestoreScrollBack = Math.max(0, restoreScrollBack);
         mViewportRestored = false;
         mHydrateObservedHistory = mAdapter.historyRows();
@@ -702,6 +718,8 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
             mHandler.removeCallbacks(mHydrateTask);
             mHydrateScheduled = false;
         }
+        Runnable cleanup = mOnHydrationCleanup;
+        mOnHydrationCleanup = null;
         mHydrating = false;
         mHydratePipe = 0;
         mOnHistoryDropped = null;
@@ -709,6 +727,7 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mOnDecodeError = null;
         mPendingRestoreScrollBack = 0;
         if (!mDisposed && mAdapter != null) GhosttyNative.cancelSnapshot(mAdapter.handle());
+        if (cleanup != null) cleanup.run();
     }
 
     private void scheduleHydrationFrame(long delayMs) {

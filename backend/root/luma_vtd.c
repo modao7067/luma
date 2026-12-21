@@ -30,7 +30,7 @@
 #define VTD_PROTO_VERSION 4
 #define MAX_WINDOWS 16
 #define MAX_CLIENTS 64
-#define MAX_FRAME_IN (256u * 1024u)
+#define MAX_FRAME_IN (256u * 1024u + 64u)
 #define CLIENT_OUT_CAP_LIVE (4u * 1024u * 1024u)
 #define CLIENT_OUT_CAP_SNAP (32u * 1024u * 1024u)
 #define PTY_OUT_CAP (512u * 1024u)
@@ -576,8 +576,9 @@ static void window_update_pty_epoll(VtdWindow *w) {
 }
 
 static bool window_queue_pty_write(VtdWindow *w, const uint8_t *data, size_t len) {
-    if (w->pty_fd < 0 || len == 0) return true;
-    if (w->pty_out.len + len > PTY_OUT_CAP) return false;
+    if (len == 0) return true;
+    if (w->pty_fd < 0) return false;
+    if (w->pty_out.len > PTY_OUT_CAP || len > PTY_OUT_CAP - w->pty_out.len) return false;
     if (w->pty_out.len == 0) {
         size_t off = 0;
         while (off < len) {
@@ -864,15 +865,21 @@ static uint64_t compute_window_state_hash(VtdWindow *w, GhosttyString title, Gho
     return h;
 }
 
-static void client_send_error(VtdClient *c, int req_id, const char *id, const char *msg) {
+static void client_send_error_code(VtdClient *c, int req_id, const char *id,
+                                   const char *code, const char *msg) {
     ByteBuf b = {0};
     jb_puts(&b, "{");
     if (req_id != 0) { jb_puts(&b, "\"request\":"); jb_i64(&b, req_id); jb_puts(&b, ","); }
     if (id && id[0]) { jb_puts(&b, "\"id\":"); jb_escape(&b, id); jb_puts(&b, ","); }
+    if (code && code[0]) { jb_puts(&b, "\"code\":"); jb_escape(&b, code); jb_puts(&b, ","); }
     jb_puts(&b, "\"message\":"); jb_escape(&b, msg);
     jb_puts(&b, "}");
     client_enqueue_frame(c, FRAME_ERROR, 0, b.data, b.len);
     bb_free(&b);
+}
+
+static void client_send_error(VtdClient *c, int req_id, const char *id, const char *msg) {
+    client_send_error_code(c, req_id, id, NULL, msg);
 }
 
 static void jb_window_info(ByteBuf *b, VtdWindow *w) {
@@ -1685,6 +1692,11 @@ static bool send_attach_snapshot(VtdClient *c, VtdWindow *w, uint32_t attach_gen
     return true;
 }
 
+static bool env_has_value(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] != '\0';
+}
+
 static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
                                 const char *script, uint16_t cols, uint16_t rows,
                                 uint16_t cw, uint16_t ch, const char *app_json, size_t app_len) {
@@ -1706,10 +1718,18 @@ static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
         long maxfd = sysconf(_SC_OPEN_MAX);
         if (maxfd < 256 || maxfd > 65536) maxfd = 4096;
         for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+        struct termios tios;
+        if (tcgetattr(0, &tios) == 0 && (tios.c_iflag & IUTF8) == 0) {
+            tios.c_iflag |= IUTF8;
+            tcsetattr(0, TCSANOW, &tios);
+        }
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
         setenv("LUMA_ROOT_WINDOW", id, 1);
         setenv("LUMA_LANG", s->lang, 1);
+        if (!env_has_value("LC_ALL") && !env_has_value("LC_CTYPE") && !env_has_value("LANG")) {
+            setenv("LANG", "C.UTF-8", 1);
+        }
         unsetenv("TMUX");
         execl("/bin/bash", "bash", "-c", script, (char *)NULL);
         _exit(127);
@@ -1778,6 +1798,7 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
         jb_puts(&resp, ",\"abiId\":"); jb_escape(&resp, LUMA_VTD_ABI_ID);
         jb_puts(&resp, ",\"abiMatch\":"); jb_puts(&resp, abi_match ? "true" : "false");
         jb_puts(&resp, ",\"compatModes\":[\"vt_formatter\"]");
+        jb_puts(&resp, ",\"maxFrameIn\":"); jb_i64(&resp, (int64_t)MAX_FRAME_IN);
         jb_puts(&resp, ",\"serverPid\":"); jb_i64(&resp, (int64_t)getpid());
         jb_puts(&resp, ",\"windows\":[");
         for (size_t i = 0; i < s->window_count; i++) {
@@ -1835,8 +1856,13 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             if (!c->window || !c->live || len < 4) return true;
             uint32_t gen = get_u32le(payload);
             if (gen != c->attach_gen) return true;
-            window_queue_pty_write(c->window, payload + 4, len - 4);
-            return true;
+            if (!window_queue_pty_write(c->window, payload + 4, len - 4)) {
+                client_send_error_code(c, 0, c->window->id, "input_rejected",
+                                       strcmp(s->lang, "zh") == 0
+                                           ? "终端输入缓冲区已满，本次输入未写入"
+                                           : "Terminal input buffer full; input was not written");
+            }
+            return client_is_alive(s, c);
         }
         if (type == FRAME_RESIZE_REQ) {
             if (!c->window || !c->live || len < 12) return true;
@@ -2024,7 +2050,7 @@ static void handle_client_io(VtdServer *s, VtdClient *c, uint32_t events) {
         while (true) {
             ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
             if (n > 0) {
-                if (c->in_buf.len + (size_t)n > MAX_FRAME_IN + 6u) {
+                if (c->in_buf.len + (size_t)n > MAX_FRAME_IN + 6u + sizeof(buf)) {
                     disconnect_client(s, c);
                     return;
                 }

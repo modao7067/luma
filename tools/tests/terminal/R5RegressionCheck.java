@@ -207,7 +207,7 @@ public final class R5RegressionCheck {
         e.resize(80, 20, 12, 24);
         RenderComparison.feed(e, "\033[1;1H\033[3;48;2;40;40;55mItalic narrow ASCII comment\033[0m");
         RenderComparison.feed(e, "\033[2;1H\033[3;48;2;40;55;40mCaf\u00e9 r\u00e9sum\u00e9 na\u00efve narrow Latin-1\033[0m");
-        RenderComparison.feed(e, "\033[3;1H\033[3;48;2;55;40;40m拿到主设备先定尺寸申请成为控制终端\033[0m");
+        RenderComparison.feed(e, "\033[3;1H\033[3;48;2;55;40;40m中文斜体字形与宽字符短路回归测试\033[0m");
         RenderComparison.feed(e, "\033[4;1H\033[1;3;4;9;48;2;32;48;64m粗斜体下划线删除线混排 ABC 中文\033[0m");
 
         TerminalBuffer screen = e.getScreen();

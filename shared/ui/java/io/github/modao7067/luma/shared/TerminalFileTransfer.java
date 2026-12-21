@@ -242,8 +242,12 @@ final class TerminalFileTransfer {
                 total+=n;if(total>limit)throw new IOException(com.termux.terminal.LumaLang.tr("文件过大","File is too large"));out.write(data,0,n);
             }
             if(Thread.currentThread().isInterrupted()||(cancellation!=null&&cancellation.isCancelled()))throw new IOException(com.termux.terminal.LumaLang.tr("已取消","Cancelled"));
-            if(!process.waitFor(2,TimeUnit.SECONDS)||process.exitValue()!=0){
+            boolean finished=process.waitFor(2,TimeUnit.SECONDS);
+            if(!finished||process.exitValue()!=0){
                 errors.join(100);String message; synchronized(detail){message=detail.toString("UTF-8").trim();}
+                if(finished&&process.exitValue()==2&&(message.startsWith("找不到文件：")||message.startsWith("File not found: "))){
+                    throw new FileNotFoundException(message);
+                }
                 throw new IOException(message.isEmpty() ? com.termux.terminal.LumaLang.tr("文件读取失败或超时","File read failed or timed out") : message);
             }
         }catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException(com.termux.terminal.LumaLang.tr("已取消","Cancelled"),e);}

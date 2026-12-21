@@ -35,6 +35,57 @@ else:
 def host(path):return toolenv.DEVICE_ROOT+'/'+str(Path(path).resolve().relative_to('/workspace'))
 commands=[['javac','--release','17','-nowarn','-cp',':'.join(map(str,[android,annotation,r,viewR])),'-d',str(CLASSES),*map(str,sources)],['jar','cf',str(OUT/'check.jar'),'-C',str(CLASSES),'.'],[toolenv.D8,'--lib',android,'--min-api','31','--output',str(DEX),str(OUT/'check.jar'),str(r),str(viewR)]]
 cases=['core','view','host','modes','keyboard','store','input','images','browser','files','background','stream','security','preview','root','vtd','compression','report','paste','events','runtime'] if 'all' in args.case else args.case
+def capture_ghostsnp_fixture(vtd_bin, out_path):
+ import socket,struct,tempfile,uuid
+ token=(uuid.uuid4().hex+uuid.uuid4().hex)[:64]
+ sock_name='luma.vtd.snapfix.'+uuid.uuid4().hex[:12]
+ abi=subprocess.check_output([str(vtd_bin),'--abi'],text=True).strip()
+ def pack(ft,pl=b''):
+  if isinstance(pl,dict):pl=json.dumps(pl,separators=(',',':')).encode()
+  return struct.pack('<BBI',ft,0,len(pl))+pl
+ def rexact(s,n):
+  b=bytearray()
+  while len(b)<n:
+   c=s.recv(n-len(b))
+   if not c:raise EOFError('eof')
+   b.extend(c)
+  return bytes(b)
+ def rframe(s):
+  ft,fl,ln=struct.unpack('<BBI',rexact(s,6))
+  return ft,fl,(rexact(s,ln) if ln else b'')
+ with tempfile.TemporaryDirectory(prefix='luma-snapfix-') as td:
+  tf=Path(td)/'token';tf.write_text(token);tf.chmod(0o600)
+  proc=subprocess.Popen([str(vtd_bin),'--socket',sock_name,'--uid',str(subprocess.os.getuid()),'--token-file',str(tf)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  try:
+   for _ in range(50):
+    try:
+     p=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);p.settimeout(2.0);p.connect('\0'+sock_name);p.close();break
+    except OSError:time.sleep(0.05)
+   ctrl=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);ctrl.settimeout(5.0);ctrl.connect('\0'+sock_name)
+   ctrl.sendall(pack(0x01,{'token':token,'proto':4,'abiId':abi,'role':'control'}))
+   assert rframe(ctrl)[0]==0x02
+   wid=uuid.uuid4().hex
+   ctrl.sendall(pack(0x03,{'request':1,'id':wid,'name':'S','script':'i=1; while [ "$i" -le 2500 ]; do printf "HIST_LINE_%04d_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\\n" "$i"; i=$((i+1)); done; printf "GHOSTSNP_MARKER_END\\n"; sleep 5','size':[80,24,12,24]}))
+   assert rframe(ctrl)[0]==0x0F
+   time.sleep(0.6)
+   att=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);att.settimeout(5.0);att.connect('\0'+sock_name)
+   att.sendall(pack(0x01,{'token':token,'proto':4,'abiId':abi,'role':'attach'}))
+   assert rframe(att)[0]==0x02
+   att.sendall(pack(0x04,{'id':wid,'attachGen':1,'cols':80,'rows':24,'cw':12,'ch':24}))
+   ft,_,pl=rframe(att)
+   assert ft==0x05 and json.loads(pl.decode()).get('snapMode')=='ghostsnp'
+   buf=bytearray()
+   while True:
+    ft,_,pl=rframe(att)
+    if ft==0x06:buf.extend(pl)
+    elif ft==0x07:break
+    else:raise AssertionError(f'unexpected {ft}')
+   out_path.write_bytes(bytes(buf))
+   att.close();ctrl.close()
+  finally:
+   proc.terminate()
+   try:proc.wait(timeout=3)
+   except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=3)
 for case in cases:
  cls={'security':'io.github.modao7067.luma.ghostty.NativeScrollClearCheck','preview':'com.termux.view.NativePreviewLifecycleCheck','core':'com.termux.terminal.SessionCoreCheck','view':'com.termux.view.ViewViewportCheck','images':'com.termux.view.NativeImageCheck','browser':'com.termux.view.NativeBrowserFrameCheck','files':'io.github.modao7067.luma.ghostty.NativeFrameFileCheck','background':'com.termux.view.NativeBackgroundCheck','stream':'com.termux.view.NativeStreamCheck','host':'com.termux.terminal.NativeHostCheck','modes':'com.termux.terminal.NativeModeCheck','keyboard':'com.termux.terminal.NativeKeyboardCheck','store':'io.github.modao7067.luma.root.NativeModeStoreCheck','input':'com.termux.view.NativeKeyInputCheck','root':'io.github.modao7067.luma.root.NativeRootServiceCheck','vtd':'io.github.modao7067.luma.root.NativeVtdReconnectCheck','compression':'io.github.modao7067.luma.ghostty.NativeCompressionCheck','report':'com.termux.terminal.NativeReportCheck','paste':'com.termux.terminal.NativePasteCheck','events':'com.termux.terminal.NativeEventQueueCheck','runtime':'io.github.modao7067.luma.root.RuntimeLifecycleCheck'}[case]
  params=[host(lib)]
@@ -42,7 +93,10 @@ for case in cases:
  if case=='root':
   fixture=OUT/'root-fixture';fixture.mkdir();params+=[host(fixture),host(OUT)]
  if case=='vtd':
-  fixture=OUT/'vtd-fixture';fixture.mkdir();params+=[host(fixture)]
+  fixture=OUT/'vtd-fixture';fixture.mkdir()
+  vtd_bin=REPO/'runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so'
+  if vtd_bin.is_file():capture_ghostsnp_fixture(vtd_bin,fixture/'sample.ghostsnp')
+  params+=[host(fixture)]
  if case=='runtime':
   fixture=OUT/'runtime-fixture';fixture.mkdir();params+=[host(fixture)]
  if case=='store':

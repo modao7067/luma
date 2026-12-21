@@ -92,7 +92,7 @@ for app in ['standard','root']:
         dispatch='mScreen.kittyGraphics().handle(mTerminalControlArgs.substring(1), this);'
         source=original.read_text();assert source.count(dispatch)==1
         negative=work/'negative/TerminalEmulator.java';negative.parent.mkdir(exist_ok=True)
-        negative.write_text(source.replace(dispatch,'; // Deliberately ignore Kitty APC for the negative control.'))
+        negative.write_text(source.replace(dispatch,';'))
         sources=[negative if path==original else path for path in sources]
     sources += [REFERENCE/'shared/terminal-view/java/com/termux/view'/name for name in ['TerminalRenderer.java','BundledTerminalFonts.java','TerminalPreviewScreen.java']]
     sources += [REPO/'shared/ui/java/io/github/modao7067/luma/shared'/name for name in ['FontCacheInvalidator.java','LumaAppComponentFactory.java']]

@@ -838,7 +838,7 @@ class NativeOwner:
         return target_dir / entry_name
 
     def tmux(self, *args, check=True, input_bytes=None):
-        result = subprocess.run([*self.tmux_command(), "-S", self.tmux_socket, "-f", "/dev/null", *args],
+        result = subprocess.run([*self.tmux_command(), "-u", "-S", self.tmux_socket, "-f", "/dev/null", *args],
                                 input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         if check and result.returncode: raise Rejected(tr("原生终端宿主操作失败（tmux）", "Native terminal host operation failed (tmux)"))
         return result
@@ -1041,7 +1041,7 @@ class NativeOwner:
     def terminal(self):
         if not self.alive(): raise Rejected(tr("原生执行宿主已退出", "Native execution host has exited"))
         return {"nativeId": self.session.data["nativeId"], "instanceId": self.handle["instanceId"],
-                "argv": [*self.tmux_command(), "-S", self.tmux_socket, "attach-session", "-t", "owner:0"]}
+                "argv": [*self.tmux_command(), "-u", "-S", self.tmux_socket, "attach-session", "-t", "owner:0"]}
 
     def has_attached_client(self):
         kind = self.handle.get("kind")
