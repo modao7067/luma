@@ -67,8 +67,23 @@ class HostPathRulesTest(unittest.TestCase):
         self.assertEqual(paths.scan_text('Fixture.kt', text), [])
 
     def test_old_host_rules_still_reject_private_values(self):
-        for value in ('/workspace/' + 'PRoot-R5', '/opt/' + 'eta-aapt2/aapt2', 'local.' + 'luma.rootgui'):
-            self.assertTrue(paths.scan_text('Fixture.kt', value))
+        for value in (
+            '/workspace/' + 'PRoot-R5',
+            '/opt/' + 'eta-aapt2/aapt2',
+            'local.' + 'luma.rootgui',
+            'local.' + 'luma',
+            '.local-' + 'root-terminal',
+            '/root/.' + 'gemini/antigravity-cli/brain/12345678/transcript.jsonl',
+            '/root/.' + 'gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/scratch/x',
+            'o' + 'plus-framework.jar',
+            'm' + 'ediatek-common.jar',
+            'm' + 'ediatek-framework.jar',
+            'm' + 'ediatek-ims.jar',
+            'PROJECT' + '_MAP.md',
+            'CLI_ADAPTER' + '_GUIDE.md',
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(paths.scan_text('Fixture.kt', value))
 
 
 class JvmCommentRulesTest(unittest.TestCase):

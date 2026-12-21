@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: "Security problems: please email the address in SECURITY.md instead of filing an issue. / 安全问题请按 SECURITY.md 发邮件，不要公开提交。"
+      value: "Security problems: please email the address in README.md (Security section) instead of filing an issue. / 安全问题请按 README.md (Security section) 发邮件，不要公开提交。"
   - type: dropdown
     id: product
     attributes:

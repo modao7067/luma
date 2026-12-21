@@ -60,8 +60,8 @@
     "sha256": "9eb67e85156d5b24e66f31ecbc96da081fc6be50dbf3588cca65acb98fd87eda"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/base.py": {
-    "bytes": 60740,
-    "sha256": "fc29244cd4ebb35c719494744ac20c41ecbbeee89e376a88127775146b829123"
+    "bytes": 60942,
+    "sha256": "d0ecec5c2260374f8cff23fe6623a3480ee8ca6945529ad00f442318e65016b2"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude.py": {
     "bytes": 76600,
@@ -136,12 +136,12 @@
     "sha256": "60835acae17150d1133d0e2280803d47c0a3c4d387e99706e6c8c4020cf2ba12"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/native_owner.py": {
-    "bytes": 49528,
-    "sha256": "8dc7e8c000231723dad5fad95986c2c8846acb3bfee369a1d7123e8eb95c04b8"
+    "bytes": 49540,
+    "sha256": "267b68748da9e053125488fc972fdfcd14dcb241832a9e22db59c48832cd0268"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi.py": {
-    "bytes": 39466,
-    "sha256": "bb28b15efae59f53e659d5fd5d68de813cc3ec5522b6fbda41b3d639f855a7de"
+    "bytes": 40933,
+    "sha256": "d921b70eb07371b9c6fa3e51df065502dc2495a397bf1aa9bf96a1a84acfdc11"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi_native.py": {
     "bytes": 13099,
@@ -156,8 +156,8 @@
     "sha256": "6e9b27a80792f7080f8beeb0f41d0305aab5837a7b50a8ae067f22a237fca261"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/server.py": {
-    "bytes": 58019,
-    "sha256": "6d5ad0b2b72e3c534516f4bd2e319da8248c0364f02357bbc0ce90cd2b97e57a"
+    "bytes": 64173,
+    "sha256": "94ad9a529e346468f15be403dde066784a5cdc437ff7bd26e2be0c9bd78b9ede"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/task_plan.py": {
     "bytes": 9652,
@@ -2432,8 +2432,8 @@
     "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-    "bytes": 2332888,
-    "sha256": "b9be3b97da695769d185d33522f8a0fd82a6ec9eedfbe0d1108e47b2e481c839"
+    "bytes": 2334480,
+    "sha256": "d972128374e9468bc374e0d5e40e9c492e7e0893cfc400d81515a4e7bf16e238"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
     "bytes": 11128,
@@ -2444,8 +2444,8 @@
     "sha256": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-    "bytes": 13276608,
-    "sha256": "2ce31008beb7c631e7e68aa90934c73ab5af60e28db76d3249bb940f2000a683"
+    "bytes": 13275784,
+    "sha256": "de8073862255e0d038b1f42b3f8c7716a320d9704aa7000a4026d00c4d42a19d"
   },
   "backend/root/daemon.py": {
     "bytes": 21998,

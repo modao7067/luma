@@ -287,7 +287,7 @@ def cmd_fetch(args):
         src = ensure_toolchain('ghostty-58deb5fb9250')
         rc = run_step([sys.executable, str(REPO / 'shared/terminal-ghostty/build-native.py'),
                        '--source', str(src), '--zig', str(zig), '--ndk', str(ndk),
-                       '--build-dir', str(REPO / 'artifacts/native-build/ghostty')])
+                       '--build-dir', str(REPO / 'artifacts/native-build/ghostty-58deb5fb9250')])
         if rc:
             return rc
     return 0

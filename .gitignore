@@ -1,11 +1,7 @@
-# Everything downloaded, built outside Gradle, or too large for Git lives under artifacts/
-# (offline Maven mirror, toolchain downloads, unpacked rootfs, content-addressed store).
-# tools/bootstrap.py checks/restores it.
 /artifacts/
 /archive/
 /backups/
 /verification/
-/.claude/worktrees/
 **/build/
 **/.gradle/
 **/.kotlin/
@@ -21,7 +17,6 @@
 !**/src/main/assets/*LICENSE.txt
 !**/src/main/assets/*OFL.txt
 !**/src/main/assets/*-manifest.json
-# generated together with debian-arm64.zip.xz (tools/bootstrap.py pins it)
 **/src/main/assets/rootfs-manifest.json
 !**/src/main/assets/managed-workspace.json
 !**/src/main/assets/sessions/
@@ -33,6 +28,11 @@
 *.pem
 *.key
 *release.properties
+.env
+*.env
+*.db
+*.pyc
+*.pyo
 __pycache__/
 *.class
 *.log

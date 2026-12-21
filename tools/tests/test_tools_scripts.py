@@ -86,6 +86,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn(str(ndk_dir), calls[0])
         self.assertIn(str(zig_bin), calls[0])
+        self.assertTrue(any(arg.endswith('artifacts/native-build/ghostty-58deb5fb9250') for arg in calls[0]))
 
     def test_cmd_fetch_builds_service_launch_with_zig_fallback_on_non_aarch64(self):
         calls = []
@@ -360,6 +361,21 @@ class AtomicDownloadRetryTest(unittest.TestCase):
             self.assertEqual(result, deb)
             self.assertEqual(len(downloads), 1)
             self.assertEqual(deb.read_bytes(), good)
+
+    def test_mimo_live_check_and_jvm_test_align_custom_model_and_provider(self):
+        mimo = load_module('mimo-live-check', REPO / 'tools/tests/ui')
+        custom_model = 'custom-model-z'
+        cfg = mimo.opencode_config('https://api.example.invalid/', custom_model)
+        self.assertEqual(cfg['model'], f'luma-live/{custom_model}')
+        self.assertIn(custom_model, cfg['providers']['luma-live']['models'])
+        env = mimo.build_test_env('/tmp/evidence', custom_model, java_home='/usr/lib/jvm/java-21')
+        self.assertEqual(env['LUMA_LIVE_MODEL'], custom_model)
+        self.assertEqual(env['LUMA_LIVE_OPENCODE_MODEL'], f'luma-live/{custom_model}')
+        jvm_test = (REPO / 'apps/gui/app/src/test/java/io/github/modao7067/luma/gui/agent/MiMoLiveIntegrationTest.kt').read_text(encoding='utf-8')
+        self.assertNotIn('luma-mimo/', jvm_test)
+        self.assertIn('LUMA_LIVE_MODEL', jvm_test)
+        self.assertIn('LUMA_LIVE_OPENCODE_MODEL', jvm_test)
+        self.assertIn('luma-live/$model', jvm_test)
 
 
 if __name__ == '__main__':

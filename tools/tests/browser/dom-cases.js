@@ -156,7 +156,7 @@ async function() {
   check('scopeSelector isolates elements and markdown to container',
     scoped.ok && !scoped.markdown.includes('Outside body') && scoped.markdown.includes('## Dialog Title') &&
     scoped.elements.every(e => e.id !== 'safe-link'), scoped);
-  check('semantic label fill works', api({action:'fill', snapshot:'__live__', selector:'label=Email', text:'a@b.com'}).ok && document.querySelector('#mail-in').value === 'a@b.com');
+  check('semantic label fill works', api({action:'fill', snapshot:'__live__', selector:'label=Email', text:'a@example.test'}).ok && document.querySelector('#mail-in').value === 'a@example.test');
   check('semantic placeholder fill works', api({action:'fill', snapshot:'__live__', selector:'placeholder=Search...', text:'next'}).ok && document.querySelector('#mail-in').value === 'next');
   check('semantic testid click works', api({action:'click', snapshot:'__live__', selector:'testid=save-btn'}).ok && document.querySelector('[data-testid="save-btn"]').dataset.saved === '1');
   check('semantic role+name click works', api({action:'click', snapshot:'__live__', selector:'role=button:"Save Changes"'}).ok);
