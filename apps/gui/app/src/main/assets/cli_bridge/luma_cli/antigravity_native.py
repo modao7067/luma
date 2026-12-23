@@ -1774,7 +1774,6 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         browser_cfg = self.config.get("browserConfig") or ""
 
         if perm == FULL_ACCESS:
-            auto_allow = True
             preset = "AGENT_PERMISSION_PRESET_TURBO"
             auto_exec = "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
             grants = {
@@ -1784,7 +1783,6 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 ],
             }
         elif perm == "accept-edits":
-            auto_allow = False
             preset = "AGENT_PERMISSION_PRESET_DEFAULT"
             auto_exec = "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
             grants = {
@@ -1792,7 +1790,6 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 "ask": ["command(*)"],
             }
         else:
-            auto_allow = False
             preset = "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
             auto_exec = "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
             grants = {
@@ -1803,7 +1800,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         planner = {
             "requestedModel": moa,
             "toolConfig": {
-                "autoAllowAllInteractions": auto_allow,
+                "autoAllowAllInteractions": False,
                 "permissionConfig": {
                     "permissionsV2": True,
                     "effectivePermissionPreset": preset,

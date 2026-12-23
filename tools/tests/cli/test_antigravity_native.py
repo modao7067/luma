@@ -582,8 +582,10 @@ class AntigravityNativeTests(unittest.TestCase):
                 self.assertEqual(sent["items"][0]["text"], "/demo-skill\nhello native")
                 planner = sent["cascadeConfig"]["plannerConfig"]
                 self.assertEqual(planner["requestedModel"]["model"], "MODEL_PLACEHOLDER_NEON_LOW")
-                self.assertTrue(planner["toolConfig"]["autoAllowAllInteractions"])
+                self.assertFalse(planner["toolConfig"]["autoAllowAllInteractions"])
                 self.assertEqual(planner["toolConfig"]["permissionConfig"]["effectivePermissionPreset"], "AGENT_PERMISSION_PRESET_TURBO")
+                self.assertIn("command(*)", planner["toolConfig"]["permissionConfig"]["effectiveGrants"]["allow"])
+                self.assertEqual(planner["toolConfig"]["runCommand"]["autoCommandConfig"]["autoExecutionPolicy"], "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER")
                 self.assertTrue(planner["agenticModeConfig"]["useSlashPlan"])
                 self.assertTrue(sent["customAgentSpec"]["builtinAgent"]["defaultAgent"]["planExecute"])
 
