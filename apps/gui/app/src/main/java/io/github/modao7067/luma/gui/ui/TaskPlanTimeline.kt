@@ -59,6 +59,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.modao7067.luma.gui.i18n.LumaI18n
 import io.github.modao7067.luma.gui.i18n.tr
 import io.github.modao7067.luma.gui.session.ConversationItem
+import io.github.modao7067.luma.gui.session.SubAgentState
 import io.github.modao7067.luma.gui.session.TaskPlan
 import io.github.modao7067.luma.gui.session.TaskPlanEntry
 import io.github.modao7067.luma.gui.session.TaskPlanEntryStatus
@@ -76,15 +77,41 @@ internal data class TaskPlanVisibleWindow(
     val hiddenAfter: Int,
 )
 
+internal fun latestTurnHasActiveProcess(
+    messages: List<ConversationItem>,
+    agents: List<SubAgentState> = emptyList(),
+): Boolean {
+    val lastUserIdx = messages.indexOfLast { it.role == "user" && it.delivery != "rejected" }
+    val tail = if (lastUserIdx >= 0) messages.subList(lastUserIdx + 1, messages.size) else messages
+    if (tail.any { it.role == "tool" && it.kind != "task_plan" && processEntryActive(it) }) {
+        return true
+    }
+    if (agents.isEmpty()) return false
+    val tailIds = tail.mapTo(HashSet()) { it.id }
+    val lastUserId = if (lastUserIdx >= 0) messages[lastUserIdx].id else ""
+    val tailTurnIds = tail.mapNotNullTo(HashSet()) { it.turnId.takeIf(String::isNotBlank) }
+    if (lastUserId.isNotBlank()) tailTurnIds.add(lastUserId)
+    return agents.any { agent ->
+        val active = agent.status == "running" || agent.status == "in_progress" || agent.status == "pending"
+        if (!active) return@any false
+        when {
+            agent.itemId.isNotBlank() -> agent.itemId in tailIds
+            agent.turnId.isNotBlank() -> agent.turnId in tailTurnIds
+            else -> true
+        }
+    }
+}
+
 internal fun resolveDisplayedTaskPlan(
     messages: List<ConversationItem>,
     taskPlan: TaskPlan?,
     activeTurnId: String?,
     loading: Boolean,
+    agents: List<SubAgentState> = emptyList(),
 ): DisplayedTaskPlan? {
     if (taskPlan == null || taskPlan.entries.isEmpty()) return null
     val latestUserOrdinal = messages.count { it.role == "user" && it.delivery != "rejected" }
-    val turnActive = activeTurnId != null && !loading
+    val turnActive = !loading && (activeTurnId != null || latestTurnHasActiveProcess(messages, agents))
     if (taskPlan.turnOrdinal <= 0 && !turnActive) {
         return null
     }

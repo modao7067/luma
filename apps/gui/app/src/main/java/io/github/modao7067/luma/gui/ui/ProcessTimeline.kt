@@ -178,7 +178,7 @@ internal fun sessionConversationRows(
     } else {
         base
     }
-    val displayedPlan = resolveDisplayedTaskPlan(messages, taskPlan, activeTurnId, loading)
+    val displayedPlan = resolveDisplayedTaskPlan(messages, taskPlan, activeTurnId, loading, agents)
     val allRows = if (displayedPlan == null) {
         withOpen
     } else {
@@ -401,7 +401,8 @@ internal class SessionRowsIncrementalCache {
                     prevTail != null &&
                     prevTail.process &&
                     prevTail.entries.isNotEmpty() &&
-                    prevTail.entries[prevTail.entries.lastIndex] === prevLast
+                    prevTail.entries[prevTail.entries.lastIndex] === prevLast &&
+                    !(taskPlan != null && activeTurnId == null && currLast.outcome != prevLast.outcome)
                 ) {
                     val nextEntries = ArrayList<ConversationItem>(prevTail.entries.size)
                     for (i in 0 until prevTail.entries.lastIndex) nextEntries.add(prevTail.entries[i])

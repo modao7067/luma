@@ -97,6 +97,7 @@ class SessionRowProjectionDifferentialTest {
                 taskPlan = input.taskPlan,
                 activeTurnId = input.activeTurnId,
                 loading = input.loading,
+                agents = input.agents,
             )
             val planRows = rows.filter { it.taskPlan != null }
             if (displayedPlan == null) {

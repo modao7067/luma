@@ -57,6 +57,8 @@ class _MockAgyServer:
         self.auth_ok = True
         self.calls = []
         self.sent_messages = []
+        self.deleted_agent_messages = []
+        self.fail_delete_agent_message = None
         self.interactions = []
         self.cancelled = []
         self.renamed = []
@@ -256,6 +258,14 @@ class _MockAgyServer:
                     return
                 if method == "CancelCascadeInvocation":
                     outer.cancelled.append(body)
+                    self._send_json(200, {})
+                    return
+                if method == "DeleteAgentMessage":
+                    outer.deleted_agent_messages.append(body)
+                    if outer.fail_delete_agent_message is not None:
+                        code_num, code_str, msg = outer.fail_delete_agent_message
+                        self._send_json(code_num, {"code": code_str, "message": msg})
+                        return
                     self._send_json(200, {})
                     return
                 if method == "UpdateConversationAnnotations":
@@ -1940,6 +1950,260 @@ class AntigravityNativeTests(unittest.TestCase):
                 self.assertFalse(d2.get("unchanged"))
                 self.assertEqual(len(d2["messages"]), 6)
                 self.assertEqual(d2["messages"][-1]["text"], "m-5")
+
+    def test_proto3_omitted_booleans_preserve_background_tasks_tail_logs_and_clear_open_elsewhere(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-bg-proto3"
+            log_file = self.root / "bg-build.log"
+            log_file.write_text("line 1: compiling\n", encoding="utf-8")
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "bg1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "openElsewhere": True,
+                    "backgroundTasksUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "backgroundTasks": [{
+                            "taskSnapshot": {
+                                "taskId": f"{cid}/task-2",
+                                "stepIndex": 2,
+                                "isDaemon": False,
+                                "logUri": f"file://{log_file}",
+                            }
+                        }],
+                    },
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0, 1, 2],
+                            "totalLength": 3,
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": {"userResponse": "ship release"}},
+                                {
+                                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                    "metadata": {
+                                        "toolCall": {
+                                            "name": "update_steps",
+                                            "argumentsJson": json.dumps({"steps": [{"title": "Build", "status": "in_progress"}, {"title": "Publish", "status": "pending"}]}),
+                                        }
+                                    },
+                                    "generic": {"result": {"result": "OK"}},
+                                },
+                                {
+                                    "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                    "status": "CORTEX_STEP_STATUS_RUNNING",
+                                    "runCommand": {"commandLine": "build.sh"},
+                                },
+                            ],
+                        }
+                    },
+                })
+                self._wait(lambda: s.data["running"] and s.rows.get("step-2", {}).get("status") == "running")
+                self.assertIsNotNone(s.data.get("permissionNotice"))
+                self.assertFalse(s._fully_idle)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [3],
+                            "totalLength": 4,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "plannerResponse": {"response": "Running build in background, waiting..."},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: not s.data["running"] and "step-3-reply" in s.rows)
+                self.assertIsNone(s.data.get("permissionNotice"))
+                self.assertFalse(s._fully_idle)
+                self.assertEqual(s.rows["step-2"]["status"], "running")
+                self.assertIsNotNone(s.fast_release_blocker())
+
+                log_file.write_text("line 1: compiling\nline 2: packaging apk\n", encoding="utf-8")
+                self._wait(lambda: "line 2: packaging apk" in (s.rows.get("step-2", {}).get("outcome") or ""), timeout=4.0)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "backgroundTasksUpdate": {},
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2],
+                            "totalLength": 4,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "runCommand": {"commandLine": "build.sh", "combinedOutput": {"full": "BUILD SUCCESSFUL"}},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: s.rows["step-2"]["status"] == "completed" and s._fully_idle)
+                self.assertIsNone(s.fast_release_blocker())
+
+    def test_stranded_pending_message_drains_after_stop_preserves_fifo_and_handles_delivered_race(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-stop-drain"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "sd1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                })
+                self._wait(lambda: s.data["running"])
+
+                self.assertTrue(s.can_steer({"text": "stop release now"}))
+                self.assertFalse(s.can_steer({"text": "/compact"}))
+                with self.assertRaises(Rejected):
+                    s.validate_prompt({"submissionId": "bad-cmd", "text": "/clear"})
+
+                s.admit({"submissionId": "sub-steer-1", "text": "stop release now", "steer": True})
+                self._wait(lambda: len(self.mock.sent_messages) == 1)
+                self.assertEqual(self.mock.sent_messages[0].get("deliveryStrategy"), "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION")
+                self.assertFalse(s.can_steer({"text": "second steer"}))
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-stranded-1",
+                            "sender": "user",
+                            "content": "stop release now",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-steer-1"}},
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-stranded-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.assertEqual(len(s.data["queue"]), 1)
+
+                s.admit({"submissionId": "sub-queued-2", "text": "follow up after first"})
+                self.assertFalse(s.can_dispatch_queued())
+
+                s.stop()
+                self.assertEqual(len(self.mock.cancelled), 1)
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 1 and len(self.mock.sent_messages) == 2 and s.data["running"], timeout=4.0)
+                self.assertEqual(self.mock.deleted_agent_messages[0], {"recipient": cid, "messageId": "pm-stranded-1"})
+                resent = self.mock.sent_messages[1]
+                self.assertEqual(resent.get("clientMessageId"), "sub-steer-1")
+                self.assertNotIn("deliveryStrategy", resent)
+                self.assertEqual(resent.get("items"), [{"text": "stop release now"}])
+                self.assertTrue(s.data["running"])
+
+                self.mock.fail_delete_agent_message = (
+                    500,
+                    "internal",
+                    "internal: failed to delete agent message: message has already been delivered and cannot be deleted",
+                )
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-raced-2",
+                            "sender": "user",
+                            "content": "already delivered",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                        }],
+                    },
+                })
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 2, timeout=4.0)
+                time.sleep(0.15)
+                self.assertEqual(len(self.mock.sent_messages), 2)
+
+    def test_plan_mode_tools_and_revert_recomputes_task_plan(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-plan-revert"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "pr1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0, 1, 2],
+                            "totalLength": 3,
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": {"userResponse": "plan work"}},
+                                {
+                                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                    "metadata": {
+                                        "toolCall": {
+                                            "name": "exit_plan_mode",
+                                            "argumentsJson": json.dumps({"plan": "1. Fix bug\n2. Ship"}),
+                                        }
+                                    },
+                                    "generic": {"result": {"result": "Plan mode is off."}},
+                                },
+                                {
+                                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                                    "status": "CORTEX_STEP_STATUS_DONE",
+                                    "metadata": {
+                                        "toolCall": {
+                                            "name": "update_steps",
+                                            "argumentsJson": json.dumps({"steps": [{"title": "Fix bug", "status": "done"}]}),
+                                        }
+                                    },
+                                    "generic": {"result": {"result": "OK"}},
+                                },
+                            ],
+                        }
+                    },
+                })
+                self._wait(lambda: s.data.get("taskPlan") is not None)
+                self.assertIn("Fix bug", s.rows["step-1"]["outcome"])
+                self.assertIn(s.rows["step-1"]["text"], ("退出规划 · 交由执行模型", "Exit plan · Hand off to executor"))
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [],
+                            "totalLength": 1,
+                            "steps": [],
+                        }
+                    },
+                })
+                self._wait(lambda: s.data.get("taskPlan") is None)
 
 
 if __name__ == "__main__":

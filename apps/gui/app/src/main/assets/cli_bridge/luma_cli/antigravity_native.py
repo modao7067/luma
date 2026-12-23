@@ -330,6 +330,38 @@ def _extract_model_catalog(data):
     return models, alias_map, placeholder_to_id, default_model, default_effort
 
 
+def _plan_tool_kind(name, title=""):
+    for candidate in (name, title):
+        if candidate in ("exit_plan_mode", "enter_plan_mode"):
+            return candidate
+    return ""
+
+
+def _plan_tool_title(plan_kind):
+    if plan_kind == "exit_plan_mode":
+        return tr("退出规划 · 交由执行模型", "Exit plan · Hand off to executor")
+    if plan_kind == "enter_plan_mode":
+        return tr("回交规划模型复盘", "Hand back to planner")
+    return ""
+
+
+def _plan_tool_outcome(plan_kind, params, cleaned_outcome, status=""):
+    params = params if isinstance(params, dict) else {}
+    stripped = (cleaned_outcome or "").strip()
+    if status == "failed" and stripped:
+        return cleaned_outcome
+    if plan_kind == "exit_plan_mode":
+        plan_body = params.get("plan")
+        if isinstance(plan_body, str) and plan_body.strip():
+            if stripped == "Plan mode is off." or (status in ("completed", "succeeded") and not stripped):
+                return plan_body.strip()
+    elif plan_kind == "enter_plan_mode":
+        reason = params.get("reason")
+        if isinstance(reason, str) and reason.strip() and stripped in ("", "Plan mode is on."):
+            return reason.strip()
+    return cleaned_outcome
+
+
 class AntigravityNativeSession(AgyChildTailMixin, Session):
     input_evidence_protocol = 1
     correlated_delivery = True
@@ -343,7 +375,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self._steps = {}
         self._step_usages = {}
         self._context_usage = None
-        self._fully_idle = True
+        self._fully_idle = False
         self._open_elsewhere = False
         self._background_tasks = {}
         self._bg_tasks_by_index = {}
@@ -358,6 +390,13 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self._allow_native_fallback = False
         self._pending_agent_messages = {}
         self._in_flight_user_messages = {}
+        self._submitted_payloads = {}
+        self._stop_requested_at = 0.0
+        self._pending_drain_timer = None
+        self._pending_drain_deadline = 0.0
+        self._pending_drain_attempts = {}
+        self._redelivered_pending_ids = set()
+        self._pending_drain_active = False
         self._subagent_registered_at = {}
         self._subagent_live_status = {}
         self._step_row_ids = {}
@@ -380,9 +419,76 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
     def release_mode(self):
         return True
 
+    def _cancel_pending_drain_locked(self):
+        timer = self._pending_drain_timer
+        self._pending_drain_timer = None
+        self._pending_drain_deadline = 0.0
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
     def _stop_subagent_poller(self):
+        with self.lock:
+            self._cancel_pending_drain_locked()
         self.tail_stop.set()
         self.tail_wake.set()
+
+    def _has_non_daemon_bg_locked(self):
+        return any(not bool(t.get("isDaemon")) for t in self._background_tasks.values())
+
+    def _active_bg_row_ids_locked(self):
+        return {
+            f"step-{snap['stepIndex']}"
+            for snap in self._background_tasks.values()
+            if not bool(snap.get("isDaemon")) and isinstance(snap.get("stepIndex"), int)
+        }
+
+    def _has_tailable_bg_locked(self):
+        return any(
+            not bool(t.get("isDaemon"))
+            and isinstance(t.get("stepIndex"), int)
+            and bool(_strip_file_uri(t.get("logUri") or ""))
+            for t in self._background_tasks.values()
+        )
+
+    def _settle_incomplete_except_locked(self, status, protected_ids):
+        for key, row in list(self.rows.items()):
+            if key in protected_ids:
+                continue
+            if row.get("status") in ("running", "in_progress", "pending"):
+                self.row({**row, "status": status})
+
+    def _has_user_pending_agent_messages_locked(self):
+        return any(
+            self._is_user_pending_agent_message(pm)
+            for pm in self._pending_agent_messages.values()
+        )
+
+    def can_dispatch_queued(self):
+        return not self._pending_drain_active and not self._has_user_pending_agent_messages_locked()
+
+    def can_steer(self, payload):
+        if not super().can_steer(payload):
+            return False
+        if not self.data.get("running"):
+            return False
+        if self.data.get("requests"):
+            return False
+        if self._in_flight_user_messages or self._has_user_pending_agent_messages_locked():
+            return False
+        txt = (payload.get("text") or "").strip()
+        if txt.startswith("/"):
+            return False
+        return True
+
+    def validate_prompt(self, p):
+        super().validate_prompt(p)
+        raw = (p.get("text") or "").strip()
+        command = raw.split(maxsplit=1)[0].lower() if raw else ""
+        if command in ("/clear", "/reset", "/new"):
+            raise Rejected(tr("请使用新建会话；此命令会清空当前原生会话历史", "Start a new session instead; this command clears the current native session history"))
 
     def exited(self, error):
         self._stop_subagent_poller()
@@ -532,6 +638,34 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 self.subagent(cid, **updates)
         return any_active
 
+    def _tail_background_logs_once(self):
+        with self.lock:
+            if self.close_pending or self.released:
+                return False
+            targets = []
+            for tid, snap in self._background_tasks.items():
+                if bool(snap.get("isDaemon")):
+                    continue
+                step_idx = snap.get("stepIndex")
+                log_uri = _strip_file_uri(snap.get("logUri") or "")
+                if isinstance(step_idx, int) and log_uri:
+                    targets.append((tid, f"step-{step_idx}", log_uri))
+        if not targets:
+            return False
+        for tid, rid, log_path in targets:
+            prev_stat = self._bg_log_state.get(tid)
+            tailed, next_stat = read_agy_bg_log_tail(log_path, prev_stat=prev_stat)
+            if tailed is None:
+                continue
+            self._bg_log_state[tid] = next_stat
+            with self.lock:
+                if self.close_pending or self.released or tid not in self._background_tasks:
+                    continue
+                cur = self.rows.get(rid)
+                if cur and cur.get("status") in ("running", "pending", "in_progress") and tailed and cur.get("outcome") != tailed:
+                    self.row({**cur, "outcome": tailed})
+        return True
+
     def _poll_subagents_loop(self):
         while not self.tail_stop.is_set():
             with self.lock:
@@ -548,8 +682,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 self.tail_wake.wait(timeout=min_gap - elapsed)
                 self.tail_wake.clear()
                 continue
-            any_active = self._poll_subagents_once(force=force)
-            self.tail_wake.wait(timeout=0.35 if any_active else None)
+            subs_active = self._poll_subagents_once(force=force)
+            bg_active = self._tail_background_logs_once()
+            self.tail_wake.wait(timeout=0.35 if (subs_active or bg_active) else None)
             self.tail_wake.clear()
 
     def register_swarm_child(self, child_id, ident, turn, worker, params=None, siblings=None, step_index=None):
@@ -676,6 +811,26 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         return True
 
     @staticmethod
+    def _extract_pending_client_id(pm):
+        if not isinstance(pm, dict):
+            return ""
+        direct = str(pm.get("clientMessageId") or "").strip()
+        if direct:
+            return direct
+        for container_key in ("stepPayload", "payload"):
+            sub = pm.get(container_key)
+            if isinstance(sub, dict):
+                cid = str(sub.get("clientMessageId") or "").strip()
+                if cid:
+                    return cid
+                ui = sub.get("userInput")
+                if isinstance(ui, dict):
+                    cid = str(ui.get("clientMessageId") or "").strip()
+                    if cid:
+                        return cid
+        return ""
+
+    @staticmethod
     def _extract_pending_agent_message_text(pm):
         txt = str(pm.get("text") or pm.get("content") or "").strip()
         if txt:
@@ -690,8 +845,12 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
     def _rebuild_queue_locked(self):
         queue_entries = []
         seen_ids = set()
+        in_flight_texts = set()
         for sub_id, entry in self._in_flight_user_messages.items():
             seen_ids.add(sub_id)
+            norm_txt = (entry.get("text") or "").strip()
+            if norm_txt:
+                in_flight_texts.add(norm_txt)
             is_steer = bool(entry.get("steer"))
             queue_entries.append({
                 "id": sub_id,
@@ -707,12 +866,12 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             pm = self._pending_agent_messages[idx_m]
             if not self._is_user_pending_agent_message(pm):
                 continue
-            client_id = str(pm.get("clientMessageId") or "").strip()
+            client_id = self._extract_pending_client_id(pm)
             cid = client_id or str(pm.get("id") or f"pending-{idx_m}")
-            if cid in seen_ids or (client_id and client_id in seen_ids):
-                continue
             txt = self._extract_pending_agent_message_text(pm)
             if not txt:
+                continue
+            if cid in seen_ids or (client_id and client_id in seen_ids) or (not client_id and txt in in_flight_texts):
                 continue
             seen_ids.add(cid)
             is_steer = pm.get("deliveryStrategy") == "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
@@ -734,6 +893,162 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 else:
                     self.receipt(client_id, "accepted")
         self.update(queue=queue_entries, nativeQueuePending=bool(queue_entries))
+
+    def _schedule_pending_drain_locked(self, delay_sec, shorten=False):
+        if self.close_pending or self.released or self._pending_drain_active:
+            return
+        now = time.monotonic()
+        target_deadline = now + max(0.01, float(delay_sec))
+        if self._pending_drain_timer is not None:
+            if not shorten or target_deadline >= self._pending_drain_deadline:
+                return
+            try:
+                self._pending_drain_timer.cancel()
+            except Exception:
+                pass
+        timer = threading.Timer(max(0.01, float(delay_sec)), self._drain_stranded_pending_message)
+        timer.daemon = True
+        self._pending_drain_timer = timer
+        self._pending_drain_deadline = target_deadline
+        timer.start()
+
+    def _drain_stranded_pending_message(self):
+        with self.lock:
+            self._pending_drain_timer = None
+            self._pending_drain_deadline = 0.0
+            if (
+                self.close_pending
+                or self.released
+                or not self.data.get("connected")
+                or self.data.get("running")
+                or self.pending_requests
+                or self._pending_drain_active
+                or self.gateway is None
+                or self.gateway.api is None
+            ):
+                return
+            cascade_id = self.config.get("nativeId")
+            if not cascade_id:
+                return
+            target = None
+            for idx_m in sorted(self._pending_agent_messages):
+                pm = self._pending_agent_messages[idx_m]
+                if not self._is_user_pending_agent_message(pm):
+                    continue
+                pm_id = str(pm.get("id") or "").strip()
+                if not pm_id or pm_id in self._redelivered_pending_ids:
+                    continue
+                if self._pending_drain_attempts.get(pm_id, 0) >= 2:
+                    continue
+                client_id = self._extract_pending_client_id(pm)
+                if client_id and (client_id in self._observed_submissions or client_id in self.rows):
+                    self._redelivered_pending_ids.add(pm_id)
+                    continue
+                txt = self._extract_pending_agent_message_text(pm)
+                if not txt:
+                    continue
+                saved = None
+                if client_id and client_id in self._submitted_payloads:
+                    saved = dict(self._submitted_payloads[client_id])
+                elif not client_id:
+                    matches = [
+                        p_entry for p_entry in self._submitted_payloads.values()
+                        if (p_entry.get("text") or "").strip() == txt
+                    ]
+                    if len(matches) == 1:
+                        saved = dict(matches[0])
+                        client_id = str(saved.get("clientMessageId") or "").strip()
+                target = (idx_m, pm_id, client_id, txt, saved)
+                break
+            if target is None:
+                return
+            idx_m, pm_id, client_id, txt, saved = target
+            self._pending_drain_active = True
+            self._pending_drain_attempts[pm_id] = self._pending_drain_attempts.get(pm_id, 0) + 1
+            pre_stream_seq = self._stream_seq
+
+        emit_watch = False
+        try:
+            try:
+                self.gateway.api.unary(
+                    "DeleteAgentMessage",
+                    {"recipient": cascade_id, "messageId": pm_id},
+                    timeout=10,
+                )
+            except AgyNativeError as exc:
+                msg_low = str(exc).lower()
+                if "already been delivered" in msg_low or exc.status in (400, 404):
+                    with self.lock:
+                        self._redelivered_pending_ids.add(pm_id)
+                else:
+                    self.diagnostic("pending-drain-delete", exc)
+                    with self.lock:
+                        if self._pending_drain_attempts.get(pm_id, 0) < 2 and not self.data.get("running"):
+                            self._pending_drain_active = False
+                            self._schedule_pending_drain_locked(0.5)
+                            return
+                return
+            except Exception as exc:
+                self.diagnostic("pending-drain-delete", exc)
+                return
+
+            cascade_cfg, agent_spec = self._build_cascade_config()
+            items = list(saved.get("items") or []) if saved else [{"text": txt}]
+            media = list(saved.get("media") or []) if saved else []
+            req_body = {
+                "cascadeId": cascade_id,
+                "items": items,
+                "cascadeConfig": cascade_cfg,
+                "customAgentSpec": agent_spec,
+            }
+            if client_id:
+                req_body["clientMessageId"] = client_id
+            if media:
+                req_body["media"] = media
+
+            with self.lock:
+                self._redelivered_pending_ids.add(pm_id)
+                if len(self._redelivered_pending_ids) > 128:
+                    self._redelivered_pending_ids = set(list(self._redelivered_pending_ids)[-64:])
+                if client_id and client_id in self._in_flight_user_messages:
+                    self._in_flight_user_messages[client_id]["steer"] = False
+                    self._in_flight_user_messages[client_id]["sentAt"] = time.monotonic()
+                if self._pending_agent_messages.get(idx_m, {}).get("id") == pm_id:
+                    self._pending_agent_messages.pop(idx_m, None)
+                    self._rebuild_queue_locked()
+
+            try:
+                self.gateway.api.unary("SendUserCascadeMessage", req_body, timeout=30)
+            except Exception as exc:
+                self.diagnostic("pending-drain-resend", exc)
+                if client_id:
+                    with self.lock:
+                        if self._in_flight_user_messages.pop(client_id, None) is not None:
+                            self._rebuild_queue_locked()
+                self.update(error=str(exc))
+                return
+
+            with self.lock:
+                already_observed = bool(client_id and (client_id in self._observed_submissions or client_id in self.rows))
+                already_settled = (
+                    already_observed
+                    and self._stream_seq > pre_stream_seq
+                    and self._last_stream_running is False
+                    and self._fully_idle
+                )
+                if not already_settled and not self.data.get("running"):
+                    self.data["running"] = True
+                    self.touch()
+                    self.seq += 1
+                    self.delivery_wake.set()
+                    emit_watch = True
+        finally:
+            with self.lock:
+                self._pending_drain_active = False
+                if not self.data.get("running"):
+                    self.delivery_wake.set()
+        if emit_watch:
+            self._emit_watch()
 
     def _saved_permission(self):
         perm = self.config.get("selectedPermission")
@@ -957,7 +1272,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     "diff": False,
                 },
             )
-            if self._has_active_subagent_locked():
+            if self._has_active_subagent_locked() or self._has_tailable_bg_locked():
                 self._ensure_subagent_poller(force=True)
         except Exception:
             if self.peer is not None:
@@ -992,6 +1307,30 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 best_turn = u_turn
         return best_turn or self._current_turn_id
 
+    def _recompute_task_plan_locked(self):
+        latest_plan = None
+        user_ordinal = 0
+        for idx in sorted(self._steps.keys()):
+            st = self._steps[idx]
+            if not isinstance(st, dict):
+                continue
+            stype = str(st.get("type") or "")
+            if stype == "CORTEX_STEP_TYPE_USER_INPUT":
+                user_ordinal += 1
+                continue
+            tool_name, args, _ = _parse_tool_call_args(st)
+            if tool_name == "update_steps" and _step_status(st.get("status")) != "failed":
+                ok, entries = parse_agy_steps(args)
+                if ok:
+                    latest_plan = build_task_plan(
+                        "agySteps",
+                        entries,
+                        user_ordinal,
+                        turn_id=self._turn_id_for_step_locked(idx),
+                        source_item_id=f"step-{idx}",
+                    )
+        self.set_task_plan(latest_plan)
+
     def _on_state_update(self, upd):
         bg_to_tail = []
         start_poller = False
@@ -1015,11 +1354,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 if isinstance(traj_id, str) and traj_id:
                     self._trajectory_id = traj_id
 
-                if "fullyIdle" in upd:
-                    self._fully_idle = bool(upd["fullyIdle"])
-                if "openElsewhere" in upd:
+                if "openElsewhere" in upd or "status" in upd:
                     prev_elsewhere = self._open_elsewhere
-                    self._open_elsewhere = bool(upd["openElsewhere"])
+                    self._open_elsewhere = bool(upd.get("openElsewhere", False))
                     if self._open_elsewhere != prev_elsewhere:
                         notice = tr("该会话当前也在其它客户端打开", "This session is also open in another client") if self._open_elsewhere else None
                         self.update(permissionNotice=notice)
@@ -1046,6 +1383,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                             if self._remove_step_rows_locked(k):
                                 rows_deleted = True
                         self._recompute_current_turn_id_locked()
+                        self._recompute_task_plan_locked()
                         waiting_dirty = True
 
                 for idx, step in sorted(
@@ -1061,7 +1399,14 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     ):
                         waiting_dirty = True
                     stype_i = str(step.get("type") or "")
-                    if stype_i in ("CORTEX_STEP_TYPE_INVOKE_SUBAGENT", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"):
+                    tname_i, _, _ = _parse_tool_call_args(step)
+                    if stype_i in ("CORTEX_STEP_TYPE_INVOKE_SUBAGENT", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE") or tname_i in (
+                        "invoke_subagent",
+                        "manage_subagents",
+                        "send_message",
+                        "swarm",
+                        "post_message",
+                    ):
                         start_poller = True
                         force_poller = True
                     self._steps[idx] = step
@@ -1130,6 +1475,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                             if tid:
                                 rebuilt_bg[tid] = snap
                         self._background_tasks = rebuilt_bg
+                    self._bg_log_state = {k: v for k, v in self._bg_log_state.items() if k in self._background_tasks}
+                    if self._has_tailable_bg_locked():
+                        start_poller = True
 
                 if "pendingAgentMessagesUpdate" in upd:
                     pmu = upd.get("pendingAgentMessagesUpdate") if isinstance(upd.get("pendingAgentMessagesUpdate"), dict) else {}
@@ -1154,33 +1502,55 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 if waiting_dirty or self.pending_requests:
                     self._sync_waiting_requests_locked()
 
+                has_status_snapshot = any(
+                    k in upd for k in ("status", "executableStatus", "executorLoopStatus", "fullyIdle")
+                )
                 status = str(upd.get("status") or "")
                 exec_status = str(upd.get("executableStatus") or "")
+                loop_status = str(upd.get("executorLoopStatus") or "")
                 prev_running = bool(self.data.get("running"))
-                running = status in _RUNNING_RUN_STATUSES or exec_status in _RUNNING_RUN_STATUSES
+                has_non_daemon_bg = self._has_non_daemon_bg_locked()
+                if has_status_snapshot:
+                    running = (
+                        status in _RUNNING_RUN_STATUSES
+                        or exec_status in _RUNNING_RUN_STATUSES
+                        or loop_status in _RUNNING_RUN_STATUSES
+                    )
+                    raw_fully_idle = bool(upd.get("fullyIdle", False))
+                    self._fully_idle = raw_fully_idle and not running and not has_non_daemon_bg
+                else:
+                    running = prev_running
+                    if has_non_daemon_bg:
+                        self._fully_idle = False
                 self._last_stream_running = running
+                active_bg_row_ids = self._active_bg_row_ids_locked()
                 if not running and self._fully_idle:
-                    self.settle_incomplete_rows("completed")
+                    self._settle_incomplete_except_locked("completed", active_bg_row_ids)
                     if self._has_active_subagent_locked():
                         start_poller = True
                         force_poller = True
-                    if self._in_flight_user_messages and not self._pending_agent_messages:
-                        now_ts = time.monotonic()
-                        stale_ids = [
-                            sid for sid, entry in self._in_flight_user_messages.items()
-                            if prev_running or (now_ts - float(entry.get("sentAt") or 0.0)) >= 1.5
-                        ]
-                        if stale_ids:
-                            for sid in stale_ids:
-                                self._in_flight_user_messages.pop(sid, None)
-                            queue_dirty = True
+                if not running and self._in_flight_user_messages and not self._has_user_pending_agent_messages_locked():
+                    now_ts = time.monotonic()
+                    stale_ids = [
+                        sid for sid, entry in self._in_flight_user_messages.items()
+                        if prev_running or (now_ts - float(entry.get("sentAt") or 0.0)) >= 1.5
+                    ]
+                    if stale_ids:
+                        for sid in stale_ids:
+                            self._in_flight_user_messages.pop(sid, None)
+                        queue_dirty = True
                 if queue_dirty:
                     self._rebuild_queue_locked()
+                if running or self.pending_requests or not self._has_user_pending_agent_messages_locked():
+                    self._cancel_pending_drain_locked()
+                else:
+                    recently_stopped = (time.monotonic() - self._stop_requested_at) < 15.0
+                    self._schedule_pending_drain_locked(0.2 if recently_stopped else 0.5, shorten=recently_stopped)
                 cur_active_subs = self._active_subagent_ids_locked()
                 if cur_active_subs - prev_active_subs:
                     start_poller = True
                     force_poller = True
-                elif cur_active_subs and (self.tail_thread is None or not self.tail_thread.is_alive()):
+                elif (cur_active_subs or self._has_tailable_bg_locked()) and (self.tail_thread is None or not self.tail_thread.is_alive()):
                     start_poller = True
                 self.update(running=running)
                 if rows_deleted:
@@ -1284,6 +1654,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 self._current_turn_id = self._user_step_turns[max(self._user_step_turns)]
                 if client_id:
                     self._observed_submissions.add(client_id)
+                    self._submitted_payloads.pop(client_id, None)
                     tracked_local = (
                         client_id in self.config.get("deliveries", {})
                         or client_id in self.config.get("receipts", {})
@@ -1370,12 +1741,18 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         tool_name, args, _ = _parse_tool_call_args(step)
         if not tool_name:
             tool_name = stype.replace("CORTEX_STEP_TYPE_", "").lower()
+        plan_kind = _plan_tool_kind(tool_name)
         tool_kind = _tool_kind_for_name(tool_name, stype)
-        summary = _tool_summary_label(tool_name, args, step, stype)
-        input_str = compact_tool_input(args, _PARENT_TOOL_TEXT_LIMIT) if args else ""
+        summary = _plan_tool_title(plan_kind) if plan_kind else _tool_summary_label(tool_name, args, step, stype)
+        input_str = json.dumps(args, ensure_ascii=False) if (plan_kind and args) else (compact_tool_input(args, _PARENT_TOOL_TEXT_LIMIT) if args else "")
         outcome = self._extract_step_outcome(stype, step)
-        if outcome:
-            outcome = truncate_tool_text(clean_agy_tool_output(outcome), _PARENT_TOOL_TEXT_LIMIT)
+        cleaned_outcome = clean_agy_tool_output(outcome) if outcome else ""
+        if plan_kind:
+            outcome = _plan_tool_outcome(plan_kind, args, cleaned_outcome, status)
+        elif cleaned_outcome:
+            outcome = truncate_tool_text(cleaned_outcome, _PARENT_TOOL_TEXT_LIMIT)
+        else:
+            outcome = ""
         rid = f"step-{idx}"
         row_kind = "tool"
         media = []
@@ -1880,15 +2257,27 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION" if steer else "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"
             )
         sub_id = str(p.get("submissionId") or "").strip()
+        display_text = str(p.get("text") or "").strip() or (tr("[图片]", "[Image]") if p.get("images") else text_body.strip())
         with self.lock:
             pre_stream_seq = self._stream_seq
+            if sub_id:
+                self._submitted_payloads[sub_id] = {
+                    "items": list(items),
+                    "media": list(media),
+                    "text": display_text,
+                    "clientMessageId": sub_id,
+                }
+                while len(self._submitted_payloads) > 32:
+                    self._submitted_payloads.pop(next(iter(self._submitted_payloads)))
         try:
             self.gateway.api.unary("SendUserCascadeMessage", req_body, timeout=30)
         except AgyNativeError as exc:
             if exc.status in (400, 404, 422):
+                with self.lock:
+                    if sub_id:
+                        self._submitted_payloads.pop(sub_id, None)
                 raise Rejected(str(exc)) from exc
             raise
-        display_text = str(p.get("text") or "").strip() or (tr("[图片]", "[Image]") if p.get("images") else text_body.strip())
         emit_watch = False
         with self.lock:
             already_observed = bool(sub_id and (sub_id in self._observed_submissions or sub_id in self.rows))
@@ -2120,6 +2509,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         cascade_id = self.config.get("nativeId")
         if not cascade_id:
             return {}
+        with self.lock:
+            self._stop_requested_at = time.monotonic()
         try:
             self.gateway.api.unary(
                 "CancelCascadeInvocation",
@@ -2128,6 +2519,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             )
         except AgyNativeError as exc:
             raise Rejected(str(exc)) from exc
+        with self.lock:
+            if not self.data.get("running") and not self.pending_requests and self._has_user_pending_agent_messages_locked():
+                self._schedule_pending_drain_locked(0.2, shorten=True)
         return {}
 
     def rename(self, title):

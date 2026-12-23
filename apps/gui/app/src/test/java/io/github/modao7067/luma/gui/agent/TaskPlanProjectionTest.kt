@@ -186,15 +186,20 @@ class TaskPlanProjectionTest {
         assertTrue(progressRows.first { it.process }.taskPlanRunning)
         assertEquals("a1", progressRows.last().entries.single().id)
 
-        val endedDisplayed = resolveDisplayedTaskPlan(turn1WithReply, activePlan, activeTurnId = null, loading = false)
+        val bgWaitingDisplayed = resolveDisplayedTaskPlan(turn1WithReply, activePlan, activeTurnId = null, loading = false)
+        assertNotNull(bgWaitingDisplayed)
+        assertTrue(bgWaitingDisplayed!!.running)
+
+        val turn1SettledWithReply = listOf(
+            ConversationItem("u1", "user", "Do task"),
+            ConversationItem("t1", "tool", "Run test", kind = "tool", outcome = "succeeded"),
+            ConversationItem("a1", "assistant", "Paused"),
+        )
+        val endedDisplayed = resolveDisplayedTaskPlan(turn1SettledWithReply, activePlan, activeTurnId = null, loading = false)
         assertNotNull(endedDisplayed)
         assertFalse(endedDisplayed!!.running)
         val (endedRows, _) = sessionConversationRows(
-            listOf(
-                ConversationItem("u1", "user", "Do task"),
-                ConversationItem("t1", "tool", "Run test", kind = "tool", outcome = "succeeded"),
-                ConversationItem("a1", "assistant", "Paused"),
-            ),
+            turn1SettledWithReply,
             emptyList(),
             loading = false,
             activeTurnId = null,
@@ -204,6 +209,26 @@ class TaskPlanProjectionTest {
         assertFalse(processGroupHasActive(endedProcess.entries, turnOpen = false))
         assertEquals(activePlan, endedProcess.taskPlan)
         assertFalse(endedProcess.taskPlanRunning)
+
+        val runningSub = io.github.modao7067.luma.gui.session.SubAgentState(
+            id = "sub-1", name = "Worker", role = "research", turnId = "u1", itemId = "t1", status = "running",
+        )
+        val (subActiveRows, _) = sessionConversationRows(
+            turn1SettledWithReply,
+            listOf(runningSub),
+            loading = false,
+            activeTurnId = null,
+            taskPlan = activePlan,
+        )
+        assertTrue(subActiveRows.first { it.process }.taskPlanRunning)
+        val (subDoneRows, _) = sessionConversationRows(
+            turn1SettledWithReply,
+            listOf(runningSub.copy(status = "succeeded")),
+            loading = false,
+            activeTurnId = null,
+            taskPlan = activePlan,
+        )
+        assertFalse(subDoneRows.first { it.process }.taskPlanRunning)
 
         val completedPlan = activePlan.copy(
             entries = listOf(
@@ -251,7 +276,7 @@ class TaskPlanProjectionTest {
 
         val degradedPlan = activePlan.copy(knownStatus = false)
         assertTrue(resolveDisplayedTaskPlan(turn1WithReply, degradedPlan, activeTurnId = "turn-1", loading = false)!!.running)
-        assertNull(resolveDisplayedTaskPlan(turn1WithReply, degradedPlan, activeTurnId = null, loading = false))
+        assertNull(resolveDisplayedTaskPlan(turn1SettledWithReply, degradedPlan, activeTurnId = null, loading = false))
         assertNull(resolveDisplayedTaskPlan(turn2Unrelated, degradedPlan, activeTurnId = "turn-2", loading = false))
 
         val syntheticRows = sessionConversationRows(

@@ -1072,6 +1072,9 @@ class Session:
     def can_steer(self, payload):
         return bool(self.data["capabilities"].get("steer"))
 
+    def can_dispatch_queued(self):
+        return True
+
     def validate_prompt(self, payload):
         if not self.data["connected"]:
             raise Rejected(tr("CLI 未连接", "CLI is not connected"))
@@ -1142,7 +1145,8 @@ class Session:
                     caps = self.data["capabilities"]
                     def runnable(value):
                         if value["state"] != "queued": return False
-                        if not self.data["running"]: return True
+                        if not self.data["running"]:
+                            return bool(self.can_dispatch_queued())
                         can_steer = self.can_steer(value["payload"])
                         want_steer = bool(value["payload"].get("steer")) or self.busy_default_steer
                         return (want_steer and can_steer) or bool(caps.get("queue"))
