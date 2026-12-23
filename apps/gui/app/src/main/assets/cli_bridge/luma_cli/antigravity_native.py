@@ -457,12 +457,20 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 agent = self.subagents.get(cid)
                 if agent is None or agent.get("nativeStatus") == "swarm:killed":
                     continue
+                is_swarm = cid in worker_set or str(agent.get("nativeStatus") or "").startswith("swarm:")
                 summary = summaries.get(cid)
                 if not isinstance(summary, dict):
                     if agent.get("status") in ("running", "in_progress", "pending"):
-                        any_active = True
+                        reg_at = self._subagent_registered_at.get(cid, 0.0)
+                        if reg_at > 0.0 and (now - reg_at) < 5.0:
+                            any_active = True
+                        else:
+                            self.subagent(
+                                cid,
+                                status="succeeded",
+                                nativeStatus="swarm:waiting" if is_swarm else "CASCADE_RUN_STATUS_IDLE",
+                            )
                     continue
-                is_swarm = cid in worker_set or str(agent.get("nativeStatus") or "").startswith("swarm:")
                 raw_status = str(summary.get("status") or "")
                 step_count = int(summary.get("stepCount") or 0)
                 killed = bool(summary.get("killed"))
@@ -2305,10 +2313,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 "receipts": dict(self.config.get("receipts", {})),
                 "inputEvidenceProtocol": self.input_evidence_protocol,
             }
-        if cached is not None:
+        if cached is not None and after is None:
             rev = cached["rev"]
-            if after is not None and after == rev:
-                return {"unchanged": True, "revision": rev}
             return {
                 "agent": summary,
                 "messages": [dict(m) for m in cached["messages"]],

@@ -829,6 +829,13 @@ class AntigravityNativeTests(unittest.TestCase):
             reap_idle_agy_native_gateway(state_dir, max_idle_sec=0)
             self.assertFalse(has_live_agy_native_gateway(state_dir))
 
+            with Manager(state_dir) as manager:
+                with patch("luma_cli.antigravity_native_transport.prewarm_agy_native_gateway", return_value=False), \
+                     patch("luma_cli.antigravity_native_transport.probe_agy_native", return_value=True):
+                    pw = manager.prewarm({"cli": "Antigravity", "cwd": str(self.ws)})
+                self.assertFalse(pw["prewarmed"])
+                self.assertFalse(manager._agy_standby_enabled)
+
     def test_http_endpoint_delta_sync_and_subagent_detail(self):
         self._write_cli_server_json()
         token = "native-http-token-" + "a" * 32
@@ -1487,7 +1494,8 @@ class AntigravityNativeTests(unittest.TestCase):
                 d3 = s.read_subagent("child-err")
                 self.assertEqual(d3["messages"][0]["text"], "xyz")
                 self.assertEqual(d3["revision"], d2["revision"])
-                self.assertTrue(s.read_subagent("child-err", after=d2["revision"])["unchanged"])
+                with self.assertRaises(Rejected):
+                    s.read_subagent("child-err", after=d2["revision"])
                 self.mock.fail_subagent_read = False
 
                 self.mock.push_update(cid, {
@@ -1772,6 +1780,14 @@ class AntigravityNativeTests(unittest.TestCase):
                 "status": "CORTEX_STEP_STATUS_DONE",
                 "userInput": {"userResponse": "local msg", "clientMessageId": "local-sub-1"},
             })
+            hist_steps.append({
+                "type": "CORTEX_STEP_TYPE_INVOKE_SUBAGENT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "invokeSubagent": {
+                    "subagents": [{"typeName": "research", "role": "Unloaded Hist Worker", "initialPrompt": "past work"}],
+                    "results": [{"conversationId": "hist-unloaded-child"}],
+                },
+            })
             self.mock.cascades["cas-hydrate"] = {
                 "trajectoryId": "traj-hydrate",
                 "workspaces": [{"workspaceFolderAbsoluteUri": f"file://{self.ws}"}],
@@ -1795,11 +1811,13 @@ class AntigravityNativeTests(unittest.TestCase):
             self.sessions.append(s)
             s.connect()
             self.assertLessEqual(len(save_calls), 2)
-            self.assertEqual(len(s._steps), 41)
+            self.assertEqual(len(s._steps), 42)
             self.assertEqual(s.config["receipts"]["local-sub-1"], "accepted")
             self.assertTrue(s.config["consumedSubmissions"]["local-sub-1"])
             self.assertNotIn("ext-id-0", s.config.get("receipts", {}))
             self.assertNotIn("ext-id-39", s.config.get("consumedSubmissions", {}))
+            self.assertEqual(s.subagents["hist-unloaded-child"]["status"], "succeeded")
+            self.assertIsNone(s.fast_release_blocker())
 
     def test_swarm_worker_polling_settles_unblocks_release_and_truncates(self):
         self._write_cli_server_json()

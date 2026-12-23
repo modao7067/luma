@@ -985,9 +985,11 @@ class Manager:
             return {"prewarmed": False}
         now = time.monotonic()
         if payload.get("nativeProtocol") != AGY_ACP_PROTOCOL:
-            from .antigravity_native_transport import prewarm_agy_native_gateway
+            from .antigravity_native_transport import prewarm_agy_native_gateway, probe_agy_native
             if prewarm_agy_native_gateway(self.directory):
                 return {"prewarmed": True, "nativeGateway": True}
+            if probe_agy_native():
+                return {"prewarmed": False, "nativeGateway": False}
         with self.lock:
             if self.shutting_down:
                 return {"prewarmed": False}
