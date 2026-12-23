@@ -59,8 +59,8 @@ class NativeCliClient(private val url: String, private val token: String) {
         }
         val request = Request.Builder().url(watchUrl)
             .header("Authorization", "Bearer $token")
-            .header("X-Luma-Watch", "1")
             .header("X-Luma-Lang", LumaI18n.langCode())
+            .apply { if (sessionId.isNullOrBlank()) header("X-Luma-Watch", "1") }
             .build()
         val call = streamHttp.newCall(request); calls.add(call)
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)

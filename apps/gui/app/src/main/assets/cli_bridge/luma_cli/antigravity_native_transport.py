@@ -64,6 +64,76 @@ def _agy_default_gogc():
     return os.environ.get("GOGC") or os.environ.get("LUMA_AGY_GOGC", "40")
 
 
+def agy_native_gateway_ttl_sec():
+    for env_name in ("LUMA_AGY_NATIVE_TTL_SEC", "LUMA_AGY_STANDBY_TTL_SEC"):
+        raw = os.environ.get(env_name)
+        if raw is not None:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                pass
+    bridge_raw = os.environ.get("LUMA_BRIDGE_IDLE_EXIT_SEC")
+    if bridge_raw is not None:
+        try:
+            bridge_val = int(bridge_raw)
+            if bridge_val < 300:
+                return max(0, bridge_val)
+        except ValueError:
+            pass
+    return 1800
+
+
+def _current_bridge_owner():
+    pid = os.getpid()
+    return {"ownerPid": pid, "ownerStart": process_start(pid)}
+
+
+def _owned_by_other_live_bridge(handle):
+    if not isinstance(handle, dict):
+        return False
+    owner_pid = handle.get("ownerPid")
+    if not isinstance(owner_pid, int) or owner_pid <= 0 or owner_pid == os.getpid():
+        return False
+    return _pid_alive(owner_pid, handle.get("ownerStart"))
+
+
+def _has_active_agy_native_observer_lock(state_dir):
+    root = Path(state_dir)
+    for path in root.glob("*.json"):
+        key = path.stem
+        lock_path = root / f".{key}.observer"
+        if not lock_path.exists():
+            continue
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict) or cfg.get("cli") != "Antigravity":
+            continue
+        proto = cfg.get("nativeProtocol")
+        if proto is not None and proto != AGY_NATIVE_PROTOCOL:
+            continue
+        try:
+            handle = open(lock_path, "rb")
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
+    return False
+
+
 def _pid_alive(pid, expected_start=None):
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -433,12 +503,20 @@ class AgyNativeGateway:
             if self.alive() and self.api is not None and self._probe_heartbeat(self.api):
                 if observer_id:
                     self.observers.add(observer_id)
-                if self.owned and "detachedAt" in self.handle:
+                if self.owned:
+                    owner = _current_bridge_owner()
+                    changed = (
+                        "detachedAt" in self.handle
+                        or self.handle.get("ownerPid") != owner["ownerPid"]
+                        or self.handle.get("ownerStart") != owner["ownerStart"]
+                    )
                     self.handle.pop("detachedAt", None)
-                    try:
-                        self._save_handle_locked()
-                    except OSError:
-                        pass
+                    self.handle.update(owner)
+                    if changed:
+                        try:
+                            self._save_handle_locked()
+                        except OSError:
+                            pass
                 return self
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             with (self.directory / "gateway.lock").open("a+b") as locked:
@@ -463,6 +541,7 @@ class AgyNativeGateway:
                         self.api = api
                         if is_owned:
                             self.handle.pop("detachedAt", None)
+                            self.handle.update(_current_bridge_owner())
                             self._save_handle_locked()
                         if observer_id:
                             self.observers.add(observer_id)
@@ -535,6 +614,7 @@ class AgyNativeGateway:
             **ready_info,
             "start": process_start(ready_info["pid"]),
             "owned": True,
+            **_current_bridge_owner(),
         }
         self._save_handle_locked()
         threading.Thread(target=proc.wait, daemon=True, name="LumaAgyNativeGateway").start()
@@ -551,13 +631,16 @@ class AgyNativeGateway:
                     fcntl.flock(locked, fcntl.LOCK_EX)
                     if not self.handle:
                         self.handle = self._load_owned_handle_locked()
-                    if self.handle and self.handle.get("owned") and "detachedAt" not in self.handle:
-                        self.handle["detachedAt"] = time.time()
+                    if self.handle and self.handle.get("owned"):
+                        self.handle.update(_current_bridge_owner())
+                        if "detachedAt" not in self.handle:
+                            self.handle["detachedAt"] = time.time()
                         self._save_handle_locked()
             except (OSError, ValueError):
                 pass
             if self.idle_timer is None:
-                self.idle_timer = threading.Timer(300, self.stop_if_idle)
+                ttl = agy_native_gateway_ttl_sec()
+                self.idle_timer = threading.Timer(ttl if ttl > 0 else 0.1, self.stop_if_idle)
                 self.idle_timer.daemon = True
                 self.idle_timer.start()
 
@@ -630,6 +713,9 @@ class AgyNativeGateway:
             try:
                 with (self.directory / "gateway.lock").open("a+b") as locked:
                     fcntl.flock(locked, fcntl.LOCK_EX)
+                    saved = self._load_owned_handle_locked()
+                    if _owned_by_other_live_bridge(saved) or _has_active_agy_native_observer_lock(self.directory.parent):
+                        return
                     stopped = self._try_shutdown_locked(force=False)
                 if not stopped:
                     self.detach("")
@@ -667,11 +753,12 @@ def prewarm_agy_native_gateway(state_dir):
         return False
 
 
-def reap_idle_agy_native_gateway(state_dir, max_idle_sec=300):
+def reap_idle_agy_native_gateway(state_dir, max_idle_sec=None):
     root = Path(state_dir) / ".agy-native"
     file = root / "gateway.json"
     if not file.exists():
         return
+    effective_ttl = agy_native_gateway_ttl_sec() if max_idle_sec is None else max_idle_sec
     gateway = _gateway_instance(state_dir)
     with gateway.lock:
         if gateway.observers:
@@ -682,7 +769,15 @@ def reap_idle_agy_native_gateway(state_dir, max_idle_sec=300):
                 fcntl.flock(locked, fcntl.LOCK_EX)
                 if not file.exists():
                     return
-                gateway.handle = json.loads(file.read_text(encoding="utf-8"))
+                saved = json.loads(file.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict):
+                    file.unlink(missing_ok=True)
+                    return
+                if _owned_by_other_live_bridge(saved):
+                    return
+                if _has_active_agy_native_observer_lock(state_dir):
+                    return
+                gateway.handle = saved
                 gateway.owned = bool(gateway.handle.get("owned"))
                 if not gateway.owned:
                     file.unlink(missing_ok=True)
@@ -694,8 +789,16 @@ def reap_idle_agy_native_gateway(state_dir, max_idle_sec=300):
                     return
                 detached_at = gateway.handle.get("detachedAt")
                 if not isinstance(detached_at, (int, float)):
-                    detached_at = file.stat().st_mtime
-                if max_idle_sec > 0 and time.time() - detached_at < max_idle_sec:
+                    if effective_ttl == 0:
+                        detached_at = 0.0
+                    else:
+                        if gateway.handle.get("ownerPid") == os.getpid():
+                            return
+                        gateway.handle["detachedAt"] = time.time()
+                        gateway.handle.update(_current_bridge_owner())
+                        gateway._save_handle_locked()
+                        return
+                if effective_ttl > 0 and time.time() - detached_at < effective_ttl:
                     return
                 gateway.api = ConnectRpcClient(gateway.handle["port"], gateway.handle["csrfToken"])
                 if gateway._try_shutdown_locked(force=False) and gateway.idle_timer:
@@ -715,10 +818,17 @@ def has_live_agy_native_gateway(state_dir):
         if gateway.observers:
             return True
         try:
-            gateway.handle = json.loads(file.read_text(encoding="utf-8"))
-            gateway.owned = bool(gateway.handle.get("owned"))
+            saved = json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
+        if not isinstance(saved, dict):
+            return False
+        if _owned_by_other_live_bridge(saved):
+            return False
+        if not saved.get("ownerPid") and _has_active_agy_native_observer_lock(state_dir):
+            return False
+        gateway.handle = saved
+        gateway.owned = bool(gateway.handle.get("owned"))
         return gateway.owned and gateway.alive()
 
 

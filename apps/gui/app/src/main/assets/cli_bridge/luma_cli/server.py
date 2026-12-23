@@ -171,9 +171,45 @@ class Manager:
         self._watch_cond = threading.Condition(threading.Lock())
         self._watch_seq = 0
         self._watch_session_seqs = {}
+        self._session_watchers = {}
         self._agy_standby_enabled = False
         self._agy_standby_last_client_ts = 0.0
         self._agy_active_connects = 0
+
+    def add_session_watcher(self, session_id):
+        if not session_id:
+            return
+        with self.lock:
+            self._session_watchers[session_id] = self._session_watchers.get(session_id, 0) + 1
+            sess = self.sessions.get(session_id)
+            if sess is not None:
+                sess.touch()
+                self.touch()
+
+    def remove_session_watcher(self, session_id):
+        if not session_id:
+            return
+        with self.lock:
+            count = self._session_watchers.get(session_id, 0)
+            if count <= 1:
+                self._session_watchers.pop(session_id, None)
+            else:
+                self._session_watchers[session_id] = count - 1
+
+    def has_session_watcher(self, session_id):
+        if not session_id:
+            return False
+        with self.lock:
+            return self._session_watchers.get(session_id, 0) > 0
+
+    def touch_watched_session(self, session_id):
+        if not session_id:
+            return
+        with self.lock:
+            sess = self.sessions.get(session_id)
+            if sess is not None:
+                sess.touch()
+                self.touch()
 
     def notify_watch(self, session_id=None):
         with self._watch_cond:
@@ -880,7 +916,8 @@ class Manager:
                 reap_idle_kimi_gateway(self.directory, max_client_idle_sec)
             if (self.directory / ".agy-native" / "gateway.json").exists():
                 from .antigravity_native_transport import reap_idle_agy_native_gateway
-                reap_idle_agy_native_gateway(self.directory, max_client_idle_sec)
+                agy_ttl = 0 if max_client_idle_sec <= 0 else (max_client_idle_sec if max_client_idle_sec < 300 else None)
+                reap_idle_agy_native_gateway(self.directory, agy_ttl)
             if self._agy_standby_enabled:
                 from .antigravity_agy_acp import reap_idle_agy_standby
                 reap_idle_agy_standby(self.directory, self._agy_standby_last_client_ts)
@@ -1211,6 +1248,7 @@ def serve(port, password_file, directory):
     token = Path(password_file).read_text().strip()
     if len(token) < 32: raise ValueError("private capability token is missing")
     manager = Manager(directory)
+    idle_exit_sec = int(os.environ.get("LUMA_BRIDGE_IDLE_EXIT_SEC", "300"))
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args): pass
@@ -1237,7 +1275,8 @@ def serve(port, password_file, directory):
             lang_header = self.headers.get("X-Luma-Lang")
             if lang_header:
                 set_lang(lang_header)
-            watch_peek = self.command == "GET" and self.headers.get("X-Luma-Watch") == "1"
+            is_watch_events = self.command == "GET" and path == "/watch/events"
+            watch_peek = (self.command == "GET" and self.headers.get("X-Luma-Watch") == "1") or is_watch_events
             if not watch_peek:
                 with manager.lock:
                     manager.active_requests += 1
@@ -1247,15 +1286,18 @@ def serve(port, password_file, directory):
                     self.reply(200, {"protocol": 1, "deliveryProtocol": 2, "queueTakebackProtocol": 1, "conditionalDestroyProtocol": 1,
                         "deltaSyncProtocol": 1, "subagentDetailProtocol": 1,
                         "clis": list(ADAPTERS), "nativeProtocols": NATIVE_PROTOCOLS, "carrierRevision": carrier_revision()}); return
-                if self.command == "GET" and path == "/watch/events":
+                if is_watch_events:
                     self.close_connection = True
                     query = parse_qs(urlparse(self.path).query)
                     session_filter = query.get("session", [None])[0]
+                    keepalive_interval = min(30.0, max(0.5, idle_exit_sec / 3.0)) if idle_exit_sec > 0 else 30.0
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    if session_filter:
+                        manager.add_session_watcher(session_filter)
                     try:
                         self.wfile.write(b": ok\n\n")
                         self.wfile.flush()
@@ -1274,7 +1316,7 @@ def serve(port, password_file, directory):
                                     else manager._watch_seq
                                 )
                                 if cur_seq == last_seq and not manager.shutting_down:
-                                    manager._watch_cond.wait(timeout=30.0)
+                                    manager._watch_cond.wait(timeout=keepalive_interval)
                                     cur_seq = (
                                         manager._watch_session_seqs.get(session_filter, 0)
                                         if session_filter
@@ -1286,8 +1328,16 @@ def serve(port, password_file, directory):
                                 last_seq = cur_seq
                                 self.wfile.write(f"data: {cur_seq}\n\n".encode("ascii"))
                                 self.wfile.flush()
+                            elif session_filter:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            if session_filter:
+                                manager.touch_watched_session(session_filter)
                     except OSError:
                         pass
+                    finally:
+                        if session_filter:
+                            manager.remove_session_watcher(session_filter)
                     return
                 payload = {}
                 if self.command == "POST":
@@ -1361,7 +1411,6 @@ def serve(port, password_file, directory):
     server = ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
     server.daemon_threads = True
     manager.hook_base_url = f"http://127.0.0.1:{server.server_address[1]}"
-    idle_exit_sec = int(os.environ.get("LUMA_BRIDGE_IDLE_EXIT_SEC", "300"))
     if idle_exit_sec > 0:
         def idle_reaper():
             while True:
@@ -1374,7 +1423,7 @@ def serve(port, password_file, directory):
                 for sid, sess in candidates:
                     if time.monotonic() - sess.last_activity < idle_exit_sec:
                         continue
-                    if foreground_terminal_protects(sess.config):
+                    if manager.has_session_watcher(sid) or foreground_terminal_protects(sess.config):
                         sess.touch()
                         manager.touch()
                         continue

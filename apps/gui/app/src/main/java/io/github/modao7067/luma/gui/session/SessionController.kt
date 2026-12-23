@@ -2054,6 +2054,9 @@ class SessionController internal constructor(
                     startupGuardArmed = true
                 }
                 current()?.let { if ((it.dormant && !it.observing) || (it.releasing && !inCliMaintenance(it))) startObservation(it) }
+                if (selected == null && blank.cli == "Antigravity") {
+                    scheduleAntigravityPrewarm(blank.cwd, skipPermissions = rememberedAntigravitySkipPermissions(), replace = false)
+                }
             } else {
                 val guardedId = startupGuardedSessionId
                 if (guardedId != null && startupGuardArmed) {

@@ -481,6 +481,39 @@ class KimiWebTest(unittest.TestCase):
                 gateway.api.request.assert_called_with('POST', '/shutdown', {})
                 self.assertFalse(has_live_kimi_gateway(root))
 
+    def test_kimi_gateway_reaper_skips_other_live_bridge_and_missing_detached_at(self):
+        import os, subprocess, sys
+        from luma_cli.native_owner import process_start
+        with tempfile.TemporaryDirectory() as root:
+            gateway = KimiWebGateway(pathlib.Path(root) / '.kimi-web')
+            gateway.api = mock.Mock()
+            sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            try:
+                gateway.handle = {
+                    'pid': 99999, 'port': 12345, 'token': 'secret',
+                    'ownerPid': sibling.pid, 'ownerStart': process_start(sibling.pid),
+                }
+                gateway._save_handle_locked()
+                gw_file = gateway.directory / 'gateway.json'
+                os.utime(gw_file, (0, 0))
+                with mock.patch.object(KimiWebGateway, 'alive', return_value=True), \
+                        mock.patch('luma_cli.kimi_web_transport.KimiWebHttp', return_value=gateway.api):
+                    self.assertFalse(has_live_kimi_gateway(root))
+                    reap_idle_kimi_gateway(root, 0)
+                    gateway.api.request.assert_not_called()
+
+                    gateway.handle = {'pid': 99999, 'port': 12345, 'token': 'secret'}
+                    gateway._save_handle_locked()
+                    os.utime(gw_file, (0, 0))
+                    reap_idle_kimi_gateway(root, 300)
+                    gateway.api.request.assert_not_called()
+                    stamped = json.loads(gw_file.read_text())
+                    self.assertIsInstance(stamped.get('detachedAt'), (int, float))
+                    self.assertEqual(stamped.get('ownerPid'), os.getpid())
+            finally:
+                sibling.terminate()
+                sibling.wait(timeout=5)
+
     def test_websocket_fragmented_json_handles_control_ping_without_corrupting_text(self):
         wire = KimiWebSocket.__new__(KimiWebSocket)
         wire.closed = False

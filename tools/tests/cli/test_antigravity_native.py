@@ -2039,6 +2039,46 @@ class AntigravityNativeTests(unittest.TestCase):
 
                 log_file.write_text("line 1: compiling\nline 2: packaging apk\n", encoding="utf-8")
                 self._wait(lambda: "line 2: packaging apk" in (s.rows.get("step-2", {}).get("outcome") or ""), timeout=4.0)
+                self.assertEqual(s.rows["step-2"]["detail"], s.rows["step-2"]["outcome"])
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2],
+                            "totalLength": 4,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                "status": "CORTEX_STEP_STATUS_RUNNING",
+                                "runCommand": {
+                                    "commandLine": "build.sh",
+                                    "combinedOutput": {"full": "Tool is running as a background task with task id: t\n"},
+                                },
+                            }],
+                        }
+                    },
+                })
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2],
+                            "totalLength": 4,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                                "status": "CORTEX_STEP_STATUS_RUNNING",
+                                "runCommand": {"commandLine": "build.sh"},
+                            }],
+                        }
+                    },
+                })
+                time.sleep(0.15)
+                self.assertIn("line 2: packaging apk", s.rows["step-2"]["outcome"])
+                self.assertEqual(s.rows["step-2"]["detail"], s.rows["step-2"]["outcome"])
 
                 self.mock.push_update(cid, {
                     "status": "CASCADE_RUN_STATUS_IDLE",
@@ -2264,6 +2304,15 @@ class AntigravityNativeTests(unittest.TestCase):
                 self._wait(lambda: "pm-skill-img-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
                 self.assertEqual(len(s.data["queue"]), 1)
 
+                self.mock.push_update(cid, {"status": "CASCADE_RUN_STATUS_IDLE", "executableStatus": "CASCADE_RUN_STATUS_IDLE"})
+                self._wait(lambda: not s.data["running"])
+                s.action("refresh", {})
+                self.assertIsNone(s._pending_drain_timer)
+                self.assertEqual(self.mock.deleted_agent_messages, [])
+                self.assertEqual(len(self.mock.sent_messages), 1)
+                self.mock.push_update(cid, {"status": "CASCADE_RUN_STATUS_RUNNING"})
+                self._wait(lambda: s.data["running"])
+
                 s.stop()
                 self.mock.push_update(cid, {
                     "status": "CASCADE_RUN_STATUS_IDLE",
@@ -2304,6 +2353,53 @@ class AntigravityNativeTests(unittest.TestCase):
                 time.sleep(0.45)
                 self.assertEqual(len(self.mock.deleted_agent_messages), 1)
                 self.assertEqual(len(self.mock.sent_messages), 2)
+
+    def test_stop_drain_observed_before_timeout_unblocks_next_submission(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False), Manager(self.root / "state-late-timeout") as manager:
+            s = manager.connect({"id": "late", "cli": "Antigravity", "cwd": str(self.ws)})
+            self.sessions.append(s)
+            cid = s.data["nativeId"]
+            s._on_state_update({"status": "CASCADE_RUN_STATUS_RUNNING"})
+            s.admit({"submissionId": "first", "text": "one", "steer": True})
+            self._wait(lambda: "first" in s._in_flight_user_messages)
+            s._on_state_update({"pendingAgentMessagesUpdate": {
+                "indices": [0], "totalLength": 1,
+                "pendingAgentMessages": [{
+                    "id": "pm-first", "sender": "user", "content": "one",
+                    "stepPayload": base64.b64encode(b"\x9a\x01\x05first").decode("ascii"),
+                }],
+            }})
+            step = {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                "userInput": {"userResponse": "one", "clientMessageId": "first"},
+            }
+            self.mock.paginated_steps[cid] = (20, [step])
+            unary = s.gateway.api.unary
+
+            def reply_after_stream(method, body, **kwargs):
+                result = unary(method, body, **kwargs)
+                if method == "SendUserCascadeMessage" and body.get("clientMessageId") == "first":
+                    s._on_state_update({
+                        "status": "CASCADE_RUN_STATUS_RUNNING", "pendingAgentMessagesUpdate": {},
+                        "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [0], "totalLength": 1, "steps": [step]}},
+                    })
+                    raise TimeoutError("late reply")
+                return result
+
+            with patch.object(s.gateway.api, "unary", side_effect=reply_after_stream):
+                s.stop()
+                s._on_state_update({"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True})
+                self._wait(lambda: "first" in s.rows and not s._pending_drain_active)
+            self.assertEqual(s.config["receipts"]["first"], "accepted")
+            self.assertTrue(s.config["consumedSubmissions"]["first"])
+            self.assertIsNone(s.data.get("error"))
+            s._on_state_update({"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True})
+            s.action("refresh", {})
+            self.assertTrue(s.can_dispatch_queued())
+            s.admit({"submissionId": "second", "text": "two"})
+            self._wait(lambda: len(self.mock.sent_messages) >= 3)
+            self.assertEqual([msg["clientMessageId"] for msg in self.mock.sent_messages], ["first", "first", "second"])
 
     def test_drain_failure_422_rejects_500_surfaces_and_recovers_on_refresh_and_second_bg_tails(self):
         self._write_cli_server_json()
@@ -2570,6 +2666,212 @@ class AntigravityNativeTests(unittest.TestCase):
                     },
                 })
                 self._wait(lambda: s.data.get("taskPlan") is None)
+
+    def test_historical_update_steps_replay_preserves_original_turn_ordinal_and_monotonic_order(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-plan-replay"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "pr-replay", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                old_plan_step = {
+                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {
+                        "toolCall": {
+                            "name": "update_steps",
+                            "argumentsJson": json.dumps({
+                                "steps": [
+                                    {"title": "Old step 1", "status": "done"},
+                                    {"title": "Old step 2", "status": "done"},
+                                ]
+                            }),
+                        }
+                    },
+                    "generic": {"result": {"result": "OK"}},
+                }
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0, 1, 2, 3],
+                            "totalLength": 4,
+                            "steps": [
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": {"userResponse": "turn 1"}},
+                                old_plan_step,
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": {"userResponse": "turn 2"}},
+                                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE", "userInput": {"userResponse": "turn 3"}},
+                            ],
+                        }
+                    },
+                })
+                self._wait(lambda: (s.data.get("taskPlan") or {}).get("sourceItemId") == "step-1")
+                self.assertEqual(s.data["taskPlan"]["turnOrdinal"], 1)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [1],
+                            "totalLength": 4,
+                            "steps": [old_plan_step],
+                        }
+                    },
+                })
+                time.sleep(0.15)
+                self.assertEqual(s.data["taskPlan"]["sourceItemId"], "step-1")
+                self.assertEqual(s.data["taskPlan"]["turnOrdinal"], 1)
+
+                new_plan_step = {
+                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                    "status": "CORTEX_STEP_STATUS_DONE",
+                    "metadata": {
+                        "toolCall": {
+                            "name": "update_steps",
+                            "argumentsJson": json.dumps({"steps": [{"title": "New step", "status": "in_progress"}]}),
+                        }
+                    },
+                    "generic": {"result": {"result": "OK"}},
+                }
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "fullyIdle": False,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [4],
+                            "totalLength": 5,
+                            "steps": [new_plan_step],
+                        }
+                    },
+                })
+                self._wait(lambda: (s.data.get("taskPlan") or {}).get("sourceItemId") == "step-4")
+                self.assertEqual(s.data["taskPlan"]["turnOrdinal"], 3)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "fullyIdle": False,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [1],
+                            "totalLength": 5,
+                            "steps": [old_plan_step],
+                        }
+                    },
+                })
+                time.sleep(0.15)
+                self.assertEqual(s.data["taskPlan"]["sourceItemId"], "step-4")
+                self.assertEqual(s.data["taskPlan"]["turnOrdinal"], 3)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [4],
+                            "totalLength": 5,
+                            "steps": [{**new_plan_step, "status": "CORTEX_STEP_STATUS_ERROR"}],
+                        }
+                    },
+                })
+                self._wait(lambda: (s.data.get("taskPlan") or {}).get("sourceItemId") == "step-1")
+                self.assertEqual(s.data["taskPlan"]["turnOrdinal"], 1)
+
+    def test_cross_bridge_reaper_isolation_and_warm_gateway_ttl(self):
+        import fcntl
+        from luma_cli.antigravity_native_transport import agy_native_gateway_ttl_sec
+        from luma_cli.native_owner import process_start
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("LUMA_AGY_NATIVE_TTL_SEC", "LUMA_AGY_STANDBY_TTL_SEC", "LUMA_BRIDGE_IDLE_EXIT_SEC")}
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(agy_native_gateway_ttl_sec(), 1800)
+        with patch.dict(os.environ, {**clean_env, "LUMA_BRIDGE_IDLE_EXIT_SEC": "5"}, clear=True):
+            self.assertEqual(agy_native_gateway_ttl_sec(), 5)
+        with patch.dict(os.environ, {**clean_env, "LUMA_AGY_NATIVE_TTL_SEC": "900"}, clear=True):
+            self.assertEqual(agy_native_gateway_ttl_sec(), 900)
+
+        bin_dir = self.root / "bin-xbridge"
+        bin_dir.mkdir()
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, pathlib, signal, sys, time\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('1.6.3')\n"
+            "    sys.exit(0)\n"
+            "assert sys.argv[1:3] == ['server', 'run'], sys.argv\n"
+            "daemon = pathlib.Path(os.environ['GEMINI_HOME']) / 'antigravity-cli' / 'daemon'\n"
+            "daemon.mkdir(parents=True, exist_ok=True)\n"
+            "(daemon / 'cli-server.json').write_text(json.dumps({\n"
+            "    'pid': os.getpid(),\n"
+            "    'port': int(os.environ['LUMA_MOCK_PORT']),\n"
+            "    'csrfToken': os.environ['LUMA_MOCK_CSRF'],\n"
+            "    'version': '1.6.3',\n"
+            "    'mode': 'server',\n"
+            "}))\n"
+            "stop = False\n"
+            "def on_term(*_):\n"
+            "    global stop\n"
+            "    stop = True\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "while not stop:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o700)
+        state_dir = self.root / "state-xbridge"
+        sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            with patch.dict(
+                os.environ,
+                self._env(path_prefix=str(bin_dir), LUMA_MOCK_PORT=str(self.mock.port), LUMA_MOCK_CSRF=self.mock.csrf),
+                clear=False,
+            ):
+                self.assertTrue(prewarm_agy_native_gateway(state_dir))
+                gw_file = state_dir / ".agy-native" / "gateway.json"
+                saved = json.loads(gw_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved.get("ownerPid"), os.getpid())
+                agy_pid = saved["pid"]
+
+                foreign = {**saved, "ownerPid": sibling.pid, "ownerStart": process_start(sibling.pid)}
+                foreign.pop("detachedAt", None)
+                gw_file.write_text(json.dumps(foreign), encoding="utf-8")
+                os.utime(gw_file, (0, 0))
+                self.assertFalse(has_live_agy_native_gateway(state_dir))
+                reap_idle_agy_native_gateway(state_dir, max_idle_sec=0)
+                os.kill(agy_pid, 0)
+
+                legacy = {k: v for k, v in saved.items() if k not in ("ownerPid", "ownerStart", "detachedAt")}
+                gw_file.write_text(json.dumps(legacy), encoding="utf-8")
+                os.utime(gw_file, (0, 0))
+                (state_dir / "s-agy.json").write_text(
+                    json.dumps({"id": "s-agy", "cli": "Antigravity", "nativeProtocol": AGY_NATIVE_PROTOCOL}),
+                    encoding="utf-8",
+                )
+                obs_lock = (state_dir / ".s-agy.observer").open("a+b")
+                try:
+                    fcntl.flock(obs_lock.fileno(), fcntl.LOCK_EX)
+                    self.assertFalse(has_live_agy_native_gateway(state_dir))
+                    reap_idle_agy_native_gateway(state_dir, max_idle_sec=0)
+                    os.kill(agy_pid, 0)
+                finally:
+                    fcntl.flock(obs_lock.fileno(), fcntl.LOCK_UN)
+                    obs_lock.close()
+
+                reap_idle_agy_native_gateway(state_dir, max_idle_sec=300)
+                os.kill(agy_pid, 0)
+                stamped = json.loads(gw_file.read_text(encoding="utf-8"))
+                self.assertIsInstance(stamped.get("detachedAt"), (int, float))
+                self.assertEqual(stamped.get("ownerPid"), os.getpid())
+
+                reap_idle_agy_native_gateway(state_dir, max_idle_sec=0)
+                self.assertFalse(has_live_agy_native_gateway(state_dir))
+        finally:
+            sibling.terminate()
+            sibling.wait(timeout=5)
 
 
 if __name__ == "__main__":

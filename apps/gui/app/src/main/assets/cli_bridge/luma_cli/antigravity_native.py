@@ -452,12 +452,14 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self._background_tasks = {}
         self._bg_tasks_by_index = {}
         self._bg_log_state = {}
+        self._bg_tailed_rows = set()
         self._waiting_steps = {}
         self._answered_waiting_ids = set()
         self._model_aliases = {}
         self._placeholder_to_model_id = {}
         self._current_turn_id = ""
         self._user_step_turns = {}
+        self._task_plan_step_index = -1
         self._subagent_cache = {}
         self._allow_native_fallback = False
         self._pending_agent_messages = {}
@@ -744,6 +746,25 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 self.subagent(cid, **updates)
         return any_active
 
+    def _apply_bg_log_targets(self, targets):
+        for tid, rid, log_path in targets:
+            with self.lock:
+                if self.close_pending or self.released or tid not in self._background_tasks:
+                    continue
+                prev_stat = self._bg_log_state.get(tid)
+            tailed, next_stat = read_agy_bg_log_tail(log_path, prev_stat=prev_stat)
+            if tailed is None:
+                continue
+            with self.lock:
+                if self.close_pending or self.released or tid not in self._background_tasks:
+                    continue
+                self._bg_log_state[tid] = next_stat
+                cur = self.rows.get(rid)
+                if cur and cur.get("status") in ("running", "pending", "in_progress") and tailed:
+                    self._bg_tailed_rows.add(rid)
+                    if cur.get("outcome") != tailed or cur.get("detail") != tailed:
+                        self.row({**cur, "outcome": tailed, "detail": tailed})
+
     def _tail_background_logs_once(self):
         with self.lock:
             if self.close_pending or self.released:
@@ -758,18 +779,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     targets.append((tid, f"step-{step_idx}", log_uri))
         if not targets:
             return False
-        for tid, rid, log_path in targets:
-            prev_stat = self._bg_log_state.get(tid)
-            tailed, next_stat = read_agy_bg_log_tail(log_path, prev_stat=prev_stat)
-            if tailed is None:
-                continue
-            self._bg_log_state[tid] = next_stat
-            with self.lock:
-                if self.close_pending or self.released or tid not in self._background_tasks:
-                    continue
-                cur = self.rows.get(rid)
-                if cur and cur.get("status") in ("running", "pending", "in_progress") and tailed and cur.get("outcome") != tailed:
-                    self.row({**cur, "outcome": tailed})
+        self._apply_bg_log_targets(targets)
         return True
 
     def _poll_subagents_loop(self):
@@ -1117,43 +1127,28 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
 
             try:
                 self.gateway.api.unary("SendUserCascadeMessage", req_body, timeout=30)
-            except AgyNativeError as exc:
+            except Exception as exc:
                 self.diagnostic("pending-drain-resend", exc)
-                if exc.status in (400, 404, 422):
-                    with self.lock:
-                        self._in_flight_user_messages.pop(client_id, None)
+                with self.lock:
+                    self._pending_stop_drain_armed = False
+                    if client_id in self._observed_submissions or self.config.get("consumedSubmissions", {}).get(client_id):
+                        return
+                    self._in_flight_user_messages.pop(client_id, None)
+                    self._rebuild_queue_locked()
+                    if isinstance(exc, AgyNativeError) and exc.status in (400, 404, 422):
                         self._submitted_payloads.pop(client_id, None)
                         delivery = self.config.get("deliveries", {}).get(client_id)
                         if isinstance(delivery, dict):
                             delivery["error"] = str(exc)
-                        self._pending_stop_drain_armed = False
-                        self._rebuild_queue_locked()
                         self.update(error=str(exc))
                         self.receipt(client_id, "rejected")
-                else:
-                    with self.lock:
+                    else:
                         self._uncertain_redelivery_ids.add(client_id)
-                        self._in_flight_user_messages.pop(client_id, None)
-                        self._pending_stop_drain_armed = False
                         self._pending_drain_error = tr(
                             "停止后补发结果待确认，请刷新核对：",
                             "Resend result after stop is uncertain; refresh to verify: ",
                         ) + str(exc)
-                        self._rebuild_queue_locked()
-                    self.update(error=self._pending_drain_error)
-                return
-            except Exception as exc:
-                self.diagnostic("pending-drain-resend", exc)
-                with self.lock:
-                    self._uncertain_redelivery_ids.add(client_id)
-                    self._in_flight_user_messages.pop(client_id, None)
-                    self._pending_stop_drain_armed = False
-                    self._pending_drain_error = tr(
-                        "停止后补发结果待确认，请刷新核对：",
-                        "Resend result after stop is uncertain; refresh to verify: ",
-                    ) + str(exc)
-                    self._rebuild_queue_locked()
-                self.update(error=self._pending_drain_error)
+                        self.update(error=self._pending_drain_error)
                 return
 
             with self.lock:
@@ -1439,8 +1434,17 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 best_turn = u_turn
         return best_turn or self._current_turn_id
 
+    def _turn_ordinal_for_step_locked(self, idx):
+        receipts = self.config.get("receipts", {})
+        return sum(
+            1 for u_idx, rid in self._user_step_turns.items()
+            if u_idx <= idx and receipts.get(rid) != "rejected"
+        )
+
     def _recompute_task_plan_locked(self):
         latest_plan = None
+        latest_idx = -1
+        receipts = self.config.get("receipts", {})
         user_ordinal = 0
         for idx in sorted(self._steps.keys()):
             st = self._steps[idx]
@@ -1448,12 +1452,18 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 continue
             stype = str(st.get("type") or "")
             if stype == "CORTEX_STEP_TYPE_USER_INPUT":
-                user_ordinal += 1
+                tid = self._user_step_turns.get(idx)
+                if not tid:
+                    ui = st.get("userInput") if isinstance(st.get("userInput"), dict) else {}
+                    tid = str(ui.get("clientMessageId") or "").strip() or f"step-{idx}-user"
+                if receipts.get(tid) != "rejected":
+                    user_ordinal += 1
                 continue
             tool_name, args, _ = _parse_tool_call_args(st)
             if tool_name == "update_steps" and _step_status(st.get("status")) != "failed":
                 ok, entries = parse_agy_steps(args)
                 if ok:
+                    latest_idx = idx
                     latest_plan = build_task_plan(
                         "agySteps",
                         entries,
@@ -1461,6 +1471,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                         turn_id=self._turn_id_for_step_locked(idx),
                         source_item_id=f"step-{idx}",
                     )
+        self._task_plan_step_index = latest_idx
         self.set_task_plan(latest_plan)
 
     def _on_state_update(self, upd):
@@ -1611,6 +1622,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                                 rebuilt_bg[tid] = snap
                         self._background_tasks = rebuilt_bg
                     self._bg_log_state = {k: v for k, v in self._bg_log_state.items() if k in self._background_tasks}
+                    self._bg_tailed_rows &= self._active_bg_row_ids_locked()
                     cur_bg_ids = set(self._background_tasks.keys())
                     if self._has_tailable_bg_locked():
                         start_poller = True
@@ -1730,16 +1742,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         if start_poller:
             self._ensure_subagent_poller(force=force_poller, wake=wake_poller)
 
-        for tid, rid, log_path in bg_to_tail:
-            prev_stat = self._bg_log_state.get(tid)
-            tailed, next_stat = read_agy_bg_log_tail(log_path, prev_stat=prev_stat)
-            if tailed is None:
-                continue
-            self._bg_log_state[tid] = next_stat
-            with self.lock:
-                cur = self.rows.get(rid)
-                if cur and cur.get("status") in ("running", "pending", "in_progress") and tailed and cur.get("outcome") != tailed:
-                    self.row({**cur, "outcome": tailed})
+        if bg_to_tail:
+            self._apply_bg_log_targets(bg_to_tail)
 
     def _remove_step_rows_locked(self, idx):
         removed = False
@@ -1803,8 +1807,14 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             client_id = str(ui.get("clientMessageId") or "").strip()
             rid = client_id or f"step-{idx}-user"
             if not is_child:
+                prev_user_rid = self._user_step_turns.get(idx)
                 self._user_step_turns[idx] = rid
                 self._current_turn_id = self._user_step_turns[max(self._user_step_turns)]
+                if out_rows is None and (
+                    (prev_user_rid is None and self._task_plan_step_index >= 0 and idx <= self._task_plan_step_index)
+                    or idx == self._task_plan_step_index
+                ):
+                    self._recompute_task_plan_locked()
                 if client_id:
                     self._observed_submissions.add(client_id)
                     self._submitted_payloads.pop(client_id, None)
@@ -1865,8 +1875,21 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             return
 
         if not is_child:
-            self._user_step_turns.pop(idx, None)
+            was_user = self._user_step_turns.pop(idx, None) is not None
+            if out_rows is None and was_user and self._task_plan_step_index >= 0 and idx <= self._task_plan_step_index:
+                self._recompute_task_plan_locked()
         turn_id = self._turn_id_for_step_locked(idx) if not is_child else ""
+
+        if stype in (
+            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "CORTEX_STEP_TYPE_CHECKPOINT",
+            "CORTEX_STEP_TYPE_DUMMY",
+            "CORTEX_STEP_TYPE_CONVERSATION_HISTORY",
+            "CORTEX_STEP_TYPE_KNOWLEDGE_ARTIFACTS",
+        ) and not is_child and out_rows is None and idx == self._task_plan_step_index:
+            self._recompute_task_plan_locked()
 
         if stype == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             pr = step.get("plannerResponse") if isinstance(step.get("plannerResponse"), dict) else {}
@@ -1929,20 +1952,26 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         else:
             media = self._resolve_step_media(step)
 
+        plan_updated = False
         if not is_child and tool_name == "update_steps":
             if status != "failed":
                 ok, entries = parse_agy_steps(args)
                 if ok:
                     row_kind = "task_plan"
-                    self.set_task_plan(
-                        build_task_plan(
-                            "agySteps",
-                            entries,
-                            self.current_user_turn_ordinal(),
-                            turn_id=turn_id,
-                            source_item_id=rid,
+                    if out_rows is None and idx >= self._task_plan_step_index:
+                        self._task_plan_step_index = idx
+                        self.set_task_plan(
+                            build_task_plan(
+                                "agySteps",
+                                entries,
+                                self._turn_ordinal_for_step_locked(idx),
+                                turn_id=turn_id,
+                                source_item_id=rid,
+                            )
                         )
-                    )
+                        plan_updated = True
+        if not is_child and out_rows is None and idx == self._task_plan_step_index and not plan_updated:
+            self._recompute_task_plan_locked()
 
         if not is_child and (stype == "CORTEX_STEP_TYPE_INVOKE_SUBAGENT" or tool_name == "invoke_subagent"):
             inv = step.get("invokeSubagent") if isinstance(step.get("invokeSubagent"), dict) else {}
@@ -2006,6 +2035,22 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             self.note_post_message(args, outcome, allow_revive=True)
 
         existing = (out_rows or self.rows).get(rid, {})
+        existing_outcome = existing.get("outcome") or ""
+        if not is_child and out_rows is None:
+            if status in ("running", "pending", "in_progress"):
+                if existing_outcome and (
+                    not outcome
+                    or rid in self._bg_tailed_rows
+                    or (
+                        rid in self._active_bg_row_ids_locked()
+                        and "Tool is running as a background task" in outcome
+                    )
+                ):
+                    outcome = existing_outcome
+            else:
+                self._bg_tailed_rows.discard(rid)
+                if not outcome and existing_outcome:
+                    outcome = existing_outcome
         merged_media = _merge_media_entries(existing.get("media"), media) if media else (existing.get("media") or [])
         row_obj = item(
             rid,
@@ -2741,11 +2786,12 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             except Exception:
                 pass
         with self.lock:
-            self._pending_drain_attempts.clear()
-            self._pending_drain_failed.clear()
-            if self._has_local_steered_pending_locked() and not self.data.get("running") and not self.pending_requests:
-                self._pending_stop_drain_armed = True
-                self._schedule_pending_drain_locked(0.05, shorten=True)
+            if self._pending_stop_drain_armed and self._pending_drain_failed and not self.data.get("running") and not self.pending_requests:
+                target = self._find_local_steered_pending_locked()
+                if target and target[1] in self._pending_drain_failed:
+                    self._pending_drain_attempts.pop(target[1], None)
+                    self._pending_drain_failed.pop(target[1])
+                    self._schedule_pending_drain_locked(0.05, shorten=True)
             self.delivery_wake.set()
         self._refresh_metrics()
         return {}

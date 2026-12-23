@@ -474,6 +474,75 @@ class ReclaimTests(unittest.TestCase):
                     proc.terminate()
                 proc.communicate(timeout=5)
 
+    def test_bridge_idle_reaper_keeps_session_alive_while_sse_session_watcher_connected(self):
+        import os
+        with tempfile.TemporaryDirectory(prefix='luma-reaper-sse-') as directory:
+            token = 'fixture-' + 'z' * 48
+            token_path = pathlib.Path(directory) / 'token'; token_path.write_text(token)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+            bootstrap = "import sys;sys.path[:0]=" + repr([str(ROOT / 'tools/tests/cli'), str(ROOT / 'apps/gui/app/src/main/assets/cli_bridge')]) + ";from test_idle_reclaim import NativeFixture;from luma_cli import server;server.ADAPTERS={'fixture':NativeFixture};server.serve(*sys.argv[1:])"
+            proc = subprocess.Popen([sys.executable, '-B', '-c', bootstrap, str(port), str(token_path), str(pathlib.Path(directory) / 'records')],
+                cwd=directory, env={**os.environ, 'HOME': directory, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LUMA_BRIDGE_IDLE_EXIT_SEC': '2'},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            def call(path, body=None, extra_headers=None):
+                headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', 'Connection': 'close'}
+                if extra_headers:
+                    headers.update(extra_headers)
+                request = urllib.request.Request(f'http://127.0.0.1:{port}' + path,
+                    data=None if body is None else json.dumps(body).encode(),
+                    headers=headers)
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as response: return response.status, json.load(response)
+                except urllib.error.HTTPError as err:
+                    try: return err.code, json.loads(err.read().decode())
+                    finally: err.close()
+            def available():
+                try: return call('/health')[0] == 200
+                except OSError: return False
+            watch_sock = None
+            try:
+                wait_for(available)
+                self.assertEqual(call('/sessions/connect', {'id': 'watched', 'cli': 'fixture', 'cwd': directory})[0], 200)
+                self.assertEqual(call('/sessions/connect', {'id': 'unwatched', 'cli': 'fixture', 'cwd': directory})[0], 200)
+                wait_for(lambda: call('/sessions/watched')[1].get('releasable') and call('/sessions/unwatched')[1].get('releasable'))
+                watch_sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+                watch_sock.sendall(
+                    (f'GET /watch/events?session=watched HTTP/1.1\r\n'
+                     f'Host: 127.0.0.1:{port}\r\n'
+                     f'Authorization: Bearer {token}\r\n'
+                     f'X-Luma-Watch: 1\r\n'
+                     f'Connection: close\r\n\r\n').encode('ascii')
+                )
+                watch_sock.settimeout(3.0)
+                chunks = b''
+                deadline = time.monotonic() + 4.2
+                while time.monotonic() < deadline:
+                    try:
+                        part = watch_sock.recv(4096)
+                        if not part:
+                            break
+                        chunks += part
+                    except socket.timeout:
+                        pass
+                self.assertIn(b': ok', chunks)
+                self.assertIn(b': keepalive', chunks)
+                unwatched_code, _ = call('/sessions/unwatched', extra_headers={'X-Luma-Watch': '1'})
+                self.assertEqual(unwatched_code, 409)
+                watched_code, watched_snap = call('/sessions/watched', extra_headers={'X-Luma-Watch': '1'})
+                self.assertEqual(watched_code, 200)
+                self.assertTrue(watched_snap.get('connected'))
+                watch_sock.close()
+                watch_sock = None
+                code = proc.wait(timeout=8)
+                self.assertEqual(code, 0)
+            finally:
+                if watch_sock is not None:
+                    watch_sock.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.communicate(timeout=5)
+
     def test_reap_detached_owners_preserves_fresh_tui_and_stops_stale_attached_tui(self):
         import fcntl, os, pty, struct, termios
         with tempfile.TemporaryDirectory(prefix='luma-tmux-stale-') as directory:

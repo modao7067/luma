@@ -56,12 +56,12 @@
     "sha256": "8ae23ffb180f65ca263d7b3fd0943828488726bf06c37ebd49ffd65f6865bb14"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native.py": {
-    "bytes": 143831,
-    "sha256": "05ec83b7270edba58cd870c9df4daf54eaa82f6982febff496ded2160251fb64"
+    "bytes": 146174,
+    "sha256": "c79bac81c46460059b4ee3073f58ea9ab0076c67f1769ba9f3f83b70adea329e"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native_transport.py": {
-    "bytes": 31483,
-    "sha256": "9e9ba8f982e67b986d99eefed745b956d710a51adc401bf31625a6bfc546405e"
+    "bytes": 35553,
+    "sha256": "1cb942209ab5c4fb557b4abb44e8f862edee5a3d12146466348c36aa7faa0241"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/balances.py": {
     "bytes": 9247,
@@ -128,8 +128,8 @@
     "sha256": "2c95d9795013928ae4939923203c694e16a5f4663689a1e0c39cdc94ff0b6f67"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web_transport.py": {
-    "bytes": 25174,
-    "sha256": "e50c1a5f975f630cb40d592dbde020c31f8b21e8a409a572c551016ff6268bd9"
+    "bytes": 28937,
+    "sha256": "050b256696096f28c9571d9389162b10521a320e5c735be6d340e8757904c60a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/media.py": {
     "bytes": 9709,
@@ -164,8 +164,8 @@
     "sha256": "6e9b27a80792f7080f8beeb0f41d0305aab5837a7b50a8ae067f22a237fca261"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/server.py": {
-    "bytes": 73252,
-    "sha256": "4fa9104698508c910dc7b2b7710007d63168a69c88b7819cf75df77c5ebeb6ce"
+    "bytes": 75330,
+    "sha256": "7bf12dbf4bb42f6f39be756369bfc86e6fd67bbe32281364476e5577757bf858"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/task_plan.py": {
     "bytes": 9652,

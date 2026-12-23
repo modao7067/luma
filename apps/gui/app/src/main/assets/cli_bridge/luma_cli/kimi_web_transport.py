@@ -26,6 +26,67 @@ def _server_version_tuple(raw):
     parts = re.findall(r"\d+", str(raw or "").split("-", 1)[0])
     return tuple(int(p) for p in parts[:3]) if parts else ()
 
+def _pid_alive(pid, expected_start=None):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if expected_start is not None:
+        actual = process_start(pid)
+        if actual is None or actual != expected_start:
+            return False
+    return True
+
+def _current_bridge_owner():
+    pid = os.getpid()
+    return {"ownerPid": pid, "ownerStart": process_start(pid)}
+
+def _owned_by_other_live_bridge(handle):
+    if not isinstance(handle, dict):
+        return False
+    owner_pid = handle.get("ownerPid")
+    if not isinstance(owner_pid, int) or owner_pid <= 0 or owner_pid == os.getpid():
+        return False
+    return _pid_alive(owner_pid, handle.get("ownerStart"))
+
+def _has_active_kimi_observer_lock(state_dir):
+    root = Path(state_dir)
+    for path in root.glob("*.json"):
+        key = path.stem
+        lock_path = root / f".{key}.observer"
+        if not lock_path.exists():
+            continue
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict) or cfg.get("cli") != "Kimi Code":
+            continue
+        proto = cfg.get("nativeProtocol")
+        if proto is not None and proto != PROTOCOL:
+            continue
+        try:
+            handle = open(lock_path, "rb")
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
+    return False
+
 class KimiWebRejected(Rejected):
     def __init__(self, code, message, status=None):
         self.code = code
@@ -249,8 +310,15 @@ class KimiWebGateway:
                 if self.alive():
                     self.api = KimiWebHttp(self.handle["port"], self.handle["token"])
                     self.validate()
-                    if "detachedAt" in self.handle:
-                        self.handle.pop("detachedAt", None)
+                    owner = _current_bridge_owner()
+                    changed = (
+                        "detachedAt" in self.handle
+                        or self.handle.get("ownerPid") != owner["ownerPid"]
+                        or self.handle.get("ownerStart") != owner["ownerStart"]
+                    )
+                    self.handle.pop("detachedAt", None)
+                    self.handle.update(owner)
+                    if changed:
                         self._save_handle_locked()
                 else:
                     self.launch(session)
@@ -335,7 +403,7 @@ class KimiWebGateway:
             if not match:
                 raise KimiWebIncompatible(tr("Kimi Web 未返回已认证的本地入口", "Kimi Web did not return an authenticated local endpoint"))
             self.handle = {"pid": proc.pid, "processStart": process_start(proc.pid),
-                "port": int(match[1]), "token": match[2].decode()}
+                "port": int(match[1]), "token": match[2].decode(), **_current_bridge_owner()}
             self.api = KimiWebHttp(self.handle["port"], self.handle["token"])
             self.validate()
             self._save_handle_locked()
@@ -361,8 +429,10 @@ class KimiWebGateway:
                         file = self.directory / "gateway.json"
                         if file.exists() and not self.handle:
                             self.handle = json.loads(file.read_text())
-                        if self.handle and "detachedAt" not in self.handle:
-                            self.handle["detachedAt"] = time.time()
+                        if self.handle:
+                            self.handle.update(_current_bridge_owner())
+                            if "detachedAt" not in self.handle:
+                                self.handle["detachedAt"] = time.time()
                             self._save_handle_locked()
                 except (OSError, ValueError):
                     pass
@@ -405,6 +475,14 @@ class KimiWebGateway:
             try:
                 with (self.directory / "gateway.lock").open("a+b") as locked:
                     fcntl.flock(locked, fcntl.LOCK_EX)
+                    file = self.directory / "gateway.json"
+                    if file.exists():
+                        try:
+                            saved = json.loads(file.read_text())
+                        except (OSError, ValueError):
+                            saved = {}
+                        if _owned_by_other_live_bridge(saved) or _has_active_kimi_observer_lock(self.directory.parent):
+                            return
                     stopped = self._try_shutdown_locked()
                 if not stopped:
                     self.detach("")
@@ -434,14 +512,30 @@ def reap_idle_kimi_gateway(state_dir, max_idle_sec=300):
                 fcntl.flock(locked, fcntl.LOCK_EX)
                 if not file.exists():
                     return
-                gateway.handle = json.loads(file.read_text())
+                saved = json.loads(file.read_text())
+                if not isinstance(saved, dict):
+                    file.unlink(missing_ok=True)
+                    return
+                if _owned_by_other_live_bridge(saved):
+                    return
+                if _has_active_kimi_observer_lock(state_dir):
+                    return
+                gateway.handle = saved
                 if not gateway.alive():
                     file.unlink(missing_ok=True)
                     gateway.handle = {}
                     return
                 detached_at = gateway.handle.get("detachedAt")
                 if not isinstance(detached_at, (int, float)):
-                    detached_at = file.stat().st_mtime
+                    if max_idle_sec == 0:
+                        detached_at = 0.0
+                    else:
+                        if gateway.handle.get("ownerPid") == os.getpid():
+                            return
+                        gateway.handle["detachedAt"] = time.time()
+                        gateway.handle.update(_current_bridge_owner())
+                        gateway._save_handle_locked()
+                        return
                 if max_idle_sec > 0 and time.time() - detached_at < max_idle_sec:
                     return
                 gateway.api = KimiWebHttp(gateway.handle["port"], gateway.handle["token"])
@@ -461,9 +555,16 @@ def has_live_kimi_gateway(state_dir):
         if gateway.observers:
             return True
         try:
-            gateway.handle = json.loads(file.read_text())
+            saved = json.loads(file.read_text())
         except (OSError, ValueError):
             return False
+        if not isinstance(saved, dict):
+            return False
+        if _owned_by_other_live_bridge(saved):
+            return False
+        if not saved.get("ownerPid") and _has_active_kimi_observer_lock(state_dir):
+            return False
+        gateway.handle = saved
         return gateway.alive()
 
 class KimiWebPeer:
