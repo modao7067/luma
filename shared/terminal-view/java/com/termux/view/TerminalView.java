@@ -1559,6 +1559,7 @@ public final class TerminalView extends View {
 
     private void sendCommittedEnterOrTab(boolean isEnter, boolean controlDown, boolean altDown, boolean shiftDown) {
         if (mTermSession == null) return;
+        if (mClient.onCodePoint(isEnter ? '\r' : '\t', controlDown, mTermSession)) return;
         if (mEmulator != null) mEmulator.setCursorBlinkState(true);
         if (mTermSession.isKeyboardProtocolActive()) {
             int mods = AndroidKeyMap.mods(shiftDown, controlDown, altDown, false, false, false, 0);

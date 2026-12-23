@@ -1,8 +1,9 @@
-package io.github.modao7067.luma.root;
+package io.github.modao7067.luma.shared;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.content.Context;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
@@ -55,7 +56,9 @@ final class WindowSwipeLayout extends FrameLayout {
             case MotionEvent.ACTION_DOWN:
                 downX = event.getX();
                 downY = event.getY();
-                tracking = !animating && listener != null && event.getPointerCount() == 1 && listener.canSwipe();
+                boolean isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
+                tracking = !animating && !isMouse && listener != null && event.getPointerCount() == 1 && listener.canSwipe();
                 dragging = false;
                 if (tracking) {
                     recycle();

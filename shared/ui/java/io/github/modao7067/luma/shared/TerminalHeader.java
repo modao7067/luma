@@ -1,4 +1,4 @@
-package io.github.modao7067.luma.root;
+package io.github.modao7067.luma.shared;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-final class RootTerminalHeader extends LinearLayout {
+final class TerminalHeader extends LinearLayout {
     interface TabActions {
         void select(TerminalSession session);
         void reselect(TerminalSession session);
@@ -44,7 +44,7 @@ final class RootTerminalHeader extends LinearLayout {
     private boolean tabsVisible;
     private boolean activityActive = true;
 
-    RootTerminalHeader(Context context,boolean managed){
+    TerminalHeader(Context context,boolean managed){
         super(context);setGravity(Gravity.CENTER_VERTICAL);setBaselineAligned(false);
         setPadding(dp(managed?2:6),0,dp(2),0);setBackgroundColor(Color.TRANSPARENT);
         back=managed?button(new ToolbarIcon(ToolbarIcon.Kind.BACK)):null;

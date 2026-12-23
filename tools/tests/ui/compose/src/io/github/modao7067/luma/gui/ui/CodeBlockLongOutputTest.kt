@@ -60,8 +60,8 @@ class CodeBlockLongOutputTest {
         }
         rule.runOnIdle { assertTrue("actual body drag scrolls", vertical.value > 0) }
         rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
-            .assertCountEquals(0)
-        rule.runOnIdle { assertEquals(0, horizontal.value) }
+            .assertCountEquals(1)
+        rule.runOnIdle { assertTrue(horizontal.maxValue > 0); assertEquals(0, horizontal.value) }
         rule.runOnIdle { runBlocking { vertical.scrollTo(3000) } }
         val anchor = rule.runOnIdle { vertical.value }
         repeat(5) { step -> rule.runOnIdle { code += "\nstream $step val 42" }; rule.waitForIdle() }
@@ -95,7 +95,7 @@ class CodeBlockLongOutputTest {
             MaterialTheme {
                 CompositionLocalProvider(LocalClipboardManager provides clipboard) {
                     Column(Modifier.width(viewportWidth)) {
-                        CodeBlock(codeBlockText, "kotlin")
+                        CodeBlock(codeBlockText, "kotlin", softWrap = true)
                         ProcessGroup(
                             listOf(item),
                             cli = "Codex",

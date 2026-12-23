@@ -11,9 +11,13 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -26,6 +30,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -36,6 +42,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.Executor
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -74,7 +81,7 @@ class CodeBlockWrapInteractionTest {
         return layouts.single()
     }
 
-    @Test fun defaultWrappedTogglesToNoWrapAndBackWhileKeepingCopyWorking() {
+    @Test fun defaultNoWrapTogglesToWrappedAndBackWhileKeepingCopyWorking() {
         val code = "val first = \"short\"\nval longPath = \"" + "segment/".repeat(45) + "File.kt\""
         lateinit var horizontal: ScrollState
         rule.setContent {
@@ -93,15 +100,25 @@ class CodeBlockWrapInteractionTest {
         }
         rule.waitForIdle()
 
-        val wrapToggleBounds = rule.onNodeWithContentDescription("不换行").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val wrapToggleBounds = rule.onNodeWithContentDescription("自动换行").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val copyBounds = rule.onNodeWithContentDescription("复制").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue("wrap toggle must sit left of copy button", wrapToggleBounds.right <= copyBounds.left)
+        assertFalse(codeLayoutOf(code).layoutInput.softWrap)
+        rule.runOnIdle { assertTrue("no-wrap mode must expose horizontal scroll", horizontal.maxValue > 0) }
+
+        rule.onNodeWithContentDescription("复制").performClick()
+        assertEquals(code, copied?.text)
+
+        copied = null
+        rule.onNodeWithContentDescription("自动换行").performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithContentDescription("不换行").assertIsDisplayed()
         rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
             .assertCountEquals(0)
         val wrappedLayout = codeLayoutOf(code)
         assertTrue(wrappedLayout.layoutInput.softWrap)
         assertTrue(wrappedLayout.layoutInput.constraints.maxWidth in 1 until Int.MAX_VALUE)
-
         rule.onNodeWithContentDescription("复制").performClick()
         assertEquals(code, copied?.text)
 
@@ -114,20 +131,9 @@ class CodeBlockWrapInteractionTest {
         rule.runOnIdle { assertTrue("no-wrap mode must expose horizontal scroll", horizontal.maxValue > 0) }
         rule.onNodeWithContentDescription("复制").performClick()
         assertEquals(code, copied?.text)
-
-        copied = null
-        rule.onNodeWithContentDescription("自动换行").performClick()
-        rule.waitForIdle()
-
-        rule.onNodeWithContentDescription("不换行").assertIsDisplayed()
-        rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
-            .assertCountEquals(0)
-        assertTrue(codeLayoutOf(code).layoutInput.softWrap)
-        rule.onNodeWithContentDescription("复制").performClick()
-        assertEquals(code, copied?.text)
     }
 
-    @Test fun initialSoftWrapFalseStartsInNoWrapAndTogglesToWrapped() {
+    @Test fun initialSoftWrapTrueStartsInWrappedAndTogglesToNoWrap() {
         val code = "val wide = \"" + "segment_".repeat(45) + "\""
         lateinit var horizontal: ScrollState
         rule.setContent {
@@ -138,24 +144,77 @@ class CodeBlockWrapInteractionTest {
                         code = code,
                         language = "kotlin",
                         bodyHorizontalScrollState = horizontal,
-                        softWrap = false,
+                        softWrap = true,
                     )
                 }
             }
         }
         rule.waitForIdle()
 
-        rule.onNodeWithContentDescription("自动换行").assertIsDisplayed()
-        assertFalse(codeLayoutOf(code).layoutInput.softWrap)
-        rule.runOnIdle { assertTrue(horizontal.maxValue > 0) }
-
-        rule.onNodeWithContentDescription("自动换行").performClick()
-        rule.waitForIdle()
-
         rule.onNodeWithContentDescription("不换行").assertIsDisplayed()
         rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange), useUnmergedTree = true)
             .assertCountEquals(0)
         assertTrue(codeLayoutOf(code).layoutInput.softWrap)
+
+        rule.onNodeWithContentDescription("不换行").performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithContentDescription("自动换行").assertIsDisplayed()
+        assertFalse(codeLayoutOf(code).layoutInput.softWrap)
+        rule.runOnIdle { assertTrue(horizontal.maxValue > 0) }
+    }
+
+    @Test fun manualWrapTogglePersistsAcrossLazyListDisposalAndNotifiesManualLayoutToggle() {
+        val codeA = "val blockA = \"" + "alpha_".repeat(36) + "\""
+        val codeB = "val blockB = \"" + "beta_".repeat(36) + "\""
+        var manualToggleNotifications = 0
+        lateinit var listState: androidx.compose.foundation.lazy.LazyListState
+        rule.setContent {
+            MaterialTheme {
+                listState = rememberLazyListState()
+                CompositionLocalProvider(
+                    LocalManualLayoutToggle provides { manualToggleNotifications++ },
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.width(240.dp).height(220.dp),
+                    ) {
+                        item(key = "markdown-row") {
+                            NativeMarkdown("```kotlin\n$codeA\n```\n\n```kotlin\n$codeB\n```")
+                        }
+                        items(16, key = { "spacer-$it" }) { idx ->
+                            Box(Modifier.width(240.dp).height(180.dp)) {
+                                Text("spacer_$idx")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onAllNodesWithContentDescription("自动换行").assertCountEquals(2)
+        assertFalse(codeLayoutOf(codeA).layoutInput.softWrap)
+        assertFalse(codeLayoutOf(codeB).layoutInput.softWrap)
+
+        rule.onAllNodesWithContentDescription("自动换行")[0].performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, manualToggleNotifications)
+        assertTrue(codeLayoutOf(codeA).layoutInput.softWrap)
+        assertFalse(codeLayoutOf(codeB).layoutInput.softWrap)
+
+        rule.runOnIdle { runBlocking { listState.scrollToItem(12) } }
+        rule.waitForIdle()
+        rule.onAllNodesWithText(codeA, useUnmergedTree = true).assertCountEquals(0)
+
+        rule.runOnIdle { runBlocking { listState.scrollToItem(0) } }
+        rule.waitForIdle()
+
+        assertTrue(codeLayoutOf(codeA).layoutInput.softWrap)
+        assertFalse(codeLayoutOf(codeB).layoutInput.softWrap)
+        rule.onAllNodesWithContentDescription("不换行").assertCountEquals(1)
+        rule.onAllNodesWithContentDescription("自动换行").assertCountEquals(1)
     }
 
     @Test fun selectionWorksInBothWrappedAndNoWrapModes() {
@@ -199,7 +258,7 @@ class CodeBlockWrapInteractionTest {
             rule.waitForIdle()
         }
 
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("sentinel", "before-wrapped"))
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("sentinel", "before-nowrap"))
         longPressToken()
         rule.runOnIdle {
             assertFalse(mode.finished)
@@ -208,11 +267,11 @@ class CodeBlockWrapInteractionTest {
             assertEquals("selectableToken", systemClipboard.primaryClip!!.getItemAt(0).text.toString())
         }
 
-        rule.onNodeWithContentDescription("不换行").performClick()
+        rule.onNodeWithContentDescription("自动换行").performClick()
         rule.waitForIdle()
-        rule.onNodeWithContentDescription("自动换行").assertIsDisplayed()
+        rule.onNodeWithContentDescription("不换行").assertIsDisplayed()
 
-        systemClipboard.setPrimaryClip(ClipData.newPlainText("sentinel", "before-nowrap"))
+        systemClipboard.setPrimaryClip(ClipData.newPlainText("sentinel", "before-wrapped"))
         longPressToken()
         rule.runOnIdle {
             assertFalse(mode.finished)

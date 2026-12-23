@@ -327,6 +327,9 @@ internal fun SettingsScreen(
                         var hapticsEnabled by remember(context) {
                             mutableStateOf(isLumaHapticsEnabled(context))
                         }
+                        var compactKeysEnabled by remember(context) {
+                            mutableStateOf(com.termux.view.TerminalExtraKeysPrefs.isCompact(context))
+                        }
                         SettingsNavigationRow(tr("CLI 工具", "CLI tools"), MenuSymbol.TERMINAL) { go("profile") }
                         if (hasEnvironmentSettings) SettingsNavigationRow(tr("环境设置", "Environment"), MenuSymbol.SETTINGS) { go("environment") }
                         SettingsToggleRow(
@@ -338,6 +341,16 @@ internal fun SettingsScreen(
                             val next = !cursorTrailEnabled
                             com.termux.view.TerminalCursorTrailPrefs.setEnabled(context, next)
                             cursorTrailEnabled = next
+                        }
+                        SettingsToggleRow(
+                            title = tr("终端紧凑快捷键栏", "Compact terminal keys"),
+                            symbol = MenuSymbol.KEYBOARD,
+                            detail = "",
+                            checked = compactKeysEnabled,
+                        ) {
+                            val next = !compactKeysEnabled
+                            com.termux.view.TerminalExtraKeysPrefs.setCompact(context, next)
+                            compactKeysEnabled = next
                         }
                         CompositionLocalProvider(LocalHapticFeedback provides silentHaptic) {
                             SettingsToggleRow(

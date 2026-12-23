@@ -2076,18 +2076,19 @@ internal fun CodeBlock(
     bodyHorizontalScrollState: ScrollState = rememberScrollState(),
     visibleCharacters: Int = Int.MAX_VALUE,
     caption: String = language.ifBlank { tr("代码", "Code") },
-    softWrap: Boolean = true,
+    softWrap: Boolean = false,
     streaming: Boolean? = null,
 ) {
     val visibleEnd = markdownVisibleEnd(code, visibleCharacters)
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
+    val onManualLayoutToggle = LocalManualLayoutToggle.current
     val colors = MaterialTheme.colorScheme
     val dark = codePaletteDark(colors)
     val density = LocalDensity.current
     val fallbackViewportPx = with(density) { 242.dp.toPx() }
     var viewportHeightPx by remember { mutableFloatStateOf(0f) }
-    var wrapped by remember(softWrap) { mutableStateOf(softWrap) }
+    var wrapped by rememberSaveable(softWrap) { mutableStateOf(softWrap) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -2149,6 +2150,7 @@ internal fun CodeBlock(
                             .clip(LumaCardShape(8.dp))
                             .clickable(role = Role.Button) {
                                 haptic.tick()
+                                onManualLayoutToggle?.invoke()
                                 wrapped = !wrapped
                             }
                             .semantics {

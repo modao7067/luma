@@ -25,9 +25,13 @@ final class KeyIcons extends Drawable {
     static final int SPACE = 10;
     static final int ENTER = 11;
     static final int PASTE = 12;
+    static final int UNDO = 13;
+
+    static final float STROKE_DP = 1.6f;
 
     private final int kind;
     private final float unit;
+    private final float stroke;
     private final boolean halo;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
@@ -36,9 +40,10 @@ final class KeyIcons extends Drawable {
     private int currentColor = Color.WHITE;
     private int alpha = 255;
 
-    KeyIcons(int kind, float unit, ColorStateList tint, boolean halo) {
+    KeyIcons(int kind, float unit, float density, ColorStateList tint, boolean halo) {
         this.kind = kind;
         this.unit = unit;
+        this.stroke = STROKE_DP * density;
         this.halo = halo;
         this.tint = tint;
         paint.setStrokeCap(Paint.Cap.ROUND);
@@ -115,10 +120,10 @@ final class KeyIcons extends Drawable {
         if (halo) {
             int haloAlpha = Math.round(0xb0 * (fgAlpha / 255f));
             int haloColor = (haloAlpha << 24) | 0x000b0b0b;
-            renderKind(canvas, cx, cy, unit, haloColor, 3.8f * unit, 1.65f * unit);
+            renderKind(canvas, cx, cy, unit, haloColor, stroke + 2.1f * unit, stroke * 0.53f + 0.75f * unit);
         }
         int fgColor = (currentColor & 0x00ffffff) | (fgAlpha << 24);
-        renderKind(canvas, cx, cy, unit, fgColor, 1.7f * unit, 0.9f * unit);
+        renderKind(canvas, cx, cy, unit, fgColor, stroke, stroke * 0.53f);
     }
 
     private void renderKind(Canvas canvas, float cx, float cy, float u, int color, float strokeWidth, float dotRadius) {
@@ -204,6 +209,21 @@ final class KeyIcons extends Drawable {
                 canvas.drawLine(cx - 5.9f * u, cy + 0.4f * u, cx + 5.9f * u, cy + 0.4f * u, paint);
                 canvas.drawLine(cx - 2.3f * u, cy + 4.2f * u, cx - 2.8f * u, cy + 8.2f * u, paint);
                 canvas.drawLine(cx + 2.3f * u, cy + 4.2f * u, cx + 2.8f * u, cy + 8.2f * u, paint);
+                break;
+            }
+            case UNDO: {
+                float y0 = -0.25f * u;
+                path.moveTo(cx - 3.5f * u, cy - 6f * u + y0);
+                path.lineTo(cx - 7f * u, cy - 2.5f * u + y0);
+                path.lineTo(cx - 3.5f * u, cy + 1f * u + y0);
+                canvas.drawPath(path, paint);
+                path.rewind();
+                path.moveTo(cx - 7f * u, cy - 2.5f * u + y0);
+                path.lineTo(cx + 2.5f * u, cy - 2.5f * u + y0);
+                arc.set(cx - 2f * u, cy - 2.5f * u + y0, cx + 7f * u, cy + 6.5f * u + y0);
+                path.arcTo(arc, 270f, 180f, false);
+                path.lineTo(cx - 2.5f * u, cy + 6.5f * u + y0);
+                canvas.drawPath(path, paint);
                 break;
             }
             case SPACE: {

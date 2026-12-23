@@ -359,8 +359,11 @@ public final class VirtualKeysView extends GridLayout {
     dismissOverlays();
     dismissPopup();
     mPadButton = null;
-
-    for (SpecialButtonState state : mSpecialButtons.values()) state.buttons = new ArrayList<>();
+    mKeyButtons.clear();
+    for (SpecialButtonState state : mSpecialButtons.values()) {
+      state.buttons = new ArrayList<>();
+      state.setIsCreated(false);
+    }
 
     removeAllViews();
 
@@ -402,9 +405,10 @@ public final class VirtualKeysView extends GridLayout {
         button.setStateListAnimator(null);
         int icon = iconFor(buttonInfo.getKey());
         if (icon != KeyIcons.NONE && button instanceof KeyCapButton) {
-          ((KeyCapButton) button).setIconDrawable(new KeyIcons(icon, 0.95f * density, textColors, false));
+          ((KeyCapButton) button).setIconDrawable(new KeyIcons(icon, 0.95f * density, density, textColors, false));
           button.setContentDescription(buttonInfo.getDisplay());
         }
+        mKeyButtons.put(buttonInfo.getKey(), button);
         if (isSpecialButton(buttonInfo)) {
           SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
           if (state != null) {
@@ -478,6 +482,17 @@ public final class VirtualKeysView extends GridLayout {
         addView(button);
       }
     }
+
+    for (SpecialButtonState state : mSpecialButtons.values()) {
+      if (!state.isCreated) {
+        state.isHeld = false;
+        state.usedWhileHeld = false;
+        state.setIsLocked(false);
+        state.setIsActive(false);
+      } else {
+        state.setIsLocked(state.isLocked);
+      }
+    }
   }
 
   private static int iconFor(String key) {
@@ -486,8 +501,32 @@ public final class VirtualKeysView extends GridLayout {
       case "DPAD": return KeyIcons.DPAD;
       case "SIDEBAR": return KeyIcons.SIDEBAR;
       case "PASTE": return KeyIcons.PASTE;
+      case "CLEAR": return KeyIcons.CLEAR;
+      case "UNDO": return KeyIcons.UNDO;
+      case "SPACE": return KeyIcons.SPACE;
+      case "ENTER": return KeyIcons.ENTER;
+      case "UP": return KeyIcons.UP;
+      case "DOWN": return KeyIcons.DOWN;
+      case "LEFT": return KeyIcons.LEFT;
+      case "RIGHT": return KeyIcons.RIGHT;
       default: return KeyIcons.NONE;
     }
+  }
+
+  private final Map<String, Button> mKeyButtons = new HashMap<>();
+
+  public void setKeyEnabled(String key, boolean enabled) {
+    Button button = mKeyButtons.get(key);
+    if (button != null) button.setEnabled(enabled);
+  }
+
+  public void setKeyIcon(String key, String iconKey, String description) {
+    Button button = mKeyButtons.get(key);
+    int icon = iconFor(iconKey);
+    if (!(button instanceof KeyCapButton) || icon == KeyIcons.NONE) return;
+    float density = getResources().getDisplayMetrics().density;
+    ((KeyCapButton) button).setIconDrawable(new KeyIcons(icon, 0.95f * density, density, createButtonTextColors(), false));
+    button.setContentDescription(description);
   }
 
   private ArrowPad mArrowPad;
@@ -600,7 +639,7 @@ public final class VirtualKeysView extends GridLayout {
     int cols = Math.max(1, getColumnCount());
     int innerBarW = Math.max(cols, getWidth() - getPaddingLeft() - getPaddingRight());
     int slotW = Math.max(Math.round(36f * density), Math.round((float) innerBarW / cols));
-    int slotH = Math.max(Math.round(38f * density), getHeight() - getPaddingTop() - getPaddingBottom());
+    int slotH = Math.max(Math.round(38f * density), (getHeight() - getPaddingTop() - getPaddingBottom()) / Math.max(1, getRowCount()));
     ColorStateList holdTextColors = new ColorStateList(
         new int[][]{{android.R.attr.state_pressed}, new int[0]},
         new int[]{mButtonActiveTextColor, mButtonTextColor}
@@ -666,12 +705,14 @@ public final class VirtualKeysView extends GridLayout {
   private ColorStateList createButtonTextColors() {
     return new ColorStateList(
         new int[][]{
+            {-android.R.attr.state_enabled},
             {android.R.attr.state_activated},
             {android.R.attr.state_selected},
             {android.R.attr.state_pressed},
             new int[0]
         },
         new int[]{
+            (mButtonTextColor & 0x00ffffff) | 0x47000000,
             0xff0b0b0b,
             mButtonActiveTextColor,
             mButtonTextColor,
@@ -681,10 +722,11 @@ public final class VirtualKeysView extends GridLayout {
   }
 
   private Drawable createButtonBackgroundDrawable(float density, boolean singleRow) {
-    int insetH = Math.round(2.5f * density);
-    int insetV = Math.round((singleRow ? 3.5f : 3f) * density);
-    float radius = (singleRow ? 10f : 9f) * density;
-    int strokePx = Math.max(1, Math.round(0.7f * density));
+    boolean borderless = Color.alpha(mButtonBackgroundColor) == 0;
+    int insetH = Math.round((borderless ? 1.5f : 2.5f) * density);
+    int insetV = Math.round((borderless ? 2f : (singleRow ? 3.5f : 3f)) * density);
+    float radius = (borderless ? 8f : (singleRow ? 10f : 9f)) * density;
+    int strokePx = borderless ? 1 : Math.max(1, Math.round(0.7f * density));
 
     GradientDrawable locked = new GradientDrawable();
     locked.setShape(GradientDrawable.RECTANGLE);
@@ -695,19 +737,21 @@ public final class VirtualKeysView extends GridLayout {
     selected.setShape(GradientDrawable.RECTANGLE);
     selected.setCornerRadius(radius);
     selected.setColor(mButtonActiveBackgroundColor);
-    selected.setStroke(strokePx, 0x596da7ec);
+    selected.setStroke(strokePx, borderless ? 0x4d6da7ec : 0x596da7ec);
 
     GradientDrawable pressed = new GradientDrawable();
     pressed.setShape(GradientDrawable.RECTANGLE);
     pressed.setCornerRadius(radius);
-    pressed.setColor(Color.alpha(mButtonBackgroundColor) == 0 ? mButtonActiveBackgroundColor : 0x2cffffff);
-    pressed.setStroke(strokePx, 0x40ffffff);
+    pressed.setColor(borderless ? 0x1effffff : 0x2cffffff);
+    if (!borderless) {
+      pressed.setStroke(strokePx, 0x40ffffff);
+    }
 
     GradientDrawable idle = new GradientDrawable();
     idle.setShape(GradientDrawable.RECTANGLE);
     idle.setCornerRadius(radius);
     idle.setColor(mButtonBackgroundColor);
-    if (Color.alpha(mButtonBackgroundColor) > 0) {
+    if (!borderless) {
       idle.setStroke(strokePx, 0x26ffffff);
     }
 
@@ -722,7 +766,7 @@ public final class VirtualKeysView extends GridLayout {
     mask.setCornerRadius(radius);
     mask.setColor(Color.WHITE);
 
-    RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x24ffffff), states, mask);
+    RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(borderless ? 0x22ffffff : 0x24ffffff), states, mask);
     return new InsetDrawable(ripple, insetH, insetV, insetH, insetV);
   }
 

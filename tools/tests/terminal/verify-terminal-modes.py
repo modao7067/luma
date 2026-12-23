@@ -25,8 +25,9 @@ def method(text, name):
     return text[start+1:end-1]
 
 assert 'isSessionTerminal() ||' in method(activity, 'private void showWindows()')
-assert 'getOrdinarySessions()' in method(activity, 'private void showWindows()')
-assert 'getOrdinarySessions().size()' in method(activity, 'private void updateTitle()')
+assert 'swipeWindows()' in method(activity, 'private void showWindows()')
+assert 'getOrdinarySessions()' in method(activity, 'private java.util.List<TerminalSession> swipeWindows()')
+assert 'swipeWindows()' in method(activity, 'private void updateTitle()')
 close = method(activity, 'private void confirmCloseWindow(')
 assert 'service.stopAfterLastWindow(managedTerminalRequest)' in close
 assert 'allowsSelection(managedTerminalRequest,session)' in method(activity, 'private void selectWindow(')
@@ -45,7 +46,7 @@ assert all(token not in leave for token in ['stopService', 'closeSession', 'fini
 assert 'android:enableOnBackInvokedCallback="true"' in (ROOT/'runtime/noroot/src/main/AndroidManifest.xml').read_text()
 assert 'terminal.putExtra(ManagedTerminalRequest.EXTRA_TICKET,ticket)' in (source/'SetupActivity.java').read_text()
 detail = (ROOT/'apps/gui/app/src/main/java/io/github/modao7067/luma/gui/ui/SessionDetail.kt').read_text()
-assert 'onTerminal = { actions.openShell(actions.environment, "/workspace") }' in detail and 'tuiNotice' not in detail
+assert 'actions.openShell(actions.environment, view.summary.cwd)' in detail and 'tuiNotice' not in detail
 print('PASS production Activity wiring: domain guards, retained launch identity, restore/new-intent/resume, ordinary list/count, dual Back callbacks/overlay/IME priority, GUI return target, Setup ticket forwarding')
 
 work = output/'fixture'
@@ -68,10 +69,11 @@ stubs = {
     }''',
 }
 for name, body in stubs.items(): (generated/(name+'.java')).write_text('package io.github.modao7067.luma;\n'+body+'\n')
-for name in ['ManagedTerminalRequest', 'LogCallbacks', 'TerminalEngines', 'TerminalTheme', 'ToolbarIcon']:
+for name in ['ManagedTerminalRequest', 'LogCallbacks', 'TerminalEngines', 'TerminalTheme', 'ToolbarIcon', 'LumaUi', 'StatusDot', 'TerminalHeader']:
     (generated/(name+'.java')).write_text((ROOT/'shared/ui/java/io/github/modao7067/luma/shared'/(name+'.java')).read_text().replace('io.github.modao7067.luma.shared', 'io.github.modao7067.luma'))
 sources = list((ROOT/'shared/terminal-emulator/java').rglob('*.java')) + list((ROOT/'shared/terminal-ghostty/java').rglob('*.java')) + list(generated.glob('*.java'))
-sources += [source/(name+'.java') for name in ['ShellService', 'ServiceCleanup', 'TerminalWorkspace', 'TerminalHeader']]
+sources += [source/(name+'.java') for name in ['ShellService', 'ServiceCleanup', 'TerminalWorkspace']]
+sources += [ROOT/'shared/terminal-view/java/com/termux/view'/(name+'.java') for name in ['LumaHapticsPrefs', 'DisabledMarkerPrefs']]
 sources += [ROOT/'tools/tests/terminal'/(name+'.java') for name in ['TerminalModesCheck', 'TerminalHeaderCheck']]
 sdk = toolenv.ANDROID_JAR
 annotation = ROOT/'artifacts/maven/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar'

@@ -27,20 +27,20 @@ public final class TerminalHeaderCheck {
         Configuration config=new Configuration(system.getResources().getConfiguration());
         config.densityDpi=Math.round(density*160);config.fontScale=fontScale;
         Context context=system.createConfigurationContext(config);
-        View dot=new View(context);dot.setVisibility(View.GONE);
-        TerminalHeader header=new TerminalHeader(context,dot);
+        TerminalHeader header=new TerminalHeader(context,true);
         header.title.setText("Codex · 1234abcd");
         header.title.setOnClickListener(v -> {});header.title.setOnLongClickListener(v -> true);
         header.setSessionLocked(locked);
-        int width=Math.round(412*density),height=Math.round(48*density);
+        int width=Math.round(412*density),height=Math.round(30*density);
         for(int pass=0;pass<2;pass++){
             header.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
             header.layout(0,0,width,height);
         }
+        check(header.settings==null,"GUI-managed header has no standalone settings entry");
         check(Math.abs(center(header.back)-height/2f)<=.5f,"back target centered at density="+density+" font="+fontScale);
         View group=(View)header.title.getParent();
         check(Math.abs(group.getTop()+center(header.title)-height/2f)<=.5f,"window-name container shares arrow vertical center");
-        check(header.windows.isEnabled()!=locked&&(header.windows.getVisibility()==View.GONE)==locked,"window button visibility/enabled follows terminal domain");
+        check((header.newWindow.getVisibility()==View.GONE)==locked,"new-window button visibility follows terminal domain");
         check(header.title.isClickable()!=locked&&header.title.isLongClickable()!=locked,"dedicated title has no window/rename affordance");
         Bitmap bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
         header.draw(new Canvas(bitmap));

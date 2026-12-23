@@ -104,6 +104,7 @@ internal fun MenuIcon(
         MenuSymbol.MORE -> R.drawable.ic_menu_more
         MenuSymbol.CURSOR_TRAIL -> R.drawable.ic_menu_cursor_trail
         MenuSymbol.VIBRATE -> R.drawable.ic_menu_vibrate
+        MenuSymbol.KEYBOARD -> R.drawable.ic_menu_keyboard
     }
     val tint = if (warning) {
         if (containerLuminance > 0.5f) Color(0xFF996000) else Color(0xFFFFC76B)

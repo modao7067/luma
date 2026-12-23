@@ -1356,8 +1356,8 @@ class FilePreviewInteractionTest {
         }
 
         checkLocalCopy()
-        rule.onNodeWithContentDescription("不换行").performClick()
-        rule.onNodeWithContentDescription("自动换行").assertIsDisplayed()
+        rule.onNodeWithContentDescription("自动换行").performClick()
+        rule.onNodeWithContentDescription("不换行").assertIsDisplayed()
         checkLocalCopy()
         rule.onNodeWithContentDescription("复制").performClick()
         rule.runOnIdle { assertEquals(code.trimEnd('\n'), systemClipboard.primaryClip!!.getItemAt(0).text.toString()) }

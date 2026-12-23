@@ -375,7 +375,7 @@ public final class ShellService extends Service {
         public void onEmulatorError(TerminalSession s,String message){if(listener!=null)listener.onTerminalError(message);}
         public void onInputBufferFull(TerminalSession s,int rejectedBytes){if(listener!=null)listener.onTerminalError(LumaLang.tr("终端输入缓冲区已满，本次输入未写入","Terminal input buffer is full; input was not written"));}
         public void onTextChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onScreenChanged(s);}
-        public void onTitleChanged(TerminalSession s){}
+        public void onTitleChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
         public void onCommandStateChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
         public void onSessionFinished(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
         public void onColorsChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onColorsChanged(s);}

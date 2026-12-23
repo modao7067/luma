@@ -4,18 +4,13 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.graphics.*;
-import android.net.Uri;
 import android.os.*;
-import android.text.TextUtils;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import com.termux.terminal.*;
 import com.termux.view.*;
 import io.github.modao7067.luma.keys.*;
-import org.json.JSONArray;
-import org.json.JSONObject;
-import java.io.*;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 
@@ -26,25 +21,15 @@ public final class MainActivity extends Activity {
     private final LinkedHashMap<TerminalSession, TerminalView> terminalViews = new LinkedHashMap<>();
     private TerminalHeader terminalHeader;
     private android.window.OnBackInvokedCallback backCallback;
-    private ImageButton windowsButton;
-    private ToolbarIcon windowsIcon;
     private boolean resumed;
     private ShellService service;
     private boolean bound;
-    private ImageView wallpaper;
-    private View tint;
     private FrameLayout terminalArea;
+    private WindowGridOverlay windowOverlay;
     private int terminalBackdropColor = Color.TRANSPARENT;
     private TextView title;
-    private StatusDot titleDot;
-    private final LinkedHashMap<TerminalSession,StatusDot> windowDots = new LinkedHashMap<>();
     private boolean statusPending;
-    private final java.util.concurrent.ExecutorService wallpaperWorker = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r,"LumaWallpaper"); t.setDaemon(true); return t;
-    });
-    private final Object wallpaperLock = new Object();
-    private volatile int wallpaperGeneration;
-    private VirtualKeysView extraKeys;
+    private TerminalKeyBar keyBar;
     private SharedPreferences prefs;
     private float fontSize;
     private boolean storageWasGranted;
@@ -95,19 +80,21 @@ public final class MainActivity extends Activity {
                 public void onScreenChanged(TerminalSession session) {
                     TerminalView view = terminalViews.get(session);
                     if (view != null) view.onScreenUpdated();
-                    if (session == displayedSession() && titleDot != null) titleDot.onOutput(session);
-                    StatusDot windowDot = windowDots.get(session);
-                    if (windowDot != null) windowDot.onOutput(session);
+                    if (terminalHeader != null) terminalHeader.onSessionOutput(session);
+                    if (windowOverlay != null) windowOverlay.onSessionOutput(session);
+                    if (keyBar != null) keyBar.onScreenUpdated(session);
                     if (session == displayedSession()) scheduleBackdropUpdate();
                 }
                 public void onColorsChanged(TerminalSession session) {
                     TerminalView view = terminalViews.get(session);
                     if (view != null) view.invalidate();
+                    if (windowOverlay != null) windowOverlay.onSessionOutput(session);
                     if (session == displayedSession()) scheduleBackdropUpdate();
                 }
                 public void onCursorChanged() {
                     if (terminal != null) terminal.invalidate();
                     if (cursorTrail != null && cursorTrail.isTrailEnabled()) cursorTrail.invalidate();
+                    if (keyBar != null) keyBar.onScreenUpdated(displayedSession());
                 }
                 public void onSessionStateChanged(TerminalSession session) {
                     scheduleStatusUpdate();
@@ -127,6 +114,10 @@ public final class MainActivity extends Activity {
 
     private boolean isSessionTerminal(){
         return managedTerminalRequest!=null&&managedTerminalRequest.isSessionTerminal();
+    }
+    private void updateDomainControls(){
+        if(terminalHeader!=null)terminalHeader.setSessionLocked(isSessionTerminal());
+        if(keyBar!=null)keyBar.setWindowsLocked(isSessionTerminal());
     }
     private void takeManagedTerminalRequest(Intent intent){
         try {ManagedTerminalRequest request=ManagedTerminalRequest.take(this,intent,"noroot");if(request!=null)managedTerminalRequest=request;}
@@ -153,12 +144,13 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);setIntent(intent);
         dismissActiveSheet();
+        if(windowOverlay!=null)windowOverlay.dismissImmediate();
         if(linkOpener!=null)linkOpener.dismiss();
         pendingPaste.cancel();
         managedTerminalRequest=null;
         legacyLaunchApplied=false;
         takeManagedTerminalRequest(intent);
-        if(terminalHeader!=null)terminalHeader.setSessionLocked(isSessionTerminal());
+        updateDomainControls();
         if(terminal!=null)terminal.setVisibility(View.GONE);
         syncForegroundTerminal();
         openTerminalIfReady();
@@ -212,15 +204,13 @@ public final class MainActivity extends Activity {
                 getResources().getDisplayMetrics().density);
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
-        wallpaper = new ImageView(this);
-        wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
-
-        tint = new View(this);
+        root.setBackgroundColor(LumaUi.BG_BASE);
+        FrameLayout mainLayer = new FrameLayout(this);
+        root.addView(mainLayer, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        root.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        mainLayer.addView(content, new FrameLayout.LayoutParams(-1, -1));
         content.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
             Insets ime = insets.getInsets(WindowInsets.Type.ime());
@@ -228,11 +218,10 @@ public final class MainActivity extends Activity {
             return insets;
         });
 
-        titleDot = new StatusDot(this);
-        terminalHeader = new TerminalHeader(this,titleDot);
-        TerminalHeader header = terminalHeader;
+        TerminalHeader header = new TerminalHeader(this, true);
+        terminalHeader = header;
         title = header.title;
-        header.back.setOnClickListener(v -> leaveTerminal());
+        header.back.setOnClickListener(v -> handleTerminalBack());
         title.setOnClickListener(v -> showWindows());
         title.setOnLongClickListener(v -> {
             if (!isSessionTerminal() && displayedSession() != null) {
@@ -241,29 +230,29 @@ public final class MainActivity extends Activity {
             }
             return true;
         });
-        header.keyboard.setOnClickListener(v -> toggleKeyboard());
-        windowsIcon = header.windowsIcon;
-        windowsButton = header.windows;
-        windowsButton.setOnClickListener(v -> showWindows());
-        windowsButton.setOnLongClickListener(v -> {
-            if (!isSessionTerminal() && service != null && service.environmentReady) {
-                LumaHapticsPrefs.performIfEnabled(v, HapticFeedbackConstants.LONG_PRESS);
-                service.createSession();
-                selectWindow(service.session);
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("已新建 ", "Created ") + service.session.mSessionName, Toast.LENGTH_SHORT).show();
-            }
-            return true;
+        header.newWindow.setOnClickListener(v -> createWindow());
+        header.setTabActions(new TerminalHeader.TabActions() {
+            public void select(TerminalSession session) { selectWindow(session); }
+            public void reselect(TerminalSession session) { windowActions(session); }
+            public void manage(TerminalSession session) { windowActions(session); }
         });
         header.setSessionLocked(isSessionTerminal());
-
-        content.addView(header, new LinearLayout.LayoutParams(-1, dp(48)));
-        View line = new View(this);
-        line.setBackgroundColor(0x18ffffff);
-        content.addView(line, new LinearLayout.LayoutParams(-1, 1));
+        content.addView(header, new LinearLayout.LayoutParams(-1, dp(30)));
 
         terminal = createTerminalView();
-        terminalArea = new FrameLayout(this);
-        terminalArea.setPadding(0, 0, 0, 0);
+        WindowSwipeLayout swipeArea = new WindowSwipeLayout(this);
+        swipeArea.setListener(new WindowSwipeLayout.Listener() {
+            public boolean canSwipe() {
+                return !isSessionTerminal() && terminal != null && !terminal.isSelectingText()
+                    && (linkOpener == null || !linkOpener.isShowing()) && swipeWindows().size() > 1;
+            }
+            public boolean hasNeighbor(int direction) { return neighborWindow(direction) != null; }
+            public void swipe(int direction) {
+                TerminalSession next = neighborWindow(direction);
+                if (next != null) selectWindow(next);
+            }
+        });
+        terminalArea = swipeArea;
         terminalArea.addView(terminal, new FrameLayout.LayoutParams(-1, -1));
         cursorTrail = new CursorTrailView(this);
         cursorTrail.setTargetFrameRate(terminalFrameRate);
@@ -273,58 +262,34 @@ public final class MainActivity extends Activity {
         terminal.setCursorTrailView(cursorTrail);
         content.addView(terminalArea, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        View keysDivider = new View(this);
-        keysDivider.setBackgroundColor(0x18ffffff);
-        content.addView(keysDivider, new LinearLayout.LayoutParams(-1, 1));
-
-        extraKeys = new VirtualKeysView(this, null);
-        extraKeys.setBackgroundColor(0x0affffff);
-        extraKeys.setButtonColors(0xffc3c2b7, 0xff6da7ec, 0x0fffffff, 0x296da7ec);
-        extraKeys.setButtonLegendColor(0xa0898781);
-        extraKeys.setVirtualKeysViewClient(new VirtualKeysView.IVirtualKeysView() {
-            public void onVirtualKeyButtonClick(View v, VirtualKeyButton info, Button b) {
-                if (displayedSession() == null || displayedSession().getEmulator() == null) return;
-                String key = info.getKey();
-                if(linkOpener!=null&&linkOpener.isShowing()){
-                    Integer previewCode=VirtualKeysConstants.PRIMARY_KEY_CODES_FOR_STRINGS.get(key);
-                    if(previewCode!=null)terminal.onKeyDown(previewCode,new KeyEvent(KeyEvent.ACTION_DOWN,previewCode));
-                    return;
-                }
-                Integer code = key.equals("BACKTAB") ? Integer.valueOf(KeyEvent.KEYCODE_TAB)
-                    : VirtualKeysConstants.PRIMARY_KEY_CODES_FOR_STRINGS.get(key);
-                if (code != null) {
-                    int mods = key.equals("BACKTAB") ? KeyHandler.KEYMOD_SHIFT : 0;
-                    if (Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.CTRL, true))) mods |= KeyHandler.KEYMOD_CTRL;
-                    if (Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.ALT, true))) mods |= KeyHandler.KEYMOD_ALT;
-                    if (Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.SHIFT, true))) mods |= KeyHandler.KEYMOD_SHIFT;
-                    terminal.handleKeyCode(code, mods);
-                } else {
-                    key.codePoints().forEach(cp -> terminal.inputCodePoint(TerminalView.KEY_EVENT_SOURCE_VIRTUAL_KEYBOARD, cp, false, false));
-                }
-                terminal.requestFocus();
-            }
-            public boolean performVirtualKeyButtonHapticFeedback(View v, VirtualKeyButton i, Button b) {
-                return false;
-            }
+        keyBar = new TerminalKeyBar(this, mainLayer, isSessionTerminal(), new TerminalKeyBar.Host() {
+            public TerminalView terminal() { return terminal; }
+            public TerminalSession session() { return displayedSession(); }
+            public boolean previewShowing() { return linkOpener != null && linkOpener.isShowing(); }
+            public void showWindows() { MainActivity.this.showWindows(); }
+            public void toggleKeyboard() { MainActivity.this.toggleKeyboard(); }
         });
-        try {
-            extraKeys.reload(new VirtualKeysInfo(
-                "[[{key:'ESC',popup:'`'},{key:'/',popup:'~'},{key:'-',popup:'|'},{key:'ENTER',display:'↲'},'HOME','UP','END','PGUP']," +
-                "[{key:'TAB',popup:{key:'BACKTAB',display:'⇤'}},'CTRL','ALT','SHIFT','LEFT','DOWN','RIGHT','PGDN']]",
-                "arrows-only",
-                VirtualKeysConstants.CONTROL_CHARS_ALIASES
-            ));
-        } catch (org.json.JSONException e) {
-            throw new IllegalStateException(e);
-        }
-        content.addView(extraKeys, new LinearLayout.LayoutParams(-1, dp(80)));
+        content.addView(keyBar.view(), keyBar.layoutParams());
+
+        windowOverlay = new WindowGridOverlay(this, mainLayer, new WindowGridOverlay.Actions() {
+            public void select(TerminalSession session) { selectWindow(session); }
+            public void create() { windowOverlay.hide(MainActivity.this::createWindow); }
+            public void close(TerminalSession session) { confirmCloseWindow(session); }
+            public void rename(TerminalSession session) { renameWindow(session); }
+            public void reconnect(TerminalSession session) { reconnectWindow(session); }
+            public void retryBackend() {}
+        });
+        windowOverlay.setOnClosed(() -> {
+            if ((activeSheet == null || !activeSheet.dialog.isShowing()) && terminal != null) terminal.requestFocus();
+        });
+        root.addView(windowOverlay, new FrameLayout.LayoutParams(-1, -1));
 
         setContentView(root);
         if(Build.VERSION.SDK_INT>=33) {
             backCallback=this::handleTerminalBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);
         }
-        applyAppearance();
+        applyFontSize();
         root.post(() -> {
             WindowInsetsController controller = getWindow().getInsetsController();
             if (controller != null) {
@@ -374,7 +339,7 @@ public final class MainActivity extends Activity {
             terminalArea.removeView(entry.getValue());entries.remove();
         }
         pendingPaste.selectionChanged(session);
-        if (extraKeys != null) extraKeys.cancelPendingPresses();
+        if (keyBar != null) keyBar.onSessionChanged();
         if (terminal != null) {
             terminal.stopTextSelectionMode();
             terminal.setCursorTrailView(null);
@@ -398,13 +363,11 @@ public final class MainActivity extends Activity {
         terminal.setVisibility(View.VISIBLE);
         terminal.setTextSize(TerminalFontSize.pixels(fontSize, getResources().getDisplayMetrics().density));
         terminal.attachSession(session);
+        terminalBackdropColor = Integer.MIN_VALUE;
         terminal.setCursorTrailView(cursorTrail);
         terminal.setTerminalCursorBlinkerState(resumed, true);
         terminal.requestFocus();
-        for (SpecialButtonState state : extraKeys.getSpecialButtons().values()) {
-            state.setIsLocked(false);
-            state.setIsActive(false);
-        }
+        keyBar.resetModifiers();
         getSystemService(InputMethodManager.class).restartInput(terminal);
         updateTerminalBackdrop();
         updateTitle();
@@ -417,95 +380,72 @@ public final class MainActivity extends Activity {
     }
 
     private void dismissActiveSheet() {
+        if (keyBar != null) keyBar.view().dismissOverlays();
         if (activeSheet != null) {
             activeSheet.dismiss();
             activeSheet = null;
         }
-        windowDots.clear();
+    }
+
+    private void warmSessionsForPreview() {
+        if (service == null || terminal == null) return;
+        for (TerminalSession s : swipeWindows()) {
+            terminal.warmSession(s);
+        }
+    }
+
+    private void createWindow() {
+        if (isSessionTerminal() || service == null || !service.environmentReady) return;
+        service.createSession();
+        selectWindow(service.session);
     }
 
     private void showWindows() {
-        if (isSessionTerminal() || service == null || !service.environmentReady) return;
+        if (isSessionTerminal() || service == null || !service.environmentReady || windowOverlay == null) return;
         dismissActiveSheet();
-        ArrayList<TerminalSession> windows = new ArrayList<>(service.getOrdinarySessions());
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this, com.termux.terminal.LumaLang.tr("终端窗口", "Terminal windows"), null);
-
-        for (int i = 0; i < windows.size(); i++) {
-            TerminalSession window = windows.get(i);
-            boolean isCurrent = (window == displayedSession());
-            boolean running = window.isRunning();
-
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(16), dp(13), dp(12), dp(13));
-            row.setBackground(LumaUi.rippleSurface(
-                isCurrent ? LumaUi.BG_CARD_ACTIVE : LumaUi.BG_CARD,
-                0x22ffffff,
-                dp(16),
-                1,
-                isCurrent ? LumaUi.STROKE_ACCENT : 0x12ffffff
-            ));
-
-            LinearLayout infoCol = new LinearLayout(this);
-            infoCol.setOrientation(LinearLayout.VERTICAL);
-
-            TextView nameView = new TextView(this);
-            nameView.setText(window.mSessionName);
-            nameView.setTextColor(isCurrent ? LumaUi.ACCENT : LumaUi.TEXT_PRIMARY);
-            nameView.setTextSize(15.5f);
-            nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            nameView.setSingleLine(true);
-            nameView.setEllipsize(TextUtils.TruncateAt.END);
-            StatusDot dot = new StatusDot(this);
-            dot.showSession(window);
-            windowDots.put(window, dot);
-
-            infoCol.addView(LumaUi.windowNameRow(this, nameView, dot));
-
-            row.addView(infoCol, new LinearLayout.LayoutParams(0, -2, 1f));
-
-            if (!running) {
-                TextView reconnectChip = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("重连", "Reconnect"), true, v -> {
-                    sheet.dismiss();
-                    TerminalView oldView = terminalViews.remove(window);
-                    if (oldView != null) {
-                        oldView.setCursorTrailView(null);
-                        oldView.setTerminalCursorBlinkerState(false, true);
-                        terminalArea.removeView(oldView);
-                    }
-                    TerminalSession replaced = service.reconnectSession(window);
-                    selectWindow(replaced);
-                });
-                LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(-2, -2);
-                rcLp.rightMargin = dp(6);
-                row.addView(reconnectChip, rcLp);
-            }
-
-            TextView closeChip = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("关闭", "Close"), false, v -> {
-                sheet.dismiss();
-                confirmCloseWindow(window);
-            });
-            closeChip.setTextColor(LumaUi.DANGER);
-            row.addView(closeChip, new LinearLayout.LayoutParams(-2, -2));
-
-            row.setOnClickListener(v -> {
-                sheet.dismiss();
-                selectWindow(window);
-            });
-
-            sheet.body.addView(row, LumaUi.vSpace(this, i == 0 ? 0 : 8));
+        if (terminal != null && terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
+            getWindow().getInsetsController().hide(WindowInsets.Type.ime());
         }
+        warmSessionsForPreview();
+        windowOverlay.show(swipeWindows(), displayedSession(), true);
+    }
 
-        TextView newWinBtn = LumaUi.primaryButton(this, com.termux.terminal.LumaLang.tr("+ 新建窗口", "+ New window"), v -> {
+    private void reconnectWindow(TerminalSession window) {
+        if (isSessionTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
+        TerminalView oldView = terminalViews.remove(window);
+        if (oldView != null) {
+            oldView.setCursorTrailView(null);
+            oldView.setTerminalCursorBlinkerState(false, true);
+            terminalArea.removeView(oldView);
+        }
+        selectWindow(service.reconnectSession(window));
+    }
+
+    private void windowActions(TerminalSession window) {
+        if (isSessionTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
+        dismissActiveSheet();
+        LumaUi.Sheet sheet = new LumaUi.Sheet(this, window.mSessionName, null);
+        sheet.body.addView(LumaUi.menuRow(this, com.termux.terminal.LumaLang.tr("重命名", "Rename"), null, null, false, v -> {
             sheet.dismiss();
-            service.createSession();
-            selectWindow(service.session);
+            renameWindow(window);
+        }));
+        if (!window.isRunning()) {
+            sheet.body.addView(LumaUi.menuRow(this, com.termux.terminal.LumaLang.tr("重连", "Reconnect"), null, null, false, v -> {
+                sheet.dismiss();
+                reconnectWindow(window);
+            }), LumaUi.vSpace(this, 8));
+        }
+        sheet.body.addView(LumaUi.menuRow(this, com.termux.terminal.LumaLang.tr("全部窗口", "All windows"), null,
+            String.valueOf(swipeWindows().size()), false, v -> {
+            sheet.dismiss();
+            showWindows();
+        }), LumaUi.vSpace(this, 8));
+        TextView close = LumaUi.dangerButton(this, com.termux.terminal.LumaLang.tr("关闭窗口", "Close window"), v -> {
+            sheet.dismiss();
+            confirmCloseWindow(window);
         });
-        sheet.body.addView(newWinBtn, LumaUi.vSpace(this, 14));
-
+        sheet.body.addView(close, LumaUi.vSpace(this, 14));
         activeSheet = sheet;
-        sheet.dialog.setOnDismissListener(dialog -> { if (activeSheet == sheet) windowDots.clear(); });
         sheet.show();
     }
 
@@ -586,27 +526,32 @@ public final class MainActivity extends Activity {
         } else {
             title.setText(formatWindowTitle(current));
         }
-        if (titleDot != null) { titleDot.setActivityActive(resumed); titleDot.showSession(current); }
-        for (java.util.Map.Entry<TerminalSession,StatusDot> entry : windowDots.entrySet()) {
-            entry.getValue().setActivityActive(resumed);
-            entry.getValue().showSession(entry.getKey());
-        }
-        int winCount = service == null ? 0 : service.getOrdinarySessions().size();
-        if (windowsIcon != null) windowsIcon.setCount(winCount);
-        if (windowsButton != null) {
-            windowsButton.setContentDescription(com.termux.terminal.LumaLang.isZh()
-                ? ("多窗口，共 " + winCount + " 个窗口，点击切换，长按新建")
-                : ("Windows (" + winCount + "), tap to switch, long-press for new"));
-        }
+        if (terminalHeader != null) terminalHeader.showWindows(swipeWindows(), current);
+        if (windowOverlay != null && windowOverlay.isShowing()) windowOverlay.update(swipeWindows(), current, true);
+    }
+
+    private java.util.List<TerminalSession> swipeWindows() {
+        if (service == null) return java.util.Collections.emptyList();
+        return new ArrayList<>(service.getOrdinarySessions());
+    }
+
+    private TerminalSession neighborWindow(int direction) {
+        java.util.List<TerminalSession> windows = swipeWindows();
+        int index = windows.indexOf(displayedSession());
+        if (index < 0) return null;
+        int next = index + direction;
+        return next >= 0 && next < windows.size() ? windows.get(next) : null;
     }
 
     private void updateTerminalBackdrop() {
-        int color = Color.BLACK;
+        int color = displayedSession() == null
+            ? Color.TRANSPARENT
+            : TerminalBackdrop.color(displayedSession().getEmulator(), terminal.getTopRow());
         if (color != terminalBackdropColor) {
             terminalBackdropColor = color;
             terminalArea.setBackgroundColor(color);
+            terminal.setBackgroundColor(color);
         }
-        terminal.setBackgroundColor(color);
     }
 
     private void scheduleBackdropUpdate() {
@@ -618,80 +563,12 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void applyAppearance() {
-        wallpaper.setVisibility(View.GONE);
-        tint.setVisibility(View.GONE);
-        applyFontSize();
-    }
-
     private void applyFontSize() {
         int pxSize = TerminalFontSize.pixels(fontSize, getResources().getDisplayMetrics().density);
         if (terminal != null) terminal.setTextSize(pxSize);
         for (TerminalView v : terminalViews.values()) {
             v.setTextSize(pxSize);
         }
-    }
-
-    private void loadWallpaper() { queueWallpaper(null); }
-
-    private void queueWallpaper(Uri source) {
-        final int generation;
-        synchronized (wallpaperLock) { generation = ++wallpaperGeneration; }
-        final int width = getResources().getDisplayMetrics().widthPixels;
-        final int height = getResources().getDisplayMetrics().heightPixels;
-        wallpaperWorker.execute(() -> {
-            File temporary = null;
-            Bitmap decoded = null;
-            try {
-                File custom = new File(getFilesDir(), "wallpaper");
-                File inputFile = custom;
-                if (source != null) {
-                    temporary = File.createTempFile("wallpaper-", ".tmp", getFilesDir());
-                    try (InputStream in = getContentResolver().openInputStream(source);
-                         OutputStream out = new FileOutputStream(temporary)) {
-                        if (in == null) throw new IOException(com.termux.terminal.LumaLang.tr("无法读取图片", "Unable to read image"));
-                        byte[] bytes = new byte[65536]; long total = 0; int count;
-                        while ((count = in.read(bytes)) != -1) {
-                            if (Thread.currentThread().isInterrupted() || generation != wallpaperGeneration) return;
-                            total += count;
-                            if (total > WallpaperImages.MAX_SOURCE_BYTES) throw new IOException(com.termux.terminal.LumaLang.tr("图片文件过大", "Image file is too large"));
-                            out.write(bytes, 0, count);
-                        }
-                    }
-                    inputFile = temporary;
-                }
-                if (inputFile.isFile()) decoded = WallpaperImages.decode(inputFile, width, height);
-                synchronized (wallpaperLock) {
-                    if (generation != wallpaperGeneration || Thread.currentThread().isInterrupted()) {
-                        if (decoded != null) decoded.recycle();
-                        return;
-                    }
-                    if (temporary != null && !temporary.renameTo(custom)) throw new IOException(com.termux.terminal.LumaLang.tr("无法保存图片", "Failed to save image"));
-                }
-                final Bitmap result = decoded;
-                runOnUiThread(() -> {
-                    if (isDestroyed() || generation != wallpaperGeneration) { if (result != null) result.recycle(); return; }
-                    wallpaper.setImageBitmap(result);
-                    applyAppearance();
-                });
-            } catch (Exception | OutOfMemoryError e) {
-                if (decoded != null) decoded.recycle();
-                if (generation == wallpaperGeneration) runOnUiThread(() -> {
-                    if (!isDestroyed()) Toast.makeText(this, com.termux.terminal.LumaLang.tr("无法加载图片，已保留原背景", "Failed to load image; previous background kept"), Toast.LENGTH_SHORT).show();
-                });
-            } finally { if (temporary != null) temporary.delete(); }
-        });
-    }
-
-    private void resetWallpaper() {
-        synchronized (wallpaperLock) {
-            wallpaperGeneration++;
-            File custom = new File(getFilesDir(), "wallpaper");
-            if (custom.exists() && !custom.delete()) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("无法删除背景图片", "Failed to delete background image"), Toast.LENGTH_SHORT).show(); return;
-            }
-        }
-        loadWallpaper();
     }
 
     private void showKeyboard() {
@@ -707,514 +584,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private int runningServiceCount() {
-        try {
-            if (service == null || service.tasks() == null) return 0;
-            JSONArray arr = service.tasks().listTasks().optJSONArray("services");
-            if (arr == null) return 0;
-            int count = 0;
-            for (int i = 0; i < arr.length(); i++) {
-                String phase = arr.getJSONObject(i).optString("phase", "exited");
-                if (!"exited".equals(phase)) count++;
-            }
-            return count;
-        } catch (Exception e) {
-            return 0;
-        }
-    }
-
-    private void settings() {
-        dismissActiveSheet();
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this, "Luma", null);
-
-        View rowAppearance = LumaUi.menuRow(
-            this,
-            com.termux.terminal.LumaLang.tr("外观设置", "Appearance"),
-            null,
-            Math.round(fontSize) + com.termux.terminal.LumaLang.tr("号", " pt"),
-            false,
-            v -> {
-                sheet.dismiss();
-                appearance();
-            }
-        );
-        sheet.body.addView(rowAppearance);
-
-        int svcRunning = runningServiceCount();
-        View rowServices = LumaUi.menuRow(
-            this,
-            com.termux.terminal.LumaLang.tr("后台服务", "Background services"),
-            null,
-            svcRunning > 0 ? (svcRunning + com.termux.terminal.LumaLang.tr(" 运行中", " running")) : com.termux.terminal.LumaLang.tr("空闲", "Idle"),
-            svcRunning > 0,
-            v -> {
-                sheet.dismiss();
-                servicesSheet();
-            }
-        );
-        sheet.body.addView(rowServices, LumaUi.vSpace(this, 8));
-
-        boolean storageOk = LinuxEnvironment.storageGranted();
-        PowerManager pm = getSystemService(PowerManager.class);
-        boolean batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
-        View rowEnv = LumaUi.menuRow(
-            this,
-            com.termux.terminal.LumaLang.tr("环境信息", "Environment info"),
-            null,
-            (storageOk && batteryOk) ? com.termux.terminal.LumaLang.tr("状态完好", "Ready") : com.termux.terminal.LumaLang.tr("查看授权", "Check permissions"),
-            storageOk && batteryOk,
-            v -> {
-                sheet.dismiss();
-                environmentInfo();
-            }
-        );
-        sheet.body.addView(rowEnv, LumaUi.vSpace(this, 8));
-
-        activeSheet = sheet;
-        sheet.show();
-    }
-
-    private void openWallpaperPicker() {
-        try {
-            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-            intent.setType("image/*");
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(intent, 20);
-        } catch (ActivityNotFoundException e) {
-            try {
-                Intent fallback = new Intent(Intent.ACTION_PICK);
-                fallback.setDataAndType(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*");
-                startActivityForResult(fallback, 20);
-            } catch (ActivityNotFoundException ignored) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("未找到可用的相册或文件选择器", "No gallery or file picker found"), Toast.LENGTH_SHORT).show();
-            }
-        }
-    }
-
-    private void appearance() {
-        dismissActiveSheet();
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this, com.termux.terminal.LumaLang.tr("外观设置", "Appearance"), null);
-
-        View opacitySlider = LumaUi.sliderCard(this, com.termux.terminal.LumaLang.tr("背景深浅", "Background tint"), "%", 25, 85, prefs.getInt("opacity", 60), v -> {
-            prefs.edit().putInt("opacity", v).apply();
-            applyAppearance();
-        });
-        sheet.body.addView(opacitySlider);
-
-        View blurSlider = LumaUi.sliderCard(this, com.termux.terminal.LumaLang.tr("背景模糊", "Background blur"), " dp", 0, 60, prefs.getInt("blur", 24), v -> {
-            prefs.edit().putInt("blur", v).apply();
-            applyAppearance();
-        });
-        sheet.body.addView(blurSlider, LumaUi.vSpace(this, 8));
-
-        boolean trailOn = TerminalCursorTrailPrefs.isEnabled(this);
-        View trailRow = LumaUi.menuRow(
-            this,
-            com.termux.terminal.LumaLang.tr("光标拖尾", "Cursor trail"),
-            null,
-            trailOn ? com.termux.terminal.LumaLang.tr("已开启", "On") : com.termux.terminal.LumaLang.tr("已关闭", "Off"),
-            trailOn,
-            v -> {
-                boolean next = !TerminalCursorTrailPrefs.isEnabled(this);
-                TerminalCursorTrailPrefs.setEnabled(this, next);
-                if (cursorTrail != null) cursorTrail.setTrailEnabled(next);
-                if (terminal != null) terminal.syncCursorTrail();
-                sheet.dismiss();
-                appearance();
-            }
-        );
-        sheet.body.addView(trailRow, LumaUi.vSpace(this, 8));
-
-        File customWallpaper = new File(getFilesDir(), "wallpaper");
-        TextView changeWp = LumaUi.secondaryButton(this, com.termux.terminal.LumaLang.tr("更换壁纸", "Change wallpaper"), v -> {
-            sheet.dismiss();
-            openWallpaperPicker();
-        });
-        sheet.body.addView(changeWp, LumaUi.vSpace(this, 10));
-        if (customWallpaper.isFile()) {
-            TextView resetWp = LumaUi.secondaryButton(this, com.termux.terminal.LumaLang.tr("恢复默认纯黑背景", "Restore pure black background"), v -> {
-                resetWallpaper();
-                sheet.dismiss();
-            });
-            sheet.body.addView(resetWp, LumaUi.vSpace(this, 10));
-        }
-
-        TextView done = LumaUi.primaryButton(this, com.termux.terminal.LumaLang.tr("完成", "Done"), v -> sheet.dismiss());
-        sheet.body.addView(done, LumaUi.vSpace(this, 12));
-
-        activeSheet = sheet;
-        sheet.show();
-    }
-
-    private void servicesSheet() {
-        dismissActiveSheet();
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this,
-            com.termux.terminal.LumaLang.tr("后台托管服务", "Managed background services"),
-            com.termux.terminal.LumaLang.tr("由 TaskRegistry 常驻托管的本地网关与 Web 服务", "Local gateways and web services managed persistently by TaskRegistry"));
-
-        JSONArray services = null;
-        try {
-            if (service != null && service.tasks() != null) {
-                services = service.tasks().listTasks().optJSONArray("services");
-            }
-        } catch (Exception ignored) {}
-
-        if (services == null || services.length() == 0) {
-            LinearLayout empty = new LinearLayout(this);
-            empty.setOrientation(LinearLayout.VERTICAL);
-            empty.setPadding(dp(16), dp(18), dp(16), dp(18));
-            empty.setBackground(LumaUi.roundedRect(LumaUi.BG_CARD, dp(16), 1, 0x12ffffff));
-            TextView emptyTitle = new TextView(this);
-            emptyTitle.setText(com.termux.terminal.LumaLang.tr("当前没有托管服务", "No managed services"));
-            emptyTitle.setTextColor(LumaUi.TEXT_PRIMARY);
-            emptyTitle.setTextSize(15f);
-            emptyTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            empty.addView(emptyTitle);
-
-            TextView emptySub = new TextView(this);
-            emptySub.setText(com.termux.terminal.LumaLang.tr("可在终端通过 lumactl start --port 0 -- <命令> 启动常驻 Web 界面或本地 API 网关。", "Start persistent web UIs or local API gateways in the terminal via lumactl start --port 0 -- <command>."));
-            emptySub.setTextColor(LumaUi.TEXT_SECONDARY);
-            emptySub.setTextSize(12.5f);
-            emptySub.setPadding(0, dp(4), 0, 0);
-            empty.addView(emptySub);
-            sheet.body.addView(empty);
-        } else {
-            for (int i = 0; i < services.length(); i++) {
-                JSONObject svc = services.optJSONObject(i);
-                if (svc == null) continue;
-                String id = svc.optString("id", "");
-                String phase = svc.optString("phase", "exited");
-                String ready = svc.optString("ready", "unknown");
-                String baseUrl = svc.optString("baseUrl", "");
-                int pid = svc.optInt("pid", -1);
-                boolean active = !"exited".equals(phase);
-
-                LinearLayout card = new LinearLayout(this);
-                card.setOrientation(LinearLayout.VERTICAL);
-                card.setPadding(dp(16), dp(14), dp(16), dp(14));
-                card.setBackground(LumaUi.roundedRect(
-                    active ? LumaUi.BG_CARD_ACTIVE : LumaUi.BG_CARD,
-                    dp(16),
-                    1,
-                    active ? LumaUi.STROKE_ACCENT : 0x12ffffff
-                ));
-
-                LinearLayout topRow = new LinearLayout(this);
-                topRow.setOrientation(LinearLayout.HORIZONTAL);
-                topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-                TextView idView = new TextView(this);
-                idView.setText(id);
-                idView.setTextColor(LumaUi.TEXT_PRIMARY);
-                idView.setTextSize(15.5f);
-                idView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                topRow.addView(idView, new LinearLayout.LayoutParams(0, -2, 1f));
-
-                String stateLabel = active
-                    ? ("yes".equals(ready) ? com.termux.terminal.LumaLang.tr("运行中 · 已就绪", "Running · Ready") : com.termux.terminal.LumaLang.tr("启动中", "Starting"))
-                    : com.termux.terminal.LumaLang.tr("已退出", "Exited");
-                TextView badge = LumaUi.badge(
-                    this,
-                    stateLabel,
-                    active ? LumaUi.ACCENT : LumaUi.TEXT_SECONDARY,
-                    active ? LumaUi.ACCENT_SURFACE : 0x16ffffff
-                );
-                topRow.addView(badge);
-                card.addView(topRow);
-
-                TextView detail = new TextView(this);
-                String meta = (pid > 0 ? ("PID " + pid) : com.termux.terminal.LumaLang.tr("进程已结束", "Process ended")) + (baseUrl.isEmpty() ? "" : ("  ·  " + baseUrl));
-                detail.setText(meta);
-                detail.setTextColor(LumaUi.TEXT_SECONDARY);
-                detail.setTextSize(12.5f);
-                detail.setPadding(0, dp(4), 0, dp(10));
-                card.addView(detail);
-
-                LinearLayout actions = new LinearLayout(this);
-                actions.setOrientation(LinearLayout.HORIZONTAL);
-
-                if (TaskRegistry.isSafeHttpUrl(baseUrl) && active) {
-                    TextView openBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("打开网页", "Open URL"), true, v -> {
-                        if (!TaskRegistry.isSafeHttpUrl(baseUrl)) return;
-                        try {
-                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(baseUrl)));
-                        } catch (Exception ignored) {}
-                    });
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-                    lp.rightMargin = dp(8);
-                    actions.addView(openBtn, lp);
-
-                    TextView copyBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("复制地址", "Copy URL"), false, v -> {
-                        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("URL", baseUrl));
-                        Toast.makeText(this, com.termux.terminal.LumaLang.tr("已复制 ", "Copied ") + baseUrl, Toast.LENGTH_SHORT).show();
-                    });
-                    LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-2, -2);
-                    lp2.rightMargin = dp(8);
-                    actions.addView(copyBtn, lp2);
-                }
-
-                TextView logBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("日志", "Logs"), false, v -> {
-                    sheet.dismiss();
-                    serviceLogSheet(id);
-                });
-                LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(-2, -2);
-                logLp.rightMargin = dp(8);
-                actions.addView(logBtn, logLp);
-
-                if (active) {
-                    TextView stopBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("停止", "Stop"), false, v -> {
-                        new Thread(() -> {
-                            try {
-                                if (service != null && service.tasks() != null) {
-                                    service.tasks().stopTask(id, -1L, false);
-                                }
-                            } catch (Exception ignored) {}
-                            runOnUiThread(() -> {
-                                if (!isDestroyed()) servicesSheet();
-                            });
-                        }).start();
-                    });
-                    stopBtn.setTextColor(LumaUi.DANGER);
-                    actions.addView(stopBtn);
-                }
-
-                card.addView(actions);
-                sheet.body.addView(card, LumaUi.vSpace(this, i == 0 ? 0 : 8));
-            }
-        }
-
-        TextView closeBtn = LumaUi.secondaryButton(this, com.termux.terminal.LumaLang.tr("关闭", "Close"), v -> sheet.dismiss());
-        sheet.body.addView(closeBtn, LumaUi.vSpace(this, 14));
-        activeSheet = sheet;
-        sheet.show();
-    }
-
-    private void serviceLogSheet(String id) {
-        dismissActiveSheet();
-        String logContent = (service != null && service.tasks() != null)
-            ? service.tasks().readTailLog(id, 4096)
-            : "";
-        if (logContent.trim().isEmpty()) logContent = com.termux.terminal.LumaLang.tr("（暂无日志输出）", "(No log output yet)");
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this,
-            com.termux.terminal.LumaLang.tr("服务日志 · ", "Service logs · ") + id,
-            com.termux.terminal.LumaLang.tr("显示最近 4 KB 输出", "Showing latest 4 KB of output"));
-
-        TextView logView = new TextView(this);
-        logView.setText(logContent);
-        logView.setTextColor(LumaUi.TEXT_PRIMARY);
-        logView.setTextSize(11.5f);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        logView.setBackground(LumaUi.roundedRect(0x16000000, dp(14), 1, 0x16ffffff));
-        logView.setTextIsSelectable(true);
-        sheet.body.addView(logView);
-
-        TextView backBtn = LumaUi.secondaryButton(this, com.termux.terminal.LumaLang.tr("返回服务列表", "Back to services"), v -> {
-            sheet.dismiss();
-            servicesSheet();
-        });
-        sheet.body.addView(backBtn, LumaUi.vSpace(this, 12));
-        activeSheet = sheet;
-        sheet.show();
-    }
-
-    private void environmentInfo() {
-        dismissActiveSheet();
-        String version;
-        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (android.content.pm.PackageManager.NameNotFoundException e) { version = ""; }
-        LumaUi.Sheet sheet = new LumaUi.Sheet(this, com.termux.terminal.LumaLang.tr("环境信息", "Environment info"), "Luma " + version + " · Debian 13 (trixie) ARM64");
-
-        LinearLayout coreCard = new LinearLayout(this);
-        coreCard.setOrientation(LinearLayout.VERTICAL);
-        coreCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        coreCard.setBackground(LumaUi.roundedRect(LumaUi.BG_CARD, dp(16), 1, 0x12ffffff));
-
-        TextView coreTitle = new TextView(this);
-        coreTitle.setText(com.termux.terminal.LumaLang.tr("容器与目录映射", "Container & path mounts"));
-        coreTitle.setTextColor(LumaUi.TEXT_PRIMARY);
-        coreTitle.setTextSize(15f);
-        coreTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        coreCard.addView(coreTitle);
-
-        java.util.List<String> lans = LinuxEnvironment.lanIpv4Addresses(this);
-        String lanText = lans.isEmpty() ? com.termux.terminal.LumaLang.tr("未连接局域网", "Not connected to LAN") : String.join(", ", lans);
-        TextView coreDetail = new TextView(this);
-        coreDetail.setText(com.termux.terminal.LumaLang.tr(
-            "工作区目录：/workspace\n共享存储映射：/sdcard\n本机局域网 IPv4：",
-            "Workspace: /workspace\nShared storage: /sdcard\nLAN IPv4: "
-        ) + lanText);
-        coreDetail.setTextColor(LumaUi.TEXT_SECONDARY);
-        coreDetail.setTextSize(13f);
-        coreDetail.setLineSpacing(dp(3), 1f);
-        coreDetail.setPadding(0, dp(6), 0, 0);
-        coreCard.addView(coreDetail);
-        sheet.body.addView(coreCard);
-
-        boolean storageGranted = LinuxEnvironment.storageGranted();
-        LinearLayout storageCard = new LinearLayout(this);
-        storageCard.setOrientation(LinearLayout.VERTICAL);
-        storageCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        storageCard.setBackground(LumaUi.roundedRect(LumaUi.BG_CARD, dp(16), 1, 0x12ffffff));
-
-        LinearLayout stHeader = new LinearLayout(this);
-        stHeader.setOrientation(LinearLayout.HORIZONTAL);
-        stHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView stTitle = new TextView(this);
-        stTitle.setText(com.termux.terminal.LumaLang.tr("手机文件访问", "Device file access"));
-        stTitle.setTextColor(LumaUi.TEXT_PRIMARY);
-        stTitle.setTextSize(15f);
-        stTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        stHeader.addView(stTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-        stHeader.addView(LumaUi.badge(
-            this,
-            storageGranted ? com.termux.terminal.LumaLang.tr("已授权", "Granted") : com.termux.terminal.LumaLang.tr("未授权", "Not granted"),
-            storageGranted ? LumaUi.ACCENT : LumaUi.WARN,
-            storageGranted ? LumaUi.ACCENT_SURFACE : LumaUi.WARN_SURFACE
-        ));
-        storageCard.addView(stHeader);
-
-        TextView stDesc = new TextView(this);
-        stDesc.setText(com.termux.terminal.LumaLang.tr(
-            "允许终端通过 /sdcard 读写手机共享存储。修改系统授权后，新建窗口即可生效。",
-            "Allows reading and writing shared storage via /sdcard in the terminal. Open a new window after changing permission."
-        ));
-        stDesc.setTextColor(LumaUi.TEXT_SECONDARY);
-        stDesc.setTextSize(12.5f);
-        stDesc.setPadding(0, dp(5), 0, dp(10));
-        storageCard.addView(stDesc);
-
-        TextView stBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("所有文件访问设置", "All files access"), !storageGranted, v -> {
-            sheet.dismiss();
-            try {
-                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
-            } catch (ActivityNotFoundException e) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("请在系统设置中管理所有文件访问权限", "Manage All files access in Android Settings"), Toast.LENGTH_LONG).show();
-            }
-        });
-        LinearLayout stBtnRow = new LinearLayout(this);
-        stBtnRow.addView(stBtn);
-        storageCard.addView(stBtnRow);
-        sheet.body.addView(storageCard, LumaUi.vSpace(this, 8));
-
-        PowerManager power = getSystemService(PowerManager.class);
-        boolean batteryIgnored = power != null && power.isIgnoringBatteryOptimizations(getPackageName());
-        boolean notifEnabled = getSystemService(NotificationManager.class).areNotificationsEnabled();
-
-        LinearLayout bgCard = new LinearLayout(this);
-        bgCard.setOrientation(LinearLayout.VERTICAL);
-        bgCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        bgCard.setBackground(LumaUi.roundedRect(LumaUi.BG_CARD, dp(16), 1, 0x12ffffff));
-
-        LinearLayout bgHeader = new LinearLayout(this);
-        bgHeader.setOrientation(LinearLayout.HORIZONTAL);
-        bgHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView bgTitle = new TextView(this);
-        bgTitle.setText(com.termux.terminal.LumaLang.tr("后台运行与通知授权", "Background execution & notifications"));
-        bgTitle.setTextColor(LumaUi.TEXT_PRIMARY);
-        bgTitle.setTextSize(15f);
-        bgTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        bgHeader.addView(bgTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-        bgHeader.addView(LumaUi.badge(
-            this,
-            (batteryIgnored && notifEnabled) ? com.termux.terminal.LumaLang.tr("已授权", "Granted") : com.termux.terminal.LumaLang.tr("需关注", "Attention"),
-            (batteryIgnored && notifEnabled) ? LumaUi.ACCENT : LumaUi.WARN,
-            (batteryIgnored && notifEnabled) ? LumaUi.ACCENT_SURFACE : LumaUi.WARN_SURFACE
-        ));
-        bgCard.addView(bgHeader);
-
-        TextView bgDesc = new TextView(this);
-        bgDesc.setText(
-            com.termux.terminal.LumaLang.tr("电池优化白名单：", "Battery exemption: ") + (batteryIgnored ? com.termux.terminal.LumaLang.tr("已允许忽略电池优化", "Exempted") : com.termux.terminal.LumaLang.tr("尚未忽略电池优化", "Not exempted")) + "\n" +
-            com.termux.terminal.LumaLang.tr("前台常驻通知：", "Foreground notification: ") + (notifEnabled ? com.termux.terminal.LumaLang.tr("已开启", "Enabled") : com.termux.terminal.LumaLang.tr("已关闭（建议开启以防系统回收）", "Disabled (enable to reduce background kills)"))
-        );
-        bgDesc.setTextColor(LumaUi.TEXT_SECONDARY);
-        bgDesc.setTextSize(12.5f);
-        bgDesc.setLineSpacing(dp(3), 1f);
-        bgDesc.setPadding(0, dp(5), 0, dp(10));
-        bgCard.addView(bgDesc);
-
-        LinearLayout bgActions = new LinearLayout(this);
-        bgActions.setOrientation(LinearLayout.HORIZONTAL);
-
-        TextView batBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("电池优化设置", "Battery settings"), !batteryIgnored, v -> {
-            sheet.dismiss();
-            try {
-                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
-            } catch (ActivityNotFoundException e) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("请在应用信息中设置省电策略为无限制", "Set battery usage to Unrestricted in App Info"), Toast.LENGTH_LONG).show();
-            }
-        });
-        LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(-2, -2);
-        batLp.rightMargin = dp(8);
-        bgActions.addView(batBtn, batLp);
-
-        TextView notifBtn = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("通知设置", "Notifications"), !notifEnabled, v -> {
-            sheet.dismiss();
-            try {
-                startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
-            } catch (ActivityNotFoundException e) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("请在应用信息中开启通知", "Enable notifications in App Info"), Toast.LENGTH_LONG).show();
-            }
-        });
-        bgActions.addView(notifBtn);
-        bgCard.addView(bgActions);
-        sheet.body.addView(bgCard, LumaUi.vSpace(this, 8));
-
-        boolean accessibilityEnabled = BackgroundAccessibilityService.isEnabled(this);
-        boolean accessibilityConnected = BackgroundAccessibilityService.isConnected();
-        LinearLayout accessibilityCard = new LinearLayout(this);
-        accessibilityCard.setOrientation(LinearLayout.VERTICAL);
-        accessibilityCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        accessibilityCard.setBackground(LumaUi.roundedRect(LumaUi.BG_CARD, dp(16), 1, 0x12ffffff));
-        LinearLayout accessibilityHeader = new LinearLayout(this);
-        accessibilityHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView accessibilityTitle = new TextView(this);
-        accessibilityTitle.setText(com.termux.terminal.LumaLang.tr("无障碍保活", "Accessibility keep-alive"));
-        accessibilityTitle.setTextColor(LumaUi.TEXT_PRIMARY);
-        accessibilityTitle.setTextSize(15f);
-        accessibilityTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        accessibilityHeader.addView(accessibilityTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-        accessibilityHeader.addView(LumaUi.badge(this,
-            accessibilityConnected ? com.termux.terminal.LumaLang.tr("已授权", "Active") : accessibilityEnabled ? com.termux.terminal.LumaLang.tr("待连接", "Pending") : com.termux.terminal.LumaLang.tr("未授权", "Inactive"),
-            accessibilityConnected ? LumaUi.ACCENT : LumaUi.WARN,
-            accessibilityConnected ? LumaUi.ACCENT_SURFACE : LumaUi.WARN_SURFACE));
-        accessibilityCard.addView(accessibilityHeader);
-        TextView accessibilityDesc = new TextView(this);
-        accessibilityDesc.setText((accessibilityConnected ? com.termux.terminal.LumaLang.tr("服务已连接。", "Service connected. ") : accessibilityEnabled ? com.termux.terminal.LumaLang.tr("已开启，等待系统连接。", "Enabled; waiting for system connection. ") : com.termux.terminal.LumaLang.tr("在系统无障碍设置中开启“Luma 后台保活”。", "Enable \"Luma Background Keep-Alive\" in Android Accessibility Settings. "))
-            + com.termux.terminal.LumaLang.tr("帮助后台终端与 Web 服务保持可响应，效果取决于系统。仅接收 Luma 自身窗口事件，不读取窗口内容或操作屏幕。", "Helps background terminals and web services stay responsive (system-dependent). Receives only Luma's own window events; never reads screen content or performs actions."));
-        accessibilityDesc.setTextColor(LumaUi.TEXT_SECONDARY);
-        accessibilityDesc.setTextSize(12.5f);
-        accessibilityDesc.setLineSpacing(dp(3), 1f);
-        accessibilityDesc.setPadding(0, dp(5), 0, dp(10));
-        accessibilityCard.addView(accessibilityDesc);
-        TextView accessibilityButton = LumaUi.chipButton(this, com.termux.terminal.LumaLang.tr("无障碍保活设置", "Accessibility settings"), !accessibilityConnected, v -> {
-            sheet.dismiss();
-            try { startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-            catch (ActivityNotFoundException e) {
-                Toast.makeText(this, com.termux.terminal.LumaLang.tr("请在系统无障碍设置中开启 Luma 后台保活", "Enable Luma Background Keep-Alive in Android Accessibility Settings"), Toast.LENGTH_LONG).show();
-            }
-        });
-        LinearLayout accessibilityActions = new LinearLayout(this);
-        accessibilityActions.addView(accessibilityButton);
-        accessibilityCard.addView(accessibilityActions);
-        sheet.body.addView(accessibilityCard, LumaUi.vSpace(this, 8));
-
-        TextView closeBtn = LumaUi.primaryButton(this, com.termux.terminal.LumaLang.tr("知道了", "Got it"), v -> sheet.dismiss());
-        sheet.body.addView(closeBtn, LumaUi.vSpace(this, 14));
-
-        activeSheet = sheet;
-        sheet.show();
-    }
-
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         if(linkOpener!=null&&linkOpener.onActivityResult(request,result,data))return;
         super.onActivityResult(request, result, data);
-        if (request == 20 && result == RESULT_OK && data != null && data.getData() != null) {
-            queueWallpaper(data.getData());
-        }
     }
 
     @Override
@@ -1231,6 +604,9 @@ public final class MainActivity extends Activity {
         openTerminalIfReady();
         syncForegroundTerminal();
         syncClipboardForeground();
+        if (keyBar != null) keyBar.syncPreference();
+        if (terminalHeader != null) terminalHeader.setActivityActive(true);
+        if (windowOverlay != null) windowOverlay.setActivityActive(true);
         updateTitle();
         if (cursorTrail != null) {
             cursorTrail.setTrailEnabled(TerminalCursorTrailPrefs.isEnabled(this));
@@ -1254,9 +630,9 @@ public final class MainActivity extends Activity {
         resumed = false;
         syncClipboardForeground();
         if (cursorTrail != null) cursorTrail.setActive(false);
-        if (titleDot != null) titleDot.setActivityActive(false);
-        for (StatusDot dot : windowDots.values()) dot.setActivityActive(false);
-        if (extraKeys != null) extraKeys.cancelPendingPresses();
+        if (terminalHeader != null) terminalHeader.setActivityActive(false);
+        if (windowOverlay != null) windowOverlay.setActivityActive(false);
+        if (keyBar != null) keyBar.view().cancelPendingPresses();
         if (terminal != null) terminal.setTerminalCursorBlinkerState(false, true);
         super.onPause();
     }
@@ -1284,9 +660,20 @@ public final class MainActivity extends Activity {
         finish();
     }
 
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (windowOverlay != null && windowOverlay.isActive() && !event.isSystem()) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
+            return windowOverlay.dispatchKeyEvent(event);
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     private void handleTerminalBack() {
         if(linkOpener!=null&&linkOpener.dismiss())return;
         if(activeSheet!=null&&activeSheet.dialog.isShowing()){dismissActiveSheet();return;}
+        if(windowOverlay!=null&&windowOverlay.isShowing()){windowOverlay.hide(null);return;}
+        if(keyBar!=null&&keyBar.view().dismissOverlays())return;
         if (terminal != null && terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
             getWindow().getInsetsController().hide(WindowInsets.Type.ime());
         } else if(managedTerminalRequest!=null) {
@@ -1305,8 +692,7 @@ public final class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         pendingPaste.cancel();
         dismissActiveSheet();
-        synchronized (wallpaperLock) { wallpaperGeneration++; }
-        wallpaperWorker.shutdownNow();
+        if (windowOverlay != null) windowOverlay.dismissImmediate();
         if (service != null) {
             service.unregisterListener(MainActivity.this);
         }
@@ -1351,21 +737,28 @@ public final class MainActivity extends Activity {
         public boolean shouldUseCtrlSpaceWorkaround() { return false; }
         public boolean isTerminalViewSelected() { return view == terminal; }
         public void copyModeChanged(boolean b) {}
-        public boolean onKeyDown(int code, KeyEvent e, TerminalSession s) { return false; }
+        public boolean onKeyDown(int code, KeyEvent e, TerminalSession s) {
+            if (keyBar != null) keyBar.onKeyInput(code, e != null && (e.isCtrlPressed() || e.isAltPressed()));
+            return false;
+        }
         public boolean onKeyUp(int code, KeyEvent e) { return false; }
         public boolean onLongPress(MotionEvent e) { return false; }
-        public boolean readControlKey() { return extraKeys != null && Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.CTRL, true)); }
-        public boolean readAltKey() { return extraKeys != null && Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.ALT, true)); }
-        public boolean readShiftKey() { return extraKeys != null && Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.SHIFT, true)); }
-        public boolean readFnKey() { return extraKeys != null && Boolean.TRUE.equals(extraKeys.readSpecialButton(SpecialButton.FN, true)); }
-        public boolean onCodePoint(int code, boolean ctrl, TerminalSession s) { return false; }
+        public boolean readControlKey() { return keyBar != null && keyBar.readModifier(SpecialButton.CTRL); }
+        public boolean readAltKey() { return keyBar != null && keyBar.readModifier(SpecialButton.ALT); }
+        public boolean readShiftKey() { return keyBar != null && keyBar.readModifier(SpecialButton.SHIFT); }
+        public boolean readFnKey() { return keyBar != null && keyBar.readModifier(SpecialButton.FN); }
+        public boolean onCodePoint(int code, boolean ctrl, TerminalSession s) { if (keyBar != null) keyBar.onCodePointInput(code, ctrl); return false; }
         public boolean onPasteFromClipboard(CharSequence text) {
+            if (keyBar != null) keyBar.onPaste();
             pendingPaste.begin(TerminalPaste.request(MainActivity.this, view.mTermSession, text,
                 MainActivity.this::displayedSession));
             return true;
         }
         public void onEmulatorSet() {
-            if (view == terminal) updateTerminalBackdrop();
+            if (view == terminal) {
+                updateTerminalBackdrop();
+                warmSessionsForPreview();
+            }
             view.setTerminalCursorBlinkerRate(600);
             view.setTerminalCursorBlinkerState(view == terminal && resumed, true);
         }

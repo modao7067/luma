@@ -228,7 +228,7 @@ final class ArrowPad {
             btn.setFocusable(false);
             btn.setFocusableInTouchMode(false);
             btn.setBackground(createGhostKeyDrawable(ACTIONS[i], density, strokePx));
-            btn.setImageDrawable(new KeyIcons(ICONS[i], 0.76f * density, keyTint, true));
+            btn.setImageDrawable(new KeyIcons(ICONS[i], 0.76f * density, density, keyTint, true));
             btn.setContentDescription(keyInfo.getDisplay());
             btn.setOnTouchListener((v, ev) -> {
                 switch (ev.getActionMasked()) {

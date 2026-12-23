@@ -1,4 +1,4 @@
-package io.github.modao7067.luma.root;
+package io.github.modao7067.luma.shared;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
@@ -12,6 +12,7 @@ import android.graphics.Shader;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowInsets;
@@ -58,6 +59,7 @@ final class WindowGridOverlay extends FrameLayout {
     private boolean open;
     private boolean closing;
     private boolean activityActive = true;
+    private Runnable onClosed;
 
     WindowGridOverlay(Context context, View blurTarget, Actions actions) {
         super(context);
@@ -66,6 +68,9 @@ final class WindowGridOverlay extends FrameLayout {
         setVisibility(View.GONE);
         setAlpha(0f);
         setBackgroundColor(0x720b0b0b);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
         setClickable(true);
         setOnClickListener(v -> hide(null));
 
@@ -147,6 +152,21 @@ final class WindowGridOverlay extends FrameLayout {
 
     boolean isShowing() { return open && !closing; }
 
+    boolean isActive() { return open; }
+
+    void setOnClosed(Runnable value) { onClosed = value; }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (!open || event.isSystem()) return super.dispatchKeyEvent(event);
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
+        if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.getAction() == KeyEvent.ACTION_UP) hide(null);
+            return true;
+        }
+        return true;
+    }
+
     void setActivityActive(boolean active) {
         activityActive = active;
         for (Tile tile : tiles.values()) tile.dot.setActivityActive(active && open);
@@ -156,8 +176,11 @@ final class WindowGridOverlay extends FrameLayout {
         boolean wasOpen = open && !closing;
         open = true;
         closing = false;
+        blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        blurTarget.clearFocus();
         setVisibility(View.VISIBLE);
         bringToFront();
+        requestFocus();
         update(windows, current, backendConnected);
         if (!wasOpen) {
             gridRows.setScaleX(0.93f);
@@ -176,11 +199,13 @@ final class WindowGridOverlay extends FrameLayout {
             open = false;
             closing = false;
             clearBlur();
+            blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
             gridRows.setScaleX(1f);
             gridRows.setScaleY(1f);
             setVisibility(View.GONE);
             releaseTiles();
             if (after != null) after.run();
+            else if (onClosed != null) onClosed.run();
         });
     }
 
@@ -189,6 +214,7 @@ final class WindowGridOverlay extends FrameLayout {
         open = false;
         closing = false;
         clearBlur();
+        blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         setAlpha(0f);
         setVisibility(View.GONE);
         releaseTiles();
@@ -472,7 +498,7 @@ final class WindowGridOverlay extends FrameLayout {
 
         void refresh(boolean isCurrent, boolean active) {
             boolean running = session.isRunning();
-            nameView.setText(RootTerminalHeader.label(session));
+            nameView.setText(TerminalHeader.label(session));
             nameView.setTextColor(isCurrent ? LumaUi.ACCENT : running ? LumaUi.TEXT_PRIMARY : LumaUi.TEXT_MUTED);
             dot.setActivityActive(active && open);
             dot.showSession(session, session.getProgramStatusKind(), session.getProgramStatusMessage());
