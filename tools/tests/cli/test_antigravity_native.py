@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import sys
 sys.dont_write_bytecode = True
+import base64
 import gzip
 import http.server
 import json
@@ -59,6 +60,7 @@ class _MockAgyServer:
         self.sent_messages = []
         self.deleted_agent_messages = []
         self.fail_delete_agent_message = None
+        self.fail_send_message = None
         self.interactions = []
         self.cancelled = []
         self.renamed = []
@@ -241,6 +243,10 @@ class _MockAgyServer:
                     return
                 if method == "SendUserCascadeMessage":
                     outer.sent_messages.append(body)
+                    if outer.fail_send_message is not None:
+                        code_num, code_str, msg = outer.fail_send_message
+                        self._send_json(code_num, {"code": code_str, "message": msg})
+                        return
                     if outer.on_send_message is not None:
                         outer.on_send_message(body)
                     self._send_json(200, {})
@@ -2119,16 +2125,34 @@ class AntigravityNativeTests(unittest.TestCase):
                 self.assertEqual(resent.get("items"), [{"text": "stop release now"}])
                 self.assertTrue(s.data["running"])
 
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0],
+                            "totalLength": 1,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "userInput": {"userResponse": "stop release now", "clientMessageId": "sub-steer-1"},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: "sub-steer-1" in s.rows and s.config["receipts"].get("sub-steer-1") == "accepted")
+
+                s.admit({"submissionId": "sub-steer-race", "text": "already delivered", "steer": True})
+                self._wait(lambda: len(self.mock.sent_messages) == 3)
                 self.mock.fail_delete_agent_message = (
                     500,
                     "internal",
                     "internal: failed to delete agent message: message has already been delivered and cannot be deleted",
                 )
                 self.mock.push_update(cid, {
-                    "status": "CASCADE_RUN_STATUS_IDLE",
-                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
-                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
-                    "fullyIdle": True,
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
                     "pendingAgentMessagesUpdate": {
                         "indices": [0],
                         "totalLength": 1,
@@ -2137,12 +2161,354 @@ class AntigravityNativeTests(unittest.TestCase):
                             "sender": "user",
                             "content": "already delivered",
                             "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-steer-race"}},
                         }],
                     },
                 })
+                self._wait(lambda: "pm-raced-2" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
                 self._wait(lambda: len(self.mock.deleted_agent_messages) == 2, timeout=4.0)
                 time.sleep(0.15)
+                self.assertEqual(len(self.mock.sent_messages), 3)
+
+    def test_no_stop_external_pending_untouched_and_proto_bytes_skill_image_lossless_resend(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-strict-drain"
+            img_path = self.root / "sample.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "st1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "openElsewhere": True,
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-ext-1",
+                            "sender": "user",
+                            "content": "from another client",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE",
+                        }],
+                    },
+                })
+                self._wait(lambda: len(s.data["queue"]) == 1)
+                time.sleep(0.75)
+                self.assertEqual(len(self.mock.cancelled), 0)
+                self.assertEqual(len(self.mock.deleted_agent_messages), 0)
+                self.assertEqual(len(self.mock.sent_messages), 0)
+
+                def _pb_varint(n):
+                    out = bytearray()
+                    while True:
+                        b = n & 0x7F
+                        n >>= 7
+                        if n:
+                            out.append(b | 0x80)
+                        else:
+                            out.append(b)
+                            return bytes(out)
+
+                def _pb_len(field_num, data):
+                    return _pb_varint((field_num << 3) | 2) + _pb_varint(len(data)) + data
+
+                sub_id = "sub-skill-img-1"
+                step_bytes = _pb_len(1, _pb_len(13, sub_id.encode("utf-8")) + _pb_len(2, b"/sample\nhi"))
+                step_b64 = base64.b64encode(step_bytes).decode("ascii")
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {},
+                })
+                self._wait(lambda: s.data["running"])
+
+                s.admit({
+                    "submissionId": sub_id,
+                    "text": "hi",
+                    "skills": ["sample"],
+                    "images": [str(img_path)],
+                    "steer": True,
+                })
+                self._wait(lambda: len(self.mock.sent_messages) == 1)
+                self.assertEqual(s.config["receipts"].get(sub_id), "unknown")
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-skill-img-1",
+                            "sender": "user",
+                            "content": "/sample\nhi",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": step_b64,
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-skill-img-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.assertEqual(len(s.data["queue"]), 1)
+
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 1 and len(self.mock.sent_messages) == 2, timeout=4.0)
+                resent = self.mock.sent_messages[1]
+                self.assertEqual(resent.get("clientMessageId"), sub_id)
+                self.assertNotIn("deliveryStrategy", resent)
+                self.assertEqual(resent.get("items"), [{"text": "/sample\nhi"}])
+                self.assertEqual(len(resent.get("media") or []), 1)
+
+                opaque_b64 = base64.b64encode(b"\x08\x01\x12\x05hello").decode("ascii")
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-opaque-1",
+                            "sender": "user",
+                            "content": "unverified message",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": opaque_b64,
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-opaque-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                time.sleep(0.45)
+                self.assertEqual(len(self.mock.deleted_agent_messages), 1)
                 self.assertEqual(len(self.mock.sent_messages), 2)
+
+    def test_drain_failure_422_rejects_500_surfaces_and_recovers_on_refresh_and_second_bg_tails(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-drain-failures"
+            log1 = self.root / "bg-seq-1.log"
+            log2 = self.root / "bg-seq-2.log"
+            log1.write_text("job1-line1\n", encoding="utf-8")
+            log2.write_text("job2-line1\n", encoding="utf-8")
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "df1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                })
+                self._wait(lambda: s.data["running"])
+
+                s.admit({"submissionId": "sub-rej-422", "text": "will fail 422", "steer": True})
+                self._wait(lambda: len(self.mock.sent_messages) == 1)
+                self.assertEqual(s.config["receipts"].get("sub-rej-422"), "unknown")
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-rej-422",
+                            "sender": "user",
+                            "content": "will fail 422",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-rej-422"}},
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-rej-422" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.mock.fail_send_message = (422, "invalid_argument", "rejected payload")
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: s.config["receipts"].get("sub-rej-422") == "rejected", timeout=4.0)
+                self.assertEqual(s.config["deliveries"]["sub-rej-422"]["state"], "rejected")
+                self.assertIn("rejected payload", s.data.get("error") or "")
+                self.assertEqual(s.submit({"submissionId": "sub-rej-422", "text": "will fail 422"})["receipt"], "rejected")
+
+                self.mock.fail_send_message = None
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                })
+                self._wait(lambda: s.data["running"])
+                s.admit({"submissionId": "sub-del-500", "text": "delete fails twice", "steer": True})
+                self._wait(lambda: len(self.mock.sent_messages) == 3)
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-del-500",
+                            "sender": "user",
+                            "content": "delete fails twice",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-del-500"}},
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-del-500" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                s.admit({"submissionId": "sub-behind-500", "text": "queued behind failed delete"})
+                self.mock.fail_delete_agent_message = (500, "internal", "temporary backend error")
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 3 and "temporary backend error" in (s.data.get("error") or ""), timeout=4.0)
+                self.assertFalse(s.can_dispatch_queued())
+                self.assertEqual(len(self.mock.sent_messages), 3)
+
+                self.mock.fail_delete_agent_message = None
+                s.refresh()
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 4 and len(self.mock.sent_messages) == 4 and s.data["running"], timeout=4.0)
+                self.assertEqual(self.mock.sent_messages[3].get("clientMessageId"), "sub-del-500")
+                self.assertIsNone(s.data.get("error"))
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0],
+                            "totalLength": 1,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "userInput": {"userResponse": "delete fails twice", "clientMessageId": "sub-del-500"},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: "sub-del-500" in s.rows)
+
+                s.admit({"submissionId": "sub-uncertain-500", "text": "resend 500 timeout", "steer": True})
+                self._wait(lambda: len(self.mock.sent_messages) == 5)
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-uncertain-500",
+                            "sender": "user",
+                            "content": "resend 500 timeout",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-uncertain-500"}},
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-uncertain-500" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.mock.fail_send_message = (504, "deadline_exceeded", "resend timeout")
+                s.stop()
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: "sub-uncertain-500" in s._uncertain_redelivery_ids and "resend timeout" in (s.data.get("error") or ""), timeout=4.0)
+                self.assertEqual(s.config["receipts"].get("sub-uncertain-500"), "unknown")
+                self.assertFalse(s.can_dispatch_queued())
+
+                self.mock.fail_send_message = None
+                self.mock.cascades[cid]["steps"] = [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "userInput": {"userResponse": "resend 500 timeout", "clientMessageId": "sub-uncertain-500"},
+                    }
+                ]
+                s.refresh()
+                self.assertEqual(s.config["receipts"].get("sub-uncertain-500"), "accepted")
+                self.assertTrue(s.config["consumedSubmissions"].get("sub-uncertain-500"))
+                self.assertNotIn("sub-uncertain-500", s._uncertain_redelivery_ids)
+                self.assertIsNone(s.data.get("error"))
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "backgroundTasksUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "backgroundTasks": [{"taskSnapshot": {"taskId": f"{cid}/bg-seq-1", "stepIndex": 1, "isDaemon": False, "logUri": f"file://{log1}"}}],
+                    },
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [1],
+                            "totalLength": 2,
+                            "steps": [{"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING", "runCommand": {"commandLine": "job1"}}],
+                        }
+                    },
+                })
+                self._wait(lambda: "job1-line1" in (s.rows.get("step-1", {}).get("outcome") or ""), timeout=4.0)
+                log1.write_text("job1-line1\njob1-line2\n", encoding="utf-8")
+                self._wait(lambda: "job1-line2" in (s.rows.get("step-1", {}).get("outcome") or ""), timeout=4.0)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "backgroundTasksUpdate": {},
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [1],
+                            "totalLength": 2,
+                            "steps": [{"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_DONE", "runCommand": {"commandLine": "job1"}}],
+                        }
+                    },
+                })
+                self._wait(lambda: s.rows.get("step-1", {}).get("status") == "completed")
+                time.sleep(0.5)
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "backgroundTasksUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "backgroundTasks": [{"taskSnapshot": {"taskId": f"{cid}/bg-seq-2", "stepIndex": 2, "isDaemon": False, "logUri": f"file://{log2}"}}],
+                    },
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [2],
+                            "totalLength": 3,
+                            "steps": [{"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING", "runCommand": {"commandLine": "job2"}}],
+                        }
+                    },
+                })
+                self._wait(lambda: "job2-line1" in (s.rows.get("step-2", {}).get("outcome") or ""), timeout=4.0)
+                log2.write_text("job2-line1\njob2-line2\n", encoding="utf-8")
+                self._wait(lambda: "job2-line2" in (s.rows.get("step-2", {}).get("outcome") or ""), timeout=4.0)
 
     def test_plan_mode_tools_and_revert_recomputes_task_plan(self):
         self._write_cli_server_json()

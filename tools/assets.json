@@ -56,8 +56,8 @@
     "sha256": "8ae23ffb180f65ca263d7b3fd0943828488726bf06c37ebd49ffd65f6865bb14"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native.py": {
-    "bytes": 133795,
-    "sha256": "475b683db44a3b7bb06a665e89263751ddaa704398ac253f950899b213b6defa"
+    "bytes": 143831,
+    "sha256": "05ec83b7270edba58cd870c9df4daf54eaa82f6982febff496ded2160251fb64"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native_transport.py": {
     "bytes": 31483,
