@@ -1310,5 +1310,25 @@ class KimiWebTest(unittest.TestCase):
             self.assertEqual(body2['decision'], 'rejected')
             self.assertEqual(body2['feedback'], 'Please add tests first')
 
+    def test_refresh_delta_sync_never_returns_empty_delta_after_new_turn(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = self.session(root)
+            s.refresh()
+            snap0 = s.snapshot(delta=True)
+            self.assertEqual(snap0['deltaMode'], 'full')
+            self.assertEqual(len(snap0['messages']), 2)
+            rev0 = snap0['rowsRevision']
+            inst0 = snap0['snapshotInstanceId']
+
+            t1 = turn(ident='t1', prompt='Second turn', prompt_id='sent-2')
+            t1['ordinal'] = 1
+            s.api.page['items'].append(t1)
+            s.refresh()
+
+            snap1 = s.snapshot(delta=True, rows_after=rev0, base_instance=inst0)
+            self.assertEqual(snap1['deltaMode'], 'full')
+            self.assertEqual(len(snap1['messages']), 4)
+            self.assertGreater(snap1['rowsRevision'], rev0)
+
 if __name__ == '__main__':
     unittest.main()

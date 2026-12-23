@@ -44,8 +44,9 @@ for line in sys.stdin:
                 status,health=call('/health');break
             except OSError:time.sleep(.05)
         assert status==200 and health['protocol']==1
+        assert health.get('deltaSyncProtocol')==1 and health.get('subagentDetailProtocol')==1
         assert {'Qoder CLI','Grok Build'}.issubset(health['clis'])
-        assert health['nativeProtocols']['Antigravity']==['antigravity-agy-acp','antigravity-cli-stream-json','antigravity-acp']
+        assert health['nativeProtocols']['Antigravity']==['antigravity-native','antigravity-agy-acp','antigravity-cli-stream-json','antigravity-acp']
         assert call('/health',auth=None)[0]==401
         assert call('/health',origin='http://localhost')[0]==401
         assert call('/sessions/connect',{'id':'x','cwd':tmp,'cli':'disabled'})[0]==422

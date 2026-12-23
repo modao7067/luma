@@ -684,7 +684,7 @@ class KimiWebSession(Session):
                                 self.consumed(ident)
             with self.lock:
                 if not _same_json(list(self.rows.values()), list(rows.values())):
-                    self.rows = rows
+                    self.replace_rows(rows)
                     self.seq += 1
                 ws_ints = list(self.ws_interactions.values())
             gateway_caps = getattr(getattr(self, "gateway", None), "capabilities", None) or {}

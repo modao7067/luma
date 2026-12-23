@@ -49,11 +49,15 @@ class ManagedSessionPolicyTest {
         ManagedSessionPolicy.nativeTitle(r, "old server name")
         assertEquals("user title", r.title); assertTrue(r.needsName)
     }
-    @Test fun freshAntigravityChoosesCliInTheSharedCreationPolicyOnly() {
+    @Test fun freshAntigravityLeavesProtocolUnpinnedForNativeWithAcpFallback() {
         CliCatalog.ids.forEach { cli ->
             val r = ManagedSessionPolicy.newRecord("new", cli, "", "noroot", "/work", "", null)
-            assertEquals(if (cli == "Antigravity") "antigravity-agy-acp" else null, r.nativeProtocol)
+            assertNull(r.nativeProtocol)
         }
+        val explicitNative = ManagedSessionPolicy.newRecord("native", "Antigravity", "", "noroot", "/work", "", null, "antigravity-native")
+        assertEquals("antigravity-native", explicitNative.nativeProtocol)
+        val explicitAcp = ManagedSessionPolicy.newRecord("agy-acp", "Antigravity", "", "noroot", "/work", "", null, "antigravity-agy-acp")
+        assertEquals("antigravity-agy-acp", explicitAcp.nativeProtocol)
     }
     @Test fun explicitProtocolChoiceAndLegacyAttachmentKeepTheirOriginalContract() {
         val explicit = ManagedSessionPolicy.newRecord("explicit", "Antigravity", "", "root", "/work", "", null, "antigravity-acp")
@@ -79,17 +83,21 @@ class ManagedSessionPolicyTest {
         assertEquals("old-native", restored.first().threadId); assertTrue(restored[1].creationUnknown)
         assertNull(restored[2].threadId); assertTrue(restored[2].needsName)
     }
-    @Test fun initialPermissionOnlyAppliesToFreshAntigravityAgyAcpAndRoundtripsInStore() {
+    @Test fun initialPermissionAppliesToFreshAntigravityNativeOrAgyAcpAndRoundtripsInStore() {
         val freshYolo = ManagedSessionPolicy.newRecord("yolo", "Antigravity", "", "root", "/work", "", null, initialPermission = "always-proceed")
+        val freshNative = ManagedSessionPolicy.newRecord("native-yolo", "Antigravity", "", "root", "/work", "", null, "antigravity-native", initialPermission = "always-proceed")
         val freshEdit = ManagedSessionPolicy.newRecord("edit", "Antigravity", "", "root", "/work", "", null, initialPermission = " accept-edits ")
         val freshPlan = ManagedSessionPolicy.newRecord("plan", "Antigravity", "", "root", "/work", "", null, initialPermission = "plan")
         val attached = ManagedSessionPolicy.newRecord("attach", "Antigravity", "", "root", "/work", "", "native-1", "antigravity-agy-acp", initialPermission = "always-proceed")
+        val attachedNative = ManagedSessionPolicy.newRecord("attach-native", "Antigravity", "", "root", "/work", "", "native-2", "antigravity-native", initialPermission = "always-proceed")
         val legacyAcp = ManagedSessionPolicy.newRecord("legacy", "Antigravity", "", "root", "/work", "", null, "antigravity-acp", initialPermission = "always-proceed")
         val codex = ManagedSessionPolicy.newRecord("codex", "Codex", "", "root", "/work", "", null, initialPermission = "always-proceed")
         assertEquals("always-proceed", freshYolo.initialPermission)
+        assertEquals("always-proceed", freshNative.initialPermission)
         assertEquals("accept-edits", freshEdit.initialPermission)
         assertEquals("", freshPlan.initialPermission)
         assertEquals("", attached.initialPermission)
+        assertEquals("", attachedNative.initialPermission)
         assertEquals("", legacyAcp.initialPermission)
         assertEquals("", codex.initialPermission)
 

@@ -35,6 +35,8 @@ data class SubAgentState(
     val task: String = "", val status: String = "unknown", val detail: String = "", val nativeStatus: String = "",
     val messages: List<ConversationItem> = emptyList(),
     val model: String = "",
+    val messageCount: Int = 0,
+    val messagesRevision: Long = 0L,
 )
 data class SubAgentDetailView(
     val parentSessionId: String, val agent: SubAgentState,

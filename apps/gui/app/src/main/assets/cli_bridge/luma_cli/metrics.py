@@ -96,9 +96,10 @@ MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("o3", 200_000),
     ("o4-", 200_000),
     ("claude-", 200_000),
-    ("gemini-4-", 256_000),
-    ("gemini-pro-orchestrator", 256_000),
-    ("gemini-flash-worker", 256_000),
+    ("gemini-4-", 512_000),
+    ("gemini-helium", 512_000),
+    ("gemini-pro-orchestrator", 512_000),
+    ("gemini-flash-worker", 512_000),
     ("gemini-", 1_048_576),
     ("deepseek-flash", 1_000_000),
     ("deepseek-v4", 1_000_000),
@@ -185,6 +186,12 @@ def model_context_window(model: Any) -> int | None:
         if m == prefix or m.startswith(prefix):
             return win
     return None
+
+def agy_model_context_window(model: Any) -> int | None:
+    m = _clean_model_name(model).lower()
+    if m.startswith(('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-5-5-', 'claude-5.5-')):
+        return 840_000
+    return model_context_window(model)
 
 def context(used, size=None, percent=None, model=None):
     used, size = number(used), number(size)
@@ -442,7 +449,7 @@ def agy_usage(usage, scope=None, model=None, context_used=None, context_window=N
         return []
     resolved_model = model or usage.get('model')
     rows = []
-    win = number(context_window) or model_context_window(resolved_model)
+    win = number(context_window) or agy_model_context_window(resolved_model)
     if number(context_used) is not None and win:
         rows += context(context_used, win)
     inp = number(usage.get('input_tokens'))
@@ -470,7 +477,7 @@ def agy_acp_usage(usage, scope=None, model=None, context_used=None, context_wind
         'input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'used',
     )
     if not isinstance(usage, dict) or not any((number(usage.get(k)) or 0) > 0 for k in token_keys):
-        win = number(context_window) or model_context_window(model)
+        win = number(context_window) or agy_model_context_window(model)
         return context(context_used, win) if number(context_used) is not None and win else []
     resolved_model = model or usage.get('model')
     inp = number(usage.get('inputTokens'))
@@ -488,7 +495,7 @@ def agy_acp_usage(usage, scope=None, model=None, context_used=None, context_wind
     think = number(usage.get('thoughtTokens'))
     if think is None:
         think = number(usage.get('reasoning')) or 0
-    win = number(context_window) or model_context_window(resolved_model)
+    win = number(context_window) or agy_model_context_window(resolved_model)
     ctx = number(context_used)
     if ctx is None:
         used_val = number(usage.get('used'))
@@ -594,7 +601,7 @@ def agy_session_metrics(
 
     if tot_uncached + tot_read + tot_write > 0 or est_used > 0:
         ctx_used = est_used if est_used > 0 else (last_prompt if last_prompt > 0 else None)
-        ctx_win = max_ctx if max_ctx > 0 else (model_context_window(latest_model or model) or 256_000)
+        ctx_win = max_ctx if max_ctx > 0 else (agy_model_context_window(latest_model or model) or 512_000)
         rows = context(ctx_used, ctx_win) if ctx_used is not None else []
         if tot_uncached + tot_read + tot_write > 0:
             rows += cache_ratio(tot_read, tot_uncached + tot_read + tot_write, tr('累计 · 输入缓存命中', 'Total · input cache hit'))
@@ -613,7 +620,7 @@ def agy_session_metrics(
             scope=tr('CLI 累计', 'CLI total'),
             model=eff_model,
             context_used=prompt_in if prompt_in > 0 else None,
-            context_window=max_ctx if max_ctx > 0 else model_context_window(eff_model),
+            context_window=max_ctx if max_ctx > 0 else agy_model_context_window(eff_model),
             event_count=None,
         )
     if step_usages:
@@ -626,7 +633,7 @@ def agy_session_metrics(
             scope=tr('步骤累计', 'Steps total'),
             model=eff_model,
             context_used=last_in if last_in > 0 else None,
-            context_window=max_ctx if max_ctx > 0 else model_context_window(eff_model),
+            context_window=max_ctx if max_ctx > 0 else agy_model_context_window(eff_model),
             event_count=len(step_usages),
         )
     if isinstance(acp_usage_dict, dict) and acp_usage_dict:
@@ -635,7 +642,7 @@ def agy_session_metrics(
             acp_usage_dict,
             scope=tr('本回合', 'This turn'),
             model=eff_model,
-            context_window=max_ctx if max_ctx > 0 else (model_context_window(eff_model) or 256_000),
+            context_window=max_ctx if max_ctx > 0 else (agy_model_context_window(eff_model) or 512_000),
         )
     return []
 

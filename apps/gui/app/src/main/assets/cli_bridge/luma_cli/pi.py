@@ -348,7 +348,7 @@ class PiSession(Session):
             if k not in rebuilt and (k in live_tail or v.get("status") in ("running", "in_progress", "pending")):
                 rebuilt[k] = v
         if list(rebuilt.keys()) != list(self.rows.keys()) or rebuilt != self.rows:
-            self.rows = rebuilt
+            self.replace_rows(rebuilt)
             self.touch()
             self.seq += 1
 

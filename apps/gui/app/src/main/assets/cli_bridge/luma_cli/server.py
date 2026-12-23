@@ -10,13 +10,14 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from .i18n import set_lang, tr
 from .transport import Rejected, Conflict
 
 KIMI_WEB_PROTOCOL = "kimi-web-v1"
 CLAUDE_PTY_PROTOCOL = "claude-tui-pty-v1"
 CLAUDE_STREAM_PROTOCOL = "claude-stream-json"
+AGY_NATIVE_PROTOCOL = "antigravity-native"
 AGY_ACP_PROTOCOL = "antigravity-agy-acp"
 AGY_PROTOCOL = "antigravity-cli-stream-json"
 
@@ -58,7 +59,7 @@ class _LazyAdapters(dict):
 ADAPTERS = _LazyAdapters(_ADAPTER_SPECS)
 NATIVE_PROTOCOLS = {
     "CodeBuddy Code": ["codebuddy-http-acp"],
-    "Antigravity": ["antigravity-agy-acp", "antigravity-cli-stream-json", "antigravity-acp"],
+    "Antigravity": [AGY_NATIVE_PROTOCOL, AGY_ACP_PROTOCOL, AGY_PROTOCOL, "antigravity-acp"],
     "Claude Code": ["claude-stream-json", "claude-tui-pty-v1"],
     "Kimi Code": ["kimi-web-v1", "kimi-acp"],
     "pi": ["pi-rpc", "pi-native-sdk-v1"],
@@ -169,13 +170,18 @@ class Manager:
         self._compat_hook_servers = {}
         self._watch_cond = threading.Condition(threading.Lock())
         self._watch_seq = 0
+        self._watch_session_seqs = {}
         self._agy_standby_enabled = False
         self._agy_standby_last_client_ts = 0.0
         self._agy_active_connects = 0
 
-    def notify_watch(self):
+    def notify_watch(self, session_id=None):
         with self._watch_cond:
             self._watch_seq += 1
+            if session_id:
+                self._watch_session_seqs[session_id] = self._watch_seq
+                if len(self._watch_session_seqs) > 512:
+                    self._watch_session_seqs.pop(next(iter(self._watch_session_seqs)))
             self._watch_cond.notify_all()
 
     def __enter__(self):
@@ -462,10 +468,29 @@ class Manager:
         native = p.get("nativeId")
         if native and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", native): raise Rejected(tr("无效原生会话标识", "Invalid native session ID"))
         probed = None
+        agy_native_capable = None
         if (cli in ("pi", "Grok Build", "Claude Code")
                 and not native and not p.get("nativeProtocol")
                 and not (self.directory / (key + ".json")).exists()):
             probed = default_new_protocol(cli)
+        elif cli == "Antigravity" and not native and not p.get("nativeProtocol"):
+            cfg_path = self.directory / (key + ".json")
+            should_probe_agy = not cfg_path.exists()
+            if not should_probe_agy:
+                try:
+                    existing_cfg = json.loads(cfg_path.read_text())
+                    should_probe_agy = (
+                        isinstance(existing_cfg, dict)
+                        and bool(existing_cfg.get("protocolNegotiating"))
+                        and not existing_cfg.get("nativeProtocol")
+                        and not existing_cfg.get("nativeId")
+                        and not existing_cfg.get("creationUnknown")
+                    )
+                except (OSError, ValueError):
+                    should_probe_agy = False
+            if should_probe_agy:
+                from .antigravity_native_transport import probe_agy_native
+                agy_native_capable = probe_agy_native()
         retire_old = None
         with self.lock:
             if self.shutting_down or key in self.destroying or key in self.retiring:
@@ -495,6 +520,7 @@ class Manager:
                 if fallback_notice:
                     config["protocolFallbackNotice"] = fallback_notice
             kimi_fallback_allowed = cli == "Kimi Code" and not p.get("nativeProtocol") and not had_saved_protocol
+            agy_native_fallback_allowed = False
             if native and not path.exists() and config.get("nativeProtocol", "").endswith(("-sdk-v1", "-leader-v1")):
                 raise Rejected(tr("该原生双端入口仅连接本 App 已保存的执行宿主；不能另起相同 ID 的第二个进程", "This native dual-end entry only attaches to an execution host saved by Luma; cannot launch a second process with the same ID"))
             config["ownerDirectory"] = str(self.directory / (key + ".native"))
@@ -508,18 +534,44 @@ class Manager:
                 from .claude_pty import ClaudePtySession
                 adapter = ClaudePtySession
             elif cli == "Antigravity":
-                protocol = config.get("nativeProtocol") or ("antigravity-acp" if path.exists() or old or native else AGY_ACP_PROTOCOL)
-                if protocol not in ("antigravity-acp", AGY_PROTOCOL, AGY_ACP_PROTOCOL): raise Rejected(tr("未知 Antigravity 原生协议", "Unknown Antigravity native protocol"))
-                if p.get("nativeProtocol") and p["nativeProtocol"] != protocol: raise Rejected(tr("原生协议身份不可变更", "Native protocol identity cannot be changed"))
-                config["nativeProtocol"] = protocol
-                if protocol == AGY_ACP_PROTOCOL:
-                    from .antigravity_agy_acp import AntigravityAgyAcpSession
-                    adapter = AntigravityAgyAcpSession
-                elif protocol == AGY_PROTOCOL:
-                    from .antigravity_cli import AntigravityCliSession
-                    adapter = AntigravityCliSession
+                fresh_new = not path.exists() and not old and not native
+                renegotiating_new = (
+                    bool(config.get("protocolNegotiating"))
+                    and not had_saved_protocol
+                    and not native
+                    and not config.get("nativeId")
+                    and not config.get("creationUnknown")
+                )
+                agy_native_fallback_allowed = (
+                    not p.get("nativeProtocol")
+                    and not had_saved_protocol
+                    and (fresh_new or renegotiating_new)
+                    and bool(agy_native_capable)
+                )
+                if agy_native_fallback_allowed:
+                    config["protocolNegotiating"] = True
+                    from .antigravity_native import AntigravityNativeSession
+                    adapter = AntigravityNativeSession
                 else:
-                    adapter = ADAPTERS[cli]
+                    if fresh_new or renegotiating_new:
+                        protocol = config.get("nativeProtocol") or AGY_ACP_PROTOCOL
+                    else:
+                        protocol = config.get("nativeProtocol") or ("antigravity-acp" if path.exists() or old or native else AGY_ACP_PROTOCOL)
+                    if protocol not in (AGY_NATIVE_PROTOCOL, "antigravity-acp", AGY_PROTOCOL, AGY_ACP_PROTOCOL): raise Rejected(tr("未知 Antigravity 原生协议", "Unknown Antigravity native protocol"))
+                    if p.get("nativeProtocol") and p["nativeProtocol"] != protocol: raise Rejected(tr("原生协议身份不可变更", "Native protocol identity cannot be changed"))
+                    config["nativeProtocol"] = protocol
+                    config.pop("protocolNegotiating", None)
+                    if protocol == AGY_NATIVE_PROTOCOL:
+                        from .antigravity_native import AntigravityNativeSession
+                        adapter = AntigravityNativeSession
+                    elif protocol == AGY_ACP_PROTOCOL:
+                        from .antigravity_agy_acp import AntigravityAgyAcpSession
+                        adapter = AntigravityAgyAcpSession
+                    elif protocol == AGY_PROTOCOL:
+                        from .antigravity_cli import AntigravityCliSession
+                        adapter = AntigravityCliSession
+                    else:
+                        adapter = ADAPTERS[cli]
             else:
                 adapter = ADAPTERS[cli]
             if (config["cli"], config["cwd"]) != (cli, cwd): raise Rejected(tr("会话索引与原有运行环境不符", "Session record does not match existing runtime environment"))
@@ -527,7 +579,7 @@ class Manager:
             identity = config.get("nativeId") or native
             if identity: config["nativeId"] = identity
             for other_key, other in self.sessions.items():
-                same_protocol = cli != "Antigravity" or other.config.get("nativeProtocol", "antigravity-acp") == config["nativeProtocol"]
+                same_protocol = cli != "Antigravity" or other.config.get("nativeProtocol", "antigravity-acp") == config.get("nativeProtocol")
                 if same_protocol and other_key != key and identity and other.config["cli"] == cli and other.config.get("nativeId") == identity:
                     if other.data.get("connecting") or (other.peer and other.peer.proc.poll() is None):
                         raise Rejected(tr("该原生会话已在此服务接入，请打开已有会话", "This native session is already attached here; open the existing session"))
@@ -537,7 +589,7 @@ class Manager:
                     try: other_config = json.loads(other_path.read_text())
                     except (OSError, ValueError): continue
                     if other_config.get("cli") != cli or other_config.get("nativeId") != identity or not other_config.get("nativeOwner"): continue
-                    same_protocol = cli != "Antigravity" or other_config.get("nativeProtocol", "antigravity-acp") == config["nativeProtocol"]
+                    same_protocol = cli != "Antigravity" or other_config.get("nativeProtocol", "antigravity-acp") == config.get("nativeProtocol")
                     if same_protocol and recorded_owner_alive(other_config) is not False:
                         raise Rejected(tr("该原生会话仍由已有记录的原生宿主持有，请打开已有会话；不能启动第二个执行进程", "This native session is still held by a recorded native host; open the existing session instead of starting a second process"))
             config["browserConfig"] = p.get("browserConfig", config.get("browserConfig", ""))
@@ -557,7 +609,7 @@ class Manager:
                 try:
                     save()
                     created = adapter(config, save)
-                    created._watch_notify = self.notify_watch
+                    created._watch_notify = lambda sid=key: self.notify_watch(sid)
                     if hasattr(created, "attach_hook_manager"):
                         created.attach_hook_manager(self)
                     created.touch()
@@ -616,7 +668,7 @@ class Manager:
                         save()
                         from .kimi import KimiSession
                         fallback = KimiSession(config, save)
-                        fallback._watch_notify = self.notify_watch
+                        fallback._watch_notify = lambda sid=key: self.notify_watch(sid)
                         fallback.touch()
                         fallback.update(connecting=True, nativeProtocol="kimi-acp", permissionNotice=notice)
                         with self.lock:
@@ -624,6 +676,42 @@ class Manager:
                                 self.sessions[key] = fallback
                         session = fallback
                         session.connect()
+                elif agy_native_fallback_allowed:
+                    from .antigravity_native_transport import AgyNativeIncompatible
+                    try:
+                        session.connect()
+                    except AgyNativeIncompatible:
+                        if session.peer:
+                            try:
+                                session.peer.close()
+                            except Exception as close_exc:
+                                session.diagnostic("connect-close-failed", close_exc)
+                        notice = tr("当前 Antigravity 原生服务不可用，已自动回退到 ACP 兼容协议。", "Antigravity native server is unavailable; automatically fell back to ACP.")
+                        config["nativeProtocol"] = AGY_ACP_PROTOCOL
+                        config.pop("protocolNegotiating", None)
+                        config["protocolFallbackNotice"] = notice
+                        save()
+                        from .antigravity_agy_acp import AntigravityAgyAcpSession
+                        fallback = AntigravityAgyAcpSession(config, save)
+                        fallback._watch_notify = lambda sid=key: self.notify_watch(sid)
+                        fallback.touch()
+                        fallback.update(connecting=True, nativeProtocol=AGY_ACP_PROTOCOL, permissionNotice=notice)
+                        with self.lock:
+                            if self.sessions.get(key) is session:
+                                self.sessions[key] = fallback
+                        session = fallback
+                        try:
+                            session.connect()
+                        except Exception:
+                            if not config.get("nativeId") and not config.get("creationUnknown"):
+                                config.pop("nativeProtocol", None)
+                                config.pop("protocolFallbackNotice", None)
+                                config["protocolNegotiating"] = True
+                                try:
+                                    save()
+                                except Exception:
+                                    pass
+                            raise
                 else:
                     session.connect()
                 if config.get("initialTitle") and not config.get("initialTitleApplied") and session.data["capabilities"].get("rename"):
@@ -729,6 +817,9 @@ class Manager:
         if (self.directory / ".kimi-web" / "gateway.json").exists():
             from .kimi_web_transport import reap_idle_kimi_gateway
             reap_idle_kimi_gateway(self.directory, 0)
+        if (self.directory / ".agy-native" / "gateway.json").exists():
+            from .antigravity_native_transport import close_agy_native_gateway
+            close_agy_native_gateway(self.directory)
         if self._agy_standby_enabled:
             from .antigravity_agy_acp import close_agy_standby
             close_agy_standby(self.directory)
@@ -787,6 +878,9 @@ class Manager:
             if (self.directory / ".kimi-web" / "gateway.json").exists():
                 from .kimi_web_transport import reap_idle_kimi_gateway
                 reap_idle_kimi_gateway(self.directory, max_client_idle_sec)
+            if (self.directory / ".agy-native" / "gateway.json").exists():
+                from .antigravity_native_transport import reap_idle_agy_native_gateway
+                reap_idle_agy_native_gateway(self.directory, max_client_idle_sec)
             if self._agy_standby_enabled:
                 from .antigravity_agy_acp import reap_idle_agy_standby
                 reap_idle_agy_standby(self.directory, self._agy_standby_last_client_ts)
@@ -795,6 +889,10 @@ class Manager:
         if self._agy_standby_enabled:
             from .antigravity_agy_acp import has_live_agy_standby
             if has_live_agy_standby(self.directory):
+                return True
+        if (self.directory / ".agy-native" / "gateway.json").exists():
+            from .antigravity_native_transport import has_live_agy_native_gateway
+            if has_live_agy_native_gateway(self.directory):
                 return True
         if (self.directory / ".kimi-web" / "gateway.json").exists():
             from .kimi_web_transport import has_live_kimi_gateway
@@ -886,6 +984,10 @@ class Manager:
         if cli != "Antigravity" or "Antigravity" not in ADAPTERS:
             return {"prewarmed": False}
         now = time.monotonic()
+        if payload.get("nativeProtocol") != AGY_ACP_PROTOCOL:
+            from .antigravity_native_transport import prewarm_agy_native_gateway
+            if prewarm_agy_native_gateway(self.directory):
+                return {"prewarmed": True, "nativeGateway": True}
         with self.lock:
             if self.shutting_down:
                 return {"prewarmed": False}
@@ -1141,9 +1243,12 @@ def serve(port, password_file, directory):
             try:
                 if self.command == "GET" and path == "/health":
                     self.reply(200, {"protocol": 1, "deliveryProtocol": 2, "queueTakebackProtocol": 1, "conditionalDestroyProtocol": 1,
+                        "deltaSyncProtocol": 1, "subagentDetailProtocol": 1,
                         "clis": list(ADAPTERS), "nativeProtocols": NATIVE_PROTOCOLS, "carrierRevision": carrier_revision()}); return
                 if self.command == "GET" and path == "/watch/events":
                     self.close_connection = True
+                    query = parse_qs(urlparse(self.path).query)
+                    session_filter = query.get("session", [None])[0]
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
@@ -1152,13 +1257,27 @@ def serve(port, password_file, directory):
                     try:
                         self.wfile.write(b": ok\n\n")
                         self.wfile.flush()
-                        last_seq = manager._watch_seq
+                        with manager._watch_cond:
+                            last_seq = (
+                                manager._watch_session_seqs.get(session_filter, 0)
+                                if session_filter
+                                else manager._watch_seq
+                            )
                         deadline = time.monotonic() + 300.0
                         while not manager.shutting_down and time.monotonic() < deadline:
                             with manager._watch_cond:
-                                if manager._watch_seq == last_seq and not manager.shutting_down:
+                                cur_seq = (
+                                    manager._watch_session_seqs.get(session_filter, 0)
+                                    if session_filter
+                                    else manager._watch_seq
+                                )
+                                if cur_seq == last_seq and not manager.shutting_down:
                                     manager._watch_cond.wait(timeout=30.0)
-                                cur_seq = manager._watch_seq
+                                    cur_seq = (
+                                        manager._watch_session_seqs.get(session_filter, 0)
+                                        if session_filter
+                                        else manager._watch_seq
+                                    )
                             if manager.shutting_down:
                                 break
                             if cur_seq != last_seq:
@@ -1178,25 +1297,53 @@ def serve(port, password_file, directory):
                 if path == "/prewarm" and self.command == "POST":
                     self.reply(200, manager.prewarm(payload)); return
                 if path == "/sessions/connect" and self.command == "POST":
-                    session = manager.connect(payload, background=True); result = session.snapshot()
+                    session = manager.connect(payload, background=True)
+                    query = parse_qs(urlparse(self.path).query)
+                    sub_summaries = query.get("subagentSummaries", ["0"])[0] == "1"
+                    delta_flag = query.get("delta", ["0"])[0] == "1"
+                    result = session.snapshot(delta=delta_flag, subagent_summaries=sub_summaries)
                 else:
                     parts = path.strip("/").split("/")
-                    if len(parts) not in (2, 3) or parts[0] != "sessions": raise Rejected(tr("未知接口", "Unknown endpoint"))
-                    if self.command == "POST" and len(parts) == 3 and parts[2] == "release":
-                        self.reply(200, manager.release(parts[1], payload)); return
-                    if self.command == "POST" and len(parts) == 3 and parts[2] == "destroy":
-                        self.reply(200, manager.destroy(parts[1], payload)); return
-                    if self.command == "GET" and len(parts) == 2:
+                    if len(parts) not in (2, 3, 4) or parts[0] != "sessions": raise Rejected(tr("未知接口", "Unknown endpoint"))
+                    if self.command == "GET" and len(parts) == 4 and parts[2] == "subagents":
+                        agent_id = unquote(parts[3])
+                        if not agent_id or len(agent_id) > 160 or "/" in agent_id or "\\" in agent_id:
+                            raise Rejected(tr("无效子代理标识", "Invalid subagent ID"))
                         session = manager.peek(parts[1]) if watch_peek else manager.get(parts[1])
-                        after = parse_qs(urlparse(self.path).query).get("after", [None])[0]
-                        result = session.snapshot(int(after) if after is not None else None, touch=not watch_peek)
+                        query = parse_qs(urlparse(self.path).query)
+                        after = query.get("after", [None])[0]
+                        result = session.read_subagent(agent_id, after=int(after) if after is not None else None)
+                    elif len(parts) == 4:
+                        raise Rejected(tr("未知接口", "Unknown endpoint"))
+                    elif self.command == "POST" and len(parts) == 3 and parts[2] == "release":
+                        self.reply(200, manager.release(parts[1], payload)); return
+                    elif self.command == "POST" and len(parts) == 3 and parts[2] == "destroy":
+                        self.reply(200, manager.destroy(parts[1], payload)); return
+                    elif self.command == "GET" and len(parts) == 2:
+                        session = manager.peek(parts[1]) if watch_peek else manager.get(parts[1])
+                        query = parse_qs(urlparse(self.path).query)
+                        after = query.get("after", [None])[0]
+                        delta_flag = query.get("delta", ["0"])[0] == "1"
+                        rows_after_raw = query.get("rowsAfter", [None])[0]
+                        base_instance = query.get("baseInstance", [None])[0]
+                        sub_summaries = query.get("subagentSummaries", ["0"])[0] == "1"
+                        result = session.snapshot(
+                            int(after) if after is not None else None,
+                            touch=not watch_peek,
+                            delta=delta_flag,
+                            rows_after=int(rows_after_raw) if rows_after_raw is not None else None,
+                            base_instance=base_instance,
+                            subagent_summaries=sub_summaries,
+                        )
                     else:
                         session = manager.get(parts[1])
                         if self.command == "POST" and len(parts) == 3:
                             try: outcome = session.action(parts[2], payload) or {}
                             except Exception as exc:
                                 session.diagnostic("action-failed", exc); raise
-                            result = {**session.snapshot(), **outcome}
+                            query = parse_qs(urlparse(self.path).query)
+                            sub_summaries = query.get("subagentSummaries", ["0"])[0] == "1"
+                            result = {**session.snapshot(subagent_summaries=sub_summaries), **outcome}
                         else: raise Rejected(tr("请求方法错误", "Method not allowed"))
                 self.reply(200, result)
             except Conflict as exc: self.reply(409, {"message": str(exc), "rejected": True})

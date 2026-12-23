@@ -38,6 +38,11 @@ internal class NativeCliSession(
         private set
     private var epoch = 0
     private var revision = -1L
+    private var rowsRevision = -1L
+    private var snapshotInstanceId: String? = null
+    private var deltaSyncSupported = false
+    private var subagentDetailSupported = false
+    internal val supportsSubagentDetail: Boolean get() = subagentDetailSupported
     private var snapshot = JSONObject()
     private var watchSignals: Channel<Unit>? = null
     @Volatile private var watchSseSupported: Boolean? = null
@@ -83,7 +88,20 @@ internal class NativeCliSession(
     private fun apply(s: JSONObject) = apply(s, null, notifyPollLoop = true)
     private fun apply(s: JSONObject, preprojected: Pair<SessionView, SessionView>?, notifyPollLoop: Boolean = true) {
         if (s.optBoolean("unchanged") || s.optLong("revision", -1) < revision) return
+        if (s.optString("deltaMode") == "delta") {
+            val respInst = s.stringOrNull("snapshotInstanceId")
+            val respBase = if (s.has("baseRowsRevision") && !s.isNull("baseRowsRevision")) s.optLong("baseRowsRevision", -1L) else -1L
+            if (respInst.isNullOrBlank() || respInst != snapshotInstanceId || respBase < 0L || respBase != rowsRevision) {
+                rowsRevision = -1L
+                snapshotInstanceId = null
+                revision = -1L
+                watchSignals?.trySend(Unit)
+                return
+            }
+        }
         revision = s.optLong("revision", -1); snapshot = s
+        s.stringOrNull("snapshotInstanceId")?.takeIf { it.isNotBlank() }?.let { snapshotInstanceId = it }
+        if (s.has("rowsRevision")) rowsRevision = s.optLong("rowsRevision", -1L)
         val oldRequests = view.requests.map { it.id }.toSet()
         val before = listOf(record.threadId, record.boundCwd, record.creationUnknown, record.pendingRebind?.stage, record.model, record.effort, record.title, record.submissions.map { listOf(it.id, it.state, it.nativeQueued, it.nativeConsumed, it.nativeDispatched, it.queuePresentation, it.takebackState) }, record.nativeProtocol)
         if (record.nativeProtocol != null) check(s.stringOrNull("nativeProtocol") == record.nativeProtocol) { tr("服务未确认同一原生协议，已拒绝同步", "Service did not confirm matching native protocol; sync refused") }
@@ -233,7 +251,7 @@ internal class NativeCliSession(
         close(); val generation = epoch
         previous.join()
         if (generation != epoch) throw CancellationException(tr("界面连接已取消", "UI connection cancelled"))
-        job = SupervisorJob(); scope = CoroutineScope(job + Dispatchers.Main.immediate); revision = -1
+        job = SupervisorJob(); scope = CoroutineScope(job + Dispatchers.Main.immediate); revision = -1; rowsRevision = -1; snapshotInstanceId = null; deltaSyncSupported = false; subagentDetailSupported = false
         val signals = Channel<Unit>(Channel.CONFLATED)
         watchSignals = signals
         watchSseSupported = null
@@ -254,6 +272,7 @@ internal class NativeCliSession(
                             val startedNs = System.nanoTime()
                             val supported = try {
                                 client.watchEvents(
+                                    sessionId = record.id,
                                     onConnected = {
                                         watchSseSupported = true
                                         signals.trySend(Unit)
@@ -298,7 +317,7 @@ internal class NativeCliSession(
                                 val woken = withTimeoutOrNull(idleBackoffMs) { signals.receive() } != null
                                 idleBackoffMs = if (woken) 1_000L else (idleBackoffMs * 2).coerceAtMost(4_000L)
                             }
-                            val next = client.call("$path?after=$revision")
+                            val next = client.call(snapshotQuery())
                             if (!next.optBoolean("unchanged") && next.optLong("revision", -1) >= revision) {
                                 idleBackoffMs = 1_000L
                                 val base = view
@@ -330,6 +349,8 @@ internal class NativeCliSession(
         if (prefetched != null) endpoint = endpoint?.copy(initialHealth = null)
         val health = prefetched ?: client.call("/health")
         reliableDelivery = health.optInt("deliveryProtocol") >= 2
+        deltaSyncSupported = health.optInt("deltaSyncProtocol") >= 1
+        subagentDetailSupported = health.optInt("subagentDetailProtocol") >= 1
         if (NativeCliRuntimePolicy.requiresHealthValidation(record.cli)) NativeCliRuntimePolicy.acceptHealth(record.cli, health)
         ManagedSessionPolicy.acceptNativeProtocol(record, health)
         view = view.copy(
@@ -339,15 +360,44 @@ internal class NativeCliSession(
         )
         val connectCwd = effectiveConnectCwd(record)
         connectedRequestCwd = connectCwd
-        apply(client.call("/sessions/connect", obj("id" to record.id, "cli" to record.cli, "cwd" to connectCwd,
+        val connectQuery = buildString {
+            append("/sessions/connect")
+            val params = mutableListOf<String>()
+            if (deltaSyncSupported) params.add("delta=1")
+            if (subagentDetailSupported) params.add("subagentSummaries=1")
+            if (params.isNotEmpty()) append("?").append(params.joinToString("&"))
+        }
+        apply(client.call(connectQuery, obj("id" to record.id, "cli" to record.cli, "cwd" to connectCwd,
             "nativeId" to record.threadId, "model" to record.model, "initialTitle" to record.initialNativeTitle.takeIf { record.needsName && !record.requireLoaded && !record.useNativeTitle }, "browserConfig" to bindBrowser(record.threadId)).also {
             record.nativeProtocol?.let { protocol -> it.put("nativeProtocol", protocol) }
             if (record.threadId == null && record.initialPermission.isNotBlank()) it.put("permission", record.initialPermission)
             if (record.threadId == null && record.initialPreset.isNotBlank()) it.put("preset", record.initialPreset)
-            if (record.cli == "Antigravity" && record.threadId == null) it.put("standby", true)
+            if (record.cli == "Antigravity" && record.threadId == null && record.nativeProtocol == "antigravity-agy-acp") it.put("standby", true)
         }))
     }
-    private suspend fun action(name: String, body: JSONObject = JSONObject()) { apply(api!!.call("$path/$name", body)) }
+    private fun snapshotQuery(): String {
+        val sb = StringBuilder("$path?after=$revision")
+        if (deltaSyncSupported) {
+            sb.append("&delta=1")
+            val inst = snapshotInstanceId
+            if (rowsRevision >= 0L && !inst.isNullOrBlank()) {
+                sb.append("&rowsAfter=").append(rowsRevision).append("&baseInstance=").append(inst)
+            }
+        }
+        if (subagentDetailSupported) {
+            sb.append("&subagentSummaries=1")
+        }
+        return sb.toString()
+    }
+    internal suspend fun readSubAgent(agentId: String, after: Long? = null): JSONObject {
+        val encoded = java.net.URLEncoder.encode(agentId, "UTF-8").replace("+", "%20")
+        val suffix = if (after != null && after >= 0L) "?after=$after" else ""
+        return api!!.call("$path/subagents/$encoded$suffix")
+    }
+    private suspend fun action(name: String, body: JSONObject = JSONObject()) {
+        val suffix = if (subagentDetailSupported) "?subagentSummaries=1" else ""
+        apply(api!!.call("$path/$name$suffix", body))
+    }
     suspend fun terminal(): JSONObject {
         check(view.canOpenTui) { tr("原生会话终端尚未就绪", "Native session terminal is not ready yet") }
         val response = api!!.call("$path/terminal", JSONObject())
@@ -453,10 +503,11 @@ internal class NativeCliSession(
                         "images" to imagesJson,
                         "skills" to skillsJson,
                     )
+                    val submitSuffix = if (subagentDetailSupported) "?subagentSummaries=1" else ""
                     OptimisticSubmissionPlan(
                         dispatchNow = true,
                         busy = liveTurnActive,
-                        send = { liveApi.call("$path/${if (reliableDelivery) "submit" else "send"}", body) },
+                        send = { liveApi.call("$path/${if (reliableDelivery) "submit" else "send"}$submitSuffix", body) },
                     )
                 }
             }
@@ -491,7 +542,8 @@ internal class NativeCliSession(
             isRejected = { it is NativeCliRejected },
             onResponse = ::apply,
         ) {
-            api!!.call("$path/${if (reliableDelivery) "submit" else "send"}", body)
+            val submitSuffix = if (subagentDetailSupported) "?subagentSummaries=1" else ""
+            api!!.call("$path/${if (reliableDelivery) "submit" else "send"}$submitSuffix", body)
         }
     }
     fun stop(onFailed: () -> Unit = {}) {
@@ -509,7 +561,7 @@ internal class NativeCliSession(
         val currentEpoch = epoch
         scope.launch {
             try {
-                val next = client.call("$path?after=$revision")
+                val next = client.call(snapshotQuery())
                 if (currentEpoch == epoch && !next.optBoolean("unchanged") && next.optLong("revision", -1) >= revision) {
                     val base = view
                     val projected = withContext(Dispatchers.Default) { NativeCliProjection.view(next, base) }
@@ -629,8 +681,10 @@ internal class NativeCliSession(
         agyFallbackMetrics = emptyList()
         agyFallbackKey = ""
         if (view.connected && !view.loading && snapshot.length() > 0 && revision >= 0) {
-            val base = view
-            apply(snapshot, base to NativeCliProjection.view(snapshot, base))
+            if (snapshot.optString("deltaMode") != "delta") {
+                val base = view
+                apply(snapshot, base to NativeCliProjection.view(snapshot, base))
+            }
             pullLatest()
         } else if (!view.connected && !view.loading) {
             val updated = when (view.connection) {
@@ -647,7 +701,7 @@ internal class NativeCliSession(
         }
     }
     fun close() {
-        epoch++; job.cancel(); watchSignals?.close(); watchSignals = null; watchSseSupported = null; fastPollDeadlineNs = 0L; lastPendingIds = emptySet(); dismissedBridgeError = null; api?.close(); api = null; endpoint = null; answering.clear()
+        epoch++; job.cancel(); watchSignals?.close(); watchSignals = null; watchSseSupported = null; fastPollDeadlineNs = 0L; lastPendingIds = emptySet(); dismissedBridgeError = null; rowsRevision = -1L; snapshotInstanceId = null; deltaSyncSupported = false; subagentDetailSupported = false; api?.close(); api = null; endpoint = null; answering.clear()
         view = view.copy(connected = false, canOpenTui = false, loading = false, sending = false, configuring = false, queueBusy = false, requests = emptyList(), connection = tr("界面已断开 · 后端任务不受影响", "UI detached · Backend tasks unaffected"))
     }
 }

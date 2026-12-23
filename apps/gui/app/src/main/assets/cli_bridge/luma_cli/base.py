@@ -1,4 +1,5 @@
 import base64
+from collections import deque
 import copy
 import datetime as dt
 import fcntl
@@ -270,6 +271,114 @@ def _same_json(a, b):
         return True
     return a == b
 
+class _TrackedRows(dict):
+    def __init__(self, initial=None, max_log=512):
+        super().__init__()
+        self.version = 0
+        self.reset_version = 0
+        self.floor_version = 0
+        self.max_log = max_log
+        self.changed_log = deque()
+        self.removed_log = deque()
+        self.recently_removed = set()
+        if initial:
+            for k, v in initial.items():
+                super().__setitem__(k, v)
+            self.version = 1
+            self.reset_version = 1
+
+    def _append_log(self, log, ver, key):
+        if len(log) >= self.max_log:
+            oldest_ver, _ = log.popleft()
+            if oldest_ver > self.floor_version:
+                self.floor_version = oldest_ver
+        log.append((ver, key))
+
+    def __setitem__(self, key, value):
+        existed = super().__contains__(key)
+        super().__setitem__(key, value)
+        self.version += 1
+        if not existed and key in self.recently_removed:
+            self.reset_version = self.version
+            self.recently_removed.discard(key)
+        self._append_log(self.changed_log, self.version, key)
+
+    def _record_delete(self, key):
+        self.version += 1
+        self.recently_removed.add(key)
+        if len(self.recently_removed) > self.max_log:
+            self.recently_removed.clear()
+            self.reset_version = self.version
+        self._append_log(self.removed_log, self.version, key)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._record_delete(key)
+
+    def pop(self, key, *args):
+        existed = super().__contains__(key)
+        result = super().pop(key, *args)
+        if existed:
+            self._record_delete(key)
+        return result
+
+    def popitem(self):
+        key, value = super().popitem()
+        self._record_delete(key)
+        return key, value
+
+    def clear(self):
+        if len(self) == 0:
+            return
+        super().clear()
+        self.version += 1
+        self.reset_version = self.version
+        self.changed_log.clear()
+        self.removed_log.clear()
+        self.recently_removed.clear()
+
+    def replace_all(self, mapping):
+        super().clear()
+        if mapping:
+            for k, v in mapping.items():
+                super().__setitem__(k, v)
+        self.version += 1
+        self.reset_version = self.version
+        self.changed_log.clear()
+        self.removed_log.clear()
+        self.recently_removed.clear()
+
+    def update(self, other=(), **kwargs):
+        if hasattr(other, "items"):
+            for k, v in other.items():
+                self[k] = v
+        else:
+            for k, v in other:
+                self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def delta_since(self, since):
+        if since is None or not isinstance(since, int):
+            return None
+        if since < self.reset_version or since < self.floor_version or since > self.version:
+            return None
+        if since == self.version:
+            return [], []
+        upsert_keys = []
+        seen_upserts = set()
+        for ver, key in self.changed_log:
+            if ver > since and key not in seen_upserts and super().__contains__(key):
+                seen_upserts.add(key)
+                upsert_keys.append(key)
+        remove_keys = []
+        seen_removed = set()
+        for ver, key in self.removed_log:
+            if ver > since and key not in seen_removed and not super().__contains__(key):
+                seen_removed.add(key)
+                remove_keys.append(key)
+        return upsert_keys, remove_keys
+
 class DeliveryPersistenceError(OSError):
     def __init__(self, phase, cause):
         self.phase = phase
@@ -289,10 +398,14 @@ class Session:
         self.answer_lock = threading.Lock()
         self.peer = None
         self.pending_requests = {}
-        self.rows = {}
+        self.rows = _TrackedRows()
         self.media_files = {}
         self.subagents = {}
         self.seq = 0
+        self._snapshot_instance_id = uuid.uuid4().hex
+        self._subagent_msg_rev = {}
+        self._last_stream_watch = 0.0
+        self._stream_watch_interval = 0.03
         self.delivery_wake = threading.Event()
         self.delivery_worker = None
         self.delivery_storage_error = None
@@ -381,7 +494,7 @@ class Session:
                 return
             notify_watch = any(
                 k in fields and (k not in self.data or not _same_json(self.data[k], fields[k]))
-                for k in ("running", "requests", "connected", "connecting", "error")
+                for k in ("running", "requests", "connected", "connecting", "error", "queue")
             )
             self.data.update(fields)
             self.touch()
@@ -552,12 +665,25 @@ class Session:
             self.rows[value["id"]] = value
             if getattr(self, "_suppress_row_seq", False):
                 return
+            now = time.monotonic()
             if not self.data.get("running") or self.data.get("requests"):
                 notify_watch = True
+                self._last_stream_watch = now
+            elif now - self._last_stream_watch >= self._stream_watch_interval:
+                notify_watch = True
+                self._last_stream_watch = now
             self.touch()
             self.seq += 1
         if notify_watch:
             self._emit_watch()
+
+    def replace_rows(self, new_rows):
+        with self.lock:
+            if isinstance(self.rows, _TrackedRows):
+                self.rows.replace_all(new_rows)
+            else:
+                self.rows = _TrackedRows(new_rows)
+                self._snapshot_instance_id = uuid.uuid4().hex
 
     def settle_incomplete_rows(self, status):
         with self.lock:
@@ -576,11 +702,21 @@ class Session:
             nxt = {**old, **fields}
             if existing is not None and _same_json(existing, nxt):
                 return
-            if not self.data.get("running") and old.get("status") != nxt.get("status"):
+            status_changed = existing is None or old.get("status") != nxt.get("status")
+            count_changed = old.get("messageCount") != nxt.get("messageCount")
+            if status_changed or (not self.data.get("running") and (count_changed or old.get("detail") != nxt.get("detail"))):
                 notify_watch = True
+            elif count_changed or old.get("detail") != nxt.get("detail"):
+                now = time.monotonic()
+                if now - self._last_stream_watch >= self._stream_watch_interval:
+                    notify_watch = True
+                    self._last_stream_watch = now
+            msgs_changed = existing is None or count_changed or not _same_json(existing.get("messages"), nxt.get("messages"))
             self.subagents[ident] = nxt
             self.touch()
             self.seq += 1
+            if msgs_changed or ident not in self._subagent_msg_rev:
+                self._subagent_msg_rev[ident] = self.seq
         if notify_watch:
             self._emit_watch()
 
@@ -631,7 +767,7 @@ class Session:
                 self.seq += 1
                 self.delivery_wake.set()
 
-    def receipt(self, ident, value, *, require_durable=False, config_dirty=False):
+    def receipt(self, ident, value, *, require_durable=False, config_dirty=False, defer_save=False):
         with self.lock:
             receipts = self.config.setdefault("receipts", {})
             if receipts.get(ident) == "accepted" and value != "accepted": return
@@ -645,14 +781,20 @@ class Session:
             if not require_durable and not config_dirty and receipts.get(ident) == value and not settled_dirty and not delivery_dirty:
                 return
             receipts[ident] = value
+            if ident in self.rows:
+                self.rows[ident] = dict(self.rows[ident])
             if settled_dirty:
                 settled.pop(ident, None)
             if delivery and value in ("accepted", "rejected"):
                 delivery["state"] = value
                 delivery.pop("settled", None)
             try:
-                if require_durable: self._save_delivery_state("receipt")
-                else: self._checkpoint_native_evidence("receipt")
+                if defer_save and not require_durable:
+                    pass
+                elif require_durable:
+                    self._save_delivery_state("receipt")
+                else:
+                    self._checkpoint_native_evidence("receipt")
             finally:
                 self.seq += 1
                 self.delivery_wake.set()
@@ -714,13 +856,41 @@ class Session:
                     self.seq += 1
         threading.Thread(target=run, daemon=True, name="LumaReleaseProbe").start()
 
-    def _build_snapshot_locked(self, since, mode, releasable):
+    def read_subagent(self, agent_id, after=None):
+        with self.lock:
+            self.touch()
+            agent = self.subagents.get(agent_id)
+            if agent is None:
+                raise Rejected(tr("子代理不存在", "Subagent not found"))
+            rev = self._subagent_msg_rev.get(agent_id, self.seq)
+            if after is not None and after == rev:
+                return {"unchanged": True, "revision": rev}
+            summary = {k: v for k, v in agent.items() if k != "messages"}
+            messages = [dict(m) for m in agent["messages"]] if isinstance(agent.get("messages"), list) else []
+            return {
+                "agent": summary,
+                "messages": messages,
+                "revision": rev,
+                "cli": self.data.get("cli", ""),
+                "receipts": dict(self.config.get("receipts", {})),
+                "inputEvidenceProtocol": self.input_evidence_protocol,
+            }
+
+    def _build_snapshot_locked(self, since, mode, releasable, delta=False, rows_after=None, base_instance=None, subagent_summaries=False):
+        if not isinstance(self.rows, _TrackedRows):
+            self.rows = _TrackedRows(self.rows)
+            self._snapshot_instance_id = uuid.uuid4().hex
         creation_unknown = bool(self.config.get("creationUnknown"))
         release_state = (bool(mode), releasable, self.released, self.close_pending, creation_unknown)
         if release_state != self.release_snapshot_state:
             self.release_snapshot_state = release_state
             self.seq += 1
-        if since == self.seq: return {"unchanged": True, "revision": self.seq}
+        instance_mismatch = bool(delta and base_instance and base_instance != self._snapshot_instance_id)
+        rows_stale = bool(delta and rows_after is not None and rows_after != self.rows.version)
+        if since == self.seq and not instance_mismatch and not rows_stale:
+            if delta or subagent_summaries:
+                return {"unchanged": True, "revision": self.seq, "snapshotInstanceId": self._snapshot_instance_id, "rowsRevision": self.rows.version}
+            return {"unchanged": True, "revision": self.seq}
         observer = {"connected": False, "connecting": False, "canOpenTui": False} if self.close_pending else {}
         data_copy = {
             k: (copy_task_plan(v) if k == "taskPlan"
@@ -728,19 +898,51 @@ class Session:
                 else dict(v) if isinstance(v, dict) else v)
             for k, v in self.data.items()
         }
-        messages_copy = [dict(r) for r in self.rows.values()]
-        subagents_copy = [
-            {**a, "messages": [dict(m) for m in a["messages"]]} if isinstance(a.get("messages"), list) else dict(a)
-            for a in self.subagents.values()
-        ]
+        delta_fields = {}
+        use_delta = False
+        if delta and base_instance == self._snapshot_instance_id and rows_after is not None:
+            row_delta = self.rows.delta_since(rows_after)
+            if row_delta is not None:
+                upsert_keys, remove_keys = row_delta
+                delta_fields = {
+                    "deltaMode": "delta",
+                    "baseRowsRevision": rows_after,
+                    "rowsRevision": self.rows.version,
+                    "snapshotInstanceId": self._snapshot_instance_id,
+                    "upsertRows": [dict(self.rows[k]) for k in upsert_keys],
+                    "removeRowIds": remove_keys,
+                }
+                use_delta = True
+        if not use_delta:
+            messages_copy = [dict(r) for r in self.rows.values()]
+            if delta or subagent_summaries:
+                delta_fields = {
+                    "deltaMode": "full",
+                    "rowsRevision": self.rows.version,
+                    "snapshotInstanceId": self._snapshot_instance_id,
+                }
+        if subagent_summaries:
+            subagents_copy = [
+                {
+                    **{k: v for k, v in a.items() if k != "messages"},
+                    "messageCount": len(a["messages"]) if isinstance(a.get("messages"), list) and a["messages"] else int(a.get("messageCount") or 0),
+                    "messagesRevision": self._subagent_msg_rev.get(a.get("id", ""), 0),
+                }
+                for a in self.subagents.values()
+            ]
+        else:
+            subagents_copy = [
+                {**a, "messages": [dict(m) for m in a["messages"]]} if isinstance(a.get("messages"), list) else dict(a)
+                for a in self.subagents.values()
+            ]
         deliveries = self.config.get("deliveries", {})
-        return {
+        result = {
             **data_copy, **observer,
             "capabilities": {**self.data["capabilities"], "release": bool(mode)},
             "releasable": releasable, "released": self.released, "releasePending": self.close_pending,
             "creationUnknown": creation_unknown,
             "error": self.delivery_storage_error or self.close_error or self.data.get("error"),
-            "messages": messages_copy, "subAgents": subagents_copy, "revision": self.seq,
+            "subAgents": subagents_copy, "revision": self.seq,
             "receipts": dict(self.config.get("receipts", {})),
             "inputEvidenceProtocol": self.input_evidence_protocol,
             "consumedSubmissions": dict(self.config.get("consumedSubmissions", {})),
@@ -756,22 +958,26 @@ class Session:
                            "canSteer": bool(self.data["running"] and not value["payload"].get("steer") and self.can_steer(value["payload"])),
                            "canEdit": not bool(value["payload"].get("steer")), "hostOwned": True}
                           for key, value in deliveries.items() if value["state"] == "queued"] + self.extra_host_queue(),
+            **delta_fields,
         }
+        if not use_delta:
+            result["messages"] = messages_copy
+        return result
 
-    def snapshot(self, since=None, touch=True):
+    def snapshot(self, since=None, touch=True, delta=False, rows_after=None, base_instance=None, subagent_summaries=False):
         with self.lock:
             if touch:
                 self.touch()
             mode = self.release_mode()
             mem_blocker = self.fast_release_blocker()
             if not mode or mem_blocker is not None:
-                return self._build_snapshot_locked(since, mode, False)
+                return self._build_snapshot_locked(since, mode, False, delta=delta, rows_after=rows_after, base_instance=base_instance, subagent_summaries=subagent_summaries)
             if (
                 "release_blocker" not in self.__dict__
                 and type(self).release_blocker is Session.release_blocker
                 and (not self.check_peer_background_children or self.peer is None)
             ):
-                return self._build_snapshot_locked(since, mode, True)
+                return self._build_snapshot_locked(since, mode, True, delta=delta, rows_after=rows_after, base_instance=base_instance, subagent_summaries=subagent_summaries)
         prev_probe = getattr(self._snapshot_probe_tls, "active", False)
         self._snapshot_probe_tls.active = True
         try:
@@ -782,7 +988,7 @@ class Session:
             mode = self.release_mode()
             mem_blocker = self.fast_release_blocker()
             releasable = bool(mode) and mem_blocker is None and external_blocker is None
-            return self._build_snapshot_locked(since, mode, releasable)
+            return self._build_snapshot_locked(since, mode, releasable, delta=delta, rows_after=rows_after, base_instance=base_instance, subagent_summaries=subagent_summaries)
 
     def extra_host_queue(self):
         return []
@@ -796,13 +1002,15 @@ class Session:
         self.peer = Peer(argv, self.config["cwd"], self.event, self.exited, env, lambda: bool(self.pending_requests))
         self.peer.start_read()
 
-    def consumed(self, ident):
+    def consumed(self, ident, *, defer_save=False):
         with self.lock:
             if not ident or self.config.get("consumedSubmissions", {}).get(ident): return
             self.config.setdefault("consumedSubmissions", {})[ident] = True
             row = self.rows.get(ident)
             if row: self.row({**row, "origin": "native"})
-            try: self._checkpoint_native_evidence("consumed")
+            try:
+                if not defer_save:
+                    self._checkpoint_native_evidence("consumed")
             finally: self.seq += 1
 
     def call(self, method, params=None, timeout=45, pause_for_user=True, on_uncertain=None):

@@ -50,9 +50,14 @@ class NativeCliClient(private val url: String, private val token: String) {
             calls.remove(call)
         }
     }
-    suspend fun watchEvents(onConnected: () -> Unit, onEvent: () -> Unit): Boolean = coroutineScope {
+    suspend fun watchEvents(sessionId: String? = null, onConnected: () -> Unit, onEvent: () -> Unit): Boolean = coroutineScope {
         check(!closed) { tr("界面连接已关闭", "UI connection closed") }
-        val request = Request.Builder().url(url + "/watch/events")
+        val watchUrl = if (sessionId.isNullOrBlank()) {
+            url + "/watch/events"
+        } else {
+            url + "/watch/events?session=" + java.net.URLEncoder.encode(sessionId, "UTF-8").replace("+", "%20")
+        }
+        val request = Request.Builder().url(watchUrl)
             .header("Authorization", "Bearer $token")
             .header("X-Luma-Watch", "1")
             .header("X-Luma-Lang", LumaI18n.langCode())

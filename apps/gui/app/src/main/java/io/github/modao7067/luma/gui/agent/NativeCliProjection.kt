@@ -52,6 +52,95 @@ object NativeCliProjection {
                 "inherit" -> tr("继承父代理", "Inherit parent")
                 else -> models.firstOrNull { it.id == agent.model }?.label ?: agent.model
             })
+    fun projectSubAgentDetail(detail: JSONObject, agent: SubAgentState, previous: SubAgentDetailView, models: List<ModelOption>): SubAgentDetailView =
+        previous.copy(
+            agent = agent,
+            messages = projectMessages(detail.rows("messages"), detail, previous.messages),
+            loading = false,
+            effort = "",
+            modelLabel = when (agent.model) {
+                "inherit" -> tr("继承父代理", "Inherit parent")
+                else -> models.firstOrNull { it.id == agent.model }?.label ?: agent.model
+            },
+        )
+    private fun reconcileUserReceipts(previous: List<ConversationItem>, snapshot: JSONObject): List<ConversationItem> {
+        val receipts = snapshot.optJSONObject("receipts")
+        val inputProto = snapshot.optInt("inputEvidenceProtocol")
+        var updated: ArrayList<ConversationItem>? = null
+        for (index in previous.indices) {
+            val cur = previous[index]
+            if (cur.role != "user") {
+                updated?.add(cur)
+                continue
+            }
+            val receiptState = receipts?.optString(cur.id)
+            val expectedDelivery = when (receiptState) {
+                "unknown" -> "pending"
+                "rejected" -> "rejected"
+                else -> ""
+            }
+            val expectedEvidence = if (inputProto >= 1 && receiptState in setOf("unknown", "pending", "rejected")) {
+                false
+            } else {
+                cur.nativeInputEvidence
+            }
+            if (cur.delivery != expectedDelivery || cur.nativeInputEvidence != expectedEvidence) {
+                if (updated == null) {
+                    updated = ArrayList(previous.size)
+                    for (j in 0 until index) updated.add(previous[j])
+                }
+                updated.add(cur.copy(delivery = expectedDelivery, nativeInputEvidence = expectedEvidence))
+            } else {
+                updated?.add(cur)
+            }
+        }
+        return updated ?: previous
+    }
+    private fun projectMessageDelta(snapshot: JSONObject, previous: List<ConversationItem>): List<ConversationItem> {
+        val removeIds = snapshot.strings("removeRowIds").toSet()
+        val upserts = snapshot.rows("upsertRows")
+        if (removeIds.isEmpty() && upserts.isEmpty()) return reconcileUserReceipts(previous, snapshot)
+        if (removeIds.isEmpty() && upserts.size == 1 && previous.isNotEmpty()) {
+            val fresh = upserts[0].conversationItem(snapshot)
+            val lastIdx = previous.lastIndex
+            if (previous[lastIdx].id == fresh.id) {
+                val base = reconcileUserReceipts(previous, snapshot)
+                val prevLast = base[lastIdx]
+                if (prevLast == fresh) return base
+                val next = ArrayList<ConversationItem>(base.size)
+                for (i in 0 until lastIdx) next.add(base[i])
+                next.add(fresh)
+                return next
+            }
+        }
+        val base = reconcileUserReceipts(previous, snapshot)
+        val upsertItems = LinkedHashMap<String, ConversationItem>(upserts.size)
+        for (row in upserts) {
+            val item = row.conversationItem(snapshot)
+            upsertItems[item.id] = item
+        }
+        val next = ArrayList<ConversationItem>(base.size + upsertItems.size)
+        var same = removeIds.isEmpty()
+        for (cur in base) {
+            if (cur.id in removeIds) {
+                same = false
+                continue
+            }
+            val replacement = upsertItems.remove(cur.id)
+            if (replacement != null) {
+                val chosen = if (cur == replacement) cur else replacement
+                if (chosen !== cur) same = false
+                next.add(chosen)
+            } else {
+                next.add(cur)
+            }
+        }
+        if (upsertItems.isNotEmpty()) {
+            same = false
+            next.addAll(upsertItems.values)
+        }
+        return if (same && next.size == base.size) base else next
+    }
     private fun projectMessages(rows: List<JSONObject>, snapshot: JSONObject, previous: List<ConversationItem>): List<ConversationItem> {
         if (rows.isEmpty()) return if (previous.isEmpty()) previous else emptyList()
         var prevById: Map<String, ConversationItem>? = null
@@ -81,7 +170,8 @@ object NativeCliProjection {
             else (prevById ?: previous.associateBy { it.id }.also { prevById = it })[id]
             val fresh = SubAgentState(id, row.optString("name"), row.optString("role"),
                 row.optString("turnId"), row.optString("itemId"), row.optString("task"), row.optString("status", "unknown"), row.optString("detail"), row.optString("nativeStatus"),
-                messages = projectMessages(row.rows("messages"), snapshot, prev?.messages.orEmpty()), model = row.stringOrNull("model").orEmpty())
+                messages = projectMessages(row.rows("messages"), snapshot, prev?.messages.orEmpty()), model = row.stringOrNull("model").orEmpty(),
+                messageCount = row.optInt("messageCount", 0), messagesRevision = row.optLong("messagesRevision", 0L))
             val state = if (prev != null && prev == fresh) prev else fresh
             if (state !== positional) same = false
             next.add(state)
@@ -142,7 +232,7 @@ object NativeCliProjection {
             planMode = s.optBoolean("planMode"),
             skipPermissionsActive = s.optBoolean("skipPermissionsActive"),
             metrics = s.rows("metrics").map { Metric(it.getString("label"), it.getString("value")) },
-            messages = projectMessages(s.rows("messages"), s, previous.messages),
+            messages = if (s.optString("deltaMode") == "delta") projectMessageDelta(s, previous.messages) else projectMessages(s.rows("messages"), s, previous.messages),
             subAgents = projectSubAgents(s.rows("subAgents"), s, previous.subAgents),
             taskPlan = projectTaskPlan(s.optJSONObject("taskPlan"), previous.taskPlan),
             queue = (s.rows("queue") + s.rows("hostQueue")).map { QueueEntry(it.getString("id"), stripPiImageHints(s.optString("cli"), it.getString("text")), it.optString("status", tr("待发", "Queued")),

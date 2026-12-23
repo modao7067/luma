@@ -7,7 +7,7 @@ object CliCatalog {
     val visibleIds: List<String> = ids.filterNot { it in temporarilyDisabled }
     val visibleSortedIds: List<String> = sortedIds.filterNot { it in temporarilyDisabled }
     val bridged = ids.filterNot { it == "Codex" || it == "OpenCode" }.toSet()
-    val nativeProtocols = mapOf("CodeBuddy Code" to listOf("codebuddy-http-acp"), "Antigravity" to listOf("antigravity-agy-acp", "antigravity-cli-stream-json", "antigravity-acp"),
+    val nativeProtocols = mapOf("CodeBuddy Code" to listOf("codebuddy-http-acp"), "Antigravity" to listOf("antigravity-native", "antigravity-agy-acp", "antigravity-cli-stream-json", "antigravity-acp"),
         "Claude Code" to listOf("claude-stream-json", "claude-tui-pty-v1"),
         "Kimi Code" to listOf("kimi-web-v1", "kimi-acp"),
         "pi" to listOf("pi-rpc", "pi-native-sdk-v1"),

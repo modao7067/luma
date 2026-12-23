@@ -98,6 +98,7 @@ class SessionController internal constructor(
     private var cliMaintenanceJob: Job? = null
     private class ChildObservation(val parentId: String, val childId: String, val epoch: Int, var detail: SubAgentDetailView) {
         var history: CodexSubAgentHistory? = null
+        var nativeSubRev: Long = -1L
         var job: Job? = null
         var started = false
         val signals = Channel<Unit>(Channel.CONFLATED)
@@ -1925,27 +1926,45 @@ class SessionController internal constructor(
             childObservation = observation
         }
         if (agent != null && agent != observation.detail.agent) observation.signals.trySend(Unit)
-        val streamedChild = agent != null && ((parent.record.cli == "Antigravity" &&
-            parent.record.nativeProtocol in setOf("antigravity-cli-stream-json", "antigravity-agy-acp")) ||
+        val nativeOnDemand = agent != null && parent.nativeCli?.supportsSubagentDetail == true
+        val streamedChild = agent != null && !nativeOnDemand && ((parent.record.cli == "Antigravity" &&
+            parent.record.nativeProtocol in setOf("antigravity-native", "antigravity-cli-stream-json", "antigravity-agy-acp")) ||
             parent.record.cli in setOf("Claude Code", "DeepSeek Harness", "Grok Build", "Kimi Code"))
         observation.detail = if (streamedChild) NativeCliProjection.streamedSubAgentDetail(agent, observation.detail, parent.models)
             else observation.detail.copy(agent = agent ?: observation.detail.agent,
                 loading = if (!parent.view.connected) parent.view.loading else if (agent == null) true else observation.detail.loading)
-        if (!streamedChild && foreground && !observation.started && agent != null && parent.view.connected && !parent.view.loading && !parent.hydrating && parent.record.cli in setOf("Codex", "OpenCode")) startSubAgentRead(parent, observation)
+        if (!streamedChild && foreground && !observation.started && agent != null && parent.view.connected && !parent.view.loading && !parent.hydrating &&
+            (parent.record.cli in setOf("Codex", "OpenCode") || nativeOnDemand)
+        ) startSubAgentRead(parent, observation)
         return observation.detail
     }
     private fun startSubAgentRead(parent: Live, observation: ChildObservation) {
+        val nativeOnDemand = parent.nativeCli?.supportsSubagentDetail == true
         val rpc = parent.rpc
-        if (parent.record.cli == "Codex" && rpc == null) return
-        if (parent.record.cli == "OpenCode" && parent.openCode == null) return
+        if (!nativeOnDemand && parent.record.cli == "Codex" && rpc == null) return
+        if (!nativeOnDemand && parent.record.cli == "OpenCode" && parent.openCode == null) return
+        if (nativeOnDemand && parent.nativeCli == null) return
         observation.started = true
         observation.detail = observation.detail.copy(loading = true)
-        if (parent.record.cli == "Codex" && observation.history == null) observation.history = CodexSubAgentHistory(checkNotNull(parent.record.threadId), observation.childId, rpc!!::request)
+        if (!nativeOnDemand && parent.record.cli == "Codex" && observation.history == null) observation.history = CodexSubAgentHistory(checkNotNull(parent.record.threadId), observation.childId, rpc!!::request)
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var retryBackoffMs = 1_000L
             try {
                 while (foreground && ownsChildObservation(observation, parent) && parent.view.connected) {
+                    var failed = false
                     try {
-                        val detail = if (parent.record.cli == "OpenCode") parent.openCode!!.readSubAgent(observation.childId) else {
+                        val detail = if (nativeOnDemand) {
+                            val resp = parent.nativeCli!!.readSubAgent(observation.childId, observation.nativeSubRev.takeIf { it >= 0L })
+                            if (!foreground || !ownsChildObservation(observation, parent)) return@launch
+                            if (resp.optBoolean("unchanged")) {
+                                observation.detail.copy(loading = false)
+                            } else {
+                                observation.nativeSubRev = resp.optLong("revision", observation.nativeSubRev)
+                                val liveAgent = parent.view.subAgents.firstOrNull { it.id == observation.childId } ?: observation.detail.agent
+                                val projected = NativeCliProjection.projectSubAgentDetail(resp, liveAgent, observation.detail, parent.models)
+                                projected.copy(messages = projected.messages.map { item -> item.copy(media = item.media.map { it.copy(sessionId = parent.record.id) }) })
+                            }
+                        } else if (parent.record.cli == "OpenCode") parent.openCode!!.readSubAgent(observation.childId) else {
                             val snapshot = observation.history!!.refresh()
                             if (!foreground || !ownsChildObservation(observation, parent)) return@launch
                             if (!parent.subAgents.metadata(snapshot.thread)) {
@@ -1960,24 +1979,31 @@ class SessionController internal constructor(
                                 parent.models.firstOrNull { it.id == snapshot.model }?.label ?: snapshot.model, snapshot.effort, cwd = snapshot.thread.optString("cwd", parent.record.cwd))
                         }
                         if (!foreground || !ownsChildObservation(observation, parent)) return@launch
+                        retryBackoffMs = 1_000L
                         observation.detail = detail.copy(loading = false)
                         publish(parent.record.id)
                     } catch (failure: CancellationException) { throw failure }
                     catch (failure: Exception) {
+                        failed = true
                         if (ownsChildObservation(observation, parent)) {
                             observation.detail = observation.detail.copy(loading = false)
                             parent.view = parent.view.copy(error = tr("子代理读取失败：${CodexCapabilities.redact(failure.message ?: "未知错误")}", "Failed to load sub-agent: ${CodexCapabilities.redact(failure.message ?: "unknown error")}"))
                             publish(parent.record.id)
                         }
-                        return@launch
+                        if (!nativeOnDemand) return@launch
                     }
-                    if (observation.detail.agent.status in setOf("succeeded", "failed", "cancelled", "closed")) observation.signals.receive()
-                    else withTimeoutOrNull(3_000) { observation.signals.receive() }
-                    delay(150)
-
+                    if (failed) {
+                        withTimeoutOrNull(retryBackoffMs) { observation.signals.receive() }
+                        retryBackoffMs = (retryBackoffMs * 2L).coerceAtMost(5_000L)
+                    } else if (observation.detail.agent.status in setOf("succeeded", "failed", "cancelled", "closed", "completed", "aborted")) {
+                        observation.signals.receive()
+                    } else {
+                        withTimeoutOrNull(if (nativeOnDemand) 350L else 3_000L) { observation.signals.receive() }
+                    }
+                    delay(if (nativeOnDemand) 80L else 150L)
                 }
             } finally {
-                if (ownsChildObservation(observation, parent) && !parent.view.connected) observation.started = false
+                if (ownsChildObservation(observation, parent)) observation.started = false
             }
         }
         observation.job = job; job.start()
@@ -2208,7 +2234,7 @@ class SessionController internal constructor(
         return candidate?.view?.preset?.trim().orEmpty()
     }
     private fun rememberNativePermission(record: SessionRecord, permission: String) {
-        if (record.cli != "Antigravity" || record.nativeProtocol != "antigravity-agy-acp") return
+        if (record.cli != "Antigravity" || (record.nativeProtocol != null && record.nativeProtocol !in setOf("antigravity-native", "antigravity-agy-acp"))) return
         val normalized = permission.trim()
         if (normalized.isEmpty() || normalized == "plan") return
         preferences.edit().putString(AGY_PERMISSION_PREF, normalized).apply()
@@ -2220,10 +2246,10 @@ class SessionController internal constructor(
         }
         val candidate = fallbackSession?.takeIf {
             it.record.cli == "Antigravity" &&
-                it.record.nativeProtocol == "antigravity-agy-acp" &&
+                (it.record.nativeProtocol == null || it.record.nativeProtocol in setOf("antigravity-native", "antigravity-agy-acp")) &&
                 it.view.connected
         } ?: sessions.values
-            .filter { it.record.cli == "Antigravity" && it.record.nativeProtocol == "antigravity-agy-acp" && it.view.connected }
+            .filter { it.record.cli == "Antigravity" && (it.record.nativeProtocol == null || it.record.nativeProtocol in setOf("antigravity-native", "antigravity-agy-acp")) && it.view.connected }
             .maxByOrNull { it.record.lastActiveAt }
         return candidate?.view?.permission?.trim()?.takeIf { it.isNotEmpty() && it != "plan" }.orEmpty()
     }
@@ -4069,7 +4095,7 @@ class SessionController internal constructor(
             s.record.needsName = s.record.externalSocket == null
             s.rolloutPath = null
             s.connectTargetCwd = rebind.targetCwd
-            if (oldCli == "Antigravity" && s.record.nativeProtocol == "antigravity-agy-acp" && rebind.permission.isNotBlank() && rebind.permission != "plan") {
+            if (oldCli == "Antigravity" && (s.record.nativeProtocol == null || s.record.nativeProtocol in setOf("antigravity-native", "antigravity-agy-acp")) && rebind.permission.isNotBlank() && rebind.permission != "plan") {
                 s.record.initialPermission = rebind.permission
             }
             if (oldCli == "DeepSeek Harness" && rebind.preset.isNotBlank()) {

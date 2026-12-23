@@ -80,6 +80,8 @@ class CliBridgePerfTests(unittest.TestCase):
             "luma_cli.claude",
             "luma_cli.claude_pty",
             "luma_cli.antigravity",
+            "luma_cli.antigravity_native",
+            "luma_cli.antigravity_native_transport",
             "luma_cli.antigravity_agy_acp",
             "luma_cli.antigravity_cli",
             "luma_cli.qoder",
@@ -450,6 +452,8 @@ for raw in sys.stdin:
 
             env_patch = {
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HOME": str(root),
+                "GEMINI_HOME": str(root / ".gemini"),
                 "LUMA_TEST_AGY_STORE": str(store),
                 "LUMA_TEST_AGY_AUTH_DELAY": "0.50",
                 "LUMA_AGY_STANDBY_TTL_SEC": "60",

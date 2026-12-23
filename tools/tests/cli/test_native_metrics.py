@@ -244,7 +244,7 @@ class MetricsTest(unittest.TestCase):
                 sess_no_db.apply_usage({'input': 2000, 'cacheRead': 8000, 'output': 500, 'size': 1048576})
                 self.assertEqual(
                     [r for r in sess_no_db.data['metrics'] if r['label'] == ctx],
-                    [row(ctx, '10000 / 256000 · 3.9%')],
+                    [row(ctx, '10000 / 512000 · 2.0%')],
                 )
                 self.assertIn(row(turn_hit, '8000 / 10000 · 80.0%'), sess_no_db.data['metrics'])
                 self.assertTrue(any('USD' in r['label'] for r in sess_no_db.data['metrics']))

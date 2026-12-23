@@ -28,9 +28,9 @@ internal object ManagedSessionPolicy {
         io.github.modao7067.luma.gui.runtime.ExternalCodexPolicy.validateAttachment(cli, environment, threadId, externalSocket)
         val nativeTitle = title.isBlank()
         if (nativeProtocol != null) require(nativeProtocol in CliCatalog.nativeProtocols[cli].orEmpty()) { tr("此 CLI 未提供该原生协议", "This CLI does not support that native protocol") }
-        val protocol = nativeProtocol ?: "antigravity-agy-acp".takeIf { cli == "Antigravity" && threadId == null }
+        val protocol = nativeProtocol
         val normalizedPermission = initialPermission.trim().takeIf {
-            threadId == null && cli == "Antigravity" && protocol == "antigravity-agy-acp" && it.isNotEmpty() && it != "plan"
+            threadId == null && cli == "Antigravity" && (protocol == null || protocol in setOf("antigravity-native", "antigravity-agy-acp")) && it.isNotEmpty() && it != "plan"
         }.orEmpty()
         val normalizedPreset = initialPreset.trim().takeIf {
             threadId == null && cli == "DeepSeek Harness" && it.isNotEmpty()

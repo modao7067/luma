@@ -16,6 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps/gui/app/src/main/assets/cli_bridge"))
 from luma_cli.antigravity import AntigravitySession
 from luma_cli.antigravity_agy_acp import AntigravityAgyAcpSession, AGY_ACP_PROTOCOL
+from luma_cli.antigravity_native_transport import AGY_NATIVE_PROTOCOL
 from luma_cli.antigravity_cli import AntigravityCliSession, PROTOCOL as STREAM_JSON_PROTOCOL, project_child_transcript
 from luma_cli.base import parse_ts_ms
 from luma_cli.claude import ClaudeSession
@@ -649,7 +650,7 @@ class AntigravityAgyAcpTests(unittest.TestCase):
         self.fail("Condition did not settle in time")
 
     def test_protocol_catalog_and_default_routing_preserve_legacy_protocols(self):
-        self.assertEqual(NATIVE_PROTOCOLS["Antigravity"], [AGY_ACP_PROTOCOL, STREAM_JSON_PROTOCOL, "antigravity-acp"])
+        self.assertEqual(NATIVE_PROTOCOLS["Antigravity"], [AGY_NATIVE_PROTOCOL, AGY_ACP_PROTOCOL, STREAM_JSON_PROTOCOL, "antigravity-acp"])
         state_dir = self.root / "state"
         state_dir.mkdir()
         (state_dir / "legacy.json").write_text(json.dumps({"cli": "Antigravity", "cwd": str(self.root), "nativeId": "old-acp"}))
@@ -894,7 +895,7 @@ class AntigravityAgyAcpTests(unittest.TestCase):
                     "q2_other": "Mango",
                 },
             })
-            self.assertEqual([m for m in s.data["metrics"] if m["label"] == tr("上下文", "Context")], [{"label": tr("上下文", "Context"), "value": "1500 / 256000 · 0.6%"}])
+            self.assertEqual([m for m in s.data["metrics"] if m["label"] == tr("上下文", "Context")], [{"label": tr("上下文", "Context"), "value": "1500 / 512000 · 0.3%"}])
             self.assertIn({"label": tr("本回合 · 输入缓存命中", "This turn · input cache hit"), "value": "300 / 1500 · 20.0%"}, s.data["metrics"])
             self.assertIn({"label": tr("CLI 累计估算 · USD", "CLI estimated cost · USD"), "value": "0.00363"}, s.data["metrics"])
 

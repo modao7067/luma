@@ -55,17 +55,25 @@
     "bytes": 104946,
     "sha256": "8ae23ffb180f65ca263d7b3fd0943828488726bf06c37ebd49ffd65f6865bb14"
   },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native.py": {
+    "bytes": 116029,
+    "sha256": "92c25940602e35f8bca495db5da0d9a8b8fe1cb739a71af516e79231367fa7d7"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native_transport.py": {
+    "bytes": 31483,
+    "sha256": "9e9ba8f982e67b986d99eefed745b956d710a51adc401bf31625a6bfc546405e"
+  },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/balances.py": {
     "bytes": 9247,
     "sha256": "9eb67e85156d5b24e66f31ecbc96da081fc6be50dbf3588cca65acb98fd87eda"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/base.py": {
-    "bytes": 60942,
-    "sha256": "d0ecec5c2260374f8cff23fe6623a3480ee8ca6945529ad00f442318e65016b2"
+    "bytes": 69950,
+    "sha256": "95fc4e88cb07298cc660321be275efb788bd68f6b96cd881ba3657297e1d579e"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude.py": {
-    "bytes": 76600,
-    "sha256": "66f5ae671d8c230becb4deda65edff99b9294c13e2f1e1e9e5c5ef56155c80b4"
+    "bytes": 76740,
+    "sha256": "c6fb6175cd724b6b904e1eea84b4e44ec4c34c7117ccd63d64b33353855bba07"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude_history.py": {
     "bytes": 12060,
@@ -116,8 +124,8 @@
     "sha256": "023872755df8ca814f5d77cc41a9218517427b6701cff89471486b29148bfa5c"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web.py": {
-    "bytes": 58637,
-    "sha256": "baacfb433c2b3158dc5639f5593f7cc4b24e4bd867ad0c1b3fb54e7381d23e43"
+    "bytes": 58644,
+    "sha256": "2c95d9795013928ae4939923203c694e16a5f4663689a1e0c39cdc94ff0b6f67"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web_transport.py": {
     "bytes": 25174,
@@ -128,20 +136,20 @@
     "sha256": "ee50414bb436723213140064482fc9cd27dab08ff0673ca9b9d5e6fc72b60d12"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/metrics.py": {
-    "bytes": 40782,
-    "sha256": "7a54503d292e7f765e23bcae5867e6ad78e332e05cf38b1bb29e0d7e9bac8c4b"
+    "bytes": 41095,
+    "sha256": "7728e58a8ef43d5decafcba336015483a206c043098e24ae616afd2875f6259a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/model_pricing.json": {
-    "bytes": 6351,
-    "sha256": "60835acae17150d1133d0e2280803d47c0a3c4d387e99706e6c8c4020cf2ba12"
+    "bytes": 6396,
+    "sha256": "8897b72158a25d6faf7fda4cd10464879123c5997b9eb9195072efe52449c6bd"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/native_owner.py": {
     "bytes": 49540,
     "sha256": "267b68748da9e053125488fc972fdfcd14dcb241832a9e22db59c48832cd0268"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi.py": {
-    "bytes": 40933,
-    "sha256": "d921b70eb07371b9c6fa3e51df065502dc2495a397bf1aa9bf96a1a84acfdc11"
+    "bytes": 40940,
+    "sha256": "960b20d1d7d53ed0ab2b8dd9d46a48fdd7d08555b3d5367506f3ff28fb15700d"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi_native.py": {
     "bytes": 13099,
@@ -156,8 +164,8 @@
     "sha256": "6e9b27a80792f7080f8beeb0f41d0305aab5837a7b50a8ae067f22a237fca261"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/server.py": {
-    "bytes": 64173,
-    "sha256": "94ad9a529e346468f15be403dde066784a5cdc437ff7bd26e2be0c9bd78b9ede"
+    "bytes": 73131,
+    "sha256": "16c8ce7b2c91b5657d4115a0603dc5bb293fee659e18ae2ad3998ae6286ccc10"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/task_plan.py": {
     "bytes": 9652,
@@ -229,11 +237,11 @@
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/__init__.py": {
     "bytes": 52,
-    "sha256": "534d0f6e476c072abc874b59e84f3ade005e66329658478cc55b44885dfd50ce"
+    "sha256": "f0ff3aee1626cc0d70bd40265b52e405da7a203bd6629ac0a9fcd83fd629d45b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/antigravity.py": {
-    "bytes": 24825,
-    "sha256": "4acc08ce75abfc8571a7b471750a4bf362f85448598b630c1778f138565ce123"
+    "bytes": 24964,
+    "sha256": "184aa44a127c01087e27ce89f91620f3f1e84b560516f5c9d6902357374f947e"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/scanners/claude.py": {
     "bytes": 3206,

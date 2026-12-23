@@ -71,6 +71,10 @@ AGY_MODEL_ENUM: dict[int, str] = {
     1532: "gemini-4-neon",
     1535: "gemini-4-neon",
     1537: "gemini-4-neon",
+    1556: "gemini-helium",
+    1557: "gemini-helium",
+    1558: "gemini-helium",
+    1559: "gemini-helium",
     1667: "gemini-4-carbon",
     1669: "gemini-4-hydrogen",
     2006: "gemini-2.5-pro",
@@ -209,6 +213,7 @@ _AGY_ORCHESTRATOR_SHORT_MODELS = {
     "neon": "gemini-4-neon",
     "carbon": "gemini-4-carbon",
     "argon": "gemini-4-argon",
+    "helium": "gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
 }
 

@@ -394,7 +394,8 @@ class ClaudeProjectionMixin:
         chain = _build_conversation_chain(entries)
         notify_watch = False
         with self.lock:
-            prev_rows = dict(self.rows)
+            prev_rows_obj = self.rows
+            prev_rows = dict(prev_rows_obj)
             self.rows = {}
             self._suppress_row_seq = True
             try:
@@ -453,15 +454,17 @@ class ClaudeProjectionMixin:
                             )
                         )
                 self.publish_usage()
-                staged = self.rows
+                staged = dict(self.rows)
                 rows_changed = list(staged.keys()) != list(prev_rows.keys()) or not _same_json(staged, prev_rows)
+                self.rows = prev_rows_obj
                 if rows_changed:
+                    self.replace_rows(staged)
                     if not self.data.get("running") or self.data.get("requests"):
                         notify_watch = True
                     self.touch()
                     self.seq += 1
             except Exception:
-                self.rows = prev_rows
+                self.rows = prev_rows_obj
                 raise
             finally:
                 self._suppress_row_seq = False
