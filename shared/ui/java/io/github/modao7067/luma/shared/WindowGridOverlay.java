@@ -14,6 +14,7 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
@@ -26,6 +27,7 @@ import android.widget.TextView;
 import com.termux.terminal.TerminalSession;
 import com.termux.view.LumaHapticsPrefs;
 import com.termux.view.TerminalLiveThumbnailView;
+import com.termux.view.TerminalView;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -178,6 +180,7 @@ final class WindowGridOverlay extends FrameLayout {
         closing = false;
         blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         blurTarget.clearFocus();
+        setTerminalHdrSuppressed(blurTarget, true);
         setVisibility(View.VISIBLE);
         bringToFront();
         requestFocus();
@@ -200,6 +203,7 @@ final class WindowGridOverlay extends FrameLayout {
             closing = false;
             clearBlur();
             blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            setTerminalHdrSuppressed(blurTarget, false);
             gridRows.setScaleX(1f);
             gridRows.setScaleY(1f);
             setVisibility(View.GONE);
@@ -215,6 +219,7 @@ final class WindowGridOverlay extends FrameLayout {
         closing = false;
         clearBlur();
         blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        setTerminalHdrSuppressed(blurTarget, false);
         setAlpha(0f);
         setVisibility(View.GONE);
         releaseTiles();
@@ -223,8 +228,28 @@ final class WindowGridOverlay extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         if (animator != null) { animator.cancel(); animator = null; }
+        open = false;
+        closing = false;
         clearBlur();
+        blurTarget.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        setTerminalHdrSuppressed(blurTarget, false);
+        releaseTiles();
         super.onDetachedFromWindow();
+    }
+
+    private static void setTerminalHdrSuppressed(View view, boolean suppressed) {
+        if (view instanceof TerminalView) {
+            TerminalView tv = (TerminalView) view;
+            tv.setHdrSuppressed(suppressed);
+            if (suppressed) tv.releaseHdrNow();
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0, n = group.getChildCount(); i < n; i++) {
+                setTerminalHdrSuppressed(group.getChildAt(i), suppressed);
+            }
+        }
     }
 
     private void clearBlur() {
@@ -234,7 +259,7 @@ final class WindowGridOverlay extends FrameLayout {
 
     private void applyBlurFraction(float fraction, float maxBlurPx) {
         int step = Math.max(0, Math.min(BLUR_STEPS, Math.round(fraction * BLUR_STEPS)));
-        if (step == 0) {
+        if (step == 0 || !Float.isFinite(maxBlurPx) || maxBlurPx < 0.01f) {
             if (lastBlurStep != 0) clearBlur();
             return;
         }
@@ -246,7 +271,7 @@ final class WindowGridOverlay extends FrameLayout {
         lastBlurStep = step;
         RenderEffect effect = blurSteps[step];
         if (effect == null) {
-            float r = (maxBlurPx * step) / BLUR_STEPS;
+            float r = Math.max(0.01f, (maxBlurPx * step) / BLUR_STEPS);
             effect = RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP);
             blurSteps[step] = effect;
         }

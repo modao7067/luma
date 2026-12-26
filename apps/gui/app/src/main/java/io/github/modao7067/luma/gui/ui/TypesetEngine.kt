@@ -5,10 +5,11 @@ import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
-internal enum class TypesetMode {
-    JUSTIFY,
-    BALANCED_LEFT,
-    STREAMING,
+internal enum class TypesetMode(val streaming: Boolean) {
+    JUSTIFY(false),
+    BALANCED_LEFT(false),
+    STREAMING(true),
+    STREAMING_LEFT(true),
 }
 
 internal enum class TypesetSpanKind {
@@ -131,6 +132,11 @@ internal object TypesetEngine {
     private const val MAX_HZ_EXPAND = 1.022f
     private const val MIN_HZ_SHRINK = 0.980f
     private const val KP_LOOSE_TOLERANCE = 1.65f
+    private const val PROGRESSIVE_SHRINK_LIMIT = 0.9f
+    private const val PROGRESSIVE_STRETCH_BADNESS = 60f
+    private const val PROGRESSIVE_RAGGED_BADNESS = 400f
+    private const val CODE_BREAK_PENALTY_SCALE = 2.5f
+    private const val ORPHAN_LINE_EM = 2.2f
 
     private const val TIER_PUNCT = 0
     private const val TIER_CJK_LATIN = 1
@@ -208,13 +214,16 @@ internal object TypesetEngine {
         val totalDemerits: Double,
         val flagged: Boolean,
         val previous: ActiveNode?,
-        val ratio: Float,
     )
 
     private data class BreakChain(
         val indices: IntArray,
-        val maxNonFinalAbsRatio: Float,
         val hadOverfull: Boolean,
+    )
+
+    private data class ChainFit(
+        val looseLines: Int,
+        val orphanLastLine: Boolean,
     )
 
     fun layout(
@@ -261,7 +270,7 @@ internal object TypesetEngine {
         }
 
         val normalizedRuns = normalizeRuns(text.length, runs)
-        val keepLineCount = if (mode == TypesetMode.STREAMING && safeMaxWidth.isFinite() && previousLayout != null && previousRuns != null) {
+        val keepLineCount = if (mode.streaming && safeMaxWidth.isFinite() && previousLayout != null && previousRuns != null) {
             findStreamingPrefixKeepCount(text, normalizedRuns, safeMaxWidth, previousLayout, previousRuns)
         } else {
             0
@@ -293,6 +302,7 @@ internal object TypesetEngine {
                 lineMinIntr.add(previousLayout.linePrefixMinIntrinsic[k])
                 lineCompletedMaxIntr.add(previousLayout.lineCompletedParagraphMaxIntrinsic[k])
                 maxLineRight = max(maxLineRight, ln.right)
+                if (ln.justified) anyJustified = true
             }
             currentTop = kept[keepLineCount - 1].bottom
             System.arraycopy(previousLayout.charLine, 0, charLine, 0, splitChar)
@@ -354,7 +364,10 @@ internal object TypesetEngine {
                 continue
             }
 
-            val built = buildItems(
+            val justifiable = (mode == TypesetMode.JUSTIFY || mode == TypesetMode.STREAMING) &&
+                safeMaxWidth.isFinite() &&
+                safeMaxWidth >= emWidth * 10.5f
+            fun buildSegment(allowHyphenation: Boolean) = buildItems(
                 text = text,
                 segStart = segStart,
                 segEnd = segEnd,
@@ -362,45 +375,38 @@ internal object TypesetEngine {
                 measurer = measurer,
                 maxWidthPx = safeMaxWidth,
                 emWidth = emWidth,
-                allowHyphenation = mode != TypesetMode.STREAMING,
+                allowHyphenation = allowHyphenation,
             )
+            var built = buildSegment(allowHyphenation = false)
+            var breakChain = when {
+                justifiable -> solveProgressive(built.items, safeMaxWidth)
+                mode == TypesetMode.BALANCED_LEFT && safeMaxWidth.isFinite() -> solveBalancedLeft(built.items, safeMaxWidth, emWidth)
+                else -> solveGreedy(built.items, safeMaxWidth)
+            }
+            if (justifiable && mode == TypesetMode.JUSTIFY && breakChain.indices.size > 2) {
+                val fit = evaluateChain(built.items, breakChain.indices, safeMaxWidth, emWidth)
+                if (fit.looseLines > 0 || fit.orphanLastLine) {
+                    val hyphenated = buildSegment(allowHyphenation = true)
+                    val optimal = solveKnuthPlassMultiPass(hyphenated.items, safeMaxWidth, emWidth)
+                    if (!optimal.hadOverfull) {
+                        val optimalFit = evaluateChain(hyphenated.items, optimal.indices, safeMaxWidth, emWidth)
+                        val fewerLooseLines = optimalFit.looseLines < fit.looseLines
+                        val resolvesOrphan = optimalFit.looseLines == fit.looseLines &&
+                            fit.orphanLastLine && !optimalFit.orphanLastLine
+                        if (fewerLooseLines || resolvesOrphan) {
+                            built = hyphenated
+                            breakChain = optimal
+                        }
+                    }
+                }
+            }
             val items = built.items
             val segBaseMinIntrinsic = minIntrinsic
             val fullParaNaturalWidth = segPrefixNatWidth + built.totalNaturalWidth
             minIntrinsic = max(minIntrinsic, built.minWordWidth)
             maxIntrinsic = max(maxIntrinsic, fullParaNaturalWidth)
 
-            val unbounded = !safeMaxWidth.isFinite()
-            val codeDense = built.visibleChars > 0 && (built.codeChars.toFloat() / built.visibleChars.toFloat()) >= 0.52f
-            val tooNarrowForJustify = safeMaxWidth < emWidth * 10.5f
-
-            val effectiveMode = when {
-                unbounded -> TypesetMode.STREAMING
-                mode == TypesetMode.STREAMING -> TypesetMode.STREAMING
-                mode == TypesetMode.BALANCED_LEFT -> TypesetMode.BALANCED_LEFT
-                codeDense || tooNarrowForJustify -> TypesetMode.BALANCED_LEFT
-                else -> TypesetMode.JUSTIFY
-            }
-
-            val breakChain = when (effectiveMode) {
-                TypesetMode.STREAMING -> solveGreedy(items, safeMaxWidth)
-                TypesetMode.BALANCED_LEFT -> solveBalancedLeft(items, safeMaxWidth, emWidth)
-                TypesetMode.JUSTIFY -> solveKnuthPlassMultiPass(items, safeMaxWidth, emWidth)
-            }
-
-            val allowJustifyThisSeg = effectiveMode == TypesetMode.JUSTIFY &&
-                !breakChain.hadOverfull &&
-                breakChain.maxNonFinalAbsRatio <= 2.75f
-
-            val finalBreakChain = if (effectiveMode == TypesetMode.JUSTIFY && !allowJustifyThisSeg) {
-                solveBalancedLeft(items, safeMaxWidth, emWidth)
-            } else {
-                breakChain
-            }
-
-            if (allowJustifyThisSeg) anyJustified = true
-
-            val breaks = finalBreakChain.indices
+            val breaks = breakChain.indices
             var prevBreak = 0
             var itemCursor = 0
             var runningParaNatWidth = 0f
@@ -418,7 +424,7 @@ internal object TypesetEngine {
                     isLastLine = isLastLineOfSeg,
                     lineIndex = lineIdx,
                     targetWidth = safeMaxWidth,
-                    justify = allowJustifyThisSeg && !isLastLineOfSeg,
+                    justify = justifiable && !isLastLineOfSeg,
                     top = currentTop,
                     baseMetrics = lineMetrics,
                     segStart = segStart,
@@ -432,6 +438,7 @@ internal object TypesetEngine {
                     advanceScratch = advanceScratch,
                 )
                 allLines.add(builtLine)
+                if (builtLine.justified) anyJustified = true
                 var nextContentStart = if (isLastLineOfSeg) items.size else endBreak + 1
                 if (!isLastLineOfSeg) {
                     while (nextContentStart < items.size && items[nextContentStart] !is KpBox) {
@@ -535,7 +542,6 @@ internal object TypesetEngine {
         previousLayout: TypesetLayout,
         previousRuns: List<TypesetRunInput>,
     ): Int {
-        if (previousLayout.justifiedParagraph) return 0
         if (previousLayout.maxWidth != maxWidthPx) return 0
         val prevText = previousLayout.text
         if (text.length <= prevText.length || !text.startsWith(prevText)) return 0
@@ -667,8 +673,6 @@ internal object TypesetEngine {
         val items: List<KpItem>,
         val minWordWidth: Float,
         val totalNaturalWidth: Float,
-        val visibleChars: Int,
-        val codeChars: Int,
     )
 
     private fun buildItems(
@@ -689,8 +693,6 @@ internal object TypesetEngine {
         var pendingSpaceStyle = 0
         var minWordWidth = 0f
         var totalNaturalWidth = 0f
-        var visibleChars = 0
-        var codeChars = 0
 
         fun addBox(box: KpBox) {
             items.add(box)
@@ -891,7 +893,6 @@ internal object TypesetEngine {
                 )
                 emitBoundaryBefore(AtomClass.INLINE_OBJECT, box, run.styleId)
                 addBox(box)
-                visibleChars += (rEnd - rStart)
                 continue
             }
 
@@ -913,8 +914,6 @@ internal object TypesetEngine {
                     val tokStart = i
                     while (i < rEnd && text[i] != ' ' && text[i] != '\t') i++
                     val tokEnd = i
-                    codeChars += (tokEnd - tokStart)
-                    visibleChars += (tokEnd - tokStart)
                     val pieces = splitCodeToken(text, tokStart, tokEnd, run.styleId, measurer, maxWidthPx)
                     for (pIdx in pieces.indices) {
                         val segPiece = pieces[pIdx]
@@ -968,7 +967,6 @@ internal object TypesetEngine {
                     )
                     emitBoundaryBefore(AtomClass.INSEPARABLE, box, run.styleId)
                     addBox(box)
-                    visibleChars += 2
                     i = pairEnd
                     continue
                 }
@@ -981,7 +979,6 @@ internal object TypesetEngine {
                         i = nextGraphemeEnd(text, i, rEnd)
                     } while (i < rEnd && isLatinWordContinuation(text, i, rEnd))
                     val wEnd = i
-                    visibleChars += (wEnd - wStart)
                     emitLatinToken(
                         text = text,
                         start = wStart,
@@ -1017,7 +1014,6 @@ internal object TypesetEngine {
                 )
                 emitBoundaryBefore(cls, box, run.styleId)
                 addBox(box)
-                visibleChars += (gEnd - i)
                 i = gEnd
             }
         }
@@ -1035,8 +1031,6 @@ internal object TypesetEngine {
             items = items,
             minWordWidth = minWordWidth,
             totalNaturalWidth = totalNaturalWidth,
-            visibleChars = visibleChars,
-            codeChars = codeChars,
         )
     }
 
@@ -1230,7 +1224,7 @@ internal object TypesetEngine {
         emergencyStretch: Float,
     ): BreakChain? {
         val n = items.size
-        if (n == 0) return BreakChain(intArrayOf(0), 0f, false)
+        if (n == 0) return BreakChain(intArrayOf(0), false)
 
         val sumW = FloatArray(n + 1)
         val sumStretch = FloatArray(n + 1)
@@ -1262,7 +1256,7 @@ internal object TypesetEngine {
         }
 
         val active = ArrayList<ActiveNode>(16)
-        active.add(ActiveNode(index = 0, line = 0, fitnessClass = 1, totalDemerits = 0.0, flagged = false, previous = null, ratio = 0f))
+        active.add(ActiveNode(index = 0, line = 0, fitnessClass = 1, totalDemerits = 0.0, flagged = false, previous = null))
 
         val orphanThreshold = min(targetWidth * 0.24f, emWidth * 3.8f)
         var hadOverfull = false
@@ -1278,7 +1272,7 @@ internal object TypesetEngine {
 
             val isFinal = i == n - 1
             val isForced = item is KpPenalty && item.penalty <= -INF_PENALTY
-            val penaltyVal = if (item is KpPenalty) item.penalty else 0f
+            val penaltyVal = if (item is KpPenalty) proseBreakPenalty(items, i) else 0f
             val penaltyWidth = if (item is KpPenalty) item.width else 0f
             val flagged = item is KpPenalty && item.flagged
 
@@ -1331,7 +1325,6 @@ internal object TypesetEngine {
                                 totalDemerits = a.totalDemerits + 100_000_000.0 + overflow.toDouble() * 1000.0,
                                 flagged = flagged,
                                 previous = a,
-                                ratio = -1f,
                             )
                         }
                     }
@@ -1376,7 +1369,6 @@ internal object TypesetEngine {
                             totalDemerits = totalD,
                             flagged = flagged,
                             previous = a,
-                            ratio = clampedRatio,
                         )
                     }
                 }
@@ -1399,19 +1391,13 @@ internal object TypesetEngine {
         if (active.isEmpty()) return null
         val winner = active.minBy { it.totalDemerits }
         val chain = ArrayList<Int>(winner.line + 1)
-        var maxNonFinalRatio = 0f
         var cur: ActiveNode? = winner
-        var isLast = true
         while (cur != null) {
             chain.add(cur.index)
-            if (!isLast && cur.previous != null) {
-                maxNonFinalRatio = max(maxNonFinalRatio, abs(cur.ratio))
-            }
-            isLast = false
             cur = cur.previous
         }
         chain.reverse()
-        return BreakChain(chain.toIntArray(), maxNonFinalRatio, hadOverfull)
+        return BreakChain(chain.toIntArray(), hadOverfull)
     }
 
     private fun solveBalancedLeft(
@@ -1420,7 +1406,7 @@ internal object TypesetEngine {
         emWidth: Float,
     ): BreakChain {
         val n = items.size
-        if (n == 0) return BreakChain(intArrayOf(0), 0f, false)
+        if (n == 0) return BreakChain(intArrayOf(0), false)
 
         val sumW = FloatArray(n + 1)
         for (i in 0 until n) {
@@ -1437,7 +1423,7 @@ internal object TypesetEngine {
 
         val totalWidth = sumW[n]
         if (!targetWidth.isFinite() || totalWidth <= targetWidth) {
-            return BreakChain(intArrayOf(0, n - 1), 0f, false)
+            return BreakChain(intArrayOf(0, n - 1), false)
         }
 
         val estimatedLines = ceil(totalWidth / (targetWidth * 0.96f)).toInt().coerceAtLeast(2)
@@ -1530,13 +1516,136 @@ internal object TypesetEngine {
             cur = prev[cur]
         }
         out.reverse()
-        return BreakChain(out.toIntArray(), 0f, false)
+        return BreakChain(out.toIntArray(), false)
+    }
+
+    private fun proseBreakPenalty(items: List<KpItem>, index: Int): Float {
+        val penalty = (items[index] as? KpPenalty)?.penalty ?: return 0f
+        if (penalty <= 0f || penalty >= INF_PENALTY) return penalty
+        val before = items.getOrNull(index - 1) as? KpBox ?: return penalty
+        val after = items.getOrNull(index + 1) as? KpBox ?: return penalty
+        val insideCode = before.kind == TypesetSpanKind.CODE && after.kind == TypesetSpanKind.CODE
+        return if (insideCode) penalty * CODE_BREAK_PENALTY_SCALE else penalty
+    }
+
+    private fun lineStartTrim(box: KpBox): Float =
+        if (box.atomClass == AtomClass.CJK_OPEN && box.leftTrim > 0f) box.leftTrim * 0.72f else 0f
+
+    private fun solveProgressive(items: List<KpItem>, targetWidth: Float): BreakChain {
+        val n = items.size
+        val lastBoxIndex = items.indexOfLast { it is KpBox }
+        val breaks = ArrayList<Int>(8)
+        breaks.add(0)
+        var lineStart = 0
+        while (true) {
+            while (lineStart <= lastBoxIndex && items[lineStart] !is KpBox) lineStart++
+            if (lineStart > lastBoxIndex) {
+                if (breaks.last() != n - 1) breaks.add(n - 1)
+                break
+            }
+            var width = -lineStartTrim(items[lineStart] as KpBox)
+            var stretch = 0f
+            var shrink = 0f
+            var hang = 0f
+            var best = -1
+            var bestCost = Float.POSITIVE_INFINITY
+            var chosen = -1
+            var i = lineStart
+            while (chosen < 0) {
+                if (i > lastBoxIndex) {
+                    chosen = if (width <= targetWidth || best < 0) n - 1 else best
+                    break
+                }
+                val item = items[i]
+                val legal = when (item) {
+                    is KpGlue -> items[i - 1] is KpBox
+                    is KpPenalty -> item.penalty < INF_PENALTY && !item.isHyphen
+                    is KpBox -> false
+                }
+                if (legal) {
+                    val slack = targetWidth - (width - hang)
+                    if (slack < -shrink * PROGRESSIVE_SHRINK_LIMIT) {
+                        chosen = if (best >= 0) best else i
+                        break
+                    }
+                    val cost = progressiveBadness(slack, stretch, shrink, targetWidth) + proseBreakPenalty(items, i)
+                    if (cost <= bestCost) {
+                        bestCost = cost
+                        best = i
+                    }
+                }
+                when (item) {
+                    is KpBox -> {
+                        width += item.width
+                        hang = item.hangRight
+                    }
+                    is KpGlue -> {
+                        width += item.width
+                        stretch += item.stretch
+                        shrink += item.shrink
+                    }
+                    is KpPenalty -> Unit
+                }
+                i++
+            }
+            breaks.add(chosen)
+            if (chosen == n - 1) break
+            lineStart = chosen + 1
+        }
+        return BreakChain(breaks.toIntArray(), false)
+    }
+
+    private fun progressiveBadness(slack: Float, stretch: Float, shrink: Float, targetWidth: Float): Float {
+        if (slack < 0f) {
+            val ratio = if (shrink > 0.001f) -slack / shrink else 1f
+            return 100f * ratio * ratio * ratio
+        }
+        if (slack <= stretch * KP_LOOSE_TOLERANCE) {
+            val ratio = if (stretch > 0.001f) slack / stretch else 0f
+            return PROGRESSIVE_STRETCH_BADNESS * ratio * ratio * ratio
+        }
+        val justifiedLimit = PROGRESSIVE_STRETCH_BADNESS * KP_LOOSE_TOLERANCE * KP_LOOSE_TOLERANCE * KP_LOOSE_TOLERANCE
+        return justifiedLimit + slack / targetWidth * PROGRESSIVE_RAGGED_BADNESS
+    }
+
+    private fun evaluateChain(
+        items: List<KpItem>,
+        breaks: IntArray,
+        targetWidth: Float,
+        emWidth: Float,
+    ): ChainFit {
+        var looseLines = 0
+        var lastLineWidth = 0f
+        for (b in 1 until breaks.size) {
+            val end = breaks[b]
+            var i = if (b == 1) 0 else breaks[b - 1] + 1
+            while (i < end && items[i] !is KpBox) i++
+            var lastBox = end - 1
+            while (lastBox > i && items[lastBox] !is KpBox) lastBox--
+            val first = items.getOrNull(i) as? KpBox ?: continue
+            var width = -lineStartTrim(first)
+            var stretch = 0f
+            for (k in i..lastBox) {
+                val item = items[k]
+                if (item !is KpPenalty) width += item.width
+                if (item is KpGlue) stretch += item.stretch
+            }
+            if (b == breaks.lastIndex) {
+                lastLineWidth = width
+            } else {
+                val hyphenWidth = (items[end] as? KpPenalty)?.width ?: 0f
+                val hang = (items[lastBox] as? KpBox)?.hangRight ?: 0f
+                val slack = targetWidth - (width + hyphenWidth - hang)
+                if (slack > 0.25f && slack > stretch * KP_LOOSE_TOLERANCE) looseLines++
+            }
+        }
+        return ChainFit(looseLines, breaks.size > 2 && lastLineWidth < emWidth * ORPHAN_LINE_EM)
     }
 
     private fun solveGreedy(items: List<KpItem>, targetWidth: Float): BreakChain {
         val n = items.size
-        if (n == 0) return BreakChain(intArrayOf(0), 0f, false)
-        if (!targetWidth.isFinite()) return BreakChain(intArrayOf(0, n - 1), 0f, false)
+        if (n == 0) return BreakChain(intArrayOf(0), false)
+        if (!targetWidth.isFinite()) return BreakChain(intArrayOf(0, n - 1), false)
 
         val breaks = ArrayList<Int>(8)
         breaks.add(0)
@@ -1592,7 +1701,7 @@ internal object TypesetEngine {
             }
         }
         if (breaks.last() != n - 1) breaks.add(n - 1)
-        return BreakChain(breaks.toIntArray(), 0f, false)
+        return BreakChain(breaks.toIntArray(), false)
     }
 
     private fun materializeLine(
@@ -1673,6 +1782,7 @@ internal object TypesetEngine {
         naturalWidth -= startTrim
 
         var lineScaleX = 1f
+        var ragged = false
         var primaryDeltaRatio = 0f
         var secondaryDeltaRatio = 0f
 
@@ -1680,6 +1790,7 @@ internal object TypesetEngine {
             val effectiveTarget = targetWidth + endHang
             var delta = effectiveTarget - naturalWidth
             val looseLine = delta > 0.25f && (totalStretch <= 0.001f || delta / totalStretch > KP_LOOSE_TOLERANCE)
+            ragged = looseLine
             if (delta > 0.25f && !looseLine) {
                 if (printableTextWidth > 0f && delta > primaryStretch * 0.55f) {
                     val maxHzGain = printableTextWidth * (MAX_HZ_EXPAND - 1f)
@@ -1706,9 +1817,14 @@ internal object TypesetEngine {
                 }
                 val weightedCap = primaryShrink + secondaryShrink * 0.42f
                 if (weightedCap > 0.001f) {
-                    val r = (delta / weightedCap).coerceIn(-1.15f, 0f)
+                    val r = (delta / weightedCap).coerceIn(-1f, 0f)
                     primaryDeltaRatio = r
-                    secondaryDeltaRatio = r * 0.42f
+                    val remaining = delta - primaryShrink * r
+                    secondaryDeltaRatio = if (secondaryShrink > 0.001f) {
+                        (remaining / secondaryShrink).coerceIn(-1f, 0f)
+                    } else {
+                        0f
+                    }
                 }
             }
         }
@@ -1871,7 +1987,7 @@ internal object TypesetEngine {
             pieces = pieces,
             trailingHyphenX = trailingHyphenX,
             trailingHyphenStyleId = if (hasTrailingHyphen) endPenalty.hyphenStyleId else -1,
-            justified = justify,
+            justified = justify && !ragged,
         )
     }
 
@@ -2164,13 +2280,21 @@ internal object TypesetEngine {
     private fun isLatinWordContinuation(text: String, index: Int, limit: Int): Boolean {
         val ch = text[index]
         if (isLatinWordStart(ch)) return true
+        if (ch == '’') return isApostropheInsideWord(text, index, limit)
         if (ch == ' ' || ch == '\t' || ch == '\n') return false
         if (isCjkIdeograph(ch) || isCjkOpenPunct(ch) || isCjkClosePunct(ch) || isCjkStopPunct(ch) || isCjkMidPunct(ch)) return false
         if (ch == '(' || ch == '[' || ch == '{' || ch == ')' || ch == ']' || ch == '}') return false
         if (ch == '—' || ch == '…') return false
-        if (ch.code >= 0x2000 && ch != '–' && ch != '\'' && ch != '’' && ch != '×' && ch != '±' && ch != '°' && ch != '‰') return false
+        if (ch.code >= 0x2000 && ch != '–' && ch != '\'' && ch != '×' && ch != '±' && ch != '°' && ch != '‰') return false
         return true
     }
+
+    private fun isApostropheInsideWord(text: String, index: Int, limit: Int): Boolean =
+        index > 0 && index + 1 < limit &&
+            isLatinLetter(text[index - 1]) && isLatinLetter(text[index + 1])
+
+    private fun isLatinLetter(ch: Char): Boolean =
+        ch in 'A'..'Z' || ch in 'a'..'z' || (ch in '\u00C0'..'\u024F' && ch.isLetter())
 
     private fun isPureAsciiAlpha(text: String, start: Int, end: Int): Boolean {
         var upperCount = 0

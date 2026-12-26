@@ -10,6 +10,7 @@ start=source.index('    public InputConnection onCreateInputConnection(')
 end=source.index('\n    @Override\n    protected int computeVerticalScrollRange()',start)
 method=source[start:end]
 adapter=r'''
+import android.annotation.TargetApi;
 import android.os.Build;
 import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
@@ -38,7 +39,9 @@ public final class ImeChecks {
  boolean protocolActive;
  int lastVirtualSelection=-1;
  int selectionUpdates=0;
+ int pasteCalls=0;
  void notifyImeVirtualSelection(int pos){lastVirtualSelection=pos;selectionUpdates++;}
+ void pasteFromClipboard(){pasteCalls++;sent.append("<PASTE>");}
  static class Client {
   boolean isTerminalViewSelected(){return true;} int getInputMode(){return 0;}
   boolean ctrlLatched,altLatched,shiftLatched;
@@ -76,6 +79,8 @@ public final class ImeChecks {
  }
  interface InputConnection {
   boolean finishComposingText();boolean commitText(CharSequence s,int cursor);
+  boolean performContextMenuAction(int id);
+  boolean replaceText(int start,int end,CharSequence text,int cursor,android.view.inputmethod.TextAttribute attr);
   boolean deleteSurroundingText(int a,int b);boolean deleteSurroundingTextInCodePoints(int a,int b);
   boolean sendKeyEvent(KeyEvent e);boolean setComposingText(CharSequence text,int cursor);
   CharSequence getTextBeforeCursor(int n,int flags);
@@ -87,6 +92,8 @@ public final class ImeChecks {
   Editable getEditable(){return content;}
   public boolean finishComposingText(){return true;}
   public boolean commitText(CharSequence s,int cursor){setComposingText(s.toString(),cursor);return true;}
+  public boolean performContextMenuAction(int id){return false;}
+  public boolean replaceText(int start,int end,CharSequence text,int cursor,android.view.inputmethod.TextAttribute attr){setComposingText(text==null?"":text.toString(),cursor);return true;}
   public boolean sendKeyEvent(KeyEvent e){if(e.action==0)sent.append(e.key==67?"<DEL>":"<FDEL>");return true;}
   public boolean deleteSurroundingText(int a,int b){return true;}
   public boolean deleteSurroundingTextInCodePoints(int a,int b){return true;}
@@ -135,8 +142,19 @@ public final class ImeChecks {
   check(sent.toString().equals("<CP:65+C+A+S><CP:66+C+A+S>"),"latched modifiers apply consistently across multi-char commit");
   protocolActive=false;
   sent.setLength(0);mFilePreview=new Preview();ic.setComposingText("pinyin",1);ic.commitText("输入",1);ic.deleteSurroundingText(1,0);ic.sendKeyEvent(new KeyEvent(0,67));
-  check(sent.length()==0,"preview blocks IME commits, composition, deletion and raw key forwarding into main PTY");
+  ic.performContextMenuAction(android.R.id.paste);ic.replaceText(1024,1024,"剪贴板",1,null);
+  check(sent.length()==0&&pasteCalls==0,"preview blocks IME commits, paste, replaceText, composition, deletion and raw key forwarding into main PTY");
   mFilePreview=null;ic.commitText("继续",1);check(sent.toString().equals("继续"),"IME resumes on main terminal after preview closes");
+  sent.setLength(0);ic.setComposingText("draft",1);
+  check(ic.performContextMenuAction(android.R.id.paste)&&pasteCalls==1&&sent.toString().equals("<PASTE>"),"Gboard context menu paste clears composition and delegates to pasteFromClipboard");
+  check(ic.performContextMenuAction(android.R.id.pasteAsPlainText)&&pasteCalls==2&&sent.toString().equals("<PASTE><PASTE>"),"plain-text context menu paste also delegates to pasteFromClipboard");
+  sent.setLength(0);int selBeforeReplace=lastVirtualSelection;
+  check(ic.replaceText(lastVirtualSelection,lastVirtualSelection,"gboard history",1,null),"API 34 replaceText clipboard paste succeeds");
+  check(sent.toString().equals("gboard history")&&lastVirtualSelection!=selBeforeReplace,"API 34 replaceText commits pasted text to PTY without polluting composing buffer");
+  ic.deleteSurroundingText(1,0);check(sent.toString().equals("gboard history<DEL>"),"backspace after replaceText paste still reaches PTY");
+  sent.setLength(0);int anchor=lastVirtualSelection;
+  ic.replaceText(anchor-2,anchor,"ok",1,null);
+  check(sent.toString().equals("<DEL><DEL>ok"),"API 34 replaceText non-empty range deletes replaced prefix then commits text");
  }
  public static void main(String[] args){new ImeChecks().run();}
 '''

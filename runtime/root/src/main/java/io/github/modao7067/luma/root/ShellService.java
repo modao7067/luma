@@ -4,6 +4,11 @@ import android.app.*;
 import android.content.*;
 import android.os.*;
 import com.termux.terminal.*;
+import io.github.modao7067.luma.diag.DiagConfig;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.DiagSanitizer;
+import io.github.modao7067.luma.diag.LumaDiagCore;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -22,6 +27,7 @@ public final class ShellService extends Service {
             if(managedWorkspace()&&!dedicated(window))edit.putString("ordinarySelected",window.id);
             edit.apply();
         }
+        syncAudioForeground();
     }
     private boolean managedWorkspace;
     boolean managedWorkspace(){return managedWorkspace;}
@@ -65,6 +71,7 @@ public final class ShellService extends Service {
             throw new IllegalStateException(com.termux.terminal.LumaLang.tr("无法保存窗口归属，未启动终端","Failed to save window ownership; terminal not started"));
     }
     private static final int ENGINE_V3=3,ENGINE_V4=4;
+    private LumaDiagCore diag;
     private RootBackend backend;
     private VtdBackend vtdBackend;
     private boolean backendConnected,vtdConnected,legacyConnected,legacyFallbackStarted,legacyProbeDone;
@@ -160,8 +167,11 @@ public final class ShellService extends Service {
     private void completeClose(RemoteWindow window){
         int index=sessions.indexOf(window.terminal);
         if(index<0)return;
+        diagEmit("terminal","pty.closed", "phase","closed","result","ok","session",window.id,"mode","root","site","pty.detach");
         boolean wasDedicated=managedWorkspace()&&dedicated(window);
+        if(audioController!=null)audioController.closeSession(window.terminal);
         windows.remove(window.id);sessions.remove(window.terminal);foregroundSessions.values().removeIf(active->active==window.terminal);window.terminal.detachExternalPty();
+        syncAudioForeground();
         if(managedWorkspace())getSharedPreferences("root-managed-windows",MODE_PRIVATE).edit().remove(window.id).apply();
         getSharedPreferences("root-engines",MODE_PRIVATE).edit().remove(window.id).apply();
         getSharedPreferences("root-scroll",MODE_PRIVATE).edit().remove(window.id).apply();
@@ -210,6 +220,11 @@ public final class ShellService extends Service {
         send(op,window.id,key,value);
     }
     public interface Listener {
+        default void onOrientationRequest(TerminalSession session, int mode) {}
+        default void onRawTouchModeChanged(TerminalSession session, boolean active) {}
+        default void onHapticRequest(TerminalSession session, int durationMs, int strength, int preset) {}
+        default void onScaleRequest(TerminalSession session, int targetCols, int stepPixels) {}
+        default void onImmersiveRequest(TerminalSession session, boolean portraitImmersive) {}
         void onScreenChanged(TerminalSession session);
         void onColorsChanged(TerminalSession session);
         void onCursorChanged();
@@ -217,21 +232,51 @@ public final class ShellService extends Service {
         void onWindowsChanged();
         void onBackendError(String message);
     }
+    private TerminalSessionClient.AudioController audioController;
+    public boolean hasAudioController(){return audioController!=null;}
+    public void ensureAudioController(TerminalSessionClient.AudioController controller){
+        if(controller==null)return;
+        if(audioController==null){
+            audioController=controller;
+            syncAudioForeground();
+        }else if(audioController!=controller){
+            controller.shutdown();
+        }
+    }
+    private void syncAudioForeground(){
+        if(audioController==null)return;
+        TerminalSession active=null;
+        if(!listeners.isEmpty()){
+            for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
+                if(listeners.containsKey(entry.getKey()) && entry.getValue()!=null && sessions.contains(entry.getValue())){
+                    active=entry.getValue();
+                    if(active==session)break;
+                }
+            }
+        }
+        audioController.setForegroundSession(active);
+    }
     private final java.util.IdentityHashMap<Object,Listener> listeners=new java.util.IdentityHashMap<>();
     private final java.util.IdentityHashMap<Object,TerminalSession> foregroundSessions=new java.util.IdentityHashMap<>();
     public void registerListener(Object owner,Listener subscriber){
         listeners.put(java.util.Objects.requireNonNull(owner),java.util.Objects.requireNonNull(subscriber));
+        syncAudioForeground();
     }
     public void unregisterListener(Object owner){
         listeners.remove(owner);
         foregroundSessions.remove(owner);
+        syncAudioForeground();
     }
     public void setForegroundSession(Object owner,TerminalSession active){
         java.util.Objects.requireNonNull(owner);
         if(active==null)foregroundSessions.remove(owner);
         else foregroundSessions.put(owner,active);
+        syncAudioForeground();
     }
-    public void clearForegroundSession(Object owner){foregroundSessions.remove(owner);}
+    public void clearForegroundSession(Object owner){
+        foregroundSessions.remove(owner);
+        syncAudioForeground();
+    }
     boolean canCopyToClipboard(TerminalSession source){
         if(source==null || listeners.isEmpty() || !sessions.contains(source) || source!=session)return false;
         for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
@@ -241,6 +286,11 @@ public final class ShellService extends Service {
     }
     private java.util.List<Listener> listenerSnapshot(){return new ArrayList<>(listeners.values());}
     private final Listener listener=new Listener(){
+        public void onOrientationRequest(TerminalSession session,int mode){for(Listener subscriber:listenerSnapshot())subscriber.onOrientationRequest(session,mode);}
+        public void onRawTouchModeChanged(TerminalSession session,boolean active){for(Listener subscriber:listenerSnapshot())subscriber.onRawTouchModeChanged(session,active);}
+        public void onHapticRequest(TerminalSession session,int durationMs,int strength,int preset){for(Listener subscriber:listenerSnapshot())subscriber.onHapticRequest(session,durationMs,strength,preset);}
+        public void onScaleRequest(TerminalSession session,int targetCols,int stepPixels){for(Listener subscriber:listenerSnapshot())subscriber.onScaleRequest(session,targetCols,stepPixels);}
+        public void onImmersiveRequest(TerminalSession session,boolean portraitImmersive){for(Listener subscriber:listenerSnapshot())subscriber.onImmersiveRequest(session,portraitImmersive);}
         public void onScreenChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onScreenChanged(session);}
         public void onColorsChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onColorsChanged(session);}
         public void onCursorChanged(){for(Listener subscriber:listenerSnapshot())subscriber.onCursorChanged();}
@@ -251,8 +301,49 @@ public final class ShellService extends Service {
     public final class LocalBinder extends Binder { public ShellService get(){return ShellService.this;} }
     private final LocalBinder binder=new LocalBinder();
     private final Client client=new Client();
+    private static String diagBuildId(Context context,String versionName,int versionCode){
+        try{
+            Class<?> buildConfig=Class.forName("io.github.modao7067.luma.gui.BuildConfig",false,context.getClassLoader());
+            Object value=buildConfig.getField("DIAG_BUILD_ID").get(null);
+            if(value instanceof String && ((String)value).matches("[A-Za-z0-9._+-]{1,120}"))return (String)value;
+        }catch(Throwable ignored){}
+        String fallback=versionName+"-"+versionCode+"-nogit-unknown";
+        return fallback.matches("[A-Za-z0-9._+-]{1,120}")?fallback:"unknown";
+    }
+    private static LumaDiagCore initDiag(Context context){
+        Context app=context.getApplicationContext()!=null?context.getApplicationContext():context;
+        String versionName="unknown";
+        int versionCode=0;
+        try{
+            android.content.pm.PackageInfo info=app.getPackageManager().getPackageInfo(app.getPackageName(),0);
+            if(info.versionName!=null)versionName=info.versionName;
+            versionCode=info.versionCode;
+        }catch(Exception ignored){}
+        File external=app.getExternalFilesDir(null);
+        File logDir=external==null?null:new File(external,"log");
+        DiagConfig config=new DiagConfig.Builder()
+            .logDir(logDir)
+            .stagingDir(new File(app.getFilesDir(),"diag-staging"))
+            .stateDir(new File(app.getFilesDir(),"diag-state"))
+            .proc("root")
+            .buildId(diagBuildId(app,versionName,versionCode))
+            .versionName(versionName)
+            .versionCode(versionCode)
+            .versionInfo("defaultEnvironment","root")
+            .build();
+        return LumaDiagCore.initialize(config);
+    }
+    private static void diagEmit(String module,String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit(module,event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String module,String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent(module,event,DiagFields.of(fields));
+    }
     @Override public void onCreate(){
         super.onCreate();
+        diag=initDiag(this);
         managedWorkspace=getResources().getBoolean(R.bool.root_gui_managed);
         loadSavedOrder();
         TerminalTheme.initialize();
@@ -263,12 +354,14 @@ public final class ShellService extends Service {
         startBackend();
     }
     private void startBackend(){
+        diagEmit("runtime","backend.start", "phase","begin","mode","root","site","terminal","protocol","vtd");
         try {
             backend=new RootBackend(this,new RootBackend.Listener(){
                 public void onEvent(org.json.JSONObject event){handleEvent(event);}
                 public void onDisconnected(String message){
                     legacyConnected=false;
                     syncBackendConnected();
+                    diagEmit("runtime","backend.disconnected", "phase","disconnected","reason","disconnected","mode","root","site","terminal","protocol","legacy-json");
                     if(!vtdConnected)backendDisconnected(message);
                 }
                 public void onProbeFinished(){
@@ -286,12 +379,14 @@ public final class ShellService extends Service {
                     vtdConnected=false;
                     if(vtdBackend!=null)invalidateVtdEndpoint(vtdBackend.primarySocket());
                     syncBackendConnected();
+                    diagEmit("runtime","backend.disconnected", "phase","disconnected","reason","disconnected","mode","root","site","terminal","protocol","vtd");
                     if(!legacyConnected)backendDisconnected(message);
                 }
                 public void onUnavailable(String message){
                     vtdConnected=false;
                     if(vtdBackend!=null)invalidateVtdEndpoint(vtdBackend.primarySocket());
                     syncBackendConnected();
+                    diagEmit("runtime","backend.unavailable", "phase","failed","reason","unavailable","mode","root","site","terminal","protocol","vtd");
                     if(!legacyFallbackStarted&&backend!=null){
                         legacyFallbackStarted=true;
                         backend.start();
@@ -303,7 +398,9 @@ public final class ShellService extends Service {
             });
             vtdBackend.start();
             backend.startExistingOnly();
+            diagEmit("runtime","backend.start", "phase","started","result","ok","mode","root","site","terminal","protocol","vtd");
         }catch(java.io.IOException e){
+            diagUrgent("runtime","backend.start", "phase","failed","result","error","errorType",DiagSanitizer.errorType(e),"mode","root","site","terminal","protocol","vtd");
             backendError=e.getMessage();
             if(listener!=null)listener.onBackendError(backendError);
         }
@@ -319,7 +416,10 @@ public final class ShellService extends Service {
     private void backendDisconnected(String message){
         backendConnected=false;
         backendError=message;
-        for(RemoteWindow window:windows.values())window.repaint.cancel();
+        for(RemoteWindow window:windows.values()){
+            window.repaint.cancel();
+            if(audioController!=null&&window.terminal!=null)audioController.closeSession(window.terminal);
+        }
         if(listener!=null)listener.onBackendError(message);
     }
     public void retryBackend(){
@@ -541,6 +641,7 @@ public final class ShellService extends Service {
             if(window==null)return;
             if(kind.equals("created")){
                 window.created=true;
+                diagEmit("terminal","pty.created", "phase","created","result","ok","session",window.id,"mode","root","protocol","legacy-json","site","pty.create");
                 if(!window.terminal.mSessionName.equals(event.getJSONObject("window").optString("name")))
                     send("rename",id,"name",window.terminal.mSessionName);
                 window.attach();return;
@@ -553,7 +654,10 @@ public final class ShellService extends Service {
                 org.json.JSONArray size=event.getJSONObject("window").optJSONArray("size");
                 if(size!=null&&size.length()==4)window.repaint.sizeConfirmed(size.getInt(0),size.getInt(1),size.getInt(2),size.getInt(3));
             }else if(kind.equals("exit")){
-                window.repaint.cancel();window.ready=false;window.alive=false;window.terminal.externalProcessExited(event.getInt("exit"));
+                window.repaint.cancel();window.ready=false;window.alive=false;
+                if(audioController!=null)audioController.closeSession(window.terminal);
+                diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",event.optInt("exit",-1),"session",window.id,"mode","root","protocol","legacy-json","site","pty.exit");
+                window.terminal.externalProcessExited(event.getInt("exit"));
                 if(managedWorkspace()&&dedicated(window))closeSession(window.terminal,()->{if(listener!=null)listener.onWindowsChanged();});
             }else if(kind.equals("closed")){
                 completeClose(window);
@@ -670,6 +774,7 @@ public final class ShellService extends Service {
             if(window==null)return;
             if(type==VtdBackend.FRAME_CREATED){
                 window.created=true;
+                diagEmit("terminal","pty.created", "phase","created","result","ok","session",window.id,"mode","root","protocol","vtd","site","pty.create");
                 org.json.JSONObject wobj=body.optJSONObject("window");
                 if(wobj!=null&&!window.terminal.mSessionName.equals(wobj.optString("name")))
                     sendWindowControl(window,"rename","name",window.terminal.mSessionName);
@@ -689,6 +794,8 @@ public final class ShellService extends Service {
             }else if(type==VtdBackend.FRAME_EXIT_EVT){
                 int exitCode=body.optInt("exit",-1);
                 window.ready=false;window.alive=false;window.lastExitCode=exitCode;
+                if(audioController!=null)audioController.closeSession(window.terminal);
+                diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",window.id,"mode","root","protocol","vtd","site","pty.exit");
                 window.terminal.externalProcessExited(exitCode);
                 if(managedWorkspace()&&dedicated(window))closeSession(window.terminal,()->{if(listener!=null)listener.onWindowsChanged();});
             }else if(type==VtdBackend.FRAME_CLOSED){
@@ -825,6 +932,8 @@ public final class ShellService extends Service {
         }
         void invalidateVtdAttachment(){
             if(engineKind!=ENGINE_V4)return;
+            if(audioController!=null&&terminal!=null)audioController.closeSession(terminal);
+            diagEmit("terminal","pty.detach", "phase","detach","reason","invalidate","session",id,"mode","root","protocol","vtd","site","pty.detach");
             repaintHandler.removeCallbacks(vtdResnapTask);
             attachGen++;
             opening=false;
@@ -835,6 +944,7 @@ public final class ShellService extends Service {
         }
         private void scheduleVtdResnapshot(int expectedGen,String reason){
             if(detached||expectedGen!=attachGen||engineKind!=ENGINE_V4)return;
+            diagEmit("terminal","pty.reconnect", "phase","reconnect","reason",reason,"session",id,"mode","root","protocol","vtd","site","pty.attach");
             android.util.Log.i("UbuntuGlass","VTD resnapshot id="+id+" reason="+reason);
             invalidateVtdAttachment();
             if(!isVtdEndpointConnected())return;
@@ -862,6 +972,7 @@ public final class ShellService extends Service {
         void attachVtd(){
             if(!started||!created||opening||detached||vtdBackend==null)return;
             if(ready&&vtdAttachment!=null&&vtdAttachment.isAlive())return;
+            diagEmit("terminal","pty.attach", "phase","begin","session",id,"mode","root","protocol","vtd","site","pty.attach");
             repaintHandler.removeCallbacks(vtdResnapTask);
             cancelEmulatorHydration();
             if(vtdAttachment!=null){vtdAttachment.releaseUiPipe();vtdAttachment.close();vtdAttachment=null;}
@@ -870,7 +981,7 @@ public final class ShellService extends Service {
             pendingResizeAfterHydration=false;
             lastSentScrollBack=-1;
             final int gen=++attachGen;
-            vtdAttachment=vtdBackend.openAttachment(vtdEndpoint,vtdCompat,id,gen,cols,rows,cw,ch,currentAppearance(),new VtdBackend.AttachListener(){
+            vtdAttachment=vtdBackend.openAttachment(vtdEndpoint,vtdCompat,id,gen,cols,rows,cw,ch,terminal.getPtyPixelWidth(),currentAppearance(),new VtdBackend.AttachListener(){
                 public void onSnapshotReady(org.json.JSONObject meta,long snapPipe,VtdBackend.Attachment att){
                     if(detached||gen!=attachGen||windows.get(id)!=RemoteWindow.this){att.releaseUiPipe();att.close();return;}
                     opening=false;
@@ -890,7 +1001,7 @@ public final class ShellService extends Service {
                         ()->{
                             if(!detached&&gen==attachGen&&ready&&pendingResizeAfterHydration){
                                 pendingResizeAfterHydration=false;
-                                if(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)att.sendResize(cols,rows,cw,ch);
+                                if(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)att.sendResize(cols,rows,cw,ch,terminal.getPtyPixelWidth());
                             }
                         },
                         ()->scheduleVtdResnapshot(gen,"decode_error"),
@@ -903,12 +1014,13 @@ public final class ShellService extends Service {
                         public void close(){if(vtdAttachment==att)cancelEmulatorHydration();att.releaseUiPipe();att.close();}
                     });
                     ready=alive;
+                    diagEmit("terminal","pty.attached", "phase","attached","result","ok","session",id,"mode","root","protocol","vtd","site","pty.attach");
                     if(ready&&(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)){
                         if(gEmu.isHydratingHistory()){
                             if(cols!=serverCols)scheduleVtdResnapshot(gen,"width_changed_during_attach");
                             else pendingResizeAfterHydration=true;
                         }else{
-                            att.sendResize(cols,rows,cw,ch);
+                            att.sendResize(cols,rows,cw,ch,terminal.getPtyPixelWidth());
                         }
                     }
                     if(alive){
@@ -919,6 +1031,7 @@ public final class ShellService extends Service {
                         allowExitedFinalResnap=false;
                         int exitCode=meta.optInt("exit",lastExitCode);
                         lastExitCode=exitCode;
+                        diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",id,"mode","root","protocol","vtd","site","pty.exit");
                         terminal.externalProcessExited(exitCode);
                     }
                     if(listener!=null)listener.onSessionStateChanged(terminal);
@@ -964,8 +1077,9 @@ public final class ShellService extends Service {
                         public void close(){att.close();}
                     });
                     ready=alive;
+                    diagEmit("terminal","pty.attached", "phase","attached","result","ok","session",id,"mode","root","protocol","vtd","site","pty.attach");
                     if(ready&&(cols!=serverCols||rows!=serverRows||cw!=serverCw||ch!=serverCh)){
-                        att.sendResize(cols,rows,cw,ch);
+                        att.sendResize(cols,rows,cw,ch,terminal.getPtyPixelWidth());
                     }
                     if(hasLocalScroll&&pendingScrollBack!=lastSentScrollBack)flushScrollState();
                     if(alive){
@@ -976,6 +1090,7 @@ public final class ShellService extends Service {
                         allowExitedFinalResnap=false;
                         int exitCode=meta.optInt("exit",lastExitCode);
                         lastExitCode=exitCode;
+                        diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",id,"mode","root","protocol","vtd","site","pty.exit");
                         terminal.externalProcessExited(exitCode);
                     }
                     if(listener!=null)listener.onSessionStateChanged(terminal);
@@ -1006,6 +1121,8 @@ public final class ShellService extends Service {
                 public void onExit(int evtGen,int exitCode){
                     if(detached||evtGen!=attachGen)return;
                     ready=false;alive=false;lastExitCode=exitCode;
+                    if(audioController!=null)audioController.closeSession(terminal);
+                    diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",id,"mode","root","protocol","vtd","site","pty.exit");
                     terminal.externalProcessExited(exitCode);
                 }
                 public void onResnapshotNeeded(int evtGen,String reason){
@@ -1088,12 +1205,18 @@ public final class ShellService extends Service {
                         if(pty!=null){
                             terminal.attachExternalPty(entry.getInt("pid"),pty.input,pty.output,pty::release);
                             ready=alive;
+                            diagEmit("terminal","pty.attached", "phase","attached","result","ok","session",id,"mode","root","protocol","legacy-json","site","pty.attach");
+                            if(reattached)diagEmit("terminal","pty.reconnected", "phase","reconnected","result","ok","session",id,"mode","root","protocol","legacy-json","site","pty.attach");
                             if(ready){
                                 resize(cols,rows,cw,ch);
                                 if(info.optBoolean("reattached"))repaint.start(cols,rows,cw,ch);
                             }
                         }
-                        if(!alive)terminal.externalProcessExited(entry.optInt("exit",0));
+                        if(!alive){
+                            int exitCode=entry.optInt("exit",0);
+                            diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",id,"mode","root","protocol","legacy-json","site","pty.exit");
+                            terminal.externalProcessExited(exitCode);
+                        }
                     }catch(org.json.JSONException|IllegalStateException|IllegalArgumentException e){
                         if(pty!=null)pty.release();
                         if(listener!=null)listener.onBackendError(e.getMessage());
@@ -1109,11 +1232,13 @@ public final class ShellService extends Service {
             started=true;cols=columns;rows=lines;cw=width;ch=height;
             if(!created&&!createSent){
                 createSent=true;
+                diagUrgent("terminal","pty.create", "phase","requested","session",id,"mode","root","protocol",engineKind==ENGINE_V4?"vtd":"legacy-json","site","pty.create");
                 String script=startupScript!=null?startupScript:RootShellIntegration.startupScript(getCacheDir(),getApplicationInfo().uid);
                 try{
                     if(engineKind==ENGINE_V4&&vtdBackend!=null){
                         org.json.JSONObject body=new org.json.JSONObject().put("id",id)
                             .put("name",terminal.mSessionName).put("script",script)
+                            .put("pixelWidth",terminal.getPtyPixelWidth())
                             .put("size",new org.json.JSONArray().put(cols).put(rows).put(cw).put(ch));
                         org.json.JSONObject app=currentAppearance();
                         if(app!=null)body.put("appearance",app);
@@ -1121,6 +1246,7 @@ public final class ShellService extends Service {
                     }else{
                         backend.send(new org.json.JSONObject().put("op","create").put("id",id)
                             .put("name",terminal.mSessionName).put("script",script)
+                            .put("pixelWidth",terminal.getPtyPixelWidth())
                             .put("size",new org.json.JSONArray().put(cols).put(rows).put(cw).put(ch)));
                     }
                 }catch(org.json.JSONException e){throw new IllegalStateException(e);}
@@ -1138,7 +1264,7 @@ public final class ShellService extends Service {
                     else pendingResizeAfterHydration=true;
                     return;
                 }
-                vtdAttachment.sendResize(cols,rows,cw,ch);
+                vtdAttachment.sendResize(cols,rows,cw,ch,terminal.getPtyPixelWidth());
                 return;
             }
             if(columns==cols&&lines==rows&&width==cw&&height==ch&&repaint.isActive())return;
@@ -1147,14 +1273,22 @@ public final class ShellService extends Service {
         }
         void sendSize(int columns,int lines,int width,int height){
             if(engineKind==ENGINE_V4){
-                if(vtdConnected&&ready&&!detached&&vtdAttachment!=null)vtdAttachment.sendResize(columns,lines,width,height);
+                if(vtdConnected&&ready&&!detached&&vtdAttachment!=null)vtdAttachment.sendResize(columns,lines,width,height,terminal.getPtyPixelWidth());
                 return;
             }
-            if(backendConnected&&ready&&!detached)send("resize",id,"size",new org.json.JSONArray().put(columns).put(lines).put(width).put(height));
+            if(backendConnected&&ready&&!detached&&backend!=null){
+                try{
+                    backend.send(new org.json.JSONObject().put("op","resize").put("id",id)
+                        .put("pixelWidth",terminal.getPtyPixelWidth())
+                        .put("size",new org.json.JSONArray().put(columns).put(lines).put(width).put(height)));
+                }catch(org.json.JSONException e){throw new IllegalStateException(e);}
+            }
         }
         public void closeWindow(){repaint.cancel();sendWindowControl(this,"close",null,null);}
         public void detach(){
             flushScrollState();
+            if(audioController!=null)audioController.closeSession(terminal);
+            diagEmit("terminal","pty.detach", "phase","detach","reason","close","session",id,"mode","root","site","pty.detach");
             repaintHandler.removeCallbacks(vtdResnapTask);
             repaint.cancel();detached=true;ready=false;
             attachGen++;
@@ -1182,6 +1316,7 @@ public final class ShellService extends Service {
         flushViewportScrollStates();
         listeners.clear();
         foregroundSessions.clear();
+        if(audioController!=null){audioController.shutdown();audioController=null;}
         if(vtdBackend!=null)vtdBackend.close();
         if(backend!=null)backend.close();
         for(TerminalSession window:new ArrayList<>(sessions))window.detachExternalPty();
@@ -1220,6 +1355,12 @@ public final class ShellService extends Service {
         public void onInputBufferFull(TerminalSession s,int rejectedBytes){if(listener!=null)listener.onBackendError(com.termux.terminal.LumaLang.tr("终端输入缓冲区已满，本次输入未写入","Terminal input buffer is full; input was not written"));}
         public void onTextChanged(TerminalSession s){RemoteWindow window=find(s);if(window!=null)window.repaint.output();if(listener!=null && sessions.contains(s))listener.onScreenChanged(s);}
         public void onTitleChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
+        public void onOrientationRequest(TerminalSession s,int mode){if(listener!=null&&sessions.contains(s))listener.onOrientationRequest(s,mode);}
+        public void onRawTouchModeChanged(TerminalSession s,boolean active){if(listener!=null&&sessions.contains(s))listener.onRawTouchModeChanged(s,active);}
+        public void onHapticRequest(TerminalSession s,int durationMs,int strength,int preset){if(listener!=null&&sessions.contains(s))listener.onHapticRequest(s,durationMs,strength,preset);}
+        public void onScaleRequest(TerminalSession s,int targetCols,int stepPixels){if(listener!=null&&sessions.contains(s))listener.onScaleRequest(s,targetCols,stepPixels);}
+        public void onImmersiveRequest(TerminalSession s,boolean portraitImmersive){if(listener!=null&&sessions.contains(s))listener.onImmersiveRequest(s,portraitImmersive);}
+        public void onAudioPacket(TerminalSession s,byte[] packet){if(audioController!=null&&s!=null&&packet!=null&&sessions.contains(s))audioController.handlePacket(s,packet);}
         public void onCommandStateChanged(TerminalSession s){RemoteWindow window=find(s);if(window!=null)window.checkpointModes();if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
         public void onSessionFinished(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
         public void onColorsChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onColorsChanged(s);}

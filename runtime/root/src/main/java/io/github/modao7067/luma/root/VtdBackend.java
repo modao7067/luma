@@ -6,6 +6,8 @@ import android.net.LocalSocketAddress;
 import android.os.Handler;
 import android.os.Looper;
 import android.system.Os;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.LumaDiagCore;
 import io.github.modao7067.luma.ghostty.GhosttyNative;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -55,6 +57,7 @@ final class VtdBackend implements AutoCloseable {
     static final int DEFAULT_MAX_UI_QUEUE_BYTES = 4 * 1024 * 1024;
     private static final int UI_DRAIN_SLICE_BYTES = 512 * 1024;
     private static final long UI_DRAIN_SLICE_NS = 8_000_000L;
+    private static final long UI_FLOW_CONTROL_WAIT_NS = 2_000_000_000L;
     volatile int maxUiQueueBytes = DEFAULT_MAX_UI_QUEUE_BYTES;
     volatile Runnable nextBeforeSnapPipePublishHook;
 
@@ -134,6 +137,14 @@ final class VtdBackend implements AutoCloseable {
         this.socketName = "luma.root.vtd." + abiTag + "." + uid + "." + token.substring(0, 12);
     }
 
+    private static void diagEmit(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit("terminal",event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent("terminal",event,DiagFields.of(fields));
+    }
     String primarySocket() { return socketName; }
     String abiId() { return abiId; }
     boolean isCompatConnected(String endpointSocket) { return endpointSocket != null && compatControls.containsKey(endpointSocket); }
@@ -180,6 +191,7 @@ final class VtdBackend implements AutoCloseable {
 
     void sendControl(String endpointSocket, int type, JSONObject body) {
         if (closed) return;
+        if(type==FRAME_CREATE && body!=null)diagEmit("pty.create", "phase","requested","session",body.optString("id",""),"protocol","vtd","site","pty.create");
         byte[] payload = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
         if (endpointSocket != null && !endpointSocket.equals(socketName)) {
             CompatControl compat = compatControls.get(endpointSocket);
@@ -433,6 +445,7 @@ final class VtdBackend implements AutoCloseable {
     private void connectLoop() {
         String lastError = null;
         while (!closed) {
+            boolean established=false;
             try {
                 LocalSocket current;
                 try {
@@ -472,6 +485,10 @@ final class VtdBackend implements AutoCloseable {
                         : new JSONObject(new String(f.payload, StandardCharsets.UTF_8));
                     int ft = f.type;
                     if (ft == FRAME_HELLO_OK) {
+                        if(!established){
+                            established=true;
+                            diagEmit("vtd.connected", "phase","connected","result","ok","protocol","vtd","site","terminal");
+                        }
                         try { compatProbeLatch.await(300, TimeUnit.MILLISECONDS); }
                         catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
                     }
@@ -486,6 +503,7 @@ final class VtdBackend implements AutoCloseable {
                     main.post(() -> { if (!closed) listener.onDisconnected(message); });
                 }
             } finally {
+                if(established && !closed)diagEmit("vtd.disconnected", "phase","disconnected","reason","disconnected","protocol","vtd","site","terminal");
                 disconnectSocket();
             }
             if (!closed) {
@@ -584,9 +602,10 @@ final class VtdBackend implements AutoCloseable {
     }
 
     Attachment openAttachment(String endpointSocket, boolean compatMode, String windowId, int attachGen,
-                              int cols, int rows, int cw, int ch, JSONObject appearance, AttachListener target) {
+                              int cols, int rows, int cw, int ch, int pixelWidth, JSONObject appearance, AttachListener target) {
         String targetSock = (endpointSocket == null || endpointSocket.isEmpty()) ? socketName : endpointSocket;
-        Attachment att = new Attachment(targetSock, compatMode, windowId, attachGen, cols, rows, cw, ch, appearance, target);
+        diagEmit("pty.attach", "phase","begin","session",windowId,"protocol","vtd","site","pty.attach");
+        Attachment att = new Attachment(targetSock, compatMode, windowId, attachGen, cols, rows, cw, ch, pixelWidth, appearance, target);
         att.start();
         return att;
     }
@@ -596,7 +615,7 @@ final class VtdBackend implements AutoCloseable {
         final boolean compatMode;
         final String windowId;
         final int attachGen;
-        private final int reqCols, reqRows, reqCw, reqCh;
+        private final int reqCols, reqRows, reqCw, reqCh, reqPixelWidth;
         private final JSONObject reqAppearance;
         private final AttachListener target;
         private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -618,6 +637,7 @@ final class VtdBackend implements AutoCloseable {
         private final Object uiQueueLock = new Object();
         private final ArrayDeque<UiEvent> uiQueue = new ArrayDeque<>();
         private int uiQueuedBytes;
+        private boolean uiFlowControl;
         private int peakUiQueuedBytes;
         private boolean uiDrainScheduled;
 
@@ -644,7 +664,7 @@ final class VtdBackend implements AutoCloseable {
         }
 
         Attachment(String endpointSocket, boolean compatMode, String windowId, int attachGen,
-                   int cols, int rows, int cw, int ch, JSONObject appearance, AttachListener target) {
+                   int cols, int rows, int cw, int ch, int pixelWidth, JSONObject appearance, AttachListener target) {
             this.endpointSocket = endpointSocket;
             this.compatMode = compatMode;
             this.windowId = windowId;
@@ -653,6 +673,7 @@ final class VtdBackend implements AutoCloseable {
             this.reqRows = rows;
             this.reqCw = cw;
             this.reqCh = ch;
+            this.reqPixelWidth = pixelWidth;
             this.reqAppearance = appearance;
             this.target = target;
             this.beforeSnapPipePublishHook = nextBeforeSnapPipePublishHook;
@@ -731,6 +752,7 @@ final class VtdBackend implements AutoCloseable {
             synchronized (uiQueueLock) {
                 uiQueue.clear();
                 uiQueuedBytes = 0;
+                uiQueueLock.notifyAll();
             }
         }
 
@@ -740,6 +762,18 @@ final class VtdBackend implements AutoCloseable {
             synchronized (uiQueueLock) {
                 if (cancelled.get()) return true;
                 if (event.data != null) {
+                    if (uiFlowControl && event.data.length <= cap && event.data.length > cap - uiQueuedBytes) {
+                        long waitDeadline = System.nanoTime() + UI_FLOW_CONTROL_WAIT_NS;
+                        while (event.data.length > cap - uiQueuedBytes) {
+                            if (cancelled.get() || transportClosed.get()) return true;
+                            long remNs = waitDeadline - System.nanoTime();
+                            if (remNs <= 0L) break;
+                            long waitMs = Math.min(250L, Math.max(1L, (remNs + 999_999L) / 1_000_000L));
+                            try { uiQueueLock.wait(waitMs); }
+                            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+                        }
+                    }
+                    if (cancelled.get()) return true;
                     if (event.data.length > cap - uiQueuedBytes) {
                         uiQueue.clear();
                         uiQueuedBytes = 0;
@@ -777,6 +811,7 @@ final class VtdBackend implements AutoCloseable {
                     }
                     if (event.data != null) {
                         uiQueuedBytes = Math.max(0, uiQueuedBytes - event.data.length);
+                        uiQueueLock.notifyAll();
                     }
                 }
                 if (event.kind == EVT_BYTES) {
@@ -787,6 +822,7 @@ final class VtdBackend implements AutoCloseable {
                 } else if (event.kind == EVT_APPEARANCE_APPLIED) {
                     target.onAppearanceApplied(attachGen, event.a, event.b, event.flag);
                 } else if (event.kind == EVT_EXIT) {
+                    diagUrgent("pty.exit", "phase","exit","result","exited","exitCode",event.a,"session",windowId,"protocol","vtd","site","pty.exit");
                     target.onExit(attachGen, event.a);
                 }
                 if (processedBytes >= UI_DRAIN_SLICE_BYTES || System.nanoTime() >= deadline) {
@@ -807,14 +843,16 @@ final class VtdBackend implements AutoCloseable {
             }
         }
 
-        void sendResize(int cols, int rows, int cw, int ch) {
+        void sendResize(int cols, int rows, int cw, int ch, int pixelWidth) {
             if (!isAlive()) return;
-            byte[] payload = new byte[12];
+            boolean fractional = pixelWidth > 0 && pixelWidth != cols * cw;
+            byte[] payload = new byte[fractional ? 14 : 12];
             putU32LE(payload, 0, attachGen);
             putU16LE(payload, 4, cols);
             putU16LE(payload, 6, rows);
             putU16LE(payload, 8, cw);
             putU16LE(payload, 10, ch);
+            if (fractional) putU16LE(payload, 12, pixelWidth);
             try { outExec.execute(() -> writeRaw(FRAME_RESIZE_REQ, payload)); }
             catch (RejectedExecutionException ignored) {}
         }
@@ -884,7 +922,9 @@ final class VtdBackend implements AutoCloseable {
                     .put("cols", reqCols)
                     .put("rows", reqRows)
                     .put("cw", reqCw)
-                    .put("ch", reqCh);
+                    .put("ch", reqCh)
+                    .put("pixelWidth", reqPixelWidth)
+                    .put("uiAck", 1);
                 if (reqAppearance != null) req.put("appearance", reqAppearance);
                 if (useCompat) req.put("compatMode", "vt_formatter");
                 writeRaw(FRAME_ATTACH, req.toString().getBytes(StandardCharsets.UTF_8));
@@ -896,6 +936,7 @@ final class VtdBackend implements AutoCloseable {
                 }
                 if (mf.type != FRAME_ATTACH_META) throw new IOException("Expected ATTACH_META");
                 JSONObject meta = new JSONObject(new String(mf.payload, StandardCharsets.UTF_8));
+                uiFlowControl = meta.optInt("uiAck") == 1;
                 long expectedNext = meta.getLong("snapshotNext");
                 String snapMode = meta.optString("snapMode", "ghostsnp");
 
@@ -1046,6 +1087,7 @@ final class VtdBackend implements AutoCloseable {
                 }
             } catch (Exception e) {
                 if (!cancelled.get()) {
+                    diagEmit("pty.reconnect", "phase","reconnect","reason","stream_error","session",windowId,"protocol","vtd","site","pty.attach");
                     String msg = e.getMessage() == null ? "VTD connection closed" : e.getMessage();
                     main.post(() -> { if (!cancelled.get()) target.onError(attachGen, msg); });
                 }
@@ -1057,6 +1099,7 @@ final class VtdBackend implements AutoCloseable {
 
         private void closeTransport() {
             if (!transportClosed.compareAndSet(false, true)) return;
+            diagEmit("pty.detach", "phase","detach","reason","close","session",windowId,"protocol","vtd","site","pty.detach");
             liveInputEnabled = false;
             synchronized (writeLock) {
                 LocalSocket c = sock;

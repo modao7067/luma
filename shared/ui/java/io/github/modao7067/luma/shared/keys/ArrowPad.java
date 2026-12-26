@@ -62,13 +62,28 @@ final class ArrowPad {
     private int panelWidth;
     private int panelHeight;
     private boolean open;
+    private boolean suppressed;
+
+    void setOverlaysSuppressed(boolean value) {
+        if (suppressed == value) return;
+        suppressed = value;
+        if (value) stopRepeat();
+        if (panel != null && open) {
+            panel.setVisibility(value ? View.GONE : View.VISIBLE);
+            if (!value) {
+                panel.bringToFront();
+                panel.post(this::updatePosition);
+            }
+        }
+        if (onStateChanged != null) onStateChanged.run();
+    }
     private Runnable repeating;
     private boolean customOffset;
     private float offsetXDp;
     private float offsetYDp;
 
     private final View.OnLayoutChangeListener layoutFollower = (v, l, t, r, b, ol, ot, or, ob) -> {
-        if (open) updatePosition();
+        if (isShowing()) updatePosition();
     };
 
     ArrowPad(VirtualKeysView bar, Sender sender, Runnable onStateChanged, int repeatTimeout, int repeatDelay) {
@@ -89,10 +104,11 @@ final class ArrowPad {
     }
 
     boolean isShowing() {
-        return open && panel != null && panel.getVisibility() == View.VISIBLE;
+        return !suppressed && open && panel != null && panel.getVisibility() == View.VISIBLE;
     }
 
     void toggle(FrameLayout host, View anchorButton) {
+        if (suppressed) return;
         if (isShowing()) {
             dismiss();
         } else {
@@ -140,6 +156,7 @@ final class ArrowPad {
     private View anchorTarget;
 
     private void show(FrameLayout host, View anchorButton) {
+        if (suppressed) return;
         if (host == null) return;
         anchorTarget = anchorButton != null ? anchorButton : bar;
         ensurePanel(host.getContext());
@@ -242,7 +259,7 @@ final class ArrowPad {
                             repeating = new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (!v.isAttachedToWindow() || !open) return;
+                                    if (!v.isAttachedToWindow() || !isShowing()) return;
                                     sender.send(v, keyInfo);
                                     handler.postDelayed(this, repeatDelay);
                                 }
@@ -321,7 +338,7 @@ final class ArrowPad {
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
-                if (panel == null || attachedHost == null) return false;
+                if (suppressed || panel == null || attachedHost == null) return false;
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         downRawX = ev.getRawX();
@@ -419,7 +436,7 @@ final class ArrowPad {
     }
 
     private void updatePosition() {
-        if (panel == null || attachedHost == null || attachedHost.getWidth() <= 0 || attachedHost.getHeight() <= 0) return;
+        if (suppressed || panel == null || attachedHost == null || attachedHost.getWidth() <= 0 || attachedHost.getHeight() <= 0) return;
         float density = panel.getResources().getDisplayMetrics().density;
         float[] bounds = computeBounds(density);
         float[] def = computeDefaultAnchor(density);

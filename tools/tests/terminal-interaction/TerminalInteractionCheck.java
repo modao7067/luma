@@ -63,7 +63,20 @@ public final class TerminalInteractionCheck {
             check(Math.abs(restored - 11) < 0.0001, "scale can return without integer rounding drift");
             check(TerminalFontSize.scale(11, Float.NaN, density) == 11, "invalid scale ignored");
             check(TerminalFontSize.scale(11, 0, density) == 11, "zero scale ignored");
+            check(TerminalFontSize.stepPixels(termuxMinimum, -5, density) == termuxMinimum, "step clamps at minimum");
+            check(TerminalFontSize.stepPixels(256, 5, density) == 256, "step clamps at maximum");
+            check(TerminalFontSize.pixelsForColumns(1272, Integer.MAX_VALUE, density) == termuxMinimum, "c=max hits minimum font");
+            check(TerminalFontSize.pixelsForColumns(0, 120, density) == termuxMinimum, "zero width falls back to minimum");
         }
+        check(TerminalFontSize.pixelsForColumns(1272, 120, 3.5f) == 17, "1272px c=120 selects 17px (121 cols)");
+        check(TerminalFontSize.pixelsForColumns(1272, 120 | TerminalFontSize.ALIGN_DOT_PITCH_FLAG, 3.5f) == 16,
+                "1272px c=120,p=1 locks integer 5.0px dot pitch (16px / lineSpacing 20)");
+        check(TerminalFontSize.pixelsForColumns(1080, 120 | TerminalFontSize.ALIGN_DOT_PITCH_FLAG, 2.75f) == 13,
+                "1080px c=120,p=1 locks integer 4.0px dot pitch (13px / lineSpacing 16)");
+        check(TerminalFontSize.pixelsForColumns(2550, 168 | TerminalFontSize.ALIGN_DOT_PITCH_FLAG, 3.5f) == 22,
+                "2550px c=168,p=1 locks integer 7.0px dot pitch (22px / lineSpacing 28)");
+        check(TerminalFontSize.stepPixels(17, 1, 3.5f) == 18, "step +1 increments 1px");
+        check(TerminalFontSize.stepPixels(17, -1, 3.5f) == 16, "step -1 decrements 1px");
         System.out.println("ALL PASS " + checks + " joined-copy and pinch-font checks");
     }
 }

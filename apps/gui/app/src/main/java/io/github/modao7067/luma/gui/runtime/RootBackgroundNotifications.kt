@@ -27,6 +27,7 @@ internal data class WatchedRootSession(
     val endpointUrl: String = "",
     val externalSocket: String = "",
     val running: Boolean,
+    val backgroundBusy: Boolean = false,
     val userStopped: Boolean,
     val requestIds: List<String>,
 )
@@ -160,6 +161,7 @@ internal object RootBackgroundNotifications {
                                 .put("endpointUrl", s.endpointUrl)
                                 .put("externalSocket", s.externalSocket)
                                 .put("running", s.running)
+                                .put("backgroundBusy", s.backgroundBusy)
                                 .put("userStopped", s.userStopped)
                                 .put("requestIds", JSONArray(s.requestIds))
                         )
@@ -679,7 +681,9 @@ try:
             key=(sid,epoch);active_keys.add(key)
             st=states.get(key)
             if st is None:
-                st={'running':bool(entry.get('running')),'bg_busy':False,'sub_busy':False,'known_reqs':set(entry.get('requestIds') or []),'reqs_cached':[],'notified_complete':False,'snap_at':0.0}
+                init_running=bool(entry.get('running'))
+                init_bg_busy=bool(entry.get('backgroundBusy'))
+                st={'running':init_running,'work_active':init_running or init_bg_busy,'bg_busy':init_bg_busy,'sub_busy':False,'known_reqs':set(entry.get('requestIds') or []),'reqs_cached':[],'notified_complete':False,'snap_at':0.0}
                 states[key]=st
 
             proto=entry.get('protocol') or ''
@@ -713,7 +717,10 @@ try:
                             for r in (snap.get('requests') or []):
                                 if isinstance(r,dict) and r.get('id'):
                                     reqs.append((str(r['id']),'question' if r.get('questions') else 'approval'))
-                            now_bg_busy=(snap.get('releasable') is False) and (not reqs) and bool((snap.get('capabilities') or {}).get('release',True))
+                            if 'backgroundBusy' in snap:
+                                now_bg_busy=bool(snap.get('backgroundBusy'))
+                            else:
+                                now_bg_busy=(snap.get('releasable') is False) and (not reqs) and bool((snap.get('capabilities') or {}).get('release',True))
                             now_sub_busy=any(isinstance(sa,dict) and sa.get('status') not in ('succeeded','completed','failed','cancelled','closed','aborted') for sa in (snap.get('subAgents') or []))
                             st['bg_busy']=now_bg_busy
                             st['sub_busy']=now_sub_busy
@@ -789,19 +796,21 @@ try:
 
             new_reqs=[(rid,rkind) for rid,rkind in reqs if rid not in st['known_reqs']]
             req_ids={rid for rid,_ in reqs}
-            if req_ids!=st['known_reqs'] or now_running!=st['running']:
+            now_work_active=now_running or now_bg_busy or now_sub_busy
+            if req_ids!=st['known_reqs'] or now_running!=st['running'] or now_work_active!=st['work_active']:
                 changed_any=True
             st['known_reqs']=req_ids
-            if now_running:st['notified_complete']=False
+            if now_work_active:st['notified_complete']=False
 
             if new_reqs:
                 pending_wakes.append((sid,new_reqs[-1][1]))
-            elif st['running'] and not now_running and not reqs and not entry.get('userStopped') and not st['notified_complete']:
+            elif st['work_active'] and not now_work_active and not reqs and not entry.get('userStopped') and not st['notified_complete']:
                 st['notified_complete']=True
                 pending_wakes.append((sid,'completed'))
 
             st['running']=now_running
-            if (now_running and (not reqs or now_sub_busy)) or now_bg_busy:any_busy=True
+            st['work_active']=now_work_active
+            if (now_running and (not reqs or now_sub_busy)) or now_bg_busy or now_sub_busy:any_busy=True
 
         for url in polled_bridge_streams:
             bstream=bridge_streams.get(url)

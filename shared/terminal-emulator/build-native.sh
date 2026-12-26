@@ -25,6 +25,7 @@ mkdir -p "$(dirname -- "$OUT")"
 
 COMMON_FLAGS=(
     -shared -fPIC -O2 -std=c11 -Wall -Wextra
+    -march=armv8-a
     "-ffile-prefix-map=$HERE=shared/terminal-emulator"
     -Wl,-soname,libtermux.so
     -Wl,-z,max-page-size=16384,-z,noexecstack,-z,relro,-z,now

@@ -1,6 +1,9 @@
 package io.github.modao7067.luma.shared;
 
 import android.app.Activity;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -22,6 +25,8 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import io.github.modao7067.luma.shared.keys.VirtualKeysView;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.EditText;
@@ -32,6 +37,107 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 final class LumaUi {
+    static boolean isPhoneHandset(Configuration config, boolean pc) {
+        if (config == null || config.smallestScreenWidthDp <= 0 || config.smallestScreenWidthDp >= 600) return false;
+        int type = config.uiMode & Configuration.UI_MODE_TYPE_MASK;
+        return type != Configuration.UI_MODE_TYPE_TELEVISION && type != Configuration.UI_MODE_TYPE_DESK
+            && type != Configuration.UI_MODE_TYPE_CAR && !pc;
+    }
+
+    static boolean phoneFullscreen(Configuration config, boolean pc, boolean multiWindow) {
+        return !multiWindow && isPhoneHandset(config, pc);
+    }
+
+    static boolean isPhoneImmersiveLandscape(Configuration config, boolean pc, boolean multiWindow) {
+        return phoneFullscreen(config, pc, multiWindow) && config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    static void requestOrientation(Activity activity, int mode) {
+        Configuration config = activity.getResources().getConfiguration();
+        if (!phoneFullscreen(config, activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_PC), activity.isInMultiWindowMode())) return;
+        if (mode == 4) mode = config.orientation == Configuration.ORIENTATION_LANDSCAPE ? 2 : 1;
+        if (mode == 1) activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+        if (mode == 2) activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT);
+        if (mode == 3) activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+    }
+
+    static final class PhoneChrome {
+        private final View content;
+        private final View header;
+        private final VirtualKeysView keys;
+        private final Runnable syncKeys;
+        private final int originalCutout;
+        private final int originalInput;
+        private boolean immersive;
+        private boolean imeVisible;
+
+        PhoneChrome(WindowManager.LayoutParams initial, View content, View header, VirtualKeysView keys, Runnable syncKeys) {
+            this.content = content;
+            this.header = header;
+            this.keys = keys;
+            this.syncKeys = syncKeys;
+            originalCutout = initial.layoutInDisplayCutoutMode;
+            originalInput = initial.softInputMode;
+            content.setOnApplyWindowInsetsListener((v, insets) -> {
+                boolean visible = insets.isVisible(WindowInsets.Type.ime());
+                if (immersive) {
+                    v.setPadding(0, 0, 0, 0);
+                    if (imeVisible && !visible) hideBars(v.getWindowInsetsController());
+                } else {
+                    Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                    Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                    v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                }
+                imeVisible = visible;
+                return insets;
+            });
+        }
+
+        boolean active() { return immersive; }
+
+        boolean handleKeyboardBack(WindowInsets insets, Runnable show, Runnable hide) {
+            if (insets != null && insets.isVisible(WindowInsets.Type.ime())) hide.run();
+            else if (immersive) show.run();
+            else return false;
+            return true;
+        }
+
+        private void hideBars(WindowInsetsController c) {
+            if (c == null) return;
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(WindowInsets.Type.systemBars());
+        }
+
+        boolean update(boolean next, WindowManager.LayoutParams attrs) {
+            if (immersive == next) return false;
+            immersive = next;
+            attrs.layoutInDisplayCutoutMode = next ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS : originalCutout;
+            attrs.softInputMode = next ? WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING : originalInput;
+            header.setVisibility(next ? View.GONE : View.VISIBLE);
+            keys.setOverlaysSuppressed(next);
+            keys.setVisibility(next ? View.GONE : View.VISIBLE);
+            if (next) content.setPadding(0, 0, 0, 0);
+            else syncKeys.run();
+            return true;
+        }
+
+        void sync(Activity activity, Configuration config) {
+            Window w = activity.getWindow();
+            WindowManager.LayoutParams attrs = w.getAttributes();
+            boolean pc = activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_PC);
+            boolean changed = update(isPhoneImmersiveLandscape(config, pc, activity.isInMultiWindowMode()), attrs);
+            if (changed) w.setAttributes(attrs);
+            WindowInsetsController c = w.getInsetsController();
+            if (immersive) hideBars(c);
+            else if (changed && c != null) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_DEFAULT);
+                c.show(WindowInsets.Type.systemBars());
+            }
+            if (changed) content.requestApplyInsets();
+        }
+    }
+
     static final int BG_BASE = 0xff0b0b0b;
     static final int BG_SURFACE = 0xf51a1a19;
     static final int BG_CARD = 0x0dffffff;

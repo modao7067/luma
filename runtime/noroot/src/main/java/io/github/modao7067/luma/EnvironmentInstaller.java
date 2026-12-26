@@ -3,6 +3,9 @@ package io.github.modao7067.luma;
 import android.content.Context;
 import android.system.Os;
 import android.system.OsConstants;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.DiagSanitizer;
+import io.github.modao7067.luma.diag.LumaDiagCore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
@@ -16,6 +19,14 @@ import org.tukaani.xz.XZInputStream;
 
 final class EnvironmentInstaller {
     interface Progress {void update(String message);}
+    private static void diagEmit(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit("runtime",event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent("runtime",event,DiagFields.of(fields));
+    }
     private static void cancelled() throws IOException {
         if(Thread.currentThread().isInterrupted())throw new IOException(com.termux.terminal.LumaLang.tr("环境准备已停止，下次启动可以重试","Environment setup stopped; you can retry next launch"));
     }
@@ -44,6 +55,7 @@ final class EnvironmentInstaller {
         syncDirectory(root);
     }
     private static void recoverExisting(File root,Progress progress) throws Exception {
+        diagEmit("install.recover", "phase","begin","mode","noroot","site","runtime.install");
         if(Files.isSymbolicLink(root.toPath()) || !root.isDirectory())
             throw new IOException(com.termux.terminal.LumaLang.tr("已有环境路径异常，已保留原文件，请手动修复","Existing environment path is invalid; files preserved, repair manually"));
         for(String path:new String[]{"etc/debian_version","usr/bin/bash","usr/bin/env"}){
@@ -56,16 +68,20 @@ final class EnvironmentInstaller {
             throw new IOException(com.termux.terminal.LumaLang.tr("已有 Debian 环境不完整，已保留整个环境，请手动修复","Existing Debian environment is incomplete; environment preserved, repair manually"));
         progress.update(com.termux.terminal.LumaLang.tr("保留已有 Debian 环境，恢复就绪标记…","Preserving existing Debian environment and restoring ready marker…"));
         markReady(root);
+        diagEmit("install.recover", "phase","complete","result","ok","mode","noroot","site","runtime.install");
     }
     static synchronized void install(Context c,Progress progress) throws Exception {
         cancelled();
+        diagEmit("install", "phase","begin","mode","noroot","site","runtime.install");
         File target=LinuxEnvironment.root(c);
         if(Files.isSymbolicLink(target.toPath()))throw new IOException(com.termux.terminal.LumaLang.tr("已有环境路径异常，已保留原文件，请手动修复","Existing environment path is invalid; files preserved, repair manually"));
         if(LinuxEnvironment.ready(c))return;
         if(Files.exists(target.toPath(),LinkOption.NOFOLLOW_LINKS)){
+            diagEmit("install", "phase","preflight","result","ok","mode","noroot","site","runtime.install");
             recoverExisting(target,progress);
             return;
         }
+        diagEmit("install", "phase","preflight","result","ok","mode","noroot","site","runtime.install");
         JSONObject manifest=new JSONObject(assetText(c,"rootfs-manifest.json"));
         String archive=manifest.optString("archive","debian-arm64.zip");
         if(!archive.equals("debian-arm64.zip")&&!archive.equals("debian-arm64.zip.xz"))throw new IOException(com.termux.terminal.LumaLang.tr("不支持的内置环境格式","Unsupported bundled environment format"));
@@ -77,12 +93,14 @@ final class EnvironmentInstaller {
         }
         StringBuilder hash=new StringBuilder();for(byte b:digest.digest())hash.append(String.format("%02x",b&255));
         if(!hash.toString().equals(manifest.getString("sha256")))throw new IOException(com.termux.terminal.LumaLang.tr("内置环境校验失败，请重新获取安装包","Bundled environment checksum failed; please obtain a fresh APK"));
+        diagEmit("install", "phase","verify","result","ok","mode","noroot","site","runtime.install");
         File parent=target.getParentFile();
         directory(parent);
         long total=manifest.getLong("unpackedBytes");
         if(parent.getUsableSpace()<total+128L*1024*1024)throw new IOException(com.termux.terminal.LumaLang.isZh()?("存储空间不足，至少需要 "+((total+128L*1024*1024)/1024/1024)+" MiB 可用空间"):("Insufficient storage; at least "+((total+128L*1024*1024)/1024/1024)+" MiB required"));
         File stage=Files.createTempDirectory(parent.toPath(),"debian.installing-").toFile();
         long written=0;int lastPercent=-1;
+        diagEmit("install", "phase","extract","mode","noroot","site","runtime.install");
         try(InputStream packaged=c.getAssets().open(archive);
             InputStream decoded=archive.endsWith(".xz")?new XZInputStream(packaged,32*1024):packaged;
             ZipInputStream zip=new ZipInputStream(decoded)){
@@ -103,6 +121,7 @@ final class EnvironmentInstaller {
             while(decoded.read(buffer)!=-1)cancelled();
         }
         if(written!=total)throw new IOException(com.termux.terminal.LumaLang.tr("环境文件不完整","Environment archive is incomplete"));
+        diagEmit("install", "phase","extract","result","ok","bytes",written,"mode","noroot","site","runtime.install");
         JSONArray modes=manifest.getJSONArray("modes");
         for(int i=0;i<modes.length();i++){
             cancelled();JSONArray record=modes.getJSONArray(i);
@@ -116,6 +135,7 @@ final class EnvironmentInstaller {
             File file=child(stage,linkName);
             directory(file.getParentFile());Os.symlink(linkTarget,file.getAbsolutePath());
         }
+        diagEmit("install", "phase","post","result","ok","mode","noroot","site","runtime.install");
         progress.update(com.termux.terminal.LumaLang.tr("初始化工作区和 Agent 环境说明…","Initializing workspace and Agent environment guide…"));
         copyWorkspace(c,"workspace",LinuxEnvironment.workspace(c));
         RuntimeAssets.installBundledPackages(c,stage);
@@ -124,6 +144,7 @@ final class EnvironmentInstaller {
         cancelled();
         Files.move(stage.toPath(),target.toPath());
         syncDirectory(target.getParentFile());
+        diagEmit("install", "phase","complete","result","ok","mode","noroot","site","runtime.install");
     }
     private static void copyWorkspace(Context c,String source,File target) throws IOException {
         cancelled();String[] names=c.getAssets().list(source);

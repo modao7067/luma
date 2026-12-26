@@ -1128,7 +1128,7 @@ class AntigravityNativeTests(unittest.TestCase):
 
                 self.assertFalse(s.data["capabilities"]["queue"])
                 self.assertTrue(s.data["capabilities"]["steer"])
-                self.assertFalse(s.busy_default_steer)
+                self.assertTrue(s.busy_default_steer)
 
                 self.mock.trajectory_summaries["child-live-1"] = {
                     "status": "CASCADE_RUN_STATUS_RUNNING",
@@ -2125,7 +2125,7 @@ class AntigravityNativeTests(unittest.TestCase):
                 s.admit({"submissionId": "sub-steer-1", "text": "stop release now", "steer": True})
                 self._wait(lambda: len(self.mock.sent_messages) == 1)
                 self.assertEqual(self.mock.sent_messages[0].get("deliveryStrategy"), "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION")
-                self.assertFalse(s.can_steer({"text": "second steer"}))
+                self.assertTrue(s.can_steer({"text": "second steer"}))
 
                 self.mock.push_update(cid, {
                     "status": "CASCADE_RUN_STATUS_RUNNING",
@@ -2145,7 +2145,7 @@ class AntigravityNativeTests(unittest.TestCase):
                 self._wait(lambda: "pm-stranded-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
                 self.assertEqual(len(s.data["queue"]), 1)
 
-                s.admit({"submissionId": "sub-queued-2", "text": "follow up after first"})
+                s.admit({"submissionId": "sub-queued-2", "text": "/status"})
                 self.assertFalse(s.can_dispatch_queued())
 
                 s.stop()
@@ -2473,7 +2473,7 @@ class AntigravityNativeTests(unittest.TestCase):
                     },
                 })
                 self._wait(lambda: "pm-del-500" in [pm.get("id") for pm in s._pending_agent_messages.values()])
-                s.admit({"submissionId": "sub-behind-500", "text": "queued behind failed delete"})
+                s.admit({"submissionId": "sub-behind-500", "text": "/status"})
                 self.mock.fail_delete_agent_message = (500, "internal", "temporary backend error")
                 s.stop()
                 self.mock.push_update(cid, {
@@ -2872,6 +2872,271 @@ class AntigravityNativeTests(unittest.TestCase):
         finally:
             sibling.terminate()
             sibling.wait(timeout=5)
+
+    def test_swarm_worker_active_signals_slow_poll_revive_and_read_subagent_sync(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-swarm-live"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "sw1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+                worker_id = "swarm-worker-1"
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 4,
+                    "killed": False,
+                    "backgroundTaskCount": 1,
+                    "notFullyIdle": True,
+                    "lastModifiedTime": "2026-12-24T10:00:00Z",
+                }
+                self.mock.paginated_steps[worker_id] = (20, [
+                    {
+                        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                        "status": "CORTEX_STEP_STATUS_RUNNING",
+                        "runCommand": {"commandLine": "echo test"},
+                    }
+                ])
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": False,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [0],
+                            "totalLength": 1,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_GENERIC",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"toolCall": {"name": "swarm", "argumentsJson": json.dumps({"action": "add", "name": "verifier", "brief": "verify build"})}},
+                                "generic": {"result": {"result": json.dumps({"conversation_ids": [worker_id], "names": ["verifier"]})}},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: worker_id in s.subagents and s.subagents[worker_id].get("status") == "running", timeout=4.0)
+                self.assertEqual(s.subagents[worker_id].get("nativeStatus"), "swarm:working")
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 4,
+                    "killed": False,
+                    "hasRunningSubagents": True,
+                    "lastModifiedTime": "2026-12-24T10:00:01Z",
+                }
+                s._poll_subagents_once(force=True)
+                self.assertEqual(s.subagents[worker_id].get("status"), "running")
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 5,
+                    "killed": False,
+                    "lastModifiedTime": "2026-12-24T10:00:02Z",
+                }
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: s.subagents[worker_id].get("status") == "succeeded", timeout=4.0)
+                self.assertEqual(s.subagents[worker_id].get("nativeStatus"), "swarm:waiting")
+                self.assertTrue(s._needs_subagent_slow_poll_locked())
+
+                detail1 = s.read_subagent(worker_id)
+                self.assertEqual(detail1["agent"]["status"], "succeeded")
+                rev1 = detail1["revision"]
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 5,
+                    "killed": False,
+                    "backgroundTaskCount": 1,
+                    "notFullyIdle": True,
+                    "lastModifiedTime": "2026-12-24T10:00:02Z",
+                }
+                s.gateway._summaries_ts = 0.0
+                detail2 = s.read_subagent(worker_id, after=rev1)
+                self.assertFalse(detail2.get("unchanged"))
+                self.assertEqual(detail2["agent"]["status"], "running")
+                self.assertEqual(detail2["agent"]["nativeStatus"], "swarm:working")
+                self.assertEqual(s.subagents[worker_id].get("status"), "running")
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 6,
+                    "killed": False,
+                    "lastModifiedTime": "2026-12-24T10:00:03Z",
+                }
+                s._poll_subagents_once(force=True)
+                self.assertEqual(s.subagents[worker_id].get("status"), "succeeded")
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [1],
+                            "totalLength": 2,
+                            "steps": [{
+                                "type": "CORTEX_STEP_TYPE_GENERIC",
+                                "status": "CORTEX_STEP_STATUS_DONE",
+                                "metadata": {"toolCall": {"name": "post_message", "argumentsJson": json.dumps({"text": "@verifier check again"})}},
+                                "generic": {"result": {"result": json.dumps({"ok": True})}},
+                            }],
+                        }
+                    },
+                })
+                self._wait(lambda: worker_id in s._subagent_revived_at, timeout=4.0)
+                s._poll_subagents_once(force=True)
+                self.assertEqual(s.subagents[worker_id].get("status"), "running")
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": 7,
+                    "killed": False,
+                    "lastModifiedTime": "2026-12-24T10:00:04Z",
+                }
+                s._poll_subagents_once(force=True)
+                self.assertEqual(s.subagents[worker_id].get("status"), "succeeded")
+
+                self.mock.trajectory_summaries[worker_id] = {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "stepCount": 8,
+                    "killed": False,
+                    "lastModifiedTime": "2026-12-24T10:00:05Z",
+                }
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": False,
+                })
+                self._wait(lambda: s.subagents[worker_id].get("status") == "running", timeout=4.0)
+
+    def test_busy_default_steer_multi_steer_and_natural_idle_drain(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-multi-steer"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "ms1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                })
+                self._wait(lambda: s.data["running"])
+
+                s.admit({"submissionId": "sub-auto-1", "text": "first busy prompt"})
+                self._wait(lambda: len(self.mock.sent_messages) == 1)
+                self.assertEqual(self.mock.sent_messages[0].get("deliveryStrategy"), "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION")
+
+                s.admit({"submissionId": "sub-auto-2", "text": "second busy prompt"})
+                self._wait(lambda: len(self.mock.sent_messages) == 2)
+                self.assertEqual(self.mock.sent_messages[1].get("deliveryStrategy"), "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION")
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0, 1, 2],
+                        "totalLength": 3,
+                        "pendingAgentMessages": [
+                            {"id": "pm-swarm", "content": "[swarm] new board message #1"},
+                            {"id": "pm-cron", "content": 'Cron schedule "poll" triggered'},
+                            {"id": "pm-meta", "content": "internal notice", "sourceMetadata": {"swarm": True}},
+                        ],
+                    },
+                })
+                self._wait(lambda: "pm-swarm" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.assertTrue(s.can_dispatch_queued())
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "pendingAgentMessagesUpdate": {
+                        "indices": [0],
+                        "totalLength": 1,
+                        "pendingAgentMessages": [{
+                            "id": "pm-natural-1",
+                            "sender": "user",
+                            "content": "first busy prompt",
+                            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+                            "stepPayload": {"userInput": {"clientMessageId": "sub-auto-1"}},
+                        }],
+                    },
+                })
+                self._wait(lambda: "pm-natural-1" in [pm.get("id") for pm in s._pending_agent_messages.values()])
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: len(self.mock.deleted_agent_messages) == 1 and len(self.mock.sent_messages) == 3, timeout=4.0)
+                self.assertEqual(self.mock.deleted_agent_messages[0], {"recipient": cid, "messageId": "pm-natural-1"})
+                self.assertEqual(self.mock.sent_messages[2].get("clientMessageId"), "sub-auto-1")
+                self.assertNotIn("deliveryStrategy", self.mock.sent_messages[2])
+
+    def test_background_busy_suppresses_idle_until_fully_idle_and_subagents_settle(self):
+        self._write_cli_server_json()
+        with patch.dict(os.environ, self._env(), clear=False):
+            state_dir = self.root / "state-bg-busy"
+            with Manager(state_dir) as manager:
+                s = manager.connect({"id": "bg-busy-1", "cli": "Antigravity", "cwd": str(self.ws)})
+                self.sessions.append(s)
+                cid = s.data["nativeId"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "fullyIdle": False,
+                })
+                self._wait(lambda: s.data["running"])
+                self.assertTrue(s.snapshot()["backgroundBusy"])
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": False,
+                })
+                self._wait(lambda: not s.data["running"])
+                snap_parked = s.snapshot()
+                self.assertFalse(snap_parked["running"])
+                self.assertTrue(snap_parked["backgroundBusy"])
+                rev_parked = snap_parked["revision"]
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "executableStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_RUNNING",
+                    "fullyIdle": False,
+                })
+                self._wait(lambda: s.data["running"])
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": False,
+                })
+                self._wait(lambda: not s.data["running"])
+                self.assertTrue(s.snapshot()["backgroundBusy"])
+
+                self.mock.push_update(cid, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "executableStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "executorLoopStatus": "CASCADE_RUN_STATUS_IDLE",
+                    "fullyIdle": True,
+                })
+                self._wait(lambda: not s.snapshot()["backgroundBusy"])
+                snap_done = s.snapshot()
+                self.assertFalse(snap_done["running"])
+                self.assertFalse(snap_done["backgroundBusy"])
+                self.assertGreater(snap_done["revision"], rev_parked)
 
 
 if __name__ == "__main__":

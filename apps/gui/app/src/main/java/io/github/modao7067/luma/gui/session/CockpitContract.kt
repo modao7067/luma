@@ -155,6 +155,7 @@ data class SessionView(
     val summary: SessionSummary,
     val connection: String = tr("未连接", "Disconnected"), val connected: Boolean = false, val loading: Boolean = false,
     val activeTurnId: String? = null, val stopping: Boolean = false,
+    val backgroundBusy: Boolean = false,
     val messages: List<ConversationItem> = emptyList(), val subAgents: List<SubAgentState> = emptyList(), val queue: List<QueueEntry> = emptyList(),
     val requests: List<UserRequest> = emptyList(), val draft: String = "", val attachments: List<Attachment> = emptyList(),
     val effort: String = "", val error: String? = null, val sending: Boolean = false,

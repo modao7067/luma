@@ -54,6 +54,7 @@ class Client:
 
 class Window:
     def __init__(self, ident, name, pid, fd, size):
+        self.pixel_width = size[0] * size[2]
         self.id, self.name, self.pid, self.fd, self.size = ident, name, pid, fd, size
         self.exit_code, self.closing, self.owner = None, None, None
         self.leased_before = False
@@ -161,6 +162,12 @@ class Server:
             raise ValueError('PTY pixel dimensions overflow')
         return values
 
+    @staticmethod
+    def pixel_width(size, request):
+        full = size[0] * size[2]
+        half_step = full - size[0] // 2
+        return half_step if half_step > 0 and request.get('pixelWidth') == half_step else full
+
     def create(self, request):
         ident = request['id']
         if not isinstance(ident, str) or not re.fullmatch(r'[a-f0-9]{32}', ident):
@@ -168,6 +175,7 @@ class Server:
         if ident in self.windows or len(self.windows) >= MAX_WINDOWS:
             raise ValueError('Window exists or window limit reached')
         size = self.dimensions(request.get('size', [80, 24, 0, 0]))
+        pixel_width = self.pixel_width(size, request)
         script = request['script']
         if not isinstance(script, str) or len(script.encode()) > 32 * 1024:
             raise ValueError('Invalid startup script')
@@ -180,7 +188,7 @@ class Server:
                     signal.signal(sig, signal.SIG_DFL)
                 os.closerange(3, 65536)
                 cols, rows, cw, ch = size
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, cols*cw, rows*ch))
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, pixel_width, rows*ch))
                 env = dict(os.environ, TERM='xterm-256color', COLORTERM='truecolor', LUMA_ROOT_WINDOW=ident, LUMA_LANG=str(_LANG or 'zh'))
                 env.pop('TMUX', None)
                 os.execve('/bin/bash', ['bash', '-c', script], env)
@@ -189,6 +197,7 @@ class Server:
         os.set_inheritable(fd, False)
         os.set_blocking(fd, False)
         window = Window(ident, str(request.get('name', _tr('窗口', 'Window')))[:128], pid, fd, size)
+        window.pixel_width = pixel_width
         self.windows[ident] = window
         return window
 
@@ -252,10 +261,12 @@ class Server:
             raise ValueError('Not a control connection')
         if op == 'resize':
             size = self.dimensions(request['size'])
-            if size != window.size and window.fd >= 0:
+            pixel_width = self.pixel_width(size, request)
+            if (size != window.size or pixel_width != window.pixel_width) and window.fd >= 0:
                 cols, rows, cw, ch = size
-                fcntl.ioctl(window.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, cols*cw, rows*ch))
+                fcntl.ioctl(window.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, pixel_width, rows*ch))
                 window.size = size
+                window.pixel_width = pixel_width
         elif op == 'redraw':
             self.redraw(window)
         elif op == 'rename':

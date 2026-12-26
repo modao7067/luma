@@ -332,7 +332,7 @@ class TypesetEngineTest {
         assertTrue(b.charRight[2] >= b.charLeft[2])
     }
 
-    @Test fun longInlineCodeBreaksAtDelimitersWithoutOverflowAndCodeDenseParagraphFallsBack() {
+    @Test fun longInlineCodeBreaksAtDelimitersWithoutOverflowAndFillsLines() {
         val prefix = "入口位于 "
         val code = "apps/gui/app/src/main/java/io/github/modao7067/luma/gui/ui/NativeMarkdown.kt"
         val suffix = " 中。"
@@ -344,7 +344,7 @@ class TypesetEngineTest {
         )
         val width = 260f
         val layout = TypesetEngine.layout(text, runs, width, TypesetMode.JUSTIFY, measurer)
-        assertFalse("Code-dense paragraph must degrade to balanced flush-left", layout.justifiedParagraph)
+        assertTrue(layout.lines.dropLast(1).all { it.right >= width * 0.7f })
         assertTrue(layout.lines.size >= 2)
         layout.lines.forEach { ln ->
             assertTrue("Line ${ln.lineIndex} right=${ln.right} overflowed $width", ln.right <= width + 1.0f)
@@ -643,5 +643,86 @@ class TypesetEngineTest {
                 }
             }
         }
+    }
+
+    private val mixedParagraph =
+        "配置读取自 settings.json 文件，启动时会先校验字段是否完整，再把结果写入本地缓存；如果校验失败，界面会保留上一次可用的配置，并在后台重新加载 remote profile 数据，直到成功为止。"
+
+    private fun plainRuns(text: String) = listOf(TypesetRunInput(0, text.length, 0, TypesetSpanKind.NORMAL))
+
+    private fun layoutPlain(text: String, width: Float, mode: TypesetMode) =
+        TypesetEngine.layout(text, plainRuns(text), width, mode, measurer)
+
+    @Test fun apostropheInsideWordNeverSeparatesLetters() {
+        val text = "We think that they’ll agree because it isn’t late and we’re ready."
+        for (w in 90..360 step 6) {
+            for (mode in TypesetMode.entries) {
+                val layout = layoutPlain(text, w.toFloat(), mode)
+                for (i in text.indices.filter { text[it] == '’' }) {
+                    assertEquals("width=$w mode=$mode", layout.charLine[i - 1], layout.charLine[i])
+                    assertEquals("width=$w mode=$mode", layout.charLine[i], layout.charLine[i + 1])
+                    assertEquals(layout.charRight[i], layout.charLeft[i + 1], 0.01f)
+                }
+            }
+        }
+    }
+
+    @Test fun settledStreamingLinesKeepBreaksAndEdgesWhileTextGrows() {
+        val width = 300f
+        val final = layoutPlain(mixedParagraph, width, TypesetMode.STREAMING)
+        var previous: TypesetLayout? = null
+        var previousText = ""
+        for (end in 1..mixedParagraph.length) {
+            val prefix = mixedParagraph.substring(0, end)
+            val fresh = layoutPlain(prefix, width, TypesetMode.STREAMING)
+            val incremental = TypesetEngine.layout(
+                prefix, plainRuns(prefix), width, TypesetMode.STREAMING, measurer,
+                previousLayout = previous,
+                previousRuns = previous?.let { plainRuns(previousText) },
+            )
+            assertArrayEquals(fresh.charLeft, incremental.charLeft, 0.001f)
+            assertEquals(fresh.lines.map { it.visibleEnd }, incremental.lines.map { it.visibleEnd })
+            assertEquals(fresh.justifiedParagraph, incremental.justifiedParagraph)
+            for (line in 0 until fresh.lines.size - 2) {
+                assertEquals(final.lines[line].visibleEnd, fresh.lines[line].visibleEnd)
+                assertEquals(final.lines[line].right, fresh.lines[line].right, 0.01f)
+            }
+            previous = incremental
+            previousText = prefix
+        }
+        assertTrue(final.justifiedParagraph)
+        assertFalse(final.lines.last().justified)
+    }
+
+    @Test fun finishedParagraphKeepsStreamingBreaksWhenEveryLineFills() {
+        var compared = 0
+        for (w in 240..380 step 4) {
+            val streaming = layoutPlain(mixedParagraph, w.toFloat(), TypesetMode.STREAMING)
+            if (streaming.lines.dropLast(1).any { !it.justified } || streaming.lines.last().right < 48f) continue
+            val finished = layoutPlain(mixedParagraph, w.toFloat(), TypesetMode.JUSTIFY)
+            assertEquals("width=$w", streaming.lines.map { it.visibleEnd }, finished.lines.map { it.visibleEnd })
+            assertArrayEquals(streaming.charLeft, finished.charLeft, 0.001f)
+            compared++
+        }
+        assertTrue("compared=$compared", compared >= 10)
+    }
+
+    @Test fun justifiedLinesStayInsideTheMeasureIncludingHangingPunctuation() {
+        for (w in 200..400 step 2) {
+            for (mode in listOf(TypesetMode.STREAMING, TypesetMode.JUSTIFY)) {
+                val layout = layoutPlain(mixedParagraph, w.toFloat(), mode)
+                layout.lines.forEach { line ->
+                    val last = mixedParagraph[line.visibleEnd - 1]
+                    val hang = if (TypesetEngine.isCjkStopPunct(last) || TypesetEngine.isCjkMidPunct(last)) 7.1f else 0f
+                    assertTrue("width=$w mode=$mode right=${line.right}", line.right <= w + hang + 0.5f)
+                }
+            }
+        }
+    }
+
+    @Test fun leftAlignedStreamingKeepsNaturalSpacing() {
+        val layout = layoutPlain(mixedParagraph, 300f, TypesetMode.STREAMING_LEFT)
+        assertFalse(layout.justifiedParagraph)
+        assertTrue(layout.lines.all { line -> line.pieces.all { it.scaleX == 1f } })
     }
 }

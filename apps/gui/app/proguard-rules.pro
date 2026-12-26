@@ -37,3 +37,6 @@
     private final java.util.List placeholderRects;
     private final java.util.List paragraphInfoList;
 }
+
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

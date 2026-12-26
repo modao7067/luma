@@ -13,7 +13,7 @@ import java.util.LinkedHashMap
 internal enum class MarkdownKind {
     DOCUMENT, PARAGRAPH, HEADING, CODE_BLOCK, QUOTE, BULLET_LIST, ORDERED_LIST, TABLE,
     TABLE_HEAD, TABLE_BODY, TABLE_ROW, TABLE_CELL, RULE, HTML_BLOCK, TEXT, SOFT_BREAK,
-    HARD_BREAK, CODE, STRONG, EMPHASIS, STRIKE, LINK, IMAGE, HTML_INLINE, MATH,
+    HARD_BREAK, CODE, STRONG, EMPHASIS, STRIKE, LINK, IMAGE, HTML_INLINE, MATH, INLINE_MATH,
     FOOTNOTE_REF, FOOTNOTES, FOOTNOTE_ITEM, OTHER,
 }
 @Immutable
@@ -715,6 +715,46 @@ private fun splitFootnoteRefTextNodes(
     return out
 }
 
+private fun resolveSoftBreaks(nodes: List<MarkdownAst>): List<MarkdownAst> {
+    if (nodes.none { it.kind == MarkdownKind.SOFT_BREAK }) return nodes
+    return nodes.mapIndexed { index, node ->
+        if (node.kind == MarkdownKind.SOFT_BREAK &&
+            joinsWithoutSpace(edgeCodePoint(nodes.getOrNull(index - 1), last = true), edgeCodePoint(nodes.getOrNull(index + 1), last = false))
+        ) {
+            node.copy(literal = "", inlineUnits = 0, revealUnits = 0)
+        } else {
+            node
+        }
+    }
+}
+
+private fun edgeCodePoint(node: MarkdownAst?, last: Boolean): Int? = when (node?.kind) {
+    MarkdownKind.TEXT -> when {
+        node.literal.isEmpty() -> null
+        last -> node.literal.codePointBefore(node.literal.length)
+        else -> node.literal.codePointAt(0)
+    }
+    MarkdownKind.STRONG, MarkdownKind.EMPHASIS, MarkdownKind.STRIKE, MarkdownKind.LINK ->
+        edgeCodePoint(if (last) node.children.lastOrNull() else node.children.firstOrNull(), last)
+    else -> null
+}
+
+private fun joinsWithoutSpace(before: Int?, after: Int?): Boolean {
+    if (before == null || after == null) return false
+    val beforeCjk = isUnspacedCjk(before)
+    val afterCjk = isUnspacedCjk(after)
+    return (beforeCjk && (afterCjk || isSharedPunctuation(after))) || (afterCjk && isSharedPunctuation(before))
+}
+
+private fun isUnspacedCjk(codePoint: Int): Boolean =
+    codePoint !in 0xAC00..0xD7AF && !isSharedPunctuation(codePoint) &&
+        (TypesetEngine.isCjkIdeographCodePoint(codePoint) ||
+            (codePoint <= 0xFFFF && TypesetEngine.isCjkPunctuation(codePoint.toChar())))
+
+private fun isSharedPunctuation(codePoint: Int): Boolean =
+    codePoint == '“'.code || codePoint == '”'.code || codePoint == '‘'.code || codePoint == '’'.code ||
+        codePoint == '…'.code || codePoint == '—'.code
+
 internal fun freezeMarkdownNode(node: Node): MarkdownAst = freezeMarkdownNode(node, null, emptySet())
 
 private fun freezeMarkdownNode(
@@ -735,7 +775,7 @@ private fun freezeMarkdownNode(
             if (frozen.kind == MarkdownKind.CODE_BLOCK && frozen.literal.isBlank()) continue
             add(frozen)
         }
-    }
+    }.let(::resolveSoftBreaks)
     val kind = when (node) {
         is Document -> MarkdownKind.DOCUMENT; is Paragraph -> MarkdownKind.PARAGRAPH
         is Heading -> MarkdownKind.HEADING; is FencedCodeBlock, is IndentedCodeBlock -> MarkdownKind.CODE_BLOCK
@@ -745,11 +785,13 @@ private fun freezeMarkdownNode(
         is HtmlBlock -> MarkdownKind.HTML_BLOCK; is Text -> MarkdownKind.TEXT; is SoftLineBreak -> MarkdownKind.SOFT_BREAK
         is HardLineBreak -> MarkdownKind.HARD_BREAK; is Code -> MarkdownKind.CODE; is StrongEmphasis -> MarkdownKind.STRONG
         is Emphasis -> MarkdownKind.EMPHASIS; is Strikethrough -> MarkdownKind.STRIKE; is Link -> MarkdownKind.LINK
-        is Image -> MarkdownKind.IMAGE; is HtmlInline -> MarkdownKind.HTML_INLINE; else -> MarkdownKind.OTHER
+        is Image -> MarkdownKind.IMAGE; is HtmlInline -> MarkdownKind.HTML_INLINE
+        is InlineMathNode -> MarkdownKind.INLINE_MATH; else -> MarkdownKind.OTHER
     }
     val literal = when (node) { is Text -> node.literal; is Code -> node.literal; is HtmlInline -> node.literal; is HtmlBlock -> node.literal
-        is FencedCodeBlock -> node.literal.trimEnd('\n'); is IndentedCodeBlock -> node.literal.trimEnd('\n'); else -> "" }
-    val destination = when (node) { is Link -> node.destination; is Image -> node.destination; else -> "" }
+        is FencedCodeBlock -> node.literal.trimEnd('\n'); is IndentedCodeBlock -> node.literal.trimEnd('\n')
+        is InlineMathNode -> node.expression; is SoftLineBreak -> " "; else -> "" }
+    val destination = when (node) { is Link -> node.destination; is Image -> node.destination; is InlineMathNode -> node.source; else -> "" }
     val media = when {
         kind == MarkdownKind.IMAGE -> 1
         kind == MarkdownKind.LINK && markdownResourceLink(destination) -> 1
@@ -757,9 +799,10 @@ private fun freezeMarkdownNode(
         else -> children.sumOf { it.mediaCount }
     }
     val inline = when (kind) {
-        MarkdownKind.TEXT, MarkdownKind.FOOTNOTE_REF -> literal.length
+        MarkdownKind.TEXT, MarkdownKind.FOOTNOTE_REF, MarkdownKind.SOFT_BREAK -> literal.length
         MarkdownKind.HTML_INLINE -> if (isAgentEmbedInlineTag(literal)) 0 else literal.length
-        MarkdownKind.SOFT_BREAK, MarkdownKind.HARD_BREAK -> 1
+        MarkdownKind.HARD_BREAK -> 1
+        MarkdownKind.INLINE_MATH -> destination.length
         MarkdownKind.CODE -> literal.length + 2
         MarkdownKind.IMAGE -> 0
         MarkdownKind.LINK -> children.sumOf { it.inlineUnits }
@@ -819,8 +862,9 @@ private fun stampFootnoteNumbers(node: MarkdownAst, numberByKey: Map<String, Int
     }
     if (!changed) return node
     val inline = when (node.kind) {
-        MarkdownKind.TEXT, MarkdownKind.HTML_INLINE, MarkdownKind.FOOTNOTE_REF -> node.literal.length
-        MarkdownKind.SOFT_BREAK, MarkdownKind.HARD_BREAK -> 1
+        MarkdownKind.TEXT, MarkdownKind.HTML_INLINE, MarkdownKind.FOOTNOTE_REF, MarkdownKind.SOFT_BREAK -> node.literal.length
+        MarkdownKind.HARD_BREAK -> 1
+        MarkdownKind.INLINE_MATH -> node.destination.length
         MarkdownKind.CODE -> node.literal.length + 2
         MarkdownKind.IMAGE -> 0
         else -> updatedChildren.sumOf { it.inlineUnits }
@@ -848,6 +892,7 @@ internal class MarkdownDocumentParser {
     private val parser = Parser.builder().extensions(
         listOf(TablesExtension.create(), StrikethroughExtension.builder().requireTwoTildes(true).build()),
     )
+        .customInlineContentParserFactory(InlineMathParserFactory)
         .includeSourceSpans(org.commonmark.parser.IncludeSourceSpans.BLOCKS_AND_INLINES).build()
     private val parseCount = java.util.concurrent.atomic.AtomicLong()
     private val parseNanosTotal = java.util.concurrent.atomic.AtomicLong()
@@ -1099,7 +1144,7 @@ internal class MarkdownDocumentParser {
             )
         }
     }
-    companion object { const val CONFIGURATION = "commonmark-0.32.0:gfm-tables+strike2+footnotes:math-fences:v5" }
+    companion object { const val CONFIGURATION = "commonmark-0.32.0:gfm-tables+strike2+footnotes:math-fences+inline:v6" }
 }
 
 internal data class MarkdownCacheUsage(val entries: Int, val sourceUnits: Int, val nodes: Int, val hits: Long, val misses: Long, val rejected: Long)

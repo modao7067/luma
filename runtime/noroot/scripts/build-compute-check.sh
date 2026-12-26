@@ -40,10 +40,10 @@ else
     exit 1
 fi
 "${cc_cmd[@]}" ${extra_lib_flags[@]+"${extra_lib_flags[@]}"} -I"$luma_build" \
-    -O2 -fPIE -pie -Wl,-z,max-page-size=16384,-z,noexecstack,-z,relro,-z,now \
+    -march=armv8-a -O2 -fPIE -pie -Wl,-z,max-page-size=16384,-z,noexecstack,-z,relro,-z,now \
     "$luma_project/src/main/cpp/compute-check.c" ${extra_rt[@]+"${extra_rt[@]}"} -lvulkan \
     -o "$luma_project/src/main/jniLibs/arm64-v8a/libluma_compute.so"
 "${cc_cmd[@]}" ${extra_lib_flags[@]+"${extra_lib_flags[@]}"} \
-    -O2 -fPIE -pie -Wl,-z,max-page-size=16384,-z,noexecstack,-z,relro,-z,now \
+    -march=armv8-a -O2 -fPIE -pie -Wl,-z,max-page-size=16384,-z,noexecstack,-z,relro,-z,now \
     "$luma_project/src/main/cpp/exec-launcher.c" ${extra_rt[@]+"${extra_rt[@]}"} \
     -o "$luma_project/src/main/jniLibs/arm64-v8a/libluma_exec.so"

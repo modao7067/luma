@@ -22,7 +22,7 @@ public final class NativeRootServiceCheck {
     static void open(){service.onStartCommand(new Intent(AgentWindowRequest.ACTION_OPEN_CLAUDE).putExtra(AgentWindowRequest.EXTRA_SESSION,SHORT).putExtra(AgentWindowRequest.EXTRA_TITLE,"旧Java Claude"),0,1);}
     static int[] words(String name)throws Exception{ByteBuffer b=ByteBuffer.wrap(Files.readAllBytes(Path.of(oracle,name))).order(ByteOrder.LITTLE_ENDIAN);int[]v=new int[80];for(int i=0;i<80;i++)v[i]=b.getInt();return v;}
     static void fail(Throwable t){t.printStackTrace();done=true;if(backend!=null)backend.close();if(keeper!=null)keeper.close();System.exit(1);}
-    public static void main(String[]args)throws Exception{
+    public static void main(String[]args){try{
         Looper.prepareMainLooper();main=new Handler(Looper.getMainLooper());GhosttyTerminalEmulator.loadLibrary(args[0]);data=new File(args[1],"data");if(!data.mkdirs())throw new AssertionError("fresh fixture");oracle=args[2];
         String token=UUID.randomUUID().toString().replace("-","")+UUID.randomUUID().toString().replace("-","");Files.writeString(new File(data,"root-backend.token").toPath(),token);
         keeper=new AgentWindowProbe.FakeKeeper("luma.root.direct."+android.system.Os.getuid()+"."+token.substring(0,12));keeper.provideDescriptors=true;
@@ -39,7 +39,7 @@ public final class NativeRootServiceCheck {
             s.updateSize(80,24,12,24);
         }}});
         backend=new RootBackend(c,new RootBackend.Listener(){public void onEvent(JSONObject e){try{dispatch(e);}catch(Throwable t){fail(t);}}public void onDisconnected(String m){if(!done)try{Method method=ShellService.class.getDeclaredMethod("backendDisconnected",String.class);method.setAccessible(true);method.invoke(service,m);disconnected=true;}catch(Throwable t){fail(t);}}});set(service,"backend",backend);backend.start();deadline=SystemClock.uptimeMillis()+20000;main.postDelayed(NativeRootServiceCheck::poll,20);Looper.loop();
-    }
+    }catch(Throwable t){fail(t);}}
     static void poll(){try{
         if(SystemClock.uptimeMillis()>deadline)throw new AssertionError("migration timeout stage="+stage+" errors="+errors);
         if(!keeper.controlReady){later();return;}

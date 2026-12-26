@@ -24,9 +24,21 @@ public abstract class TerminalOutput {
     public abstract void titleChanged(String oldTitle, String newTitle);
 
     /** Shell integration events: -1 starts a top-level command, otherwise its exit status. */
+    public void onOrientationRequest(int mode) {}
+
     public void onCommandState(int exitStatus) {}
 
     public void onProgramStatus(boolean active, int state, int kind, int progress, String message, String app) {}
+
+    public void onRawTouchModeChanged(boolean active) {}
+
+    public void onHapticRequest(int durationMs, int strength, int preset) {}
+
+    public void onAudioPacket(byte[] packet) {}
+
+    public void onScaleRequest(int targetCols, int stepPixels) {}
+
+    public void onImmersiveRequest(boolean portraitImmersive) {}
 
     /** Notify the terminal client that text should be copied to clipboard. */
     public abstract void onCopyTextToClipboard(String text);

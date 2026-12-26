@@ -2,6 +2,7 @@ package io.github.modao7067.luma.shared;
 
 final class TerminalFontSize {
     static final float DEFAULT = 11f;
+    static final int ALIGN_DOT_PITCH_FLAG = 0x10000;
     private static final int MAX_PIXELS = 256;
 
     private TerminalFontSize() {}
@@ -27,5 +28,31 @@ final class TerminalFontSize {
     static int pixels(float size, float density) {
         return Math.max(minPixels(density), Math.min(MAX_PIXELS,
                 Math.round(clamp(size, density) * density)));
+    }
+
+    static int stepPixels(int currentPx, int deltaPx, float density) {
+        return Math.max(minPixels(density), Math.min(MAX_PIXELS, currentPx + deltaPx));
+    }
+
+    static int pixelsForColumns(int viewWidthPx, int targetCols, float density) {
+        int minPx = minPixels(density);
+        if (viewWidthPx <= 0 || targetCols <= 0 || targetCols == Integer.MAX_VALUE) return minPx;
+        boolean alignDotPitch = (targetCols & ALIGN_DOT_PITCH_FLAG) != 0;
+        int wantCols = targetCols & 0xFFFF;
+        if (wantCols <= 0) return minPx;
+        int bestAny = minPx;
+        int bestAligned = 0;
+        for (int px = minPx; px <= MAX_PIXELS; px++) {
+            int lineSpacing = Math.max(2, Math.round(px * 1.25f));
+            float colWidth = lineSpacing * 0.5f;
+            int cols = (int) (viewWidthPx / colWidth);
+            if (cols >= wantCols) {
+                bestAny = px;
+                if (alignDotPitch && (lineSpacing & 3) == 0) bestAligned = px;
+            } else {
+                break;
+            }
+        }
+        return (alignDotPitch && bestAligned > 0) ? bestAligned : bestAny;
     }
 }

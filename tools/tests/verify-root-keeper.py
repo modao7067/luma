@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import importlib.util
 import os
 from pathlib import Path
@@ -6,7 +7,9 @@ import re
 import shlex
 import signal
 import socket
+import struct
 import subprocess
+import termios
 import tempfile
 import time
 import uuid
@@ -28,10 +31,17 @@ with tempfile.TemporaryDirectory(prefix='luma-keeper-') as directory:
         for number in range(2):
             ident=uuid.uuid4().hex;ids.append(ident)
             script='cd '+shlex.quote(directory)+'; export HOME='+shlex.quote(directory)+" HISTFILE=/dev/null PS1='PROMPT> '; exec /bin/bash --noprofile --norc -i"
-            control.send(op='create',id=ident,name='test '+str(number),script=script,size=[80,24,12,24]);entry=control.until('created',ident)
+            geometry = dict(size=[80,24,12,24]) if number == 0 else dict(size=[105,20,8,15],pixelWidth=788)
+            control.send(op='create',id=ident,name='test '+str(number),script=script,**geometry);entry=control.until('created',ident)
             lease=Lease(address,token,ident);leases.append(lease);lease.output_until(b'PROMPT> ')
             lease.input("stty -echo; printf '\\nREADY\\n'\n");lease.output_until(b'\r\nREADY\r\n')
         first,second=ids;one,two=leases;pid=one.packet['window']['pid']
+        assert struct.unpack('HHHH',fcntl.ioctl(two.fd,termios.TIOCGWINSZ,bytes(8))) == (20,105,788,300)
+        for extra,pixels in ((dict(pixelWidth=800),800),({},832)):
+            control.send(op='resize',id=second,size=[64,18,13,25],**extra)
+            control.send(op='inspect',id=second);control.until('info',second)
+            assert struct.unpack('HHHH',fcntl.ioctl(two.fd,termios.TIOCGWINSZ,bytes(8))) == (18,64,pixels,450)
+        print('PASS fractional and legacy PTY geometry',flush=True)
         os.kill(process.pid,signal.SIGSTOP)
         try:
             one.input("export KEEP=original; printf '\\nDIRECT_WITH_KEEPER_STOPPED\\n'\n")

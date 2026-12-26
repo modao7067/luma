@@ -108,6 +108,14 @@ int luma_open_frame_file(const uint8_t *path,size_t len) {
 #define GRAPHEME_CAP 4096u
 #define MAX_HANDLES 64
 #define MAX_STATUS_RECS 64
+#define AUDIO_QUEUE_MAX_PACKETS 96u
+#define AUDIO_QUEUE_MAX_BYTES (1024u * 1024u)
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    bool is_data;
+} LumaAudioPacket;
 
 typedef struct {
     char id[129];
@@ -144,6 +152,7 @@ typedef struct {
     int32_t cached_palette[259];
     uint32_t palette_gen;
     bool palette_valid;
+    bool palette_reset_dirty;
     int cols, rows;
     uint32_t cell_width, cell_height;
     bool cell_size_valid;
@@ -151,8 +160,14 @@ typedef struct {
     bool hold_ignored;
     uint64_t hold_deadline_ms;
     GhosttyTerminalScrollbar hold_bar;
-    int metadata_events[16];
+    int metadata_events[48];
     size_t metadata_count;
+    bool raw_touch;
+    bool scale_active;
+    int scale_pending_delta;
+    LumaAudioPacket audio_queue[AUDIO_QUEUE_MAX_PACKETS];
+    size_t audio_count;
+    size_t audio_bytes;
     LumaStatusRec status_recs[MAX_STATUS_RECS];
     size_t status_rec_count;
     uint64_t status_seq;
@@ -280,10 +295,289 @@ static bool append_paste(LumaVT *vt, const uint8_t *data, size_t len) {
     return true;
 }
 
+static void queue_event(LumaVT *vt, int kind, int value);
+
+extern void luma_ghostty_restore_media(GhosttyTerminal terminal);
+
+static void audio_queue_clear(LumaVT *vt) {
+    for (size_t i = 0; i < vt->audio_count; i++) {
+        free(vt->audio_queue[i].data);
+        vt->audio_queue[i].data = NULL;
+        vt->audio_queue[i].len = 0;
+        vt->audio_queue[i].is_data = false;
+    }
+    vt->audio_count = 0;
+    vt->audio_bytes = 0;
+}
+
+static void audio_queue_remove_at(LumaVT *vt, size_t idx) {
+    if (idx >= vt->audio_count) return;
+    vt->audio_bytes -= vt->audio_queue[idx].len;
+    free(vt->audio_queue[idx].data);
+    if (idx + 1 < vt->audio_count) {
+        memmove(&vt->audio_queue[idx], &vt->audio_queue[idx + 1],
+                (vt->audio_count - idx - 1) * sizeof(vt->audio_queue[0]));
+    }
+    vt->audio_count--;
+    vt->audio_queue[vt->audio_count].data = NULL;
+    vt->audio_queue[vt->audio_count].len = 0;
+    vt->audio_queue[vt->audio_count].is_data = false;
+}
+
+static bool is_audio_data_packet(const uint8_t *data, size_t len) {
+    if (len < 8) return false;
+    const uint8_t *p = data + 8;
+    const uint8_t *end = data + len;
+    const uint8_t *semi = memchr(p, ';', (size_t)(end - p));
+    if (semi) end = semi;
+    while (p < end) {
+        const uint8_t *comma = memchr(p, ',', (size_t)(end - p));
+        const uint8_t *tok_end = comma ? comma : end;
+        if ((size_t)(tok_end - p) == 6 && memcmp(p, "o=data", 6) == 0) return true;
+        p = comma ? comma + 1 : end;
+    }
+    return false;
+}
+
+static bool audio_queue_push(LumaVT *vt, const uint8_t *data, size_t len) {
+    if (len == 0 || len > AUDIO_QUEUE_MAX_BYTES) return false;
+    bool is_data = is_audio_data_packet(data, len);
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return false;
+    memcpy(copy, data, len);
+    while (vt->audio_count >= AUDIO_QUEUE_MAX_PACKETS || vt->audio_bytes + len > AUDIO_QUEUE_MAX_BYTES) {
+        size_t evict = vt->audio_count;
+        for (size_t i = 0; i < vt->audio_count; i++) {
+            if (vt->audio_queue[i].is_data) {
+                evict = i;
+                break;
+            }
+        }
+        if (evict < vt->audio_count) {
+            audio_queue_remove_at(vt, evict);
+        } else if (is_data || vt->audio_count == 0) {
+            free(copy);
+            return false;
+        } else {
+            audio_queue_remove_at(vt, 0);
+        }
+    }
+    vt->audio_queue[vt->audio_count].data = copy;
+    vt->audio_queue[vt->audio_count].len = len;
+    vt->audio_queue[vt->audio_count].is_data = is_data;
+    vt->audio_count++;
+    vt->audio_bytes += len;
+    return true;
+}
+
+static bool parse_strict_int(const uint8_t *s, size_t len, int *out) {
+    if (len == 0 || len > 9) return false;
+    int v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (int)(s[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static bool parse_haptic_args(const uint8_t *data, size_t len, int *out_d, int *out_s, int *out_k) {
+    if (len == 0 || len > 64) return false;
+    int d = -1, s = 128, k = 0;
+    bool has_d = false, has_s = false, has_k = false;
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+    while (p < end) {
+        const uint8_t *comma = memchr(p, ',', (size_t)(end - p));
+        if (comma && comma + 1 == end) return false;
+        const uint8_t *tok_end = comma ? comma : end;
+        size_t tok_len = (size_t)(tok_end - p);
+        if (tok_len < 3 || p[1] != '=') return false;
+        int v = 0;
+        if (!parse_strict_int(p + 2, tok_len - 2, &v)) return false;
+        if (p[0] == 'd') {
+            if (has_d || v < 0 || v > 200) return false;
+            d = v; has_d = true;
+        } else if (p[0] == 's') {
+            if (has_s || v < 1 || v > 255) return false;
+            s = v; has_s = true;
+        } else if (p[0] == 'k') {
+            if (has_k || v < 0 || v > 4) return false;
+            k = v; has_k = true;
+        } else {
+            return false;
+        }
+        p = comma ? comma + 1 : end;
+    }
+    if (!has_d) return false;
+    *out_d = d;
+    *out_s = s;
+    *out_k = k;
+    return true;
+}
+
+static void remove_queued_event(LumaVT *vt, int kind) {
+    for (size_t i = 0; i < vt->metadata_count;) {
+        if (vt->metadata_events[i] != kind) { i += 2; continue; }
+        memmove(vt->metadata_events + i, vt->metadata_events + i + 2,
+            (vt->metadata_count - i - 2) * sizeof(vt->metadata_events[0]));
+        vt->metadata_count -= 2;
+    }
+}
+
+static bool parse_strict_signed_small(const uint8_t *s, size_t len, int *out) {
+    if (len == 0 || len > 3) return false;
+    bool neg = false;
+    size_t i = 0;
+    if (s[0] == '-') { neg = true; i = 1; }
+    else if (s[0] == '+') { i = 1; }
+    if (i >= len) return false;
+    int mag = 0;
+    if (!parse_strict_int(s + i, len - i, &mag)) return false;
+    if (mag == 0 || mag > 16) return false;
+    *out = neg ? -mag : mag;
+    return true;
+}
+
 static void on_write_pty(GhosttyTerminal terminal, void *userdata, const uint8_t *data, size_t len) {
     (void)terminal;
     LumaVT *vt = (LumaVT *)userdata;
     if (vt->paste_active) { append_paste(vt, data, len); return; }
+    if (len >= 8 && memcmp(data, "v=1,a=o,", 8) == 0) {
+        const char *modes[] = { "m=landscape", "m=portrait", "m=auto", "m=toggle" };
+        for (int i = 0; i < 4 && !vt->suppress_side_effects; i++) {
+            if (len - 8 == strlen(modes[i]) && memcmp(data + 8, modes[i], len - 8) == 0) queue_event(vt, 8, i + 1);
+        }
+        return;
+    }
+    if (len > 10 && len <= 20 && memcmp(data, "v=1,a=k,i=", 10) == 0) {
+        uint32_t serial = 0;
+        for (size_t i = 10; i < len; i++) serial = 10 * serial + data[i] - '0';
+        if (!vt->suppress_side_effects) queue_event(vt, 9, (int)serial);
+        return;
+    }
+    if (len >= 8 && memcmp(data, "v=1,a=m,", 8) == 0) {
+        if (len == 11 && memcmp(data + 8, "e=", 2) == 0 && (data[10] == '0' || data[10] == '1')) {
+            bool enabled = data[10] == '1';
+            vt->raw_touch = enabled;
+            if (!vt->suppress_side_effects) queue_event(vt, 10, enabled ? 1 : 0);
+        } else if (len == 11 && memcmp(data + 8, "r=0", 3) == 0) {
+            if (vt->raw_touch) {
+                vt->raw_touch = false;
+                if (!vt->suppress_side_effects) queue_event(vt, 10, 0);
+            }
+        }
+        return;
+    }
+    if (len >= 8 && memcmp(data, "v=1,a=v,", 8) == 0) {
+        if (!vt->suppress_side_effects) {
+            int d = 0, s = 128, k = 0;
+            if (parse_haptic_args(data + 8, len - 8, &d, &s, &k)) {
+                queue_event(vt, 11, (int)(((uint32_t)k << 16) | ((uint32_t)s << 8) | (uint32_t)d));
+            }
+        }
+        return;
+    }
+    if (len >= 8 && memcmp(data, "v=1,a=a,", 8) == 0) {
+        if (!vt->suppress_side_effects && audio_queue_push(vt, data, len)) {
+            queue_event(vt, 12, 1);
+        }
+        return;
+    }
+    if (len >= 8 && memcmp(data, "v=1,a=s,", 8) == 0) {
+        const uint8_t *body = data + 8;
+        size_t blen = len - 8;
+        if (blen == 3 && memcmp(body, "r=0", 3) == 0) {
+            if (vt->scale_active) {
+                vt->scale_active = false;
+                vt->scale_pending_delta = 0;
+                if (!vt->suppress_side_effects) {
+                    remove_queued_event(vt, 14);
+                    queue_event(vt, 13, 0);
+                }
+            }
+            return;
+        }
+        if (blen >= 3 && blen <= 20) {
+            bool c_seen = false, c_max = false, d_seen = false, p_seen = false, p_val = false;
+            int cols = 0, delta = 0;
+            bool ok = true;
+            size_t pos = 0;
+            while (pos < blen && ok) {
+                size_t end = pos;
+                while (end < blen && body[end] != ',') end++;
+                size_t tlen = end - pos;
+                const uint8_t *tok = body + pos;
+                if (tlen < 3 || tok[1] != '=') {
+                    ok = false;
+                    break;
+                }
+                const uint8_t *val = tok + 2;
+                size_t vlen = tlen - 2;
+                if (tok[0] == 'c') {
+                    if (c_seen) { ok = false; break; }
+                    c_seen = true;
+                    if (vlen == 3 && memcmp(val, "max", 3) == 0) {
+                        c_max = true;
+                    } else if (!parse_strict_int(val, vlen, &cols) || (cols != 0 && (cols < 16 || cols > 400))) {
+                        ok = false;
+                    }
+                } else if (tok[0] == 'p') {
+                    if (p_seen || vlen != 1 || (val[0] != '0' && val[0] != '1')) {
+                        ok = false;
+                        break;
+                    }
+                    p_seen = true;
+                    p_val = (val[0] == '1');
+                } else if (tok[0] == 'd') {
+                    if (d_seen || !parse_strict_signed_small(val, vlen, &delta)) {
+                        ok = false;
+                        break;
+                    }
+                    d_seen = true;
+                } else {
+                    ok = false;
+                }
+                if (end == blen) break;
+                pos = end + 1;
+                if (pos == blen) ok = false;
+            }
+            if (ok && (c_seen != d_seen)) {
+                if (c_seen) {
+                    if (c_max && !p_seen) {
+                        vt->scale_active = true;
+                        vt->scale_pending_delta = 0;
+                        if (!vt->suppress_side_effects) {
+                            remove_queued_event(vt, 14);
+                            queue_event(vt, 13, 0x7fffffff);
+                        }
+                    } else if (!c_max && cols == 0 && !p_seen) {
+                        vt->scale_active = false;
+                        vt->scale_pending_delta = 0;
+                        if (!vt->suppress_side_effects) {
+                            remove_queued_event(vt, 14);
+                            queue_event(vt, 13, 0);
+                        }
+                    } else if (!c_max && cols >= 16 && cols <= 400) {
+                        vt->scale_active = true;
+                        vt->scale_pending_delta = 0;
+                        if (!vt->suppress_side_effects) {
+                            remove_queued_event(vt, 14);
+                            queue_event(vt, 13, cols | (p_val ? 0x10000 : 0));
+                        }
+                    }
+                } else if (!p_seen) {
+                    vt->scale_active = true;
+                    int next = vt->scale_pending_delta + delta;
+                    if (next < -256) next = -256;
+                    if (next > 256) next = 256;
+                    vt->scale_pending_delta = next;
+                    if (!vt->suppress_side_effects) queue_event(vt, 14, next);
+                }
+            }
+        }
+        return;
+    }
     if (vt->suppress_pty_replies) return;
     append_reply(vt, data, len);
 }
@@ -324,7 +618,7 @@ static uint64_t monotonic_ms(void) {
 }
 
 static void queue_event(LumaVT *vt, int kind, int value) {
-    if (kind < 1 || kind > 7) return;
+    if (kind < 1 || kind > 14) return;
     for (size_t i = 0; i < vt->metadata_count;) {
         if (vt->metadata_events[i] != kind ||
             (kind == 4 && value >= 0 && vt->metadata_events[i + 1] < 0)) { i += 2; continue; }
@@ -564,12 +858,23 @@ extern int luma_ghostty_state_flags(GhosttyTerminal terminal, int32_t *dyn_out);
 extern int luma_ghostty_read_colors(GhosttyTerminal terminal, int32_t *out, size_t len);
 static void on_reset(GhosttyTerminal terminal, void *userdata) {
     (void)terminal; LumaVT *vt=userdata;
+    bool was_raw = vt->raw_touch;
+    bool was_scale = vt->scale_active;
+    vt->raw_touch = false;
+    vt->scale_active = false;
+    vt->scale_pending_delta = 0;
+    audio_queue_clear(vt);
     free(vt->iterm_data); vt->iterm_data=NULL; vt->iterm_len=vt->iterm_capacity=0;
     vt->iterm_args[0]=0; vt->iterm_invalid=false; vt->last_compressed_pages=0;
     vt->hold_active=0; vt->hold_deadline_ms=0; vt->hold_ignored=false;
-    vt->maybe_restored_cold_page=false; vt->force_full_snapshot=true; vt->palette_valid=false;
+    vt->maybe_restored_cold_page=false; vt->force_full_snapshot=true; vt->palette_valid=false; vt->palette_reset_dirty=true;
     vt->status_rec_count=0; vt->prog_active=false; vt->prog_state=0; vt->prog_kind=0;
     vt->prog_progress=-1; vt->prog_msg[0]='\0'; vt->prog_app[0]='\0';
+    if (was_raw && !vt->suppress_side_effects) queue_event(vt, 10, 0);
+    if (was_scale && !vt->suppress_side_effects) {
+        remove_queued_event(vt, 14);
+        queue_event(vt, 13, 0);
+    }
     queue_event(userdata, 5, 0);
 }
 static void on_clipboard(GhosttyTerminal terminal, void *userdata, const GhosttyClipboardWrite *write) {
@@ -799,6 +1104,7 @@ JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_destr
     if (vt->key_event) ghostty_key_event_free(vt->key_event);
     release_snapshot_decoder(vt);
     if (vt->terminal) ghostty_terminal_free(vt->terminal);
+    audio_queue_clear(vt);
     free(vt->replies);
     free(vt->graphemes);
     free(vt->cluster_bulk);
@@ -827,6 +1133,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_feed(
     int prev_flags = luma_ghostty_state_flags(vt->terminal, prev_dyn);
     bool has_esc_or_shift = memchr(copy, 0x1b, (size_t)length) != NULL ||
         memchr(copy, 0x0e, (size_t)length) != NULL || memchr(copy, 0x0f, (size_t)length) != NULL;
+    vt->palette_reset_dirty = false;
     vt->call_env = env;
     ghostty_terminal_vt_write(vt->terminal, copy, (size_t)length);
     vt->call_env = NULL;
@@ -839,8 +1146,9 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_feed(
     if (vt->metadata_count > 0) status |= FEED_HAS_EVENTS;
     if (vt->hold_active) status |= FEED_HOLD_ACTIVE;
     if (vt->hold_events != prev_hold_events) status |= FEED_HOLD_CHANGED;
-    if ((post_flags & (1 << 0)) != 0 || memcmp(prev_dyn, post_dyn, sizeof(prev_dyn)) != 0 || vt->metadata_count > 0)
+    if ((post_flags & (1 << 0)) != 0 || memcmp(prev_dyn, post_dyn, sizeof(prev_dyn)) != 0 || vt->palette_reset_dirty)
         status |= FEED_COLORS_CHANGED;
+    vt->palette_reset_dirty = false;
     if ((post_flags & (1 << 3)) != 0) status |= FEED_HAS_IMAGES;
     if ((post_flags & (1 << 1)) != 0) status |= FEED_ALT_SCREEN;
     if ((post_flags & (1 << 2)) != 0) status |= FEED_REVERSE_VIDEO;
@@ -1446,6 +1754,11 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_reset
     (void)env; (void)cls;
     LumaVT *vt = registry_get(handle);
     if (!vt) return -1;
+    bool was_raw = vt->raw_touch;
+    vt->raw_touch = false;
+    vt->scale_active = false;
+    vt->scale_pending_delta = 0;
+    audio_queue_clear(vt);
     vt->metadata_count = 0;
     vt->status_rec_count = 0;
     vt->prog_active = false;
@@ -1457,6 +1770,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_reset
     vt->call_env = env; ghostty_terminal_reset(vt->terminal); vt->call_env = NULL;
     vt->last_compressed_pages = 0; vt->maybe_restored_cold_page = false;
     vt->force_full_snapshot = true; vt->palette_valid = false; vt->cluster_bulk_ready = false;
+    if (was_raw && !vt->suppress_side_effects) queue_event(vt, 10, 0);
     return 0;
 }
 
@@ -1485,6 +1799,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_destr
     if (vt->key_event) ghostty_key_event_free(vt->key_event);
     release_snapshot_decoder(vt);
     if (vt->terminal) ghostty_terminal_free(vt->terminal);
+    audio_queue_clear(vt);
     free(vt->replies); free(vt->graphemes); free(vt->cluster_bulk); free(vt->snap_buf); free(vt->clipboard); free(vt->iterm_data); free(vt->paste_out); free(vt);
     return 0;
 }
@@ -1647,7 +1962,56 @@ JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_
     if (!vt) return NULL;
     jintArray out = (*env)->NewIntArray(env, (jsize)vt->metadata_count);
     if (out && vt->metadata_count) (*env)->SetIntArrayRegion(env, out, 0, (jsize)vt->metadata_count, vt->metadata_events);
-    if (out) vt->metadata_count = 0;
+    if (out) {
+        vt->metadata_count = 0;
+        vt->scale_pending_delta = 0;
+    }
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_rawTouchActive(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    return vt && vt->raw_touch ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_takeAudioPackets(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt || vt->audio_count == 0) return NULL;
+    jclass byte_arr_cls = (*env)->FindClass(env, "[B");
+    if (!byte_arr_cls) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    jobjectArray out = (*env)->NewObjectArray(env, (jsize)vt->audio_count, byte_arr_cls, NULL);
+    (*env)->DeleteLocalRef(env, byte_arr_cls);
+    if (!out) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    for (size_t i = 0; i < vt->audio_count; i++) {
+        jbyteArray item = (*env)->NewByteArray(env, (jsize)vt->audio_queue[i].len);
+        if (!item) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, out);
+            return NULL;
+        }
+        if (vt->audio_queue[i].len > 0) {
+            (*env)->SetByteArrayRegion(env, item, 0, (jsize)vt->audio_queue[i].len,
+                                       (const jbyte *)vt->audio_queue[i].data);
+        }
+        (*env)->SetObjectArrayElement(env, out, (jsize)i, item);
+        (*env)->DeleteLocalRef(env, item);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, out);
+            return NULL;
+        }
+    }
+    audio_queue_clear(vt);
     return out;
 }
 JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_stringData(
@@ -1898,7 +2262,8 @@ static bool decode_android_png(void *userdata, const GhosttyAllocator *allocator
 JNIEXPORT void JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_installDecoder(JNIEnv *env,jclass cls) {
     (void)cls; if (g_decoder) return;
     jclass decoder=(*env)->FindClass(env,"io/github/modao7067/luma/ghostty/GhosttyImageDecoder"); if (!decoder) return;
-    g_decoder=(*env)->NewGlobalRef(env,decoder);(*env)->DeleteLocalRef(env,decoder);
+    g_decoder=(jclass)(*env)->NewGlobalRef(env,decoder);(*env)->DeleteLocalRef(env,decoder);
+    if (!g_decoder) return;
     g_decode_png=(*env)->GetStaticMethodID(env,g_decoder,"decodePng","([B)[I");
     if (g_decode_png) ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG,(const void *)decode_android_png);
 }
@@ -1959,45 +2324,75 @@ JNIEXPORT jlongArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative
 JNIEXPORT jintArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_imagePixels(JNIEnv *env,jclass cls,jlong handle,jint id) {
     (void)cls;LumaVT *vt=registry_get(handle);if(!vt)return NULL;
     GhosttyKittyGraphics graphics=NULL;GhosttyKittyGraphicsImage image=NULL;
-    ghostty_terminal_get(vt->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&graphics);
-    if(!graphics)return NULL;
+    if(ghostty_terminal_get(vt->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&graphics)!=GHOSTTY_SUCCESS||!graphics)return NULL;
     image=ghostty_kitty_graphics_image(graphics,(uint32_t)id);if(!image)return NULL;
-    uint32_t width=0,height=0;GhosttyKittyImageFormat format;GhosttyString px={0};
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width);ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format);
-    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return NULL;
+    uint32_t width=0,height=0;GhosttyKittyImageFormat format=0;GhosttyString px={0};
+    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return NULL;
     const uint8_t *pixels=px.ptr;size_t len=px.len;
-    size_t count=(size_t)width*height;int channels=format==GHOSTTY_KITTY_IMAGE_FORMAT_RGB?3:format==GHOSTTY_KITTY_IMAGE_FORMAT_RGBA?4:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA?2:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY?1:0;
-    if(!pixels||!width||!height||!channels||count>4u*1024u*1024u||len!=count*(size_t)channels)return NULL;
-    jint *argb=malloc((count+2)*sizeof(jint));if(!argb)return NULL;argb[0]=(jint)width;argb[1]=(jint)height;
-    for(size_t i=0;i<count;i++){
+    uint64_t count=(uint64_t)width*(uint64_t)height;int channels=format==GHOSTTY_KITTY_IMAGE_FORMAT_RGB?3:format==GHOSTTY_KITTY_IMAGE_FORMAT_RGBA?4:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA?2:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY?1:0;
+    if(!pixels||!width||!height||!channels||count>4u*1024u*1024u||(uint64_t)len!=count*(uint64_t)channels)return NULL;
+    jint *argb=malloc(((size_t)count+2u)*sizeof(jint));if(!argb)return NULL;argb[0]=(jint)width;argb[1]=(jint)height;
+    for(size_t i=0;i<(size_t)count;i++){
         const uint8_t *p=pixels+i*(size_t)channels;uint32_t r=p[0],g=channels>=3?p[1]:p[0],b=channels>=3?p[2]:p[0],a=channels==4?p[3]:channels==2?p[1]:255;
         argb[i+2]=(jint)(a<<24|r<<16|g<<8|b);
     }
     jintArray out=(*env)->NewIntArray(env,(jsize)count+2);if(out)(*env)->SetIntArrayRegion(env,out,0,(jsize)count+2,argb);free(argb);return out;
 }
 
+extern int luma_ghostty_image_layout(GhosttyTerminal terminal, uint32_t image_id);
+
+JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_imageLayout(
+        JNIEnv *env, jclass cls, jlong handle, jint id) {
+    (void)env; (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt || id == 0) return -1;
+    return (jint)luma_ghostty_image_layout(vt->terminal, (uint32_t)id);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_imageRawBytes(
+        JNIEnv *env, jclass cls, jlong handle, jint id) {
+    (void)cls;
+    LumaVT *vt = registry_get(handle);
+    if (!vt || id == 0) return NULL;
+    GhosttyKittyGraphics graphics = NULL;
+    if (ghostty_terminal_get(vt->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) != GHOSTTY_SUCCESS || !graphics)
+        return NULL;
+    GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, (uint32_t)id);
+    if (!image) return NULL;
+    GhosttyString px = {0};
+    if (ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, &px) != GHOSTTY_SUCCESS)
+        return NULL;
+    if (!px.ptr || px.len == 0 || px.len > 4u * 1024u * 1024u) return NULL;
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)px.len);
+    if (!out) return NULL;
+    (*env)->SetByteArrayRegion(env, out, 0, (jsize)px.len, (const jbyte *)px.ptr);
+    return out;
+}
+
 JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_copyImage(JNIEnv *env,jclass cls,jlong handle,jint id,jobject target) {
     (void)cls; LumaVT *vt=registry_get(handle); if(!vt||!target)return JNI_FALSE;
     GhosttyKittyGraphics graphics=NULL;
-    ghostty_terminal_get(vt->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&graphics);
-    if(!graphics)return JNI_FALSE;
+    if(ghostty_terminal_get(vt->terminal,GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,&graphics)!=GHOSTTY_SUCCESS||!graphics)return JNI_FALSE;
     GhosttyKittyGraphicsImage image=ghostty_kitty_graphics_image(graphics,(uint32_t)id);
     if(!image)return JNI_FALSE;
-    uint32_t width=0,height=0; GhosttyKittyImageFormat format; GhosttyString px={0};
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height);
-    ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format);
-    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return JNI_FALSE;
+    uint32_t width=0,height=0; GhosttyKittyImageFormat format=0; GhosttyString px={0};
+    if(ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,&width)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,&height)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,&format)!=GHOSTTY_SUCCESS||
+       ghostty_kitty_graphics_image_get(image,GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,&px)!=GHOSTTY_SUCCESS)return JNI_FALSE;
     const uint8_t *pixels=px.ptr; size_t len=px.len;
-    uint64_t count=(uint64_t)width*height;
+    uint64_t count=(uint64_t)width*(uint64_t)height;
     int channels=format==GHOSTTY_KITTY_IMAGE_FORMAT_RGB?3:format==GHOSTTY_KITTY_IMAGE_FORMAT_RGBA?4:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA?2:format==GHOSTTY_KITTY_IMAGE_FORMAT_GRAY?1:0;
     AndroidBitmapInfo info;
-    if(!pixels||!width||!height||!channels||count>4u*1024u*1024u||len!=count*(unsigned)channels||
+    if(!pixels||!width||!height||!channels||count>4u*1024u*1024u||(uint64_t)len!=count*(uint64_t)channels||
        AndroidBitmap_getInfo(env,target,&info)!=ANDROID_BITMAP_RESULT_SUCCESS||
-       info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width!=width||info.height!=height||info.stride<width*4u)return JNI_FALSE;
+       info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||info.width!=width||info.height!=height||(size_t)info.stride<(size_t)width*4u)return JNI_FALSE;
     void *buffer=NULL;
     if(AndroidBitmap_lockPixels(env,target,&buffer)!=ANDROID_BITMAP_RESULT_SUCCESS)return JNI_FALSE;
+    if(!buffer){AndroidBitmap_unlockPixels(env,target);return JNI_FALSE;}
     for(uint32_t y=0;y<height;y++) {
         uint8_t *out=(uint8_t *)buffer+(size_t)y*info.stride;
         const uint8_t *in=pixels+(size_t)y*width*(unsigned)channels;
@@ -2163,6 +2558,7 @@ struct SnapPipe {
     size_t cap;
     size_t read_off;
     size_t parse_off;
+    size_t rec_off;
     bool header_checked;
     bool ready_seen;
     bool ready_reported;
@@ -2229,14 +2625,29 @@ static bool snap_pipe_read(void *userdata, uint8_t *dst, size_t cap, size_t *out
     return true;
 }
 
+static void snap_pipe_advance_rec_locked(SnapPipe *p) {
+    if (!p->header_checked) return;
+    while (p->rec_off + 10u <= p->parse_off) {
+        const uint8_t *hdr = p->buf + p->rec_off;
+        uint32_t plen = (uint32_t)hdr[2] | ((uint32_t)hdr[3] << 8) |
+                        ((uint32_t)hdr[4] << 16) | ((uint32_t)hdr[5] << 24);
+        size_t next = p->rec_off + 10u + (size_t)plen;
+        if (next > p->parse_off || next > p->read_off) break;
+        p->rec_off = next;
+    }
+}
+
 static void snap_pipe_compact_locked(SnapPipe *p) {
-    if (p->read_off < 256u * 1024u || p->read_off > p->parse_off) return;
-    size_t drop = p->read_off;
+    snap_pipe_advance_rec_locked(p);
+    size_t drop = p->header_checked ? p->rec_off : p->read_off;
+    if (drop > p->read_off) drop = p->read_off;
+    if (drop < 256u * 1024u || drop > p->parse_off) return;
     size_t remain = p->len - drop;
     if (remain > 0) memmove(p->buf, p->buf + drop, remain);
     p->len = remain;
-    p->read_off = 0;
+    p->read_off -= drop;
     p->parse_off -= drop;
+    if (p->header_checked) p->rec_off -= drop;
 }
 
 JNIEXPORT jstring JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_abiId(JNIEnv *env, jclass cls) {
@@ -2318,6 +2729,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_snapS
         }
         p->header_checked = true;
         p->parse_off = 10u;
+        p->rec_off = 10u;
     }
     while (p->header_checked && !p->finish_seen && p->parse_off + 10u <= p->len) {
         const uint8_t *hdr = p->buf + p->parse_off;
@@ -2349,17 +2761,24 @@ JNIEXPORT jboolean JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_s
     if (p->finish_seen || p->eof) {
         ready = true;
     } else if (p->header_checked && p->read_off < p->parse_off) {
-        size_t pos = p->read_off;
+        snap_pipe_advance_rec_locked(p);
+        size_t pos = p->rec_off;
         while (pos + 10u <= p->parse_off) {
             const uint8_t *hdr = p->buf + pos;
             uint16_t tag = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
             uint32_t plen = (uint32_t)hdr[2] | ((uint32_t)hdr[3] << 8) |
                             ((uint32_t)hdr[4] << 16) | ((uint32_t)hdr[5] << 24);
-            pos += 10u + (size_t)plen;
-            if (tag == 3 || tag == 6) {
+            size_t next = pos + 10u + (size_t)plen;
+            if (next > p->parse_off) break;
+            if (tag == 9 || tag == 6) {
                 ready = true;
                 break;
             }
+            if (tag == 3) {
+                ready = next < p->parse_off;
+                break;
+            }
+            pos = next;
         }
     }
     pthread_mutex_unlock(&p->lock);
@@ -2415,6 +2834,8 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_resto
     }
     const bool compress = true;
     ghostty_snapshot_decoder_set(dec, GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY, &compress);
+    const uint64_t image_limit = 48u * 1024u * 1024u;
+    ghostty_snapshot_decoder_set(dec, GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_limit);
 
     GhosttyTerminal restored = NULL;
     if (ghostty_snapshot_decoder_ready(dec, &restored) != GHOSTTY_SUCCESS || !restored) {
@@ -2438,6 +2859,18 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_resto
     }
     bind_terminal_callbacks(vt, suppressReplies == JNI_TRUE, 0);
 
+    bool was_raw = vt->raw_touch;
+    bool was_scale = vt->scale_active;
+    vt->raw_touch = false;
+    vt->scale_active = false;
+    vt->scale_pending_delta = 0;
+    audio_queue_clear(vt);
+    free(vt->iterm_data);
+    vt->iterm_data = NULL;
+    vt->iterm_len = 0;
+    vt->iterm_capacity = 0;
+    vt->iterm_args[0] = '\0';
+    vt->iterm_invalid = false;
     vt->reply_len = 0;
     vt->reply_overflow = false;
     vt->metadata_count = 0;
@@ -2458,6 +2891,9 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_resto
     vt->cluster_bulk_ready = false;
     queue_event(vt, 1, 0);
     queue_event(vt, 2, 0);
+    if (was_raw) queue_event(vt, 10, 0);
+    if (was_scale) queue_event(vt, 13, 0);
+    luma_ghostty_restore_media(restored);
     return 0;
 }
 
@@ -2479,6 +2915,11 @@ JNIEXPORT jlong JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_rest
     if (rc != GHOSTTY_SUCCESS) {
         release_snapshot_decoder(vt);
         return -2L;
+    }
+    GhosttySnapshotDecoderProgressKind kind = GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_PAGE;
+    ghostty_snapshot_decoder_get(vt->snap_decoder, GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_KIND, &kind);
+    if (kind == GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_IMAGE) {
+        return (1L << 32);
     }
     size_t applied_rows = 0;
     ghostty_snapshot_decoder_get(vt->snap_decoder, GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_ROWS, &applied_rows);
@@ -2506,6 +2947,11 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_apply
         if (!copy) return -2;
         (*env)->GetByteArrayRegion(env, vtBytes, 0, len, (jbyte *)copy);
     }
+    bool was_raw = vt->raw_touch;
+    vt->raw_touch = false;
+    vt->scale_active = false;
+    vt->scale_pending_delta = 0;
+    audio_queue_clear(vt);
     vt->suppress_pty_replies = suppressReplies == JNI_TRUE;
     vt->suppress_side_effects = true;
     vt->call_env = env;
@@ -2528,6 +2974,7 @@ JNIEXPORT jint JNICALL Java_io_github_modao7067_luma_ghostty_GhosttyNative_apply
     vt->cluster_bulk_ready = false;
     queue_event(vt, 1, 0);
     queue_event(vt, 2, 0);
+    if (was_raw != vt->raw_touch) queue_event(vt, 10, vt->raw_touch ? 1 : 0);
     return 0;
 }
 

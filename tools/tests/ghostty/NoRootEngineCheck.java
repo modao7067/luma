@@ -30,6 +30,7 @@ public final class NoRootEngineCheck {
             public String getSystemServiceName(Class<?> type){return "fixture";}
             public ApplicationInfo getApplicationInfo(){ApplicationInfo i=new ApplicationInfo();i.uid=android.system.Os.getuid();i.nativeLibraryDir=new File(base,"lib").getPath();return i;}
         };
+        check(new File(context.getFilesDir(),"runtime").mkdirs(),"installed runtime directory exists before first window");
         ShellService service=new ShellService();Method attach=ContextWrapper.class.getDeclaredMethod("attachBaseContext",Context.class);attach.setAccessible(true);attach.invoke(service,context);service.environmentReady=true;
         int[] firstEvents={0,0},secondEvents={0,0};Object firstOwner=new Object(),secondOwner=new Object();
         ShellService.Listener first=(ShellService.Listener)Proxy.newProxyInstance(NoRootEngineCheck.class.getClassLoader(),new Class[]{ShellService.Listener.class},(p,m,a)->{if(m.getName().equals("onScreenChanged"))firstEvents[0]++;if(m.getName().equals("onEnvironmentReady"))firstEvents[1]++;return null;});

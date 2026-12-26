@@ -2833,16 +2833,16 @@
    "sha256": "a613536ac41bb1c044ec9b1d243302600baa78332984b2246f0305638117ca56"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libluma_compute.so": {
-   "bytes": 20496,
+   "bytes": 20576,
    "note": "runtime/noroot/scripts/build-compute-check.sh",
    "origin": "build:compute",
-   "sha256": "39306264b906c9853a6f915b4f7b8b51eb063d1b173296a43a749432f038eeaf"
+   "sha256": "cf1548bd8888937fb534fe9fab3ecaf39cfee4128eb45d1a43dac72cf9127e9d"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libluma_exec.so": {
-   "bytes": 7544,
+   "bytes": 7560,
    "note": "runtime/noroot/scripts/build-compute-check.sh",
    "origin": "build:compute",
-   "sha256": "71c58b9f454bc5d2cfe8a05056f22d71d10010a49da526d4ae11ec2ac499082b"
+   "sha256": "14a58950c454189fc3a5e7926b5a3bf6a9547117a7d672348132330484bb3805"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libproot_exec.so": {
    "bytes": 264296,
@@ -2947,26 +2947,26 @@
    "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-   "bytes": 2334480,
-   "fileSha256": "d972128374e9468bc374e0d5e40e9c492e7e0893cfc400d81515a4e7bf16e238",
+   "bytes": 2378224,
+   "fileSha256": "749cb52398d5a5353ac663f3162a4ee825e90e1287b1077aa905835e4c962f89",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",
-   "sha256": "270d5d9ddfb1654b5738ff48815f539914a5ff9d62a1b46fd26f94807fdb002f"
+   "sha256": "3e421bed900c18852ddb0875a41703d4ced70186704653b2eb47a435a02a05a3"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
    "bytes": 11128,
    "note": "shared/terminal-emulator/build-native.sh",
    "origin": "build:termux",
-   "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
+   "sha256": "e9c891f1191a41364f84a35ca41f1c06f191906d47234db27fd8a4df5e06f3a4"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-   "bytes": 13275784,
-   "fileSha256": "de8073862255e0d038b1f42b3f8c7716a320d9704aa7000a4026d00c4d42a19d",
+   "bytes": 2390728,
+   "fileSha256": "e5de3986641b3a00e8d01ccd7298ae54e067bee7ade54c56897afd6270af9b49",
    "hash": "elf-sections",
    "note": "shared/terminal-ghostty/build-native.py",
    "origin": "build:ghostty",
-   "sha256": "516f5e7e5134e84465e0085e238d45184ecab776510521d73ffea17096358d9c"
+   "sha256": "8b373a7d9e528ea9213e2b20aaf35ca5458a03ac6f7293f3ef6d64049d992ace"
   }
  },
  "schema": 1,

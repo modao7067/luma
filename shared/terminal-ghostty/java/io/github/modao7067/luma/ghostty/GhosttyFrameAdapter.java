@@ -40,6 +40,10 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
     private static final int ATTR_UNDERLINE_MASK = 7;
     private static final int ATTR_ROW_WRAP = 1 << 16;
     private static final int ATTR_ROW_CLEAN = 1 << 17;
+    private static final int DOTS_PER_CELL = 8;
+    private static final int DOT_COLOR_CODEPOINTS = 12;
+    private static final int DOT_COLOR_BASE = 0xf0000;
+    private static final int[] DOT_MASKS = {1, 8, 2, 16, 4, 32, 64, 128};
     private static final int SCROLL_TOP = 0, SCROLL_BOTTOM = 1, SCROLL_DELTA = 2, SCROLL_ROW = 3;
 
     private long handle;
@@ -56,6 +60,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
     private long[] scratchStyles = new long[0];
     private int[] scratchStart = new int[0];
     private int[] scratchWidth = new int[0];
+    private int[] scratchDotColors = new int[0];
     private int captureCalls, jniCalls, lastFlags;
     private Runnable activityObserver;
 
@@ -165,6 +170,7 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
             if ((rowAttr0 & ATTR_ROW_WRAP) != 0) buffer.setLineWrap(y); else buffer.clearLineWrap(y);
             if (!newBuffer && (rowAttr0 & ATTR_ROW_CLEAN) != 0) continue;
             int used = 0;
+            boolean colored = false;
             for (int x = 0; x < cols; x++) {
                 int base = rowBase + x * STRIDE;
                 int cp = cells[base], attr = cells[base + 1];
@@ -185,7 +191,18 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
                         char[] grown = new char[Math.max(needed, scratchText.length * 2)];
                         System.arraycopy(scratchText, 0, grown, 0, used); scratchText = grown;
                     }
-                    for (int i = 0; i < clusterLen; i++) used += Character.toChars(clusters[clusterOffset + i], scratchText, used);
+                    int first = 1;
+                    if (holdsDotColors(clusterOffset, clusterLen)) {
+                        if (!colored) {
+                            colored = true;
+                            if (scratchDotColors.length != cols * DOTS_PER_CELL) scratchDotColors = new int[cols * DOTS_PER_CELL];
+                            else Arrays.fill(scratchDotColors, 0);
+                        }
+                        readDotColors(clusterOffset, x * DOTS_PER_CELL);
+                        first += DOT_COLOR_CODEPOINTS;
+                    }
+                    used += Character.toChars(clusters[clusterOffset], scratchText, used);
+                    for (int i = first; i < clusterLen; i++) used += Character.toChars(clusters[clusterOffset + i], scratchText, used);
                 } else if (cp != 0 && (attr & ATTR_HAS_TEXT) != 0) {
                     if (scratchText.length < used + 2) {
                         char[] grown = new char[Math.max(scratchText.length * 2, used + 2)];
@@ -200,7 +217,8 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
                     scratchText[used++] = ' ';
                 }
             }
-            buffer.importFrameRow(y, scratchText, used, scratchStyles, scratchStart, scratchWidth);
+            buffer.importFrameRow(y, scratchText, used, scratchStyles, scratchStart, scratchWidth,
+                colored ? scratchDotColors : null);
         }
         int flags = cells[5];
         boolean inViewport = (flags & FLAG_CURSOR_IN_VIEWPORT) != 0;
@@ -208,6 +226,26 @@ public final class GhosttyFrameAdapter implements AutoCloseable {
         return new TerminalRenderFrame(buffer, rows, cols,
             cells[4] >= 0 ? cells[4] : 0, cells[3] >= 0 ? cells[3] : 0, visible, cells[6],
             (flags & FLAG_REVERSE_VIDEO) != 0, palette, cells[10], cells[11], true);
+    }
+
+    private boolean holdsDotColors(int offset, int length) {
+        if (length <= DOT_COLOR_CODEPOINTS || clusters[offset] < 0x2800 || clusters[offset] > 0x28ff) return false;
+        for (int i = 1; i <= DOT_COLOR_CODEPOINTS; i++) {
+            if (clusters[offset + i] >> 16 != DOT_COLOR_BASE >> 16) return false;
+        }
+        return true;
+    }
+
+    private void readDotColors(int offset, int target) {
+        int mask = clusters[offset] - 0x2800;
+        for (int dot = 0; dot < DOTS_PER_CELL; dot += 2) {
+            int at = offset + 1 + dot / 2 * 3;
+            int first = clusters[at] & 0xffff;
+            int shared = clusters[at + 1] & 0xffff;
+            int last = clusters[at + 2] & 0xffff;
+            if ((mask & DOT_MASKS[dot]) != 0) scratchDotColors[target + dot] = 0xff000000 | first << 8 | shared >> 8;
+            if ((mask & DOT_MASKS[dot + 1]) != 0) scratchDotColors[target + dot + 1] = 0xff000000 | (shared & 0xff) << 16 | last;
+        }
     }
 
     private static long encodeStyle(int fg, int bg, int attr) {

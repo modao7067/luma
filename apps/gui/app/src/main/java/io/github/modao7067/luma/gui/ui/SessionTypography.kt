@@ -71,8 +71,8 @@ internal fun editorialHeadingStyle(level: Int): TextStyle {
         2 -> typography.titleLarge.copy(
             fontFamily = font,
             fontFeatureSettings = null,
-            fontSize = 19.5.sp,
-            lineHeight = 27.sp,
+            fontSize = 20.sp,
+            lineHeight = 28.sp,
             letterSpacing = (-0.25).sp,
             fontWeight = FontWeight.SemiBold,
             lineBreak = LineBreak.Heading,
@@ -80,8 +80,8 @@ internal fun editorialHeadingStyle(level: Int): TextStyle {
         3 -> typography.titleMedium.copy(
             fontFamily = font,
             fontFeatureSettings = null,
-            fontSize = 17.sp,
-            lineHeight = 24.sp,
+            fontSize = 18.sp,
+            lineHeight = 25.5.sp,
             letterSpacing = (-0.15).sp,
             fontWeight = FontWeight.SemiBold,
             lineBreak = LineBreak.Heading,
@@ -89,8 +89,8 @@ internal fun editorialHeadingStyle(level: Int): TextStyle {
         else -> typography.titleSmall.copy(
             fontFamily = font,
             fontFeatureSettings = null,
-            fontSize = 15.5.sp,
-            lineHeight = 22.sp,
+            fontSize = 16.5.sp,
+            lineHeight = 24.sp,
             letterSpacing = 0.sp,
             fontWeight = FontWeight.SemiBold,
             lineBreak = LineBreak.Heading,

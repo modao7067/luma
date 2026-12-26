@@ -2,6 +2,9 @@ package io.github.modao7067.luma;
 
 import android.content.*;
 import android.os.IBinder;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.DiagSanitizer;
+import io.github.modao7067.luma.diag.LumaDiagCore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
@@ -18,17 +21,36 @@ public final class GuiRuntimeBridge {
     public interface ProgressListener { void onProgress(String message); }
     private static final String SERVER_ID="luma-codex-gui";
     private GuiRuntimeBridge(){}
+    private static void diagEmit(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit("runtime",event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent("runtime",event,DiagFields.of(fields));
+    }
     public static boolean isReady(Context context){return LinuxEnvironment.ready(context);}
     public static File debianRoot(Context context){return LinuxEnvironment.root(context);}
     public static void syncDns(Context context){LinuxEnvironment.updateDns(context.getApplicationContext());}
     public static void stageForRoot(Context context)throws Exception{RuntimeAssets.stageForRoot(context.getApplicationContext());}
-    public static void stopBackgroundService(Context context){ShellService.stopIfRunning(context.getApplicationContext());}
+    public static void stopBackgroundService(Context context){
+        diagEmit("service.stop", "phase","begin","mode","noroot","site","runtime.switch");
+        ShellService.stopIfRunning(context.getApplicationContext());
+    }
     public static void prepareEnvironmentHeadless(Context context,ProgressListener progress)throws Exception {
-        Context app=context.getApplicationContext();
-        ShellService.stopIfRunningAndAwait(app,5_000L);
-        EnvironmentInstaller.install(app,message->{if(progress!=null)progress.onProgress(message);});
-        RuntimeAssets.ensure(app);
-        LinuxEnvironment.updateDns(app);
+        diagEmit("environment.prepare", "phase","begin","mode","noroot","site","runtime.install");
+        try{
+            Context app=context.getApplicationContext();
+            ShellService.stopIfRunningAndAwait(app,5_000L);
+            diagEmit("service.stop", "phase","stopped","result","ok","mode","noroot","site","runtime.switch");
+            EnvironmentInstaller.install(app,message->{if(progress!=null)progress.onProgress(message);});
+            RuntimeAssets.ensure(app);
+            LinuxEnvironment.updateDns(app);
+            diagEmit("environment.prepare", "phase","complete","result","ok","mode","noroot","site","runtime.install");
+        }catch(Exception e){
+            diagUrgent("environment.prepare", "phase","failed","result","error","errorType",DiagSanitizer.errorType(e),"mode","noroot","site","runtime.install");
+            throw e;
+        }
     }
     public static List<String> lanIpv4Addresses(Context context){return LinuxEnvironment.lanIpv4Addresses(context);}
     public static boolean isWakeLockEnabled(Context context){return ShellService.isWakeLockEnabled(context);}
@@ -94,7 +116,8 @@ public final class GuiRuntimeBridge {
         }
     }
     public static String connect(Context context,String tokenPath)throws Exception {
-        return withService(context,service->{
+        diagEmit("service.connect", "phase","begin","protocol","codex-app-server","site","codex.connect");
+        String result=withService(context,service->{
             TaskRegistry tasks=service.tasks();
             JSONObject status=null;
             try{status=tasks.getStatus(SERVER_ID);}catch(IOException ignored){}
@@ -112,6 +135,8 @@ public final class GuiRuntimeBridge {
             if(!"yes".equals(status.optString("ready")))throw new IOException(com.termux.terminal.LumaLang.tr("Codex 服务未就绪，请在 NoRoot 终端确认 codex 版本及登录状态，再重试","Codex server not ready; verify codex version and sign-in state in NoRoot terminal, then retry"));
             return "ws://127.0.0.1:"+status.getJSONObject("listen").getInt("port");
         });
+        diagEmit("service.connect", "phase","connected","result","ok","protocol","codex-app-server","site","codex.connect");
+        return result;
     }
     public static void stopCodexIfIdle(Context context)throws Exception {
         if(context==null||!isReady(context))return;
@@ -124,7 +149,8 @@ public final class GuiRuntimeBridge {
         });
     }
     public static String connectOpenCode(Context context,String passwordPath,String launcherPath)throws Exception {
-        return withService(context,service->{
+        diagEmit("service.connect", "phase","begin","protocol","opencode-http","site","opencode.connect");
+        String result=withService(context,service->{
             String id="luma-opencode-gui";
             TaskRegistry tasks=service.tasks(); JSONObject status=null;
             try{status=tasks.getStatus(id);}catch(IOException ignored){}
@@ -145,6 +171,8 @@ public final class GuiRuntimeBridge {
             if(!"yes".equals(status.optString("ready")))throw new IOException(com.termux.terminal.LumaLang.tr("OpenCode 服务未就绪，请查看 NoRoot 任务日志中的启动错误","OpenCode server not ready; check startup errors in NoRoot task logs"));
             return "http://127.0.0.1:"+status.getJSONObject("listen").getInt("port");
         });
+        diagEmit("service.connect", "phase","connected","result","ok","protocol","opencode-http","site","opencode.connect");
+        return result;
     }
     public static void stopOpenCodeIfIdle(Context context)throws Exception {
         if(context==null||!isReady(context))return;
@@ -466,6 +494,7 @@ public final class GuiRuntimeBridge {
         return connectNativeCli(context,launcher,token,directory,"luma-native-cli-gui");
     }
     public static String connectNativeCli(Context context,String launcher,String token,String directory,String taskId)throws Exception {
+        diagEmit("service.connect", "phase","begin","protocol","cli-bridge","site","sessions.connect");
         if(!"luma-native-cli-gui".equals(taskId)&&!"luma-native-cli-gui-v3".equals(taskId)&&!"luma-antigravity-gui".equals(taskId)&&!"luma-acp-cli-gui".equals(taskId)&&!"luma-codebuddy-gui-v1".equals(taskId))throw new IOException(com.termux.terminal.LumaLang.tr("无效 CLI 任务标识","Invalid CLI task ID"));
         return withService(context,service->{
             String id=taskId;
@@ -487,6 +516,7 @@ public final class GuiRuntimeBridge {
         });
     }
     public static void stopNativeCli(Context context,String taskId)throws Exception {
+        diagEmit("service.stop", "phase","begin","protocol","cli-bridge","site","sessions.disconnect");
         withService(context,service->{
             JSONObject status=service.tasks().stopOwnedCliBridge(taskId);
             if(!"exited".equals(status.optString("phase")))throw new IOException(com.termux.terminal.LumaLang.tr("CLI 桥服务尚未退出；未启动新服务，可稍后重试更新","CLI bridge service has not exited yet; new service not started, retry update shortly"));
@@ -494,7 +524,9 @@ public final class GuiRuntimeBridge {
         });
     }
     public static String execute(Context context,List<String> command)throws Exception {
-        return withService(context,service->{
+        long diagStart=System.nanoTime();
+        diagEmit("runtime.execute", "phase","begin","mode","noroot","site","runtime.mount");
+        String result=withService(context,service->{
             ProcessBuilder builder=new ProcessBuilder(LinuxEnvironment.command(context,command,"/workspace"));
             builder.environment().clear();
             for(String pair:LinuxEnvironment.environment(context)){int at=pair.indexOf('=');builder.environment().put(pair.substring(0,at),pair.substring(at+1));}
@@ -507,6 +539,8 @@ public final class GuiRuntimeBridge {
             if(process.exitValue()!=0)throw new IOException(text.isBlank()?com.termux.terminal.LumaLang.tr("Debian 文件操作失败","Debian file operation failed"):text.trim());
             return text;
         });
+        diagEmit("runtime.execute", "phase","end","result","ok","durationMs",(System.nanoTime()-diagStart)/1_000_000L,"mode","noroot","site","runtime.mount");
+        return result;
     }
     public static void copyFile(Context context,String path,File destination,long limit)throws Exception {
         withService(context,service->{TerminalLinkReader.copy(context,path,destination,limit);return null;});

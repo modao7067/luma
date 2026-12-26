@@ -27,8 +27,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -221,6 +222,35 @@ internal class OriginMenuMotion {
     }
 }
 
+private class OriginSurfaceCache {
+    private var lastPlatter = Rect.Zero
+    private var lastRadius = -1f
+    private var cachedPath: Path? = null
+    private var cachedShape: Shape? = null
+
+    private fun sync(platter: Rect, radius: Float) {
+        if (cachedPath != null && lastPlatter == platter && lastRadius == radius) return
+        val path = squirclePath(platter, radius)
+        lastPlatter = platter
+        lastRadius = radius
+        cachedPath = path
+        cachedShape = object : Shape {
+            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline =
+                Outline.Generic(path)
+        }
+    }
+
+    fun path(platter: Rect, radius: Float): Path {
+        sync(platter, radius)
+        return cachedPath!!
+    }
+
+    fun shape(platter: Rect, radius: Float): Shape {
+        sync(platter, radius)
+        return cachedShape!!
+    }
+}
+
 @Composable
 private fun MaterialDropdownContent(
     motion: OriginMenuMotion,
@@ -232,6 +262,9 @@ private fun MaterialDropdownContent(
     val color = MenuDefaults.containerColor
     val shadowPx = with(density) { MenuDefaults.ShadowElevation.toPx() }
     val unseenBlurPx = with(density) { 0.1.dp.toPx() }
+    val surfaceCache = remember { OriginSurfaceCache() }
+    val blurCache = remember { CachedBlurEffect() }
+    val settledShape = remember { LumaCardShape(28.dp) }
     fun frame(size: Size): DetachedFrame = density.detachedFrame(
         if (inspecting) MORPH_OPEN_SECONDS else motion.open.value,
         Rect(Offset.Zero, size),
@@ -240,10 +273,10 @@ private fun MaterialDropdownContent(
     Box(Modifier.graphicsLayer {
         val d = if (inspecting) 0f else morphShrinkEasing.transform(motion.shrink.value)
         if (d > 0f && size.width > 0f && size.height > 0f) {
-            val s = 1f + (MORPH_DISMISS_SCALE - 1f) * d
+            val s = (1f + (MORPH_DISMISS_SCALE - 1f) * d).coerceAtLeast(0f)
             scaleX = s
             scaleY = s
-            alpha = 1f - d
+            alpha = (1f - d).coerceIn(0f, 1f)
             val a = position.anchor.translate(0f, -position.surfaceY.toFloat()).center
             transformOrigin = TransformOrigin((a.x / size.width).coerceIn(0f, 1f), (a.y / size.height).coerceIn(0f, 1f))
         }
@@ -252,13 +285,15 @@ private fun MaterialDropdownContent(
             Modifier
                 .matchParentSize()
                 .graphicsLayer {
+                    if (size.width <= 0f || size.height <= 0f) return@graphicsLayer
                     val f = frame(size)
-                    shape = OffsetSquircleShape(f.platter, f.radius)
+                    shape = surfaceCache.shape(f.platter, f.radius)
                     shadowElevation = shadowPx * f.settled
                 }
                 .drawBehind {
+                    if (size.width <= 0f || size.height <= 0f) return@drawBehind
                     val f = frame(size)
-                    drawPath(squirclePath(f.platter, f.radius), color.copy(alpha = color.alpha * f.settled))
+                    drawPath(surfaceCache.path(f.platter, f.radius), color.copy(alpha = (color.alpha * f.settled).coerceIn(0f, 1f)))
                 },
         )
         Column(
@@ -266,21 +301,22 @@ private fun MaterialDropdownContent(
                 .fillMaxWidth()
                 .then(if (LocalMenuActive.current) Modifier else Modifier.clearAndSetSemantics {})
                 .graphicsLayer {
+                    if (size.width <= 0f || size.height <= 0f) return@graphicsLayer
                     val f = frame(size)
                     if (f.settled >= 1f && f.contentScale == 1f && f.contentBlur == 0f) {
-                        shape = LumaCardShape(28.dp)
+                        shape = settledShape
                         clip = true
                         return@graphicsLayer
                     }
-                    val s = f.contentScale
+                    val s = f.contentScale.coerceAtLeast(0f)
                     transformOrigin = TransformOrigin.Center
                     scaleX = s
                     scaleY = s
                     translationX = f.platter.center.x - size.width / 2f
                     translationY = f.platter.center.y - size.height / 2f
-                    alpha = f.settled
-                    renderEffect = if (f.contentBlur >= unseenBlurPx) BlurEffect(f.contentBlur, f.contentBlur, TileMode.Decal) else null
-                    if (s > 0f) {
+                    alpha = f.settled.coerceIn(0f, 1f)
+                    renderEffect = blurCache.get(f.contentBlur, unseenBlurPx)
+                    if (s > 0f && f.platter.width > 0f && f.platter.height > 0f) {
                         shape = PlatterClipShape(f.platter.width / s, f.platter.height / s, f.radius / s, f.radius / s)
                         clip = true
                     }
@@ -299,7 +335,7 @@ private fun ConfigureFloatingPopupIme() {
         val params = root.layoutParams as? WindowManager.LayoutParams
         if (params != null && params.softInputMode != WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING) {
             params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-            (root.context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).updateViewLayout(root, params)
+            (root.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.updateViewLayout(root, params)
         }
     }
 }

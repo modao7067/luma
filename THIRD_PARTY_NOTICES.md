@@ -76,6 +76,10 @@ unless the license allows it; check the OFL file next to each font before changi
 
 Release APKs of Luma (NoRoot) bundle the unmodified upstream `talloc.tgz` (`talloc-2.4.3.tar.gz`) together with `proot-sources.tgz` (deterministically generated from `runtime/noroot/third-party/` and `tools/build-native-proot.py` via `python3 tools/build-native-proot.py --package-sources-only`) under `assets/native-sources/`, and retain component license texts in `assets/licenses/`.
 
+### Terminal playground (separate Linux programs)
+
+The optional programs under `tools/playground` link against system zlib and libpng, and can load libdeflate at runtime. They invoke the system FFmpeg and FFprobe executables for media decoding. The Python examples and tests use NumPy and Pillow. These dependencies are installed separately, not vendored here or added to the APK by the playground.
+
 ## 4. Trademarks
 
 Luma is an independent project. It is **not affiliated with, endorsed by or sponsored by** OpenAI, Anthropic, Google, Moonshot AI, Alibaba, Tencent, DeepSeek, xAI, Canonical or any other company.

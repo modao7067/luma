@@ -22,6 +22,11 @@ public class RowCheck {
   check(row.importFrameCells(new char[]{'a','b','c'},3,style,start,width));
   check(!row.importFrameCells(new char[]{'a','b','c','z'},3,style,start,width));
   check(row.getSpaceUsed()==3 && row.getRevision()==7);
+  int[] ink=new int[16];ink[0]=0xff112233;
+  check(row.importFrameCells(new char[]{'a','b','c'},3,style,start,width,ink));
+  check(!row.importFrameCells(new char[]{'a','b','c'},3,style,start,width,ink));
+  check(row.importFrameCells(new char[]{'a','b','c'},3,style,start,width,null));
+  check(row.getRevision()==9);
   System.out.println("PASS terminal row prefix, length, style, geometry and revision semantics");
  }
 }''')

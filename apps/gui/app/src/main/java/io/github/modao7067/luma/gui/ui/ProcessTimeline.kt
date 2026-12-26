@@ -162,6 +162,64 @@ internal fun conversationRows(messages: List<ConversationItem>, agents: List<Sub
 internal fun processGroupEntries(row: ConversationRow): List<ConversationItem> =
     if (row.agents.isEmpty()) row.entries else row.entries + row.agents.associateBy { it.id }.values.map(::subAgentProcessItem)
 
+private val CLAUDE_REDUNDANT_SPAWN_TOOL_NAMES = setOf("Agent", "Task")
+private val NON_DEDUPLICABLE_SPAWN_OUTCOMES = setOf("failed", "cancelled")
+
+internal fun processGroupDisplayEntries(
+    row: ConversationRow,
+    cli: String = "Codex",
+): List<ConversationItem> {
+    if (row.agents.isEmpty()) return row.entries
+    val uniqueAgents = row.agents.associateBy { it.id }.values
+    if (cli != "Claude Code") {
+        return row.entries + uniqueAgents.map(::subAgentProcessItem)
+    }
+    val agentsByItemId = HashMap<String, MutableList<SubAgentState>>()
+    uniqueAgents.forEach { agent ->
+        if (agent.itemId.isNotBlank()) {
+            agentsByItemId.getOrPut(agent.itemId) { mutableListOf() }.add(agent)
+        }
+    }
+    if (agentsByItemId.isEmpty()) {
+        return row.entries + uniqueAgents.map(::subAgentProcessItem)
+    }
+    val entryIdCounts = HashMap<String, Int>(row.entries.size * 2)
+    row.entries.forEach { entry ->
+        if (entry.id.isNotBlank()) {
+            entryIdCounts[entry.id] = (entryIdCounts[entry.id] ?: 0) + 1
+        }
+    }
+    val inlinedAgentIds = HashSet<String>()
+    val result = ArrayList<ConversationItem>(row.entries.size + uniqueAgents.size)
+    row.entries.forEach { item ->
+        val linkedAgent = if (
+            item.role == "tool" &&
+            item.kind == "tool" &&
+            item.toolName in CLAUDE_REDUNDANT_SPAWN_TOOL_NAMES &&
+            item.id.isNotBlank() &&
+            entryIdCounts[item.id] == 1 &&
+            item.outcome !in NON_DEDUPLICABLE_SPAWN_OUTCOMES &&
+            item.media.isEmpty() &&
+            item.images.isEmpty()
+        ) {
+            agentsByItemId[item.id]?.singleOrNull()
+        } else {
+            null
+        }
+        if (linkedAgent != null && inlinedAgentIds.add(linkedAgent.id)) {
+            result.add(subAgentProcessItem(linkedAgent))
+        } else {
+            result.add(item)
+        }
+    }
+    uniqueAgents.forEach { agent ->
+        if (agent.id !in inlinedAgentIds) {
+            result.add(subAgentProcessItem(agent))
+        }
+    }
+    return result
+}
+
 internal fun sessionConversationRows(
     messages: List<ConversationItem>,
     agents: List<SubAgentState>,

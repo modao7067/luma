@@ -543,6 +543,59 @@ with open(p, 'a', encoding='utf-8') as f:
                 time.sleep(0.03)
         assert released3, 'Watcher stayed alive on running+approval-blocked session instead of exiting!'
 
+        wakes_log.unlink(missing_ok=True)
+        with sse_cond:
+            sse_state['sse-swarm'] = {
+                'running': True,
+                'backgroundBusy': True,
+                'releasable': False,
+                'capabilities': {'release': True},
+                'requests': [],
+                'subAgents': [{'id': 'w1', 'status': 'running'}],
+            }
+        (base / 'bg-watch-spec.json').write_text(json.dumps({
+            'active': True, 'watchGen': 8, 'packageName': 'io.github.modao7067.luma', 'updatedAt': int(time.time() * 1000),
+            'sessions': [{
+                'id': 'sse-swarm', 'epoch': 1, 'protocol': 'bridged', 'task': 'luma-native-cli-gui-v3',
+                'endpointUrl': f'http://127.0.0.1:{sse_port}', 'running': True, 'backgroundBusy': True, 'userStopped': False, 'requestIds': [],
+            }],
+        }), encoding='utf-8')
+        assert subprocess.run([sys.executable, '-I', '-B', str(script_path), str(base)], env=env_sse, check=False).returncode == 0
+        time.sleep(0.35)
+        for next_running in (False, True, False):
+            with sse_cond:
+                sse_state['sse-swarm'] = {
+                    'running': next_running,
+                    'backgroundBusy': True,
+                    'releasable': False,
+                    'capabilities': {'release': True},
+                    'requests': [],
+                    'subAgents': [{'id': 'w1', 'status': 'running'}],
+                }
+                sse_seq[0] += 1
+                sse_cond.notify_all()
+            time.sleep(0.25)
+        assert not wakes_log.is_file(), f'Spurious wake fired during swarm_wait/backgroundBusy: {wakes_log.read_text(encoding="utf-8")}'
+
+        with sse_cond:
+            sse_state['sse-swarm'] = {
+                'running': False,
+                'backgroundBusy': False,
+                'releasable': True,
+                'capabilities': {'release': True},
+                'requests': [],
+                'subAgents': [{'id': 'w1', 'status': 'succeeded'}],
+            }
+            sse_seq[0] += 1
+            sse_cond.notify_all()
+        swarm_deadline = time.monotonic() + 1.5
+        while time.monotonic() < swarm_deadline and not wakes_log.is_file():
+            time.sleep(0.02)
+        assert wakes_log.is_file(), 'Final completion wake missing after backgroundBusy settled!'
+        wakes4 = [json.loads(line) for line in wakes_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        events4 = [ev for argv in wakes4 for ev in json.loads(argv[argv.index('events') + 1])]
+        assert events4 == [{'sessionId': 'sse-swarm', 'kind': 'completed'}], f'Expected exactly one final completion wake, got {events4}'
+
         with sse_cond:
             sse_shutdown[0] = True
             sse_cond.notify_all()
@@ -550,7 +603,7 @@ with open(p, 'a', encoding='utf-8') as f:
         ws_tcp.close()
         ws_unix.close()
         http_srv.shutdown()
-        print(f'PASS notifications stress: 8x flock spawn, 24 sessions / 4 protocols, {len(lines)} batched broadcast(s), 0 duplicates, instant disarm, X-Luma-Watch + releasable hold + SSE push ({push_latency*1000:.0f}ms, 0 polls) + idle approval exit')
+        print(f'PASS notifications stress: 8x flock spawn, 24 sessions / 4 protocols, {len(lines)} batched broadcast(s), 0 duplicates, instant disarm, X-Luma-Watch + releasable hold + SSE push ({push_latency*1000:.0f}ms, 0 polls) + swarm backgroundBusy defer + idle approval exit')
 
 if __name__ == '__main__':
     main()

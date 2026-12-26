@@ -56,8 +56,8 @@
     "sha256": "8ae23ffb180f65ca263d7b3fd0943828488726bf06c37ebd49ffd65f6865bb14"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native.py": {
-    "bytes": 146174,
-    "sha256": "c79bac81c46460059b4ee3073f58ea9ab0076c67f1769ba9f3f83b70adea329e"
+    "bytes": 159545,
+    "sha256": "f3e721cb1188141d8460275c24984f2250bbe08195c3f78755eb76bdff27971a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/antigravity_native_transport.py": {
     "bytes": 35553,
@@ -68,20 +68,20 @@
     "sha256": "9eb67e85156d5b24e66f31ecbc96da081fc6be50dbf3588cca65acb98fd87eda"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/base.py": {
-    "bytes": 70062,
-    "sha256": "9bec2f225e9da5e9b036da88be495a668b53bad47151c44c6c8c79e55b8e52d4"
+    "bytes": 75099,
+    "sha256": "a9101ba91729f1e8b1971a0499e586d36c2330ead0b865d697840eb86ef0f388"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude.py": {
-    "bytes": 76740,
-    "sha256": "c6fb6175cd724b6b904e1eea84b4e44ec4c34c7117ccd63d64b33353855bba07"
+    "bytes": 85399,
+    "sha256": "5f2581cc4c552ab29c34f54181d395d5838d1cc3d0387b70fd3dece0b507a026"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude_history.py": {
     "bytes": 12060,
     "sha256": "9405ec3f6448c25f1a303406aa688cff06ba1060e4b946cf29a1b9fab0268e62"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/claude_pty.py": {
-    "bytes": 73345,
-    "sha256": "ef0f0aaf4b90b616ea05f7cc7884ced5dcc04ef712e94e23a4c4bae71580da39"
+    "bytes": 77089,
+    "sha256": "7e4e6290bdacf5877284ee14752ff1bc7e731c77a5ca11f063e46157f07933b3"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/codebuddy.py": {
     "bytes": 35668,
@@ -94,6 +94,10 @@
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/codebuddy_owner.py": {
     "bytes": 4810,
     "sha256": "e914edb5ea867783e0bdd5ed11f14a73d764f11e13231e4371bbbf2f25bc49da"
+  },
+  "apps/gui/app/src/main/assets/cli_bridge/luma_cli/diagnostics.py": {
+    "bytes": 20646,
+    "sha256": "edb573ca27b9dded19636e71b8f28d8dc7c2c80fc64b2f666fd4f3223a4586c7"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh.py": {
     "bytes": 59283,
@@ -152,8 +156,8 @@
     "sha256": "960b20d1d7d53ed0ab2b8dd9d46a48fdd7d08555b3d5367506f3ff28fb15700d"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi_native.py": {
-    "bytes": 13099,
-    "sha256": "a7176f5778637754a019a3931bad930ab1fc67073d125c6bd9ac56dfecb5e8a5"
+    "bytes": 15033,
+    "sha256": "a27210619d6992175511625b37a8c654bfe185f1df8f1ce37919141e67b58fcd"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pty_tui.py": {
     "bytes": 12232,
@@ -164,16 +168,16 @@
     "sha256": "6e9b27a80792f7080f8beeb0f41d0305aab5837a7b50a8ae067f22a237fca261"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/server.py": {
-    "bytes": 75330,
-    "sha256": "7bf12dbf4bb42f6f39be756369bfc86e6fd67bbe32281364476e5577757bf858"
+    "bytes": 77203,
+    "sha256": "b2c2506b3578010f29046620df1a9f5461d40db9e1722afdc5538ced5eec0d2f"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/task_plan.py": {
     "bytes": 9652,
     "sha256": "6bc2269e537f3fcb885c81e922e110c7b55c2db2694dc3e674ce30b425fdca0a"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/transport.py": {
-    "bytes": 11129,
-    "sha256": "2bbb0791147141482031e461a4127240e3747f01bec36c912562efcffde57014"
+    "bytes": 13067,
+    "sha256": "c5781806b37f11fd7148a325831bc6610e3b57efdf24118ed69a8bb230bd1370"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/usage/__init__.py": {
     "bytes": 0,
@@ -292,12 +296,12 @@
     "sha256": "a592b2d4ab3560b97e015db70cb07128d3b6c4345bb67d35e2aae042bda2bb9b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/native/message-identity.mjs": {
-    "bytes": 8222,
-    "sha256": "2c4456b901282204e3c0e7b94cf50a469607fed699f1a25ff615ec254718186d"
+    "bytes": 10930,
+    "sha256": "243e7f79fb693e354bf99bd283218c256301e5fabfebffd142711bdb1b1ea852"
   },
   "apps/gui/app/src/main/assets/cli_bridge/native/pi-host.mjs": {
-    "bytes": 11433,
-    "sha256": "ff49c8b97b8eb9ba8ec3a67ba7a7d073d75cc6533b8712284815c9ad916b8c66"
+    "bytes": 11711,
+    "sha256": "893eecc5e5692598d46e42edc63d1173597ed8610c82a3852bb9b21641574036"
   },
   "apps/gui/app/src/main/assets/cli_bridge/native/tmux-debian-arm64.zip": {
     "bytes": 801339,
@@ -2336,12 +2340,12 @@
     "sha256": "cbae92e3d50f97e6dcd79f239a7b0581223fe06f987b5fb0e91cb79ef36d48c6"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libluma_compute.so": {
-    "bytes": 20496,
-    "sha256": "39306264b906c9853a6f915b4f7b8b51eb063d1b173296a43a749432f038eeaf"
+    "bytes": 20576,
+    "sha256": "cf1548bd8888937fb534fe9fab3ecaf39cfee4128eb45d1a43dac72cf9127e9d"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libluma_exec.so": {
-    "bytes": 7544,
-    "sha256": "71c58b9f454bc5d2cfe8a05056f22d71d10010a49da526d4ae11ec2ac499082b"
+    "bytes": 7560,
+    "sha256": "14a58950c454189fc3a5e7926b5a3bf6a9547117a7d672348132330484bb3805"
   },
   "runtime/noroot/src/main/jniLibs/arm64-v8a/libproot_exec.so": {
     "bytes": 264296,
@@ -2440,24 +2444,24 @@
     "sha256": "45bb784252feea7d8de92439aab89c31476295f04db6d016c5c9d0d0ddf9824e"
   },
   "runtime/root/src/main/jniLibs/arm64-v8a/libluma_vtd.so": {
-    "bytes": 2334480,
-    "sha256": "d972128374e9468bc374e0d5e40e9c492e7e0893cfc400d81515a4e7bf16e238"
+    "bytes": 2378224,
+    "sha256": "749cb52398d5a5353ac663f3162a4ee825e90e1287b1077aa905835e4c962f89"
   },
   "shared/terminal-emulator/src/main/jniLibs/arm64-v8a/libtermux.so": {
     "bytes": 11128,
-    "sha256": "7082b74797e191abde2271a4d31c37aa8b23410f40313193f46a04f1b47cb466"
+    "sha256": "e9c891f1191a41364f84a35ca41f1c06f191906d47234db27fd8a4df5e06f3a4"
   },
   "shared/terminal-ghostty/assets/Ghostty-LICENSE.txt": {
     "bytes": 1097,
     "sha256": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1"
   },
   "shared/terminal-ghostty/jniLibs/arm64-v8a/libluma_vt_jni.so": {
-    "bytes": 13275784,
-    "sha256": "de8073862255e0d038b1f42b3f8c7716a320d9704aa7000a4026d00c4d42a19d"
+    "bytes": 2390728,
+    "sha256": "e5de3986641b3a00e8d01ccd7298ae54e067bee7ade54c56897afd6270af9b49"
   },
   "backend/root/daemon.py": {
-    "bytes": 21998,
-    "sha256": "043083934a6b50b19abc54ab2898650b0c76fc77d8de04ea235ebd973a4526ad"
+    "bytes": 22515,
+    "sha256": "bb749dc7b076a415439ffcfc3ec7bc2cf76272a4957b17bedfb7b41a9c0d089d"
   },
   "backend/root/mode_state.py": {
     "bytes": 14480,

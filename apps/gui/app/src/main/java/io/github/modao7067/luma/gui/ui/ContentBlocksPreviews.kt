@@ -92,7 +92,7 @@ private fun ContentBlocksFixture(dark: Boolean) = LumaTheme(seedArgb = 0xFF6750A
                     initiallyOpenItem = "codex-single", previewDetailFraction = 1f, previewGroupFraction = 1f)
                 ProcessGroup(listOf(read("codex-a", "Message.kt", 1), read("codex-b", "Theme.kt", 1)), cli = "Codex", initiallyExpanded = true,
                     initiallyOpenItem = "codex-a", previewDetailFraction = 1f, previewGroupFraction = 1f)
-                val edit = ConversationItem("codex-shell-edit", "tool", kind = "commandExecution", outcome = "succeeded",
+                val edit = ConversationItem("codex-terminal-write", "tool", kind = "commandExecution", outcome = "succeeded",
                     text = "sed -i 's/old/new/g' src/Message.kt", input = "sed -i 's/old/new/g' src/Message.kt", detail = "updated")
                 ProcessGroup(listOf(edit), cli = "Codex", initiallyExpanded = true, initiallyOpenItem = edit.id,
                     previewDetailFraction = 1f, previewGroupFraction = 1f)

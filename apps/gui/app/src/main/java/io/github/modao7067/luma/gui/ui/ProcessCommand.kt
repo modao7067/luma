@@ -57,23 +57,6 @@ private fun commandWords(item: ConversationItem): List<ShellWord>? {
     return words
 }
 
-private fun isShellFileEdit(words: List<ShellWord>): Boolean {
-    if (words.isEmpty() || words.any { it.operator && it.value !in setOf(">", ">>") }) return false
-    if (words.withIndex().any { (i, word) ->
-            word.operator && word.value in setOf(">", ">>") &&
-                words.getOrNull(i + 1)?.takeUnless { it.operator }?.value?.let {
-                    it !in setOf("/dev/null", "/dev/stdout", "/dev/stderr")
-                } == true
-        }) return true
-    val args = words.drop(1).map { it.value }
-    return when (words.first().value.substringAfterLast('/')) {
-        "sed" -> args.any { it == "--in-place" || it.startsWith("--in-place=") || it.startsWith("-i") }
-        "perl" -> args.takeWhile { it.startsWith('-') }.any { Regex("-[acnplw]*i.*").matches(it) }
-        "tee" -> args.any { !it.startsWith('-') && it != "/dev/null" }
-        else -> false
-    }
-}
-
 private val sedPrintRange = Regex("([1-9][0-9]*)(?:,([1-9][0-9]*|\\$))?p")
 
 private fun sedStartLine(expression: String): Int? {
@@ -141,7 +124,6 @@ private fun parseCommandReadSource(words: List<ShellWord>): CommandReadSource? {
 
 internal fun processCommandCategory(item: ConversationItem): ProcessCategory {
     val words = commandWords(item)
-    if (words != null && isShellFileEdit(words)) return ProcessCategory.Edit
     if (item.commandActions.isNotEmpty()) {
         return when {
             item.commandActions.all { it.type == "read" || it.type == "listFiles" } -> ProcessCategory.Read

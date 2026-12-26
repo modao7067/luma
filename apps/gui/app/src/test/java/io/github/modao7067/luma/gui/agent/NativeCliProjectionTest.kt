@@ -258,4 +258,18 @@ class NativeCliProjectionTest {
         assertEquals("", media[1].description)
     }
 
+    @Test fun projectSubAgentDetailMergesFreshAgentStatusFromDetailResponse() {
+        val stale = SubAgentState("w1", "verifier", "swarm", status = "succeeded", nativeStatus = "swarm:waiting", model = "m1", messageCount = 4)
+        val previous = SubAgentDetailView("parent", stale, loading = true)
+        val detail = JSONObject(
+            """{"agent":{"id":"w1","name":"verifier","role":"swarm","status":"running","nativeStatus":"swarm:working","model":"m1","messageCount":6},"messages":[{"id":"step-1","role":"tool","kind":"tool","text":"run","status":"running"}]}""",
+        )
+        val projected = NativeCliProjection.projectSubAgentDetail(detail, stale, previous, listOf(ModelOption("m1", "Model One", emptyList())))
+        assertEquals("running", projected.agent.status)
+        assertEquals("swarm:working", projected.agent.nativeStatus)
+        assertEquals(6, projected.agent.messageCount)
+        assertEquals("Model One", projected.modelLabel)
+        assertEquals(1, projected.messages.size)
+    }
+
 }

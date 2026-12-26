@@ -100,6 +100,11 @@ transport=hostServer(options,identity,async p=>{
   case 'set_session_name':s.setSessionName(p.name);return {};
   case 'abort':await s.abort();return {};
   case 'compact':return await s.compact();
+  case 'remove_queued':{
+   const observer=messageObservers.get(s);
+   if(!observer||typeof observer.removeQueued!=='function')return {removed:false,reason:'unsupported',queuedMessages:{steering:[],followUp:[]}};
+   return observer.removeQueued(p.id,p.clientUserMessageId);
+  }
   case 'prompt':{
    const payload={message:p.message,images:p.images??[],streamingBehavior:p.streamingBehavior};
    const {receipt,fresh}=book.begin(p.submissionId,payload);if(!fresh)return {state:receipt.state};

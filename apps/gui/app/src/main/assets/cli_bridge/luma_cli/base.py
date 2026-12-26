@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from .i18n import lang_code, tr
 from .transport import Peer, Rejected, Conflict
+from .diagnostics import DEFAULT as DIAGNOSTICS, current_trace, current_attempt, error_type as diag_error_type
 from .media import media_blocks
 from .native_owner import non_mcp_background_child_alive
 from .task_plan import copy_task_plan
@@ -390,6 +391,8 @@ class Session:
     correlated_delivery = False
     busy_default_steer = True
     check_peer_background_children = True
+    diag_site = "base"
+    diag = DIAGNOSTICS
     def __init__(self, config, save):
         _configure_glibc_allocator()
         self.config, self.save = config, save
@@ -406,6 +409,7 @@ class Session:
         self._subagent_msg_rev = {}
         self._last_stream_watch = 0.0
         self._stream_watch_interval = 0.03
+        self._diag_submission_contexts = {}
         self.delivery_wake = threading.Event()
         self.delivery_worker = None
         self.delivery_storage_error = None
@@ -432,6 +436,54 @@ class Session:
 
     def touch(self):
         self.last_activity = time.monotonic()
+
+    def _diag_site_name(self, suffix):
+        return f"{getattr(self, 'diag_site', 'base')}.{suffix}"
+
+    def _capture_diag_context(self, ident):
+        if not ident:
+            return
+        pair = (current_trace(), current_attempt())
+        with self.lock:
+            contexts = getattr(self, "_diag_submission_contexts", None)
+            if contexts is None:
+                contexts = {}
+                self._diag_submission_contexts = contexts
+            contexts[ident] = pair
+            while len(contexts) > 512:
+                contexts.pop(next(iter(contexts)))
+
+    def _diag_context_for_submission(self, submission):
+        contexts = getattr(self, "_diag_submission_contexts", None)
+        if not contexts or submission is None:
+            return None
+        return contexts.get(submission)
+
+    def diag_record(self, event, **fields):
+        recorder = getattr(self, "diag", None) or DIAGNOSTICS
+        fields.setdefault("session", self.config.get("id") or self.data.get("nativeId"))
+        submission = fields.get("submission")
+        if submission is not None:
+            pair = self._diag_context_for_submission(submission)
+            if "trace" not in fields:
+                fields["trace"] = pair[0] if pair is not None else None
+            if "attempt" not in fields:
+                fields["attempt"] = pair[1] if pair is not None else None
+        else:
+            if "trace" not in fields:
+                fields["trace"] = current_trace()
+            if "attempt" not in fields:
+                fields["attempt"] = current_attempt()
+        if "protocol" not in fields:
+            protocol = self.config.get("nativeProtocol") or self.data.get("nativeProtocol")
+            if protocol:
+                fields["protocol"] = protocol
+        fields.setdefault("site", getattr(self, "diag_site", "base"))
+        fields.setdefault("visibility", "full")
+        try:
+            return recorder.record(event, **fields)
+        except Exception:
+            return None
 
     def _emit_watch(self):
         cb = self._watch_notify
@@ -881,7 +933,8 @@ class Session:
             self.rows = _TrackedRows(self.rows)
             self._snapshot_instance_id = uuid.uuid4().hex
         creation_unknown = bool(self.config.get("creationUnknown"))
-        release_state = (bool(mode), releasable, self.released, self.close_pending, creation_unknown)
+        background_busy = bool(self.has_background_work_locked())
+        release_state = (bool(mode), releasable, self.released, self.close_pending, creation_unknown, background_busy)
         if release_state != self.release_snapshot_state:
             self.release_snapshot_state = release_state
             self.seq += 1
@@ -940,6 +993,7 @@ class Session:
             **data_copy, **observer,
             "capabilities": {**self.data["capabilities"], "release": bool(mode)},
             "releasable": releasable, "released": self.released, "releasePending": self.close_pending,
+            "backgroundBusy": background_busy,
             "creationUnknown": creation_unknown,
             "error": self.delivery_storage_error or self.close_error or self.data.get("error"),
             "subAgents": subagents_copy, "revision": self.seq,
@@ -965,6 +1019,36 @@ class Session:
         return result
 
     def snapshot(self, since=None, touch=True, delta=False, rows_after=None, base_instance=None, subagent_summaries=False):
+        result = self._snapshot(since=since, touch=touch, delta=delta, rows_after=rows_after, base_instance=base_instance, subagent_summaries=subagent_summaries)
+        self._record_snapshot_diag(result)
+        return result
+
+    def _record_snapshot_diag(self, result):
+        if not isinstance(result, dict):
+            return
+        fields = {"phase": "snapshot", "result": "unknown" if result.get("unchanged") else "ok",
+                  "site": self._diag_site_name("snapshot")}
+        metrics = {}
+        revision = result.get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool):
+            metrics["revision"] = revision
+        messages = result.get("messages")
+        if isinstance(messages, list):
+            metrics["messages"] = len(messages)
+        upserts = result.get("upsertRows")
+        if isinstance(upserts, list):
+            metrics["rows"] = len(upserts)
+        requests = result.get("requests")
+        if isinstance(requests, list):
+            metrics["pending"] = len(requests)
+        subagents = result.get("subAgents")
+        if isinstance(subagents, list):
+            metrics["subagents"] = len(subagents)
+        if metrics:
+            fields["metrics"] = metrics
+        self.diag_record("snapshot.emitted", **fields)
+
+    def _snapshot(self, since=None, touch=True, delta=False, rows_after=None, base_instance=None, subagent_summaries=False):
         with self.lock:
             if touch:
                 self.touch()
@@ -999,7 +1083,7 @@ class Session:
         if self.config.get("browserConfig"):
             env["LUMA_BROWSER_CONFIG"] = self.config["browserConfig"]
         if env_overrides: env.update(env_overrides)
-        self.peer = Peer(argv, self.config["cwd"], self.event, self.exited, env, lambda: bool(self.pending_requests))
+        self.peer = Peer(argv, self.config["cwd"], self.event, self.exited, env, lambda: bool(self.pending_requests), diag_sink=self.diag_record, diag_site=getattr(self, "diag_site", "base"))
         self.peer.start_read()
 
     def consumed(self, ident, *, defer_save=False):
@@ -1059,10 +1143,14 @@ class Session:
             if ident in receipts:
                 return {"receipt": receipts[ident]}
             self.validate_prompt(payload)
+            self._capture_diag_context(ident)
             self.receipt(ident, "unknown", require_durable=True)
+            self.diag_record("submit.admitted", submission=ident, phase="submit", result="ok", site=self._diag_site_name("submit"))
             try:
                 accepted = self.prompt(payload)
-            except Rejected:
+            except Rejected as exc:
+                self.diag_record("submit.rejected", submission=ident, phase="rejected", result="rejected",
+                                 errorType=diag_error_type(exc), site=self._diag_site_name("submit"))
                 self.receipt(ident, "rejected")
                 raise
             if accepted:
@@ -1111,9 +1199,11 @@ class Session:
             except DeliveryPersistenceError:
                 del deliveries[ident]
                 raise
+            self._capture_diag_context(ident)
             self.seq += 1
             self.start_delivery_worker()
             self.delivery_wake.set()
+            self.diag_record("submit.admitted", submission=ident, phase="submit", result="ok", site=self._diag_site_name("submit"))
             return {"hostAdmitted": True, "deliveryState": "queued"}
 
     def start_delivery_worker(self):
@@ -1185,13 +1275,18 @@ class Session:
                     self.seq += 1
                 try:
                     if self.prompt(payload): self.receipt(ident, "accepted")
+                    self.diag_record("submit.sent", submission=ident, phase="sent", result="ok", site=self._diag_site_name("submit"))
                 except DeliveryPersistenceError:
                     pass
                 except Rejected as exc:
+                    self.diag_record("submit.failed", submission=ident, phase="failed", result="failed",
+                                     errorType=diag_error_type(exc), site=self._diag_site_name("submit"))
                     try: self.receipt(ident, "rejected")
                     except DeliveryPersistenceError: pass
                     else: self.update(error=str(exc))
                 except Exception as exc:
+                    self.diag_record("submit.failed", submission=ident, phase="failed", result="failed",
+                                     errorType=diag_error_type(exc), site=self._diag_site_name("submit"))
                     self.update(error=str(exc))
                 finally:
                     with self.lock:
@@ -1306,6 +1401,9 @@ class Session:
 
     def release_mode(self):
         return None
+
+    def has_background_work_locked(self):
+        return False
 
     def fast_release_blocker(self):
         with self.lock:

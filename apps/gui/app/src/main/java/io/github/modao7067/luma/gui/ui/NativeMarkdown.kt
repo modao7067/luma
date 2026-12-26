@@ -780,6 +780,13 @@ private fun MarkdownChildren(
     }
 }
 
+private fun Modifier.pullFollowingBlock(distance: Dp): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    layout(placeable.width, (placeable.height - distance.roundToPx()).coerceAtLeast(0)) {
+        placeable.place(0, 0)
+    }
+}
+
 private data class ListIndentSpec(val markerStart: Dp, val slotWidth: Dp, val childIndent: Dp)
 
 private fun listIndentSpec(
@@ -889,10 +896,10 @@ private fun MarkdownBlock(
         }
         MarkdownKind.HEADING -> {
             val topPad = if (isFirstBlock) 0.dp else when (node.number) {
-                1 -> 12.dp
-                2 -> 10.dp
-                3 -> 6.dp
-                else -> 4.dp
+                1 -> 16.dp
+                2 -> 14.dp
+                3 -> 9.dp
+                else -> 6.dp
             }
             val headingStyle = if (useEditorial) {
                 editorialHeadingStyle(node.number)
@@ -905,12 +912,12 @@ private fun MarkdownBlock(
                 }.copy(lineBreak = LineBreak.Simple)
             }
             val headingMode = if (budget < node.inlineUnits || LocalMarkdownStreamingTail.current) {
-                TypesetMode.STREAMING
+                TypesetMode.STREAMING_LEFT
             } else {
                 TypesetMode.BALANCED_LEFT
             }
             Column(
-                modifier = indentModifier.padding(top = topPad),
+                modifier = indentModifier.pullFollowingBlock(3.dp).padding(top = topPad),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 RichText(node, headingStyle, onFileLink, budget, typesetMode = headingMode)
@@ -1315,7 +1322,7 @@ private fun RichText(
     }
     val mediaBudget = if (!emitMedia) 0 else if (budget == Int.MAX_VALUE) media.size else (budget - node.inlineUnits).coerceIn(0, media.size)
     val resolvedMode = typesetMode ?: when {
-        budget < node.inlineUnits || streamingTail -> TypesetMode.STREAMING
+        budget < node.inlineUnits || streamingTail -> if (useEditorial) TypesetMode.STREAMING else TypesetMode.STREAMING_LEFT
         useEditorial -> TypesetMode.JUSTIFY
         else -> TypesetMode.BALANCED_LEFT
     }
@@ -1381,7 +1388,11 @@ internal fun markdownImages(node: MarkdownAst, resourceLinks: Boolean = true): L
         fun visit(current: MarkdownAst) {
             when {
                 current.kind == MarkdownKind.IMAGE -> {
-                    fun alt(n: MarkdownAst): String = if (n.kind == MarkdownKind.TEXT) n.literal else n.children.joinToString("") { alt(it) }
+                    fun alt(n: MarkdownAst): String = when (n.kind) {
+                        MarkdownKind.TEXT, MarkdownKind.SOFT_BREAK -> n.literal
+                        MarkdownKind.INLINE_MATH -> n.destination
+                        else -> n.children.joinToString("") { alt(it) }
+                    }
                     add(MediaResource(markdownDestination(current.destination), alt(current), "image/*"))
                 }
                 current.kind == MarkdownKind.LINK && markdownResourceLink(current.destination) -> {
@@ -1398,32 +1409,39 @@ internal fun markdownImages(node: MarkdownAst, resourceLinks: Boolean = true): L
     }
 }
 
-private val inlineMath = Regex("\\\\\\((.+?)\\\\\\)|(?<!\\\\)\\$([^$\\n]+?)\\$")
-
 private fun collectInlineMathExpressions(node: MarkdownAst): List<String> {
-    var result: LinkedHashSet<String>? = null
+    val expressions = LinkedHashSet<String>()
     fun visit(current: MarkdownAst) {
-        if (current.kind == MarkdownKind.TEXT) {
-            val rawText = current.literal
-            val text = if ("plugin-card" in rawText) pluginCardStripInlineRegex.replace(rawText, "") else rawText
-            if (text.indexOf('$') >= 0 || text.indexOf("\\(") >= 0) {
-                inlineMath.findAll(text).forEach { match ->
-                    val expression = match.groups[1]?.value ?: match.groups[2]!!.value
-                    if (expression.length <= MAX_INLINE_MATH_CHARS) {
-                        val set = result ?: LinkedHashSet<String>().also { result = it }
-                        set.add(expression)
-                    }
-                }
-            }
-        } else if (current.kind != MarkdownKind.CODE && current.kind != MarkdownKind.IMAGE) {
+        if (current.kind == MarkdownKind.INLINE_MATH) {
+            if (current.literal.length <= MAX_INLINE_MATH_CHARS) expressions.add(current.literal)
+        } else if (current.kind != MarkdownKind.IMAGE) {
             current.children.forEach(::visit)
         }
     }
     visit(node)
-    return result?.toList() ?: emptyList()
+    return expressions.toList()
 }
 
-private fun buildRichText(
+internal inline fun forEachScriptRun(text: String, visit: (start: Int, end: Int, cjk: Boolean) -> Unit) {
+    var start = 0
+    while (start < text.length) {
+        val cjk = isCjkScript(text.codePointAt(start))
+        var end = start + Character.charCount(text.codePointAt(start))
+        while (end < text.length) {
+            val codePoint = text.codePointAt(end)
+            if (isCjkScript(codePoint) != cjk) break
+            end += Character.charCount(codePoint)
+        }
+        visit(start, end, cjk)
+        start = end
+    }
+}
+
+internal fun isCjkScript(codePoint: Int): Boolean =
+    TypesetEngine.isCjkIdeographCodePoint(codePoint) ||
+        (codePoint in 0x3000..0x303F || codePoint in 0xFF00..0xFFEF)
+
+internal fun buildRichText(
     node: MarkdownAst,
     linkColor: Color,
     accent: Color,
@@ -1447,44 +1465,52 @@ private fun buildRichText(
         fontFeatureSettings = TABULAR_NUMS_FEATURE,
         baselineShift = BaselineShift(0.36f),
     )
+    var emphasisDepth = 0
+    var strongDepth = if (node.kind == MarkdownKind.HEADING || node.header) 1 else 0
     val result = buildAnnotatedString {
         fun renderText(rawText: String) {
             val text = if ("plugin-card" in rawText) pluginCardStripInlineRegex.replace(rawText, "") else rawText
-            if (text.indexOf('$') < 0 && text.indexOf("\\(") < 0) {
+            if (emphasisDepth == 0) {
                 append(text)
                 return
             }
-            var cursor = 0
-            inlineMath.findAll(text).forEach { match ->
-                append(text.substring(cursor, match.range.first))
-                val expression = match.groups[1]?.value ?: match.groups[2]!!.value
-                if (expression.length > MAX_INLINE_MATH_CHARS) {
-                    withStyle(codeStyle) { append(expression) }
-                } else if (expression !in resolvedFormulas) {
-                    withStyle(codeStyle) { append(expression) }
-                } else {
-                    val rendered = resolvedFormulas[expression]
-                    if (rendered == null) {
-                        append(tr("[公式未能排版：${match.value}]", "[Formula render failed: ${match.value}]"))
-                    } else {
-                        val id = "formula-${images.size}"
-                        images[id] = rendered
-                        appendInlineContent(id, match.value)
-                    }
-                }
-                cursor = match.range.last + 1
+            val cjkStyle = SpanStyle(fontWeight = if (strongDepth > 0) FontWeight.Bold else FontWeight.Medium)
+            forEachScriptRun(text) { start, end, cjk ->
+                withStyle(if (cjk) cjkStyle else SpanStyle(fontStyle = FontStyle.Italic)) { append(text, start, end) }
             }
-            append(text.substring(cursor))
+        }
+        fun renderFormula(expression: String, source: String) {
+            if (expression.length > MAX_INLINE_MATH_CHARS || expression !in resolvedFormulas) {
+                withStyle(codeStyle) { append(expression) }
+                return
+            }
+            val rendered = resolvedFormulas[expression]
+            if (rendered == null) {
+                append(tr("[公式未能排版：$source]", "[Formula render failed: $source]"))
+            } else {
+                val id = "formula-${images.size}"
+                images[id] = rendered
+                appendInlineContent(id, source)
+            }
         }
         fun visit(current: MarkdownAst) {
             when (current.kind) {
                 MarkdownKind.TEXT -> renderText(current.literal)
                 MarkdownKind.FOOTNOTE_REF -> withStyle(footnoteRefStyle) { append(current.literal) }
-                MarkdownKind.SOFT_BREAK -> append(" ")
+                MarkdownKind.SOFT_BREAK -> append(current.literal)
+                MarkdownKind.INLINE_MATH -> renderFormula(current.literal, current.destination)
                 MarkdownKind.HARD_BREAK -> append("\n")
                 MarkdownKind.CODE -> withStyle(codeStyle) { append(current.literal) }
-                MarkdownKind.STRONG -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { current.children.forEach(::visit) }
-                MarkdownKind.EMPHASIS -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { current.children.forEach(::visit) }
+                MarkdownKind.STRONG -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    strongDepth++
+                    current.children.forEach(::visit)
+                    strongDepth--
+                }
+                MarkdownKind.EMPHASIS -> {
+                    emphasisDepth++
+                    current.children.forEach(::visit)
+                    emphasisDepth--
+                }
                 MarkdownKind.STRIKE -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { current.children.forEach(::visit) }
                 MarkdownKind.LINK -> {
                     val destination = current.destination
@@ -1545,6 +1571,9 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
     val minColPx = with(density) { 44.dp.roundToPx() }
     val maxColPx = with(density) { 248.dp.roundToPx() }
     val strokePx = with(density) { 0.5.dp.toPx() }
+    val cellFontPx = with(density) { MaterialTheme.typography.bodyMedium.fontSize.toPx() }
+    val floorTextRange = (cellFontPx * 5.5f).roundToInt()..(cellFontPx * 9f).roundToInt()
+    val scrollState = rememberScrollState()
     val gridOffsets = remember { mutableStateOf(intArrayOf()) }
     val lastGridOffsetsRef = remember { arrayOf(intArrayOf()) }
     Surface(
@@ -1556,7 +1585,8 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
         Box(
             Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScrollEdgeFade(scrollState, 18.dp)
+                .horizontalScroll(scrollState),
             propagateMinConstraints = true,
         ) {
             androidx.compose.ui.layout.Layout(
@@ -1601,12 +1631,35 @@ private fun MarkdownTable(node: MarkdownAst, onFileLink: ((String) -> Unit)?, bu
                 },
             ) { measurables, constraints ->
                 val rowCount = visibleRows.size
-                val colWidths = IntArray(columnCount) { minColPx }
+                val allotted = fitTableColumns(
+                    List(columnCount) { c ->
+                        var content = 0
+                        var word = 0
+                        for (r in 0 until rowCount) {
+                            val cell = visibleRows[r].getOrNull(c) ?: continue
+                            if (cell.mediaCount > 0 && markdownImages(cell, resourceLinks = false).isNotEmpty()) {
+                                content = maxOf(content, maxColPx)
+                                word = floorTextRange.last
+                            } else {
+                                val measurable = measurables[r * columnCount + c]
+                                content = maxOf(content, measurable.maxIntrinsicWidth(androidx.compose.ui.unit.Constraints.Infinity))
+                                word = maxOf(word, measurable.minIntrinsicWidth(androidx.compose.ui.unit.Constraints.Infinity))
+                            }
+                        }
+                        TableColumnDemand(
+                            contentWidth = content + hPadPx * 2,
+                            preferredWidth = maxOf(minColPx, minOf(content, maxColPx) + hPadPx * 2),
+                            floorWidth = word.coerceIn(floorTextRange) + hPadPx * 2,
+                        )
+                    },
+                    constraints.minWidth,
+                )
+                val colWidths = if (allotted.sum() == constraints.minWidth) allotted.copyOf() else IntArray(columnCount) { minColPx }
                 val rowHeights = IntArray(rowCount)
                 val placeables = Array(rowCount) { r ->
                     Array(columnCount) { c ->
                         val p = measurables[r * columnCount + c].measure(
-                            androidx.compose.ui.unit.Constraints(minWidth = 0, maxWidth = maxColPx),
+                            androidx.compose.ui.unit.Constraints(minWidth = 0, maxWidth = allotted[c] - hPadPx * 2),
                         )
                         val w = p.width + hPadPx * 2
                         if (w > colWidths[c]) colWidths[c] = w

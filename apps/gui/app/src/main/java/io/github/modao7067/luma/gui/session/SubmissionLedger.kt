@@ -172,6 +172,35 @@ internal object SubmissionLedger {
                 entry.id.takeUnless { entry.localSubmission }, entry.hostOwned, "local")
         }
     }
+    fun restoreNativeRemovedToComposer(record: SessionRecord, entry: QueueEntry, persist: () -> Unit) {
+        migrate(record)
+        val clientId = entry.clientUserMessageId
+        val message = clientId?.let { find(record, it) }
+        val restoredText = message?.text ?: entry.editableText
+        checkpoint(record, clientId ?: entry.id, persist) {
+            if (record.draft.isEmpty() && record.images.isEmpty() && record.skills.isEmpty()) {
+                record.draft = restoredText
+            } else if (restoredText.isNotEmpty()) {
+                record.draft = if (record.draft.isEmpty()) restoredText else "$restoredText\n\n${record.draft}"
+            }
+            if (message != null) {
+                record.images.addAll(message.images)
+                record.skills.addAll(message.skills)
+                message.dismissed = true
+                record.receiptRecoveryRequired += message.id
+            }
+            record.draftRevision++
+            if (record.queueDismissals.none { matches(it, entry) }) {
+                record.queueDismissals += StoredQueueDismissal(
+                    entry.id,
+                    clientId,
+                    entry.id.takeUnless { entry.localSubmission },
+                    entry.hostOwned,
+                    "confirmed",
+                )
+            }
+        }
+    }
     fun matches(dismissal: StoredQueueDismissal, entry: QueueEntry) = dismissal.id == entry.id || dismissal.nativeQueueId == entry.id ||
         (dismissal.clientUserMessageId != null && dismissal.clientUserMessageId == entry.clientUserMessageId)
     fun dismiss(record: SessionRecord, entry: QueueEntry, persist: () -> Unit) {

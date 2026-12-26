@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import io.github.modao7067.luma.gui.GuiProduct
 import io.github.modao7067.luma.gui.agent.*
+import io.github.modao7067.luma.gui.diag.LumaDiag
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
 import io.github.modao7067.luma.gui.runtime.DebianRootMode
 import io.github.modao7067.luma.gui.runtime.NativeCliRuntimePolicy
@@ -34,7 +35,10 @@ class SessionController internal constructor(
     private val store = SessionStore(context)
     private val startupGuard = StartupRestoreGuard(context)
     private val basePricingCatalog by lazy { CodexPricingCatalog.fromAssets(context) }
-    private val diagnostics = DeliveryDiagnostics(java.io.File(context.filesDir, "${io.github.modao7067.luma.gui.GuiProduct.agentRuntimePath(environment)}/delivery-events.jsonl"))
+    private val diagnostics = DeliveryDiagnostics(
+        java.io.File(context.filesDir, "${io.github.modao7067.luma.gui.GuiProduct.agentRuntimePath(environment)}/delivery-events.jsonl"),
+        diagnosticsSink = LumaDiag.protocolDiagnosticSink(),
+    )
     private val commands = SessionCommandStore(java.io.File(context.filesDir, "session-commands.json"))
     private val preferences = context.getSharedPreferences("cockpit-navigation", Context.MODE_PRIVATE)
     private val blank get() = store.navigation.blank
@@ -252,6 +256,7 @@ class SessionController internal constructor(
             asyncQuestionCountDirty = false
         }
     }
+    private data class SnapshotMetrics(val bytes: Long, val count: Int, val maxChars: Int)
     private data class DurationSignature(
         val connected: Boolean,
         val loading: Boolean,
@@ -307,6 +312,10 @@ class SessionController internal constructor(
         val endedTurns = LinkedHashMap<String, String>()
         var models = emptyList<ModelOption>()
         var queueRaw = emptyList<JSONObject>()
+        var diagnosticSnapshotRevision = 0L
+        var lastDiagnosticSnapshotNs = 0L
+        var latestTurnDiff: String = ""
+        var latestTurnDiffTurnId: String = ""
         var queueNeedsExplicitStart = false
         var queueRefresh: Job? = null
         var deltaPublishJob: Job? = null
@@ -905,20 +914,35 @@ class SessionController internal constructor(
             val codexRequests = if (s.record.cli == "Codex") codexRequests(s) else emptyList()
             val effectiveRequests = if (s.record.cli != "Codex") s.view.requests else codexRequests
             val effectiveMessages = if (s.record.cli != "Codex") s.view.messages else s.items.snapshot()
+            val snapshotChanged = prevProjected == null || effectiveMessages !== prevProjected.messages || effectiveRequests != prevProjected.requests ||
+                s.view.activeTurnId != prevProjected.activeTurnId || s.view.connected != prevProjected.connected
+            val snapshotStartedNs = System.nanoTime()
+            val snapshotBoundary = prevProjected == null || effectiveRequests != prevProjected.requests ||
+                s.view.activeTurnId != prevProjected.activeTurnId || s.view.connected != prevProjected.connected
+            val snapshotApplying = snapshotChanged && (snapshotBoundary || snapshotStartedNs - s.lastDiagnosticSnapshotNs >= 1_000_000_000L)
+            if (snapshotApplying) s.lastDiagnosticSnapshotNs = snapshotStartedNs
+            val snapshotRevision = if (snapshotApplying) ++s.diagnosticSnapshotRevision else s.diagnosticSnapshotRevision
+            val snapshotSource = if (s.hydrating) "replay" else "live"
+            if (snapshotApplying) {
+                LumaDiag.recordProtocolEvent(ProtocolDiagnosticEvent(s.record.id, when (s.record.cli) { "Codex" -> "codex-app-server"; "OpenCode" -> "opencode-http"; else -> s.record.nativeProtocol ?: "bridge" }, "network", "snapshot.received", "sessions.snapshot", phase = "received", revision = snapshotRevision.toString(), source = snapshotSource))
+                LumaDiag.snapshotApplyBegin(s.record.id, snapshotRevision, s.record.submissionId, source = snapshotSource)
+            }
             val viewingInForeground = foreground && selected == s.record.id && childObservation?.parentId != s.record.id
             val enteredForegroundView = viewingInForeground && !s.wasViewingInForeground
             if (viewingInForeground) s.foregroundViewedEpoch++
             s.wasViewingInForeground = viewingInForeground
+            val workActive = isSessionWorkActive(s)
+            val effectiveTurnId = s.view.activeTurnId ?: if (workActive) (s.record.threadId ?: s.record.id) else null
             if (s.activity.reconcile(
                     s.record, s.view.connected, s.view.loading, s.hydrating,
-                    s.view.activeTurnId, effectiveMessages, effectiveRequests, viewingInForeground, activityClock,
+                    effectiveTurnId, effectiveMessages, effectiveRequests, viewingInForeground, activityClock,
                 )
             ) activityChanged = true
             when (val decision = s.notificationTracker.reconcile(
                 connected = s.view.connected,
                 loading = s.view.loading,
                 hydrating = s.hydrating,
-                turnActive = s.view.activeTurnId != null,
+                turnActive = workActive,
                 turnCompleted = s.activity.lastTurnCompleted,
                 consumeUserStop = { val stopped = s.userStoppedTurn; s.userStoppedTurn = false; stopped },
                 requests = effectiveRequests,
@@ -1074,6 +1098,11 @@ class SessionController internal constructor(
             }
             s.view = finalView
             s.lastPublishedView = finalView
+            if (snapshotApplying) {
+                val metrics = snapshotMetrics(finalView.messages)
+                LumaDiag.snapshotApplyEnd(s.record.id, snapshotRevision, (System.nanoTime() - snapshotStartedNs) / 1_000_000L, metrics.bytes, metrics.count, metrics.maxChars, s.record.submissionId, source = snapshotSource)
+                LumaDiag.noteUiPhase("snapshot.apply", snapshotRevision)
+            }
             val nowRunning = isRunning(finalView)
             s.lastPublishedRunning = nowRunning
             if (wasRunning != nowRunning && s.record.cli in CliCatalog.bridged) {
@@ -1254,8 +1283,14 @@ class SessionController internal constructor(
     private fun isDisplayedInForegroundTerminal(s: Live): Boolean =
         foregroundTerminalSnapshot?.matches(s) == true
 
+    private fun isSessionWorkActive(s: Live): Boolean =
+        s.view.activeTurnId != null ||
+            s.view.backgroundBusy ||
+            s.view.subAgents.any { it.status !in completedSubAgentStates }
+
     private fun hasPendingWork(s: Live): Boolean =
         s.view.activeTurnId != null ||
+            s.view.backgroundBusy ||
             s.view.loading ||
             s.firstSendPending ||
             s.dispatchingLocal ||
@@ -1413,6 +1448,7 @@ class SessionController internal constructor(
         s.observedQueueIds.clear()
         s.tokenPricer.reset(); s.tokenPricer.updateCatalog(basePricingCatalog)
         s.models = emptyList(); s.queueRaw = emptyList(); s.tokens = emptyList(); s.limits = emptyList(); s.rolloutPath = null; s.taskPlan = null
+        clearTurnDiff(s)
         s.settingsWaiter?.cancel(); s.settingsWaiter = null; s.settingsExpected = null
         s.idleJob = null
         s.lastDurationSignature = null
@@ -1460,6 +1496,45 @@ class SessionController internal constructor(
         s.settingsWaiter = null
         s.settingsExpected = null
         s.takingBack = false
+        clearTurnDiff(s)
+    }
+
+    private fun clearTurnDiff(s: Live) {
+        s.latestTurnDiff = ""
+        s.latestTurnDiffTurnId = ""
+    }
+
+    private fun snapshotMetrics(messages: List<ConversationItem>): SnapshotMetrics {
+        var bytes = 0L
+        var maxChars = 0
+        for (message in messages) {
+            bytes += utf8Size(message.text)
+            bytes += utf8Size(message.detail)
+            bytes += utf8Size(message.input)
+            maxChars = maxOf(maxChars, message.text.length, message.detail.length, message.input.length)
+            for (edit in message.fileEdits) bytes += utf8Size(edit.diff)
+        }
+        return SnapshotMetrics(bytes, messages.size, maxChars)
+    }
+
+    private fun utf8Size(value: String): Long {
+        var size = 0L
+        var index = 0
+        while (index < value.length) {
+            val code = value[index].code
+            size += when {
+                code <= 0x7f -> 1L
+                code <= 0x7ff -> 2L
+                Character.isHighSurrogate(value[index]) && index + 1 < value.length && Character.isLowSurrogate(value[index + 1]) -> {
+                    index++
+                    4L
+                }
+                Character.isSurrogate(value[index]) -> 1L
+                else -> 3L
+            }
+            index++
+        }
+        return size
     }
 
     private fun startObservation(s: Live, recoverExternal: Boolean = false, beforeConnect: suspend () -> Unit = {}) {
@@ -2094,6 +2169,7 @@ class SessionController internal constructor(
                 !SubmissionLedger.pending(s.record)
             val needsWatch = !awaitingOnlyApproval && (
                 s.view.activeTurnId != null ||
+                    s.view.backgroundBusy ||
                     s.view.loading ||
                     s.connectJob?.isActive == true ||
                     s.firstSendPending ||
@@ -2119,6 +2195,7 @@ class SessionController internal constructor(
                 endpointUrl = (s.openCode?.endpoint?.url ?: s.nativeCli?.endpoint?.url ?: s.endpoint?.url).orEmpty().takeUnless { it.startsWith("unix://") }.orEmpty(),
                 externalSocket = s.record.externalSocket.orEmpty(),
                 running = s.view.activeTurnId != null,
+                backgroundBusy = s.view.backgroundBusy || activeSubAgent,
                 userStopped = s.userStoppedTurn,
                 requestIds = s.view.requests.map { it.id },
             )
@@ -2414,7 +2491,8 @@ class SessionController internal constructor(
                 persistCheckpoint = ::persistDurable,
                 persistCheckpointAsync = ::persistDurableAsync,
                 onPersistenceBlocked = { markStorageBlocked(s) },
-                submissionMutex = s.submissionMutex).also { s.openCode = it }
+                submissionMutex = s.submissionMutex,
+                diagnosticSink = LumaDiag.protocolDiagnosticSink()).also { s.openCode = it }
             adapter.connect()
             currentCoroutineContext().ensureActive()
             if (!s.observing || s.generation != epoch) throw CancellationException(tr("界面观察已停止", "Session observation stopped"))
@@ -2450,7 +2528,9 @@ class SessionController internal constructor(
                 s.deltaPublishJob?.cancel(); s.deltaPublishJob = null
                 s.view = s.view.copy(connected = false, connection = tr("连接中断 · 任务状态待同步", "Disconnected · Task state syncing"), loading = false, sending = false, error = failure.message)
                 s.requests.clear(); publish(s.record.id)
-            } } })
+            } } },
+            diagnosticSessionId = s.record.id,
+            diagnosticSink = LumaDiag.protocolDiagnosticSink())
         s.rpc = rpc; s.hydrating = true
         var succeeded = false
         try {
@@ -2856,6 +2936,10 @@ class SessionController internal constructor(
                 s.userStoppedTurn = false
                 s.queueNeedsExplicitStart = false
                 val turn = p.getJSONObject("turn"); val turnId = turn.getString("id")
+                if (s.latestTurnDiffTurnId != turnId) {
+                    s.latestTurnDiff = ""
+                    s.latestTurnDiffTurnId = turnId
+                }
                 s.endedTurns.remove(turnId)
                 s.view = s.view.copy(activeTurnId = turnId, stopping = false)
                 turn.optJSONArray("items")?.objects()?.forEach { putItem(s, it, completed = false, turnId = turnId) }
@@ -2863,6 +2947,10 @@ class SessionController internal constructor(
             "turn/plan/updated" -> {
                 val ordinal = s.items.values.count { it.role == "user" && it.delivery != "rejected" }
                 s.taskPlan = CodexProjection.taskPlan(p, ordinal, s.taskPlan)
+            }
+            "turn/diff/updated" -> {
+                s.latestTurnDiffTurnId = p.optString("turnId")
+                s.latestTurnDiff = p.optString("diff").take(524_288)
             }
             "turn/completed" -> {
                 s.idleConfirmed = true
@@ -2877,6 +2965,16 @@ class SessionController internal constructor(
                 turn.optJSONObject("error")?.let { s.view = s.view.copy(error = CodexProjection.error(it)) }
             }
             "item/started", "item/completed" -> p.optJSONObject("item")?.let { putItem(s, it, method == "item/completed", p.optString("turnId")) }
+            "item/fileChange/patchUpdated" -> {
+                val rawId = p.optString("itemId")
+                val id = s.nativeToClientId[rawId] ?: rawId
+                val previous = s.items[id]
+                val changes = p.optJSONArray("changes")
+                val terminal = previous?.outcome.orEmpty() in terminalOutcomes || previous?.status.orEmpty() in setOf("completed", "failed", "cancelled")
+                if (!terminal || changes == null || changes.length() > 0) {
+                    CodexProjection.fileChangePatchUpdate(rawId, changes, previous, p.optString("turnId"))?.let { s.items[id] = it }
+                }
+            }
             "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta" -> {
                 val rawId = p.optString("itemId")
                 val id = s.nativeToClientId[rawId] ?: rawId
@@ -3295,7 +3393,10 @@ class SessionController internal constructor(
                         send = {
                             val params = obj("threadId" to s.record.threadId, "clientUserMessageId" to id, "input" to input)
                             if (doSteer) params.put("expectedTurnId", liveTurn)
-                            liveRpc.request(if (doSteer) "turn/steer" else "thread/queue/add", params)
+                            LumaDiag.recordProtocolEvent(ProtocolDiagnosticEvent(s.record.id, "codex-app-server", "traces", "submit.sent", "sessions.action.send", phase = "sent", trace = id, attempt = 1))
+                            val response = liveRpc.request(if (doSteer) "turn/steer" else "thread/queue/add", params)
+                            LumaDiag.recordProtocolEvent(ProtocolDiagnosticEvent(s.record.id, "codex-app-server", "traces", "submit.acked", "sessions.action.send", phase = "end", trace = id, result = "ok", attempt = 1))
+                            response
                         },
                         releaseMutexBeforeReply = doSteer,
                     )
@@ -3490,6 +3591,59 @@ class SessionController internal constructor(
                         } else if (s.generation == epoch) s.view = s.view.copy(error = rejected.message)
                     } catch (_: Exception) {
                         if (s.generation == epoch) s.view = s.view.copy(error = tr("取回结果待核对；不会返回输入框或重发，请重新同步", "Takeback unconfirmed; will not restore or resend, resync first"))
+                    } finally {
+                        if (s.generation == epoch) {
+                            s.takingBack = false
+                            s.view = clearQueueBusyIfSameGeneration(s.view, s.generation, epoch)
+                        }
+                    }
+                }
+                return
+            }
+            val nativeRemovable = s.view.queue.firstOrNull {
+                it.id == id && !it.hostOwned && !it.localSubmission && !it.localRecovery && it.canRemove && it.canEdit
+            }
+            if (nativeRemovable != null) {
+                check(!s.takingBack) { tr("正在取回待发消息，请稍候", "Taking back queued message; please wait") }
+                check(s.view.connected && !s.view.loading && !s.releasing) { tr("请先等待 CLI 观察同步后取回待发消息", "Wait for CLI sync before taking back queued message") }
+                check(s.record.draft.isEmpty() && s.record.images.isEmpty() && s.record.skills.isEmpty()) {
+                    tr("输入框已有内容，请先处理当前输入，再编辑待发消息；两边内容均保留", "Composer already has text; handle current draft before editing queued message (both are kept)")
+                }
+                val adapter = s.nativeCli ?: error(tr("CLI 观察尚未就绪", "CLI observer is not ready yet"))
+                val epoch = s.generation
+                s.takingBack = true; s.view = s.view.copy(queueBusy = true, error = null); publish(s.record.id)
+                launch(s) {
+                    try {
+                        adapter.removePending(nativeRemovable.id)
+                        if (s.generation != epoch) return@launch
+                        val alreadyDismissed = s.record.queueDismissals.any { SubmissionLedger.matches(it, nativeRemovable) } ||
+                            nativeRemovable.clientUserMessageId?.let { SubmissionLedger.find(s.record, it)?.dismissed } == true
+                        if (alreadyDismissed) {
+                            s.record.queueDismissals.firstOrNull { SubmissionLedger.matches(it, nativeRemovable) }?.let {
+                                it.state = "confirmed"
+                                persist()
+                            }
+                        } else {
+                            SubmissionLedger.restoreNativeRemovedToComposer(s.record, nativeRemovable, ::persistDurable)
+                        }
+                        s.view = s.view.copy(error = null)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (rejected: NativeCliRejected) {
+                        try { adapter.reconcileQueue() }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { }
+                        if (s.generation == epoch) s.view = s.view.copy(error = rejected.message)
+                    } catch (_: SubmissionPersistenceFailure) {
+                        if (s.generation == epoch) {
+                            markStorageBlocked(s)
+                            s.view = s.view.copy(error = tr("已从原生队列移除，但无法保存草稿状态", "Removed from native queue, but failed to save draft state"))
+                        }
+                    } catch (e: Exception) {
+                        try { adapter.reconcileQueue() }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { }
+                        if (s.generation == epoch) s.view = s.view.copy(error = e.message ?: tr("取回待发消息失败，请重新同步", "Failed to take back queued message; please resync"))
                     } finally {
                         if (s.generation == epoch) {
                             s.takingBack = false
@@ -3852,6 +4006,7 @@ class SessionController internal constructor(
         launch(s) {
             val response = request.response(choice, answers)
             request.answering = true; publish(s.record.id)
+            LumaDiag.recordProtocolEvent(ProtocolDiagnosticEvent(s.record.id, "codex-app-server", "cli", "permission.selected", "permission.select", phase = "selected", span = request.rawId.toString(), decision = choice))
             try {
                 s.rpc!!.respond(request.rawId, response)
             } catch (e: CancellationException) {
@@ -3949,6 +4104,7 @@ class SessionController internal constructor(
         if (!canSelectWorkspace(s)) return
         if (s.record.cwd != normalized) {
             s.record.cwd = normalized
+            clearTurnDiff(s)
             markSessionDirty(s.record.id)
             sessionsListDirty = true
             saveNavigation()
@@ -4039,6 +4195,7 @@ class SessionController internal constructor(
         s.firstSendPending = sendFirstDraft
         s.freshEmpty = false
         s.record.cwd = rebind.targetCwd
+        clearTurnDiff(s)
         s.record.lastActiveAt = activityClock.next()
         rememberWorkspaceUsed(rebind.targetCwd)
         if (rebind.stage == StoredPendingRebind.STAGE_APPLY_CONFIG &&
@@ -4057,6 +4214,7 @@ class SessionController internal constructor(
     private suspend fun preparePendingRebindBeforeConnect(s: Live) {
         val rebind = s.record.pendingRebind ?: return
         s.record.cwd = rebind.targetCwd
+        clearTurnDiff(s)
         if (rebind.stage != StoredPendingRebind.STAGE_DESTROY_OLD) {
             s.connectTargetCwd = rebind.targetCwd
             return
@@ -4386,6 +4544,7 @@ class SessionController internal constructor(
     }
     private fun previewDiffInternal(s: Live, pushCurrent: Boolean) {
         var warning = ""
+        var emptyMessage = tr("没有工作区变更。", "No workspace changes.")
         preview(
             s = s,
             title = tr("工作区 Diff", "Workspace Diff"),
@@ -4395,17 +4554,25 @@ class SessionController internal constructor(
                 MediaResource("data:text/x-diff;base64," + java.util.Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8)),
                     "changes.patch", "text/x-diff", s.record.id, s.record.cwd)
             },
-            display = { raw -> (raw + warning).ifBlank { tr("没有已跟踪文件的变更；未跟踪文件请从文件列表查看。", "No tracked file changes; check Files for untracked files.") } + tr("\n\n预览最多 512 KiB；仅包含已跟踪文件。", "\n\nPreview up to 512 KiB; tracked files only.") },
+            display = { raw -> (if (raw.isBlank()) emptyMessage else raw) + warning },
             pushCurrent = pushCurrent,
             retryAction = { previewDiffInternal(s, pushCurrent = false) },
         ) {
             check(s.view.connected) { tr("请先连接会话", "Connect the session first") }
             check(s.record.cli !in CliCatalog.bridged) { tr("此 CLI 协议不提供 Diff；请在终端使用 git diff", "Diff is not provided by this CLI protocol; run git diff in terminal") }
             if (s.record.cli == "OpenCode") return@preview s.openCode!!.diff()
-            val result = s.rpc!!.request("command/exec", obj("command" to JSONArray(listOf("git", "--no-pager", "diff", "--no-ext-diff", "HEAD")), "cwd" to s.record.cwd, "outputBytesCap" to 524288))
-            warning = result.optString("stderr")
-            if (result.optInt("exitCode") != 0) throw java.io.IOException(tr("git diff 退出码 ${result.optInt("exitCode")}\n${result.optString("stdout")}$warning", "git diff exited with ${result.optInt("exitCode")}\n${result.optString("stdout")}$warning"))
-            result.optString("stdout")
+            val result = CodexWorkspaceDiff.collect(s.rpc!!, s.record.cwd, s.latestTurnDiff)
+            emptyMessage = when (result.source) {
+                CodexWorkspaceDiff.EMPTY_NON_GIT -> tr("非 Git 工作区，且本轮没有 Codex 变更。", "Not a Git workspace; no Codex changes in this turn.")
+                else -> tr("Git 工作区没有变更。", "No changes in the Git workspace.")
+            }
+            warning = buildString {
+                if (result.warning.isNotBlank()) append("\n\n").append(result.warning)
+                if (result.truncated) append(tr("\n\n预览已截断（512 KiB 预算）。", "\n\nPreview truncated by the 512 KiB budget."))
+                if (result.omittedUntracked > 0) append(tr("\n\n另有 ${result.omittedUntracked} 个未跟踪文件未采集。", "\n\n${result.omittedUntracked} additional untracked files were not collected."))
+                if (result.source == CodexWorkspaceDiff.TURN_DIFF_FALLBACK) append(tr("\n\n非 Git 工作区：显示本轮 Codex 变更。", "\n\nNon-Git workspace: showing Codex changes from this turn."))
+            }
+            result.diff
         }
     }
     override fun previewDiffContent(title: String, displayPath: String, rawDiff: String, sourceResource: MediaResource?) {

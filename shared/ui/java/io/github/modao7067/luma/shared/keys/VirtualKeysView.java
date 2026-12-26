@@ -530,6 +530,17 @@ public final class VirtualKeysView extends GridLayout {
   }
 
   private ArrowPad mArrowPad;
+  private boolean mOverlaysSuppressed;
+
+  public void setOverlaysSuppressed(boolean value) {
+    if (mOverlaysSuppressed == value) return;
+    mOverlaysSuppressed = value;
+    if (value) {
+      cancelPendingPresses();
+      dismissHoldPanel();
+    }
+    if (mArrowPad != null) mArrowPad.setOverlaysSuppressed(value);
+  }
   private FrameLayout mOverlayHost;
   private View mPadButton;
   private final Rect mTmpOverlayRect = new Rect();
@@ -558,6 +569,7 @@ public final class VirtualKeysView extends GridLayout {
   private ArrowPad arrowPad() {
     if (mArrowPad == null) {
       mArrowPad = new ArrowPad(this, (view, key) -> onVirtualKeyButtonClick(view, key, null), this::syncPadButton, mLongPressTimeout, mLongPressRepeatDelay);
+      mArrowPad.setOverlaysSuppressed(mOverlaysSuppressed);
       mArrowPad.setColors(mButtonTextColor, mButtonActiveTextColor);
     }
     return mArrowPad;
@@ -574,7 +586,7 @@ public final class VirtualKeysView extends GridLayout {
       dismissHoldPanel();
       closed = true;
     }
-    if (mArrowPad != null && mArrowPad.dismiss()) {
+    if (!mOverlaysSuppressed && mArrowPad != null && mArrowPad.dismiss()) {
       closed = true;
     }
     return closed;

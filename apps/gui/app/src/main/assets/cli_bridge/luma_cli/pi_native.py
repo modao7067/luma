@@ -194,12 +194,45 @@ class PiNativeSession(PiSession):
             rows = [r for r in value.get(name, []) if isinstance(r, dict) and r.get("id")]
             for raw in rows:
                 body = raw.get("message", "")
+                removable = bool(raw.get("canRemove", False))
                 self.queue_native[raw["id"]] = (name, body)
-                entries.append({"id":raw["id"], "text":strip_pi_image_hints(body), "status":tr("引导", "Steer") if name == "steering" else tr("待执行", "Queued"),
-                    "canEdit":False, "canRemove":False,
-                    "canSteer":False,
-                    **({"clientUserMessageId":raw["clientUserMessageId"]} if raw.get("clientUserMessageId") else {})})
+                entries.append({
+                    "id": raw["id"],
+                    "text": strip_pi_image_hints(body),
+                    "status": tr("引导", "Steer") if name == "steering" else tr("待执行", "Queued"),
+                    "canEdit": removable,
+                    "canRemove": removable,
+                    "canSteer": False,
+                    **({"clientUserMessageId": raw["clientUserMessageId"]} if raw.get("clientUserMessageId") else {}),
+                })
         self.update(queue=entries)
+
+    def queue_change(self, data):
+        if data.get("steer"):
+            raise Rejected(tr("此原生队列不支持运行中切换为插话", "This native queue does not support promoting items to steer"))
+        ident = data.get("id")
+        if not isinstance(ident, str) or not ident:
+            raise Rejected(tr("无效待发消息标识", "Invalid queued message ID"))
+        params = {"id": ident}
+        client_id = data.get("clientUserMessageId")
+        if isinstance(client_id, str) and client_id:
+            params["clientUserMessageId"] = client_id
+        result = self.call("remove_queued", params)
+        if isinstance(result, dict) and isinstance(result.get("queuedMessages"), dict):
+            self.project_queue(result["queuedMessages"])
+        if not isinstance(result, dict) or not result.get("removed"):
+            reason = result.get("reason") if isinstance(result, dict) else ""
+            if reason == "already_started":
+                raise Rejected(tr("消息已开始执行，无法撤回", "Message has already started and cannot be removed"))
+            if reason == "not_found":
+                raise Rejected(tr("消息已离开待发队列", "Message is no longer in the pending queue"))
+            raise Rejected(tr("无法从 Pi 原生队列移除该消息", "Unable to remove message from Pi native queue"))
+        return {
+            "removed": True,
+            **({"text": strip_pi_image_hints(result["text"])} if isinstance(result.get("text"), str) else {}),
+            **({"bucket": result["bucket"]} if isinstance(result.get("bucket"), str) else {}),
+            **({"clientUserMessageId": result["clientUserMessageId"]} if isinstance(result.get("clientUserMessageId"), str) else {}),
+        }
 
     def prompt(self, p):
         from .base import image_blocks

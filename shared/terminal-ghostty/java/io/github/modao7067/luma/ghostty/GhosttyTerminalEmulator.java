@@ -23,10 +23,12 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     }
     public static synchronized boolean isLibraryLoaded() { return sLibraryLoaded; }
 
+    private static final byte[] AUDIO_CLOSE_ALL = "v=1,a=a,o=close,i=0".getBytes(StandardCharsets.US_ASCII);
     private GhosttyFrameAdapter mAdapter;
     private TerminalRenderFrame mFrame;
     private boolean mDirty = true;
     private boolean mDisposed;
+    private boolean mRawTouchActive;
     private int mLastFlags;
     private int mFeedCount;
     private final Handler mHandler = new Handler();
@@ -287,11 +289,56 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
                 case 5: {
                     String old = mNativeTitle; mNativeTitle = null; mWorkingDirectory = null;
                     if (old != null) getOutputSink().titleChanged(old, null);
+                    if (mRawTouchActive && !GhosttyNative.rawTouchActive(mAdapter.handle())) {
+                        mRawTouchActive = false;
+                        getOutputSink().onRawTouchModeChanged(false);
+                    }
+                    getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+                    getOutputSink().onScaleRequest(0, 0);
                     break;
                 }
                 case 6: {
                     String clip = readString(6);
                     if (clip != null) getOutputSink().onCopyTextToClipboard(clampClipboardText(clip));
+                    break;
+                }
+                case 8: getOutputSink().onOrientationRequest(events[i + 1]); break;
+                case 9: {
+                    byte[] ack = ("\033_Lv=1,a=k,i=" + events[i + 1] + "\033\\").getBytes(StandardCharsets.US_ASCII);
+                    getOutputSink().writeChecked(ack, 0, ack.length);
+                    break;
+                }
+                case 10: {
+                    boolean active = events[i + 1] != 0;
+                    mRawTouchActive = active;
+                    getOutputSink().onRawTouchModeChanged(active);
+                    break;
+                }
+                case 11: {
+                    int packed = events[i + 1];
+                    int d = packed & 0xff;
+                    int s = (packed >>> 8) & 0xff;
+                    int k = (packed >>> 16) & 0xff;
+                    getOutputSink().onHapticRequest(d, s, k);
+                    break;
+                }
+                case 12: {
+                    byte[][] packets = GhosttyNative.takeAudioPackets(mAdapter.handle());
+                    if (packets != null) {
+                        for (byte[] packet : packets) {
+                            if (packet != null && packet.length > 0) {
+                                getOutputSink().onAudioPacket(packet);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case 13: {
+                    getOutputSink().onScaleRequest(events[i + 1], 0);
+                    break;
+                }
+                case 14: {
+                    getOutputSink().onScaleRequest(-1, events[i + 1]);
                     break;
                 }
                 case 7: {
@@ -450,6 +497,11 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         return mAdapter.queryMode(1000) == 1 || mAdapter.queryMode(1002) == 1 || mAdapter.queryMode(1003) == 1;
     }
     @Override public boolean isMouseTrackingAnyEventActive() { return !mDisposed && mAdapter != null && mAdapter.queryMode(1003) == 1; }
+    @Override public boolean isRawTouchActive() {
+        if (mDisposed || mAdapter == null) return false;
+        mRawTouchActive = GhosttyNative.rawTouchActive(mAdapter.handle());
+        return mRawTouchActive;
+    }
 
     @Override public void resize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
         if (mDisposed || mAdapter == null) return;
@@ -472,7 +524,14 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mAdapter.cancelHold();
         mHeldImages = null;
         mImages.clear();
-        mLastFlags = 0; mFrame = null; mDirty = true; dispatchEvents(); scheduleHoldTimeout();
+        mLastFlags = 0; mFrame = null; mDirty = true; dispatchEvents();
+        if (mRawTouchActive) {
+            mRawTouchActive = false;
+            getOutputSink().onRawTouchModeChanged(false);
+        }
+        getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+        getOutputSink().onScaleRequest(0, 0);
+        scheduleHoldTimeout();
     }
 
     @Override public String getSelectedText(int x1, int y1, int x2, int y2) {
@@ -651,7 +710,14 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mImages.clear();
         mFrame = null;
         mDirty = true;
+        getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+        getOutputSink().onScaleRequest(0, 0);
         dispatchEvents();
+        boolean restoredRawTouch = GhosttyNative.rawTouchActive(mAdapter.handle());
+        if (restoredRawTouch != mRawTouchActive) {
+            mRawTouchActive = restoredRawTouch;
+            getOutputSink().onRawTouchModeChanged(restoredRawTouch);
+        }
         int[] current = mAdapter.pollPalette();
         if (current != null) syncPublicColors(current);
         mLastFlags = mAdapter.lastFlags();
@@ -693,6 +759,13 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mFrame = null;
         mDirty = true;
         dispatchEvents();
+        boolean restoredRawTouch = GhosttyNative.rawTouchActive(mAdapter.handle());
+        if (restoredRawTouch != mRawTouchActive) {
+            mRawTouchActive = restoredRawTouch;
+            getOutputSink().onRawTouchModeChanged(restoredRawTouch);
+        }
+        getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+        getOutputSink().onScaleRequest(0, 0);
         int[] current = mAdapter.pollPalette();
         if (current != null) syncPublicColors(current);
         mPendingRestoreScrollBack = 0;
@@ -794,7 +867,16 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
     @Override public void dispose() {
         cancelSnapshotHydration();
         if (mDisposed) return;
-        if (mAdapter == null) { mDisposed = true; mFrame = null; return; }
+        boolean wasRawTouch = mRawTouchActive;
+        if (mAdapter == null) {
+            mDisposed = true;
+            mFrame = null;
+            mRawTouchActive = false;
+            if (wasRawTouch) getOutputSink().onRawTouchModeChanged(false);
+            getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+            getOutputSink().onScaleRequest(0, 0);
+            return;
+        }
         if (!mAdapter.closeChecked()) throw new IllegalStateException("native dispose requires the owner thread");
         mAdapter.setActivityObserver(null);
         if (mHistoryCompressor != null) { mHistoryCompressor.close(); mHistoryCompressor = null; }
@@ -805,6 +887,10 @@ public final class GhosttyTerminalEmulator extends TerminalEmulator {
         mFrame = null;
         mLastFlags = 0;
         mLastCheckpoint = null; mLastKeyboardCheckpoint = null;
+        mRawTouchActive = false;
         mDisposed = true;
+        if (wasRawTouch) getOutputSink().onRawTouchModeChanged(false);
+        getOutputSink().onAudioPacket(AUDIO_CLOSE_ALL);
+        getOutputSink().onScaleRequest(0, 0);
     }
 }

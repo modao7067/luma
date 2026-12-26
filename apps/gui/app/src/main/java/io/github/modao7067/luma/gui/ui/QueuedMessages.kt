@@ -170,7 +170,7 @@ internal fun QueuedMessages(
                                     enabled = enabled,
                                     onClick = {
                                         expanded = false
-                                        if (entry.localSubmission || entry.hostOwned || entry.localRecovery) actions.restoreQueuedToComposer(entry.id) else editing = entry
+                                        if (entry.localSubmission || entry.hostOwned || entry.localRecovery || view.summary.cli != "Codex") actions.restoreQueuedToComposer(entry.id) else editing = entry
                                     },
                                 )
                             }

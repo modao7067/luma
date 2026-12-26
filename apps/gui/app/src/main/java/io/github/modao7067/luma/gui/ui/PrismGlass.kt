@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -279,12 +280,16 @@ internal data class PrismGlassRim(
     }
 
     fun writeUniforms(widthDp: Float, heightDp: Float, radiusDp: Float, outTurns: FloatArray, outLit: FloatArray) {
-        val round = min(max(0f, radiusDp), min(widthDp, heightDp) * 0.5f)
-        val halfW = widthDp * 0.5f
-        val halfH = heightDp * 0.5f
+        val safeW = finiteOr(widthDp, 1f).coerceAtLeast(1f)
+        val safeH = finiteOr(heightDp, 1f).coerceAtLeast(1f)
+        val safeR = finiteOr(radiusDp, 0f).coerceAtLeast(0f)
+        val safeShine = finiteOr(shine, 0f).coerceAtLeast(0f)
+        val round = min(safeR, min(safeW, safeH) * 0.5f)
+        val halfW = safeW * 0.5f
+        val halfH = safeH * 0.5f
         var prev = 0f
         outTurns[0] = 0f
-        outLit[0] = shine
+        outLit[0] = safeShine
         for (i in 0 until SHINE_AROUND.size / 3) {
             val along = SHINE_AROUND[i * 3]
             val down = SHINE_AROUND[i * 3 + 1]
@@ -292,7 +297,7 @@ internal data class PrismGlassRim(
             val raw = atan2(halfW - min(along * round, halfW), halfH - min(down * round, halfH))
             prev = max(prev, raw)
             outTurns[i + 1] = prev
-            outLit[i + 1] = shine * lit
+            outLit[i + 1] = safeShine * lit
         }
         outTurns[7] = (PI * 0.5).toFloat()
         outLit[7] = 0f
@@ -376,14 +381,17 @@ internal fun prismOctantFit(ratio: Double): Pair<Double, Double> {
     return Pair(n, 1.0 - 1.0 / k)
 }
 
+private fun finiteOr(value: Float, fallback: Float): Float = if (value.isFinite()) value else fallback
+
 internal fun prismSuperellipseOctant(halfSide: Float, radius: Float): PrismOctant {
-    if (radius <= 1e-3f || halfSide <= 1e-3f) return NO_OCTANT
+    if (!halfSide.isFinite() || !radius.isFinite() || radius <= 1e-3f || halfSide <= 1e-3f) return NO_OCTANT
     val a = halfSide.toDouble()
     val r = min(radius.toDouble(), a)
     val (n, jointAt) = prismOctantFit(a * 2.0 / r)
     val jx = jointAt * a
     val jy = (1.0 - jointAt.pow(n)).coerceAtLeast(0.0).pow(1.0 / n) * a
     val tangent = if (jy > 1e-9) (jx / jy).pow(n - 1.0) else 0.0
+    if (!tangent.isFinite() || abs(1.0 - tangent) < 1e-9) return NO_OCTANT
     val diagonal = (jx - tangent * jy) / (1.0 - tangent)
     val meet = a - OCTANT_GAP * r
     val arc = (meet - diagonal) * SQRT2
@@ -395,22 +403,33 @@ internal fun prismSuperellipseOctant(halfSide: Float, radius: Float): PrismOctan
     val reach = sqrt(max(0.0, arc * arc - chordDistSq * 0.25))
     val cx = (jx + meet) * 0.5 + (chordY / chordDist) * reach
     val cy = (jy + meet) * 0.5 + (-chordX / chordDist) * reach
+    val nf = n.toFloat()
+    val jxf = jx.toFloat()
+    val jyf = jy.toFloat()
+    val cxf = cx.toFloat()
+    val cyf = cy.toFloat()
+    val arcf = arc.toFloat()
+    if (!nf.isFinite() || !jxf.isFinite() || !jyf.isFinite() || !cxf.isFinite() || !cyf.isFinite() || !arcf.isFinite()) {
+        return NO_OCTANT
+    }
     return PrismOctant(
-        n = n.toFloat(),
-        jointX = jx.toFloat(),
-        jointY = jy.toFloat(),
-        centerX = cx.toFloat(),
-        centerY = cy.toFloat(),
-        arcRadius = arc.toFloat(),
+        n = nf,
+        jointX = jxf,
+        jointY = jyf,
+        centerX = cxf,
+        centerY = cyf,
+        arcRadius = arcf,
     )
 }
 
 internal fun prismOpticsColorFilter(saturation: Float, brightness: Float): RenderEffect {
-    val red = 0.2126f * brightness
-    val green = 0.7152f * brightness
-    val blue = 0.0722f * brightness
-    val rest = 1f - saturation
-    val kept = saturation * brightness
+    val safeSat = finiteOr(saturation, 1f).coerceAtLeast(0f)
+    val safeBright = finiteOr(brightness, 1f).coerceAtLeast(0f)
+    val red = 0.2126f * safeBright
+    val green = 0.7152f * safeBright
+    val blue = 0.0722f * safeBright
+    val rest = 1f - safeSat
+    val kept = safeSat * safeBright
     val matrix = ColorMatrix(
         floatArrayOf(
             red * rest + kept, green * rest, blue * rest, 0f, 0f,
@@ -428,11 +447,13 @@ internal fun DrawScope.drawPrismFallbackOverlay(
     style: PrismGlassStyle,
     alpha: Float,
 ) {
-    val a = alpha.coerceIn(0f, 1f)
-    if (a <= 0.001f) return
-    drawPath(path, style.tint.copy(alpha = style.tint.alpha * a))
-    if (style.rim > 0.001f) {
-        val rimAlpha = style.rim * a
+    val a = finiteOr(alpha, 0f).coerceIn(0f, 1f)
+    if (a <= 0.001f || rect.width <= 0f || rect.height <= 0f) return
+    val tintAlpha = (finiteOr(style.tint.alpha, 0f) * a).coerceIn(0f, 1f)
+    drawPath(path, style.tint.copy(alpha = tintAlpha))
+    val rim = finiteOr(style.rim, 0f)
+    if (rim > 0.001f) {
+        val rimAlpha = (rim * a).coerceIn(0f, 1f)
         drawPath(
             path,
             brush = Brush.linearGradient(
@@ -444,10 +465,10 @@ internal fun DrawScope.drawPrismFallbackOverlay(
                 start = rect.topLeft,
                 end = rect.bottomRight,
             ),
-            style = Stroke(width = style.rimWidthDp.dp.toPx() * 2f),
+            style = Stroke(width = finiteOr(style.rimWidthDp, 1.2f).coerceAtLeast(0f).dp.toPx() * 2f),
         )
     }
-    val hairlineAlpha = ((style.hairline + style.hairlineSide) * 0.5f * 0.3f * a).coerceIn(0f, 1f)
+    val hairlineAlpha = ((finiteOr(style.hairline, 0f) + finiteOr(style.hairlineSide, 0f)) * 0.5f * 0.3f * a).coerceIn(0f, 1f)
     if (hairlineAlpha > 0.001f) {
         drawPath(
             path,
@@ -458,19 +479,29 @@ internal fun DrawScope.drawPrismFallbackOverlay(
 }
 
 @RequiresApi(33)
-internal class PrismGlassShader {
-    private val shader = RuntimeShader(PRISM_GLASS_AGSL).also {
-        it.setFloatUniform("uShineEnds", PrismGlassRim.SHINE_ENDS)
-        it.setFloatUniform("uShineShares", PrismGlassRim.SHINE_SHARES)
+internal class PrismGlassShader private constructor(
+    private val shader: RuntimeShader,
+) {
+    init {
+        shader.setFloatUniform("uShineEnds", PrismGlassRim.SHINE_ENDS)
+        shader.setFloatUniform("uShineShares", PrismGlassRim.SHINE_SHARES)
     }
+
     private val shineTurns = FloatArray(8)
     private val shineLit = FloatArray(8)
     private var lastBoundsW = -1f
     private var lastBoundsH = -1f
     private var lastDensity = -1f
-    private var lastPlatter: Rect? = null
+    private var lastPlatterCx = Float.NaN
+    private var lastPlatterCy = Float.NaN
+    private var lastPlatterW = -1f
+    private var lastPlatterH = -1f
     private var lastRadius = -1f
-    private var lastDroplet: Rect? = null
+    private var lastHasDroplet = false
+    private var lastDropCx = 0f
+    private var lastDropCy = 0f
+    private var lastDropW = 0f
+    private var lastDropH = 0f
     private var lastBlend = -1f
     private var lastStyle: PrismGlassStyle? = null
     private var lastRim: PrismGlassRim? = null
@@ -495,66 +526,96 @@ internal class PrismGlassShader {
         glowStrength: Float = 0f,
         glowReachPx: Float = 1f,
     ): androidx.compose.ui.graphics.RenderEffect {
-        val d = density.coerceAtLeast(0.5f)
-        val bw = boundsPx.width.coerceAtLeast(1f)
-        val bh = boundsPx.height.coerceAtLeast(1f)
-        val clampedAlpha = alpha.coerceIn(0f, 1f)
-        val safeBlend = blendPx.coerceAtLeast(0f)
-        val safeRadius = radiusPx.coerceAtLeast(0f)
-        val gx = if (glowStrength > 0.0005f) glowCenterPx.x else 0f
-        val gy = if (glowStrength > 0.0005f) glowCenterPx.y else 0f
-        val gs = if (glowStrength > 0.0005f) glowStrength else 0f
-        val gr = if (glowStrength > 0.0005f) glowReachPx.coerceAtLeast(1f) else 1f
+        val d = finiteOr(density, 1f).coerceAtLeast(0.5f)
+        val bw = finiteOr(boundsPx.width, 1f).coerceAtLeast(1f)
+        val bh = finiteOr(boundsPx.height, 1f).coerceAtLeast(1f)
+        val clampedAlpha = finiteOr(alpha, 1f).coerceIn(0f, 1f)
+        val safeBlend = finiteOr(blendPx, 0f).coerceAtLeast(0f)
+        val safeRadius = finiteOr(radiusPx, 0f).coerceAtLeast(0f)
+        val pLeft = finiteOr(platterPx.left, 0f)
+        val pTop = finiteOr(platterPx.top, 0f)
+        val pRight = finiteOr(platterPx.right, pLeft)
+        val pBottom = finiteOr(platterPx.bottom, pTop)
+        val pW = (pRight - pLeft).coerceAtLeast(0f)
+        val pH = (pBottom - pTop).coerceAtLeast(0f)
+        val pCx = (pLeft + pRight) * 0.5f
+        val pCy = (pTop + pBottom) * 0.5f
+        val safeDroplet = dropletPx?.takeIf {
+            it.left.isFinite() && it.top.isFinite() &&
+                it.right.isFinite() && it.bottom.isFinite() &&
+                it.width > 0f && it.height > 0f
+        }
+        val hasDroplet = safeDroplet != null
+        val dCx = safeDroplet?.center?.x ?: 0f
+        val dCy = safeDroplet?.center?.y ?: 0f
+        val dW = safeDroplet?.width ?: 0f
+        val dH = safeDroplet?.height ?: 0f
+        val rawGs = finiteOr(glowStrength, 0f)
+        val gx = if (rawGs > 0.0005f) finiteOr(glowCenterPx.x, 0f) else 0f
+        val gy = if (rawGs > 0.0005f) finiteOr(glowCenterPx.y, 0f) else 0f
+        val gs = if (rawGs > 0.0005f) rawGs else 0f
+        val gr = if (rawGs > 0.0005f) finiteOr(glowReachPx, 1f).coerceAtLeast(1f) else 1f
         if (cached != null &&
             bw == lastBoundsW && bh == lastBoundsH && d == lastDensity &&
-            platterPx == lastPlatter && safeRadius == lastRadius &&
-            dropletPx == lastDroplet && safeBlend == lastBlend &&
+            pCx == lastPlatterCx && pCy == lastPlatterCy && pW == lastPlatterW && pH == lastPlatterH &&
+            safeRadius == lastRadius &&
+            hasDroplet == lastHasDroplet && dCx == lastDropCx && dCy == lastDropCy && dW == lastDropW && dH == lastDropH &&
+            safeBlend == lastBlend &&
             style == lastStyle && rim == lastRim &&
             gx == lastGlowX && gy == lastGlowY && gs == lastGlowStrength && gr == lastGlowReach &&
             clampedAlpha == lastAlpha
         ) {
             return cached!!
         }
-        val pwDp = (platterPx.width / d).coerceAtLeast(1f)
-        val phDp = (platterPx.height / d).coerceAtLeast(1f)
+        val pwDp = (pW / d).coerceAtLeast(1f)
+        val phDp = (pH / d).coerceAtLeast(1f)
         val halfWDp = pwDp * 0.5f
         val halfHDp = phDp * 0.5f
         val rDp = min(safeRadius / d, min(halfWDp, halfHDp))
         val along = prismSuperellipseOctant(halfWDp, rDp)
         val across = prismSuperellipseOctant(halfHDp, rDp)
+        val bevelDp = finiteOr(style.bevelDp, 0f).coerceAtLeast(0f)
+        val refractionDp = finiteOr(style.refractionDp, 0f).coerceAtLeast(0f)
+        val saturation = finiteOr(style.saturation, 1f).coerceAtLeast(0f)
+        val brightness = finiteOr(style.brightness, 1f).coerceAtLeast(0f)
+        val tintR = finiteOr(style.tint.red, 0f).coerceIn(0f, 1f)
+        val tintG = finiteOr(style.tint.green, 0f).coerceIn(0f, 1f)
+        val tintB = finiteOr(style.tint.blue, 0f).coerceIn(0f, 1f)
+        val tintA = finiteOr(style.tint.alpha, 0f).coerceIn(0f, 1f)
+        val lightRim = finiteOr(style.rim, 0f).coerceAtLeast(0f)
+        val rimWidthDp = finiteOr(style.rimWidthDp, 1.2f).coerceAtLeast(0.01f)
+        val endShade = finiteOr(style.endShade, 0f).coerceAtLeast(0f)
+        val contrast = finiteOr(style.contrast, 0f)
+        val rimTail = finiteOr(style.rimTail, 0f).coerceIn(0f, 1f)
+        val rimFocus = finiteOr(style.rimFocus, 0f).coerceIn(0f, 1f)
+        val rimAdded = finiteOr(style.rimAdded, 0f).coerceIn(0f, 1f)
+        val hairlineSide = finiteOr(style.hairlineSide, 0f).coerceIn(0f, 1f)
+        val hairline = finiteOr(style.hairline, 0f).coerceIn(0f, 1f)
+        val rimSide = finiteOr(rim.side, 0f).coerceIn(0f, 1f)
+        val rimCorner = finiteOr(rim.corner, 0f).coerceIn(0f, 1f)
+        val rimFlat = finiteOr(rim.flat, 0f).coerceIn(0f, 1f)
+        val rimShine = finiteOr(rim.shine, 0f).coerceAtLeast(0f)
 
         shader.setFloatUniform("uBoundsPx", bw, bh)
         shader.setFloatUniform("uDensity", d, 1f / d)
-        shader.setFloatUniform(
-            "uPlatter",
-            platterPx.center.x / d,
-            platterPx.center.y / d,
-            halfWDp,
-            halfHDp,
-        )
-        shader.setFloatUniform("uRadius", rDp, style.bevelDp, safeBlend / d, clampedAlpha)
+        shader.setFloatUniform("uPlatter", pCx / d, pCy / d, halfWDp, halfHDp)
+        shader.setFloatUniform("uRadius", rDp, bevelDp, safeBlend / d, clampedAlpha)
         shader.setFloatUniform("uAlong", along.n, along.jointX, along.jointY, along.arcRadius)
         shader.setFloatUniform("uAcross", across.n, across.jointX, across.jointY, across.arcRadius)
         shader.setFloatUniform("uCenters", along.centerX, along.centerY, across.centerX, across.centerY)
-        if (dropletPx != null && dropletPx.width > 0f && dropletPx.height > 0f) {
-            shader.setFloatUniform(
-                "uDroplet",
-                dropletPx.center.x / d,
-                dropletPx.center.y / d,
-                dropletPx.width * 0.5f / d,
-                dropletPx.height * 0.5f / d,
-            )
+        if (hasDroplet) {
+            shader.setFloatUniform("uDroplet", dCx / d, dCy / d, dW * 0.5f / d, dH * 0.5f / d)
         } else {
             shader.setFloatUniform("uDroplet", 0f, 0f, 0f, 0f)
         }
-        shader.setFloatUniform("uOptics", style.refractionDp, style.saturation, style.brightness)
-        shader.setFloatUniform("uTint", style.tint.red, style.tint.green, style.tint.blue, style.tint.alpha)
-        shader.setFloatUniform("uLight", style.rim, style.rimWidthDp, style.endShade)
-        shader.setFloatUniform("uGlow", gx / d, gy / d, gs, style.contrast)
+        shader.setFloatUniform("uOptics", refractionDp, saturation, brightness)
+        shader.setFloatUniform("uTint", tintR, tintG, tintB, tintA)
+        shader.setFloatUniform("uLight", lightRim, rimWidthDp, endShade)
+        shader.setFloatUniform("uGlow", gx / d, gy / d, gs, contrast)
         shader.setFloatUniform("uGlowReach", gr / d)
-        shader.setFloatUniform("uRim", style.rimTail, style.rimFocus, style.rimAdded, style.hairlineSide)
-        shader.setFloatUniform("uEdge", style.hairline, rim.side, rim.corner, rim.flat)
-        if (rim.shine > 0.0005f) {
+        shader.setFloatUniform("uRim", rimTail, rimFocus, rimAdded, hairlineSide)
+        shader.setFloatUniform("uEdge", hairline, rimSide, rimCorner, rimFlat)
+        if (rimShine > 0.0005f) {
             rim.writeUniforms(pwDp, phDp, rDp, shineTurns, shineLit)
         } else {
             shineTurns.fill(0f)
@@ -567,9 +628,16 @@ internal class PrismGlassShader {
         lastBoundsW = bw
         lastBoundsH = bh
         lastDensity = d
-        lastPlatter = platterPx
+        lastPlatterCx = pCx
+        lastPlatterCy = pCy
+        lastPlatterW = pW
+        lastPlatterH = pH
         lastRadius = safeRadius
-        lastDroplet = dropletPx
+        lastHasDroplet = hasDroplet
+        lastDropCx = dCx
+        lastDropCy = dCy
+        lastDropW = dW
+        lastDropH = dH
         lastBlend = safeBlend
         lastStyle = style
         lastRim = rim
@@ -579,6 +647,12 @@ internal class PrismGlassShader {
         lastGlowReach = gr
         lastAlpha = clampedAlpha
         return cached!!
+    }
+
+    companion object {
+        fun createOrNull(): PrismGlassShader? = runCatching {
+            PrismGlassShader(RuntimeShader(PRISM_GLASS_AGSL))
+        }.getOrNull()
     }
 }
 
@@ -623,8 +697,9 @@ float roundedBoxDistance(float2 p, float2 halfSize, float radius) {
 
 float2 roundedBoxNormal(float2 p, float2 halfSize, float radius) {
     float2 q = abs(p) - halfSize + float2(radius);
-    float2 n = (q.x > 0.0 && q.y > 0.0)
-        ? normalize(q)
+    float qq = dot(q, q);
+    float2 n = (q.x > 0.0 && q.y > 0.0 && qq > 1e-12)
+        ? q * inversesqrt(max(qq, 1e-12))
         : (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
     return n * float2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
 }
@@ -635,20 +710,20 @@ float octantInset(float2 point, float a, float4 curve, float2 center) {
     if (toJoint.x * fromCenter.y < toJoint.y * fromCenter.x) {
         return curve.w - length(fromCenter);
     }
-    float n = curve.x;
+    float n = max(curve.x, 2.0);
     float2 s = max(point, 0.0) / max(a, 1e-4);
     float major = max(max(s.x, s.y), 1e-4);
     float ratio = clamp(min(s.x, s.y) / major, 0.0, 1.0);
-    float rp = ratio > 1e-5 ? pow(ratio, n) : 0.0;
+    float rp = ratio > 1e-5 ? pow(max(ratio, 1e-5), n) : 0.0;
     float norm = major * pow(1.0 + rp, 1.0 / n);
-    float2 sn = max(s / max(norm, 1e-4), float2(1e-5));
+    float2 sn = clamp(s / max(norm, 1e-4), float2(1e-5), float2(1.0));
     float2 slope = pow(sn, float2(n - 1.0));
     return a * (1.0 - norm) / max(length(slope), 1e-4);
 }
 
 float cornerInset(float2 p, float2 halfSize) {
     float2 q = abs(p);
-    if (uAlong.x < 2.0) {
+    if (uAlong.x < 2.0 || uAcross.x < 2.0) {
         return min(halfSize.x - q.x, halfSize.y - q.y);
     }
     float c = halfSize.x - halfSize.y;
@@ -706,7 +781,8 @@ half4 main(float2 fragCoord) {
             float h = clamp(0.5 + 0.5 * (dDrop - dPlatter) / k, 0.0, 1.0);
             d = mix(dDrop, dPlatter, h) - k * h * (1.0 - h);
             float2 m = mix(nDrop, normal, h);
-            normal = dot(m, m) > 1e-8 ? normalize(m) : normal;
+            float mm = dot(m, m);
+            normal = mm > 1e-8 ? m * inversesqrt(max(mm, 1e-8)) : normal;
         } else {
             if (dDrop < dPlatter) {
                 d = dDrop;
@@ -749,11 +825,12 @@ half4 main(float2 fragCoord) {
 
     half4 baseH = sampleDp(point + shift);
     float4 base = float4(baseH);
-    float alpha = base.a;
+    float alpha = clamp(base.a, 0.0, 1.0);
     float3 color = base.rgb / max(alpha, 1e-4);
     color = mix(float3(dot(color, kLuma)), color, uOptics.y) * uOptics.z;
+    color = max(color, float3(0.0));
     if (uLight.z > 0.0) {
-        color *= 1.0 - uLight.z * abs(normal.x) * exp(-inset / kEndShade);
+        color *= max(0.0, 1.0 - uLight.z * abs(normal.x) * exp(-inset / kEndShade));
     }
 
     float clash = 0.0;
@@ -767,8 +844,8 @@ half4 main(float2 fragCoord) {
         float behindLuma = dot(behind.rgb / max(behind.a, 1e-4), kLuma);
         clash = clamp((sign(uGlow.w) * (dot(uTint.rgb, kLuma) - behindLuma) - 0.3) / 0.5, 0.0, 1.0);
     }
-    float cover = uTint.a + (1.0 - uTint.a) * clash * abs(uGlow.w);
-    float coverage = alpha * (1.0 - cover) + cover;
+    float cover = clamp(uTint.a + (1.0 - uTint.a) * clash * abs(uGlow.w), 0.0, 1.0);
+    float coverage = clamp(alpha * (1.0 - cover) + cover, 0.0, 1.0);
     float3 glass = color * alpha * (1.0 - cover) + uTint.rgb * cover;
 
     if (uLight.x > 0.0) {
@@ -800,7 +877,7 @@ half4 main(float2 fragCoord) {
             float4 under = float4(sampleDp(point));
             float3 dark = max(under.rgb - kLineCap * under.a, 0.22 * under.rgb);
             glass = mix(glass, mix(under.rgb, dark, darken), line);
-            coverage = mix(coverage, under.a, line);
+            coverage = clamp(mix(coverage, clamp(under.a, 0.0, 1.0), line), 0.0, 1.0);
         }
     }
 
@@ -817,6 +894,6 @@ half4 main(float2 fragCoord) {
     }
 
     float outScale = aa * uRadius.w;
-    return half4(half3(min(glass, float3(coverage)) * outScale), half(coverage * outScale));
+    return half4(half3(clamp(glass, float3(0.0), float3(coverage)) * outScale), half(coverage * outScale));
 }
 """

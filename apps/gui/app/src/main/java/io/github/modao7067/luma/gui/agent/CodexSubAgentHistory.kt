@@ -191,6 +191,7 @@ internal class CodexSubAgentHistory(
             "turn/started", "turn/completed" -> p.optJSONObject("turn")?.let { turn ->
                 turn.optJSONArray("items")?.objects().orEmpty().forEach { put(it, turn.optString("id"), method == "turn/completed") }
             }
+            "item/fileChange/patchUpdated" -> applyPatchUpdate(p)
             "item/agentMessage/delta", "item/plan/delta", "item/commandExecution/outputDelta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta" -> {
                 val id = p.optString("itemId")
                 val assistant = method in setOf("item/agentMessage/delta", "item/plan/delta")
@@ -203,5 +204,18 @@ internal class CodexSubAgentHistory(
                 model = it.stringOrNull("model").orEmpty(); effort = it.stringOrNull("effort").orEmpty()
             }
         }
+    }
+    private fun applyPatchUpdate(p: JSONObject) {
+        val rawId = p.optString("itemId")
+        if (rawId.isBlank()) return
+        val id = nativeToClientId[rawId] ?: rawId
+        val previous = items[id] ?: items[rawId]
+        val changes = p.optJSONArray("changes") ?: return
+        val terminal = previous?.outcome == "succeeded" || previous?.outcome == "failed" || previous?.outcome == "cancelled"
+        if (changes.length() == 0 && terminal) return
+        val turnId = p.stringOrNull("turnId") ?: previous?.turnId.orEmpty()
+        val row = CodexProjection.fileChangePatchUpdate(id, changes, previous, turnId) ?: return
+        putCanonical(items, rawId, row.id, row, migrateLive = true)
+        liveItems[row.id] = ++streamRevision
     }
 }

@@ -16,7 +16,7 @@
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
         <activity android:name="io.github.modao7067.luma.gui.browser.BrowserActivity" android:enableOnBackInvokedCallback="true" android:exported="false" android:windowSoftInputMode="adjustResize"/>
-        <activity android:name="io.github.modao7067.luma.root.MainActivity" android:enableOnBackInvokedCallback="true" android:process=":root" android:theme="@style/RootTerminalTheme"/>
+        <activity android:windowSoftInputMode="stateAlwaysHidden|adjustResize" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:enableOnBackInvokedCallback="true" android:name="io.github.modao7067.luma.root.MainActivity" android:process=":root" android:theme="@style/RootTerminalTheme"/>
         <service android:name="io.github.modao7067.luma.root.ShellService" android:process=":root"/>
         <receiver android:name="io.github.modao7067.luma.gui.session.SessionWakeReceiver" android:exported="true" android:permission="android.permission.DUMP"/>
     </application>

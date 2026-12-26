@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
@@ -1194,9 +1195,9 @@ private fun LiquidPanel(
     val contactBlur = remember(hasDockShadow, contactBlurPx) {
         if (hasDockShadow) RenderEffect.createBlurEffect(contactBlurPx, contactBlurPx, Shader.TileMode.DECAL).asComposeRenderEffect() else null
     }
-    val shader = remember { if (Build.VERSION.SDK_INT >= 33) PrismGlassShader() else null }
-    val fallbackFilter = remember(style.saturation, style.brightness) {
-        if (Build.VERSION.SDK_INT < 33) prismOpticsColorFilter(style.saturation, style.brightness).asComposeRenderEffect() else null
+    val shader = remember { if (Build.VERSION.SDK_INT >= 33) PrismGlassShader.createOrNull() else null }
+    val fallbackFilter = remember(shader, style.saturation, style.brightness) {
+        if (shader == null) prismOpticsColorFilter(style.saturation, style.brightness).asComposeRenderEffect() else null
     }
     val sourceLayer = if (style.useHaze) scene.hazeLayer else scene.regularLayer
     val sourceScale = if (style.useHaze) scene.hazeScale else scene.regularScale
@@ -1214,15 +1215,16 @@ private fun LiquidPanel(
                 }
             }
             .drawWithCache {
-                val r = radius.coerceAtMost(size.minDimension / 2f)
+                val hasArea = size.width > 0f && size.height > 0f
+                val r = if (hasArea) radius.coerceAtMost(size.minDimension / 2f).coerceAtLeast(0f) else 0f
                 val panelSize = size
                 val platterRect = Rect(0f, 0f, size.width, size.height)
-                val silhouette = if (hasDockShadow || Build.VERSION.SDK_INT < 33) {
+                val silhouette = if (hasArea) {
                     Path().apply { addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(r))) }
                 } else null
                 val dropApron = dropBlurPx * 2f + 2f
                 val contactApron = contactBlurPx * 2f + 2f
-                if (hasDockShadow && dropShadowLayer != null && contactShadowLayer != null) {
+                if (hasArea && hasDockShadow && dropShadowLayer != null && contactShadowLayer != null) {
                     val dropSize = IntSize(
                         ceil((size.width + dropApron * 2) * dropShadowScale).toInt().coerceAtLeast(1),
                         ceil((size.height + dropApron * 2) * dropShadowScale).toInt().coerceAtLeast(1),
@@ -1238,7 +1240,10 @@ private fun LiquidPanel(
                         }
                     }
                     dropShadowLayer.renderEffect = dropBlur
-                    val contactSize = IntSize(ceil(size.width + contactApron * 2).toInt(), ceil(size.height + contactApron * 2).toInt())
+                    val contactSize = IntSize(
+                        ceil(size.width + contactApron * 2).toInt().coerceAtLeast(1),
+                        ceil(size.height + contactApron * 2).toInt().coerceAtLeast(1),
+                    )
                     contactShadowLayer.record(size = contactSize) {
                         drawRoundRect(
                             Color.Black.copy(alpha = 0.04f * shadowStrength),
@@ -1250,10 +1255,8 @@ private fun LiquidPanel(
                     contactShadowLayer.renderEffect = contactBlur
                 }
                 val captureSize = IntSize(ceil(size.width).toInt().coerceAtLeast(1), ceil(size.height).toInt().coerceAtLeast(1))
-                if (Build.VERSION.SDK_INT < 33) {
-                    layer.renderEffect = fallbackFilter
-                }
                 onDrawWithContent {
+                    if (size.width <= 0f || size.height <= 0f) return@onDrawWithContent
                     val provider = latestAlphaProvider.value
                     val a = (provider?.invoke() ?: 1f).coerceIn(0f, 1f)
                     val transitioning = provider != null && a > 0.001f && a < 0.999f
@@ -1301,7 +1304,8 @@ private fun LiquidPanel(
                                 }
                             }
                         }
-                        if (Build.VERSION.SDK_INT >= 33 && shader != null) {
+                        val hwAccelerated = drawContext.canvas.nativeCanvas.isHardwareAccelerated
+                        if (Build.VERSION.SDK_INT >= 33 && shader != null && hwAccelerated) {
                             val glowStrength = press?.glowStrength ?: 0f
                             val glowCenter = if (glowStrength > 0.0005f && press != null) press.glowCenter(size) else Offset.Zero
                             val glowReach = if (glowStrength > 0.0005f && press != null) press.glowReach(size) else 1f
@@ -1324,6 +1328,10 @@ private fun LiquidPanel(
                             }
                             drawLayer(layer)
                         } else if (silhouette != null) {
+                            val targetEffect = if (hwAccelerated) fallbackFilter else null
+                            if (layer.renderEffect !== targetEffect) {
+                                layer.renderEffect = targetEffect
+                            }
                             if (layer.alpha != a) {
                                 layer.alpha = a
                             }

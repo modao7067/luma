@@ -44,3 +44,35 @@ android {
     testOptions { unitTests.all { systemProperty 'user.language', 'zh'; systemProperty 'user.country', 'CN' } }
     packaging { jniLibs { useLegacyPackaging = true } }
 }
+
+def diagGitShort = 'nogit'
+try {
+    def gitProcess = new ProcessBuilder('git', '-C', rootProject.projectDir.absolutePath, 'rev-parse', '--short=8', 'HEAD').start()
+    gitProcess.waitFor()
+    if (gitProcess.exitValue() == 0) {
+        def gitOut = gitProcess.inputStream.getText('UTF-8').trim()
+        if (gitOut ==~ /[0-9a-f]{8}/) diagGitShort = gitOut
+    } else {
+        gitProcess.errorStream.close()
+    }
+} catch (Exception ignored) {
+    diagGitShort = 'nogit'
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def explicitBuildId = rootProject.findProperty('lumaBuildId')
+    def diagBuildId = null
+    if (explicitBuildId != null) {
+        def text = explicitBuildId.toString().trim()
+        if (text ==~ /[A-Za-z0-9._+-]{1,120}/) diagBuildId = text
+    }
+    if (diagBuildId == null) {
+        def vn = android.defaultConfig.versionName ?: 'unknown'
+        def vc = android.defaultConfig.versionCode ?: 0
+        def bt = (variant.buildType ?: 'unknown').toString()
+        def candidate = "${vn}-${vc}-${diagGitShort}-${bt}"
+        diagBuildId = (candidate ==~ /[A-Za-z0-9._+-]{1,120}/) ? candidate : 'unknown'
+    }
+    def buildConfigFieldType = Class.forName('com.android.build.api.variant.BuildConfigField', true, variant.class.classLoader)
+    def buildConfigField = buildConfigFieldType.declaredConstructors[0].newInstance('String', '"' + diagBuildId + '"', 'Diagnostics build identifier')
+    variant.buildConfigFields.put('DIAG_BUILD_ID', buildConfigField)
+}

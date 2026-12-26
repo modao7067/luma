@@ -1,4 +1,5 @@
 package io.github.modao7067.luma.gui.runtime
+import io.github.modao7067.luma.gui.diag.LumaDiag
 
 import io.github.modao7067.luma.gui.i18n.tr
 
@@ -128,9 +129,18 @@ class AgentRuntime(context: Context) {
     }
 
     fun recordOpenCodeDelivery(environment: String, event: String) {
-        val file = File(privateDirectory(environment), "opencode-delivery.log")
-        try { io.github.modao7067.luma.gui.agent.CodexProxyLog(file).append(event); Os.chmod(file.absolutePath, 0x180) }
-        catch (_: Exception) { android.util.Log.e("LumaOpenCode", "无法写入发送诊断") }
+        val fields = LinkedHashMap<String, Any?>()
+        fields["site"] = "AgentRuntime.recordOpenCodeDelivery"
+        fields["mode"] = if (environment == "root") "root" else "noroot"
+        fields["source"] = "live"
+        if (event.startsWith("event=admission-unknown")) {
+            fields["result"] = "unknown"
+            fields["reason"] = "unknown"
+            LumaDiag.emit("traces", "delivery.admission_unknown", fields)
+        } else {
+            fields["result"] = "other"
+            LumaDiag.emit("traces", "delivery.event", fields)
+        }
     }
 
     suspend fun connectOpenCode(environment: String = io.github.modao7067.luma.gui.GuiProduct.environment): RuntimeEndpoint = withContext(Dispatchers.IO) {
@@ -330,27 +340,51 @@ class AgentRuntime(context: Context) {
         val task = NativeCliRuntimePolicy.task(cli)
         return withContext(Dispatchers.IO) {
             serviceLockFor(environment, task).withLock {
-                prepareNativeCliAssets(environment)
-                val directory = privateDirectory(environment)
-                if (usesRootExecution(environment)) {
-                    val script = File(directory, "cli-bridge-stop.py")
-                    writePrivate(script, RuntimeScripts.cliBridgeStop)
-                    rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "cli-bridge-stop.py"), runtimeBasePath(environment), task, "confirmed"))
-                } else NoRootRuntime.stopNativeCli(app, task)
-                prunedRevisions.remove("${directory.absolutePath}:${NativeCliRuntimePolicy.revision}")
-                connectNativeCliLocked(cli, environment, allowFastPath = false)
+                val startedNs = System.nanoTime()
+                val base = LinkedHashMap<String, Any?>()
+                base["site"] = "AgentRuntime.restartNativeCliBridge"
+                base["mode"] = if (environment == "root") "root" else "noroot"
+                base["revision"] = NativeCliRuntimePolicy.revision
+                base["source"] = "live"
+                LumaDiag.emit("runtime", "bridge.restart.begin", base, urgent = true)
+                try {
+                    prepareNativeCliAssets(environment)
+                    val directory = privateDirectory(environment)
+                    if (usesRootExecution(environment)) {
+                        val script = File(directory, "cli-bridge-stop.py")
+                        writePrivate(script, RuntimeScripts.cliBridgeStop)
+                        rootExecute(listOf("/usr/bin/python3", "-I", runtimePath(environment, "cli-bridge-stop.py"), runtimeBasePath(environment), task, "confirmed"))
+                    } else NoRootRuntime.stopNativeCli(app, task)
+                    prunedRevisions.remove("${directory.absolutePath}:${NativeCliRuntimePolicy.revision}")
+                    val endpoint = connectNativeCliLocked(cli, environment, allowFastPath = false)
+                    val done = LinkedHashMap<String, Any?>(base)
+                    done["result"] = "ok"
+                    done["durationMs"] = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                    LumaDiag.emit("runtime", "bridge.restart.end", done, urgent = true)
+                    endpoint
+                } catch (e: Throwable) {
+                    val failed = LinkedHashMap<String, Any?>(base)
+                    failed["result"] = "error"
+                    failed["errorType"] = io.github.modao7067.luma.gui.diag.DiagSanitizer.errorTypeOf(e)
+                    failed["durationMs"] = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                    LumaDiag.emit("runtime", "bridge.restart.end", failed, urgent = true)
+                    throw e
+                }
             }
         }
     }
 
     private fun prepareNativeCliAssets(environment: String) {
         synchronized(nativeAssetsLock) {
+            val startedNs = System.nanoTime()
             val directory = privateDirectory(environment)
             val token = File(directory, "cli-bridge-token")
             if (!token.exists()) writePrivate(token, randomToken())
             val revision = NativeCliRuntimePolicy.revision
             val code = File(directory, revision)
+            var staged = false
             if (!code.isDirectory) {
+                staged = true
                 val staging = File(directory, "$revision-${UUID.randomUUID()}").apply { mkdirs(); Os.chmod(absolutePath, 0x1C0) }
                 fun copyAssets(asset: String, target: File) {
                     val children = app.assets.list(asset).orEmpty()
@@ -368,6 +402,14 @@ class AgentRuntime(context: Context) {
             if (prunedRevisions.add("${directory.absolutePath}:$revision")) {
                 pruneOldBridgeRevisions(directory, revision)
             }
+            val fields = LinkedHashMap<String, Any?>()
+            fields["site"] = "AgentRuntime.prepareNativeCliAssets"
+            fields["mode"] = if (environment == "root") "root" else "noroot"
+            fields["revision"] = revision
+            fields["result"] = if (staged) "ok" else "other"
+            fields["durationMs"] = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            fields["source"] = "live"
+            LumaDiag.emit("runtime", "assets.stage", fields, urgent = staged)
         }
     }
 
@@ -385,6 +427,7 @@ class AgentRuntime(context: Context) {
             if (cachedUrl != null) {
                 val health = probeNativeCliHealthFast(cachedUrl, token)
                 if (health != null && runCatching { NativeCliRuntimePolicy.acceptHealth(cli, health) }.isSuccess) {
+                    LumaDiag.recordBridgeHealth(health, null, cachedUrl, token)
                     return RuntimeEndpoint(cachedUrl, token, environment, initialHealth = health)
                 }
             }
@@ -399,6 +442,7 @@ class AgentRuntime(context: Context) {
         val health = try {
             client.call("/health").also { NativeCliRuntimePolicy.acceptHealth(cli, it) }
         } finally { client.close() }
+        LumaDiag.recordBridgeHealth(health, null, url, token)
         return RuntimeEndpoint(url, token, environment, initialHealth = health)
     }
 

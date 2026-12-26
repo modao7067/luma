@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from .i18n import tr
+from .diagnostics import error_type as diag_error_type
 
 class Rejected(Exception):
     pass
@@ -61,7 +62,7 @@ def start_stderr_drain(stream, diagnostic, name):
     return thread
 
 class Peer:
-    def __init__(self, argv, cwd, event, exited, env=None, waiting_for_user=lambda: False):
+    def __init__(self, argv, cwd, event, exited, env=None, waiting_for_user=lambda: False, diag_sink=None, diag_site=None):
         self.event, self.exited = event, exited
         self.waiting_for_user = waiting_for_user
         self.pending = {}
@@ -69,22 +70,59 @@ class Peer:
         self.write_lock = threading.Lock()
         self.chunks = None
         self.closed = False
+        self.diag_sink = diag_sink
+        self.diag_site = diag_site or "transport"
+        self._diag_exit_recorded = False
         self.proc = spawn_process(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.diagnostic = bytearray()
+        self._diag("process.start", phase="start", result="ok", site=self._diag_site_name("process"))
         self.stderr_thread = start_stderr_drain(self.proc.stderr, self.diagnostic, "LumaCliDiagnostic")
+
+    def _diag_site_name(self, channel):
+        return f"{getattr(self, 'diag_site', 'transport')}.{channel}"
+
+    def _diag(self, event, **fields):
+        sink = getattr(self, "diag_sink", None)
+        if sink is None:
+            return
+        try:
+            sink(event, **fields)
+        except Exception:
+            pass
+
+    def _diag_process_exit(self, code):
+        if getattr(self, "_diag_exit_recorded", False):
+            return
+        self._diag_exit_recorded = True
+        fields = {"phase": "stop", "site": self._diag_site_name("process")}
+        if isinstance(code, int):
+            fields["exitCode"] = code
+            fields["result"] = "ok" if code == 0 else "failed"
+        else:
+            fields["result"] = "unknown"
+        self._diag("process.exit", **fields)
 
     def start_read(self):
         self.reader_thread = threading.Thread(target=self._read, daemon=True, name="LumaCliRead")
         self.reader_thread.start()
 
-    def send(self, frame):
+    def send(self, frame, channel="stdin"):
         data = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        event = "rpc.write" if channel == "rpc" else "stdin.write"
+        site = self._diag_site_name(channel)
         with self.write_lock:
             if self.closed or self.proc.poll() is not None:
-                raise ConnectionError(tr("CLI 进程已退出，请重新连接", "CLI process has exited; please reconnect"))
-            self.proc.stdin.write(data)
-            self.proc.stdin.flush()
+                error = ConnectionError(tr("CLI 进程已退出，请重新连接", "CLI process has exited; please reconnect"))
+                self._diag(event, phase="written", result="failed", errorType=diag_error_type(error), site=site)
+                raise error
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except Exception as exc:
+                self._diag(event, phase="written", result="failed", errorType=diag_error_type(exc), site=site)
+                raise
+            self._diag(event, phase="written", result="ok", bytes=len(data), site=site)
 
     def call(self, method, params=None, dialect="rpc", timeout=45, pause_for_user=True, on_uncertain=None):
         key = str(uuid.uuid4())
@@ -103,7 +141,7 @@ class Peer:
                 frame = {"jsonrpc": "2.0", "id": key, "method": method, "params": params or {}}
             remaining = timeout
             try:
-                self.send(frame)
+                self.send(frame, channel="rpc")
             except OSError as error:
                 if on_uncertain is None or self.closed or self.proc.poll() is not None: raise
                 on_uncertain(error)
@@ -180,6 +218,8 @@ class Peer:
                         if response.get("subtype") == "error" else {"result": response.get("response", {})})}
                 key = frame.get("id")
                 response = (not frame.get("type") and ("result" in frame or "error" in frame)) or frame.get("type") == "response"
+                if not response:
+                    self._diag("cli.event", phase="received", result="ok", site=self._diag_site_name("cli"))
                 with self.lock:
                     waiter = self.pending.get(key) if response else None
                 if waiter is not None:
@@ -195,7 +235,9 @@ class Peer:
                     if waiter.empty():
                         waiter.put_nowait(error)
             code = self.proc.poll()
-            if code is not None: error = ConnectionError(tr(f"CLI 进程退出（{code}），请在终端检查安装、模型与登录配置", f"CLI process exited ({code}); check installation, model, and sign-in config in terminal"))
+            if code is not None:
+                self._diag_process_exit(code)
+                error = ConnectionError(tr(f"CLI 进程退出（{code}），请在终端检查安装、模型与登录配置", f"CLI process exited ({code}); check installation, model, and sign-in config in terminal"))
             self.exited(error)
 
     def close(self):
@@ -240,5 +282,6 @@ class Peer:
                 except OSError as exc:
                     if first_error is None:
                         first_error = exc
+        self._diag_process_exit(self.proc.poll())
         if first_error is not None:
             raise first_error

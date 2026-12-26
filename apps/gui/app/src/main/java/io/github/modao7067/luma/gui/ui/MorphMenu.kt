@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -397,7 +398,7 @@ private fun lerpOffset(a: Offset, b: Offset, t: Float) = Offset(lerp(a.x, b.x, t
 
 private fun Density.openingOf(time: Float, card: Rect, anchor: Rect, withSource: Boolean = true): Opening {
     val progress = openSpring.x(time)
-    val scale = lerp(PLATTER_IN_CONTROL * anchor.minDimension / card.width, 1f, progress)
+    val scale = lerp(PLATTER_IN_CONTROL * anchor.minDimension / card.width.coerceAtLeast(1f), 1f, progress).coerceAtLeast(0f)
     val height = lerp(card.width, card.height, progress)
     val toCard = card.center.y - anchor.center.y
     val distanceDp = kotlin.math.abs(toCard) / density
@@ -462,17 +463,17 @@ private fun Density.frameOf(openTime: Float, backTime: Float, card: Rect, anchor
     val distance = kotlin.math.abs(toCard)
     val dip = min(0.21f * distance, 22.dp.toPx()) * riseAndFall(t, 0.072f, 2.4f)
     val lift = min(0.25f * distance, 19.dp.toPx()) * riseAndFall(t, 0.176f, 4.9f)
-    val scale = lerp(1f, PLATTER_IN_CONTROL * anchor.minDimension / max(from.width, from.height), progress)
+    val scale = lerp(1f, PLATTER_IN_CONTROL * anchor.minDimension / max(from.width, from.height).coerceAtLeast(1f), progress).coerceAtLeast(0f)
     val beyond = beyondRound(anchor)
     val beyondFactor = progress.coerceIn(0f, 1f)
     val platterCenter = lerpOffset(from.center, anchor.center, progress) + Offset(0f, away * dip * ringing)
     val pw = max(0f, from.width * scale + beyond.width * beyondFactor)
-    val ph = max(0f, lerp(from.height, from.width, progress) * scale + beyond.height * beyondFactor)
+    val ph = max(0f, lerp(from.height, from.width, progress).coerceAtLeast(0f) * scale + beyond.height * beyondFactor)
     val platter = Rect(platterCenter.x - pw / 2f, platterCenter.y - ph / 2f, platterCenter.x + pw / 2f, platterCenter.y + ph / 2f)
     val platterRadius = max(0f, lerp(fromRadius, from.width / 2f, progress) * scale)
     val dropletCenter = lerpOffset(fromDroplet.center, anchor.center, progress) - Offset(0f, away * lift * ringing)
-    val dw = lerp(fromDroplet.width, anchor.width, progress)
-    val dh = lerp(fromDroplet.height, anchor.height, progress)
+    val dw = max(0f, lerp(fromDroplet.width, anchor.width, progress))
+    val dh = max(0f, lerp(fromDroplet.height, anchor.height, progress))
     val droplet = Rect(dropletCenter.x - dw / 2f, dropletCenter.y - dh / 2f, dropletCenter.x + dw / 2f, dropletCenter.y + dh / 2f)
     val absorbed = easeInOut.transform((((t / DISMISS_SECONDS).coerceIn(0f, 1f) - 0.6f) / 0.3f).coerceIn(0f, 1f))
     val blend = DropletBlend.toPx() * min(1f, t / 0.05f) * (1f - absorbed)
@@ -561,6 +562,29 @@ internal fun squirclePath(rect: Rect, radius: Float): Path {
                 translate(rect.topLeft)
             }
         }
+    }
+}
+
+internal class CachedBlurEffect {
+    private var lastRadius = -1f
+    private var cached: BlurEffect? = null
+
+    fun get(radiusPx: Float, minRadiusPx: Float): BlurEffect? {
+        if (!radiusPx.isFinite() || radiusPx < minRadiusPx) {
+            lastRadius = -1f
+            cached = null
+            return null
+        }
+        val floorPx = minRadiusPx.coerceAtLeast(0.01f)
+        val quantized = ((radiusPx * 4f).roundToInt() * 0.25f).coerceAtLeast(floorPx)
+        val current = cached
+        if (current != null && lastRadius == quantized) {
+            return current
+        }
+        val next = BlurEffect(quantized, quantized, TileMode.Decal)
+        lastRadius = quantized
+        cached = next
+        return next
     }
 }
 
@@ -653,17 +677,22 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
     val menuStyle = remember(scheme) { PrismGlassStyle.menu(scheme) }
     val menuRim = remember(scheme) { PrismGlassRim.menu(scheme) }
     val darkSurface = scheme.surface.luminance() <= 0.5f
-    val shader = remember { if (Build.VERSION.SDK_INT >= 33) PrismGlassShader() else null }
-    val fallbackFilterCache = remember { if (Build.VERSION.SDK_INT < 33) MorphFallbackFilterCache() else null }
+    val shader = remember { if (Build.VERSION.SDK_INT >= 33) PrismGlassShader.createOrNull() else null }
+    val fallbackFilterCache = remember(shader) { if (shader == null) MorphFallbackFilterCache() else null }
     val glassLayer = rememberGraphicsLayer()
     val hazeMixLayer = rememberGraphicsLayer()
     val shadowLayer = rememberGraphicsLayer()
     val shadowCache = remember { MorphShadowCache() }
     val menuShadowBlurPx = with(density) { 29.dp.toPx() }
+    val unseenBlurPx = with(density) { UnseenBlur.toPx() }
     val menuShadowEffect = remember(menuShadowBlurPx) {
         val scaled = menuShadowBlurPx * MORPH_SHADOW_SCALE
         BlurEffect(scaled, scaled, TileMode.Decal)
     }
+    val glyphBlurCache = remember { CachedBlurEffect() }
+    val dismissContentBlurCache = remember { CachedBlurEffect() }
+    val contentBlurCache = remember { CachedBlurEffect() }
+    val settledCardShape = remember { LumaCardShape(CardRadius) }
     val glyphLayer = rememberGraphicsLayer()
     val contentLayer = rememberGraphicsLayer()
     val contentCaptured = remember { booleanArrayOf(false) }
@@ -738,10 +767,10 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
                         val glyph = f.glyph
                         val snapshot = anchor.snapshot
                         val source = anchor.bounds
-                        if (glyph != null && snapshot != null && f.glyphAlpha > 0.004f && source.width > 0f && source.height > 0f) {
-                            glyphLayer.record(size = IntSize(ceil(source.width).toInt(), ceil(source.height).toInt())) { drawLayer(snapshot) }
-                            glyphLayer.alpha = f.glyphAlpha
-                            glyphLayer.renderEffect = if (f.glyphBlur >= UnseenBlur.toPx()) BlurEffect(f.glyphBlur, f.glyphBlur, TileMode.Decal) else null
+                        if (glyph != null && snapshot != null && f.glyphAlpha > 0.004f && source.width > 0f && source.height > 0f && glyph.width > 0f && glyph.height > 0f) {
+                            glyphLayer.record(size = IntSize(ceil(source.width).toInt().coerceAtLeast(1), ceil(source.height).toInt().coerceAtLeast(1))) { drawLayer(snapshot) }
+                            glyphLayer.alpha = f.glyphAlpha.coerceIn(0f, 1f)
+                            glyphLayer.renderEffect = glyphBlurCache.get(f.glyphBlur, unseenBlurPx)
                             translate(glyph.left, glyph.top) {
                                 scale(glyph.width / source.width, glyph.height / source.height, pivot = Offset.Zero) { drawLayer(glyphLayer) }
                             }
@@ -751,7 +780,7 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
                             val sy = f.contentScale * elastic.sy
                             if (sx > 0f && sy > 0f) {
                                 contentLayer.alpha = f.contentAlpha.coerceIn(0f, 1f)
-                                contentLayer.renderEffect = if (f.contentBlur >= UnseenBlur.toPx()) BlurEffect(f.contentBlur, f.contentBlur, TileMode.Decal) else null
+                                contentLayer.renderEffect = dismissContentBlurCache.get(f.contentBlur, unseenBlurPx)
                                 translate(platter.center.x - card.center.x, platter.center.y - card.center.y) {
                                     scale(sx, sy, pivot = card.center) {
                                         translate(card.left, card.top) {
@@ -849,13 +878,13 @@ private fun MorphMenuSurface(host: MorphMenuHost, entry: MorphMenuEntry, scene: 
                 translationX = platter.center.x - current.center.x
                 translationY = platter.center.y - current.center.y
                 alpha = f.contentAlpha.coerceIn(0f, 1f)
-                renderEffect = if (f.contentBlur >= UnseenBlur.toPx()) BlurEffect(f.contentBlur, f.contentBlur, TileMode.Decal) else null
+                renderEffect = contentBlurCache.get(f.contentBlur, unseenBlurPx)
                 if (f.clipContent && sx > 0f && sy > 0f) {
                     val r = f.radius * min(elastic.sx, elastic.sy)
                     shape = PlatterClipShape(platter.width / sx, platter.height / sy, r / sx, r / sy)
                     clip = true
                 } else if (backTime() <= 0f) {
-                    shape = LumaCardShape(CardRadius)
+                    shape = settledCardShape
                     clip = true
                 }
             }
@@ -870,6 +899,12 @@ private class MorphShadowCache {
     var height = -1f
     var radius = -1f
     var alpha = -1f
+    var cutoutLeft = Float.NaN
+    var cutoutTop = Float.NaN
+    var cutoutWidth = -1f
+    var cutoutHeight = -1f
+    var cutoutRadius = -1f
+    val cutout = Path()
 }
 
 private fun DrawScope.drawMorphShadow(
@@ -885,8 +920,21 @@ private fun DrawScope.drawMorphShadow(
     if (strength <= 0.004f || platter.width <= 0f || platter.height <= 0f) return
     val apron = blurPx * 2f + 2f
     val alpha = (if (dark) 0.118f * 1.5f else 0.118f) * strength
-    val clampedRadius = radius.coerceAtMost(platter.minDimension / 2f)
-    val cutout = Path().apply { addRoundRect(RoundRect(platter, CornerRadius(clampedRadius))) }
+    val clampedRadius = radius.coerceAtMost(platter.minDimension / 2f).coerceAtLeast(0f)
+    if (cache.cutoutLeft != platter.left ||
+        cache.cutoutTop != platter.top ||
+        cache.cutoutWidth != platter.width ||
+        cache.cutoutHeight != platter.height ||
+        cache.cutoutRadius != clampedRadius
+    ) {
+        cache.cutout.reset()
+        cache.cutout.addRoundRect(RoundRect(platter, CornerRadius(clampedRadius)))
+        cache.cutoutLeft = platter.left
+        cache.cutoutTop = platter.top
+        cache.cutoutWidth = platter.width
+        cache.cutoutHeight = platter.height
+        cache.cutoutRadius = clampedRadius
+    }
     if (cache.width != platter.width || cache.height != platter.height || cache.radius != clampedRadius || cache.alpha != alpha) {
         val scaledSize = IntSize(
             ceil((platter.width + apron * 2) * MORPH_SHADOW_SCALE).toInt().coerceAtLeast(1),
@@ -908,7 +956,7 @@ private fun DrawScope.drawMorphShadow(
         cache.radius = clampedRadius
         cache.alpha = alpha
     }
-    clipPath(cutout, clipOp = ClipOp.Difference) {
+    clipPath(cache.cutout, clipOp = ClipOp.Difference) {
         translate(platter.left - apron, platter.top - apron + 8.dp.toPx()) {
             scale(1f / MORPH_SHADOW_SCALE, 1f / MORPH_SHADOW_SCALE, pivot = Offset.Zero) {
                 drawLayer(layer)
@@ -953,15 +1001,21 @@ private fun DrawScope.drawMorphGlass(
     rim: PrismGlassRim,
     opaque: Color,
 ) {
-    if (platter.width <= 0f || platter.height <= 0f) return
-    val shape = if (droplet != null && droplet.width > 0f && droplet.height > 0f) {
-        Rect(min(platter.left, droplet.left), min(platter.top, droplet.top), max(platter.right, droplet.right), max(platter.bottom, droplet.bottom))
+    val hasPlatter = platter.width > 0f && platter.height > 0f
+    val hasDroplet = droplet != null && droplet.width > 0f && droplet.height > 0f
+    if (!hasPlatter && !hasDroplet) return
+    val activePlatter = if (hasPlatter) platter else droplet!!
+    val activeRadius = if (hasPlatter) radius else activePlatter.minDimension / 2f
+    val activeDroplet = if (hasPlatter && hasDroplet) droplet else null
+    val activeBlend = if (activeDroplet != null) blend else 0f
+    val shape = if (activeDroplet != null) {
+        Rect(min(activePlatter.left, activeDroplet.left), min(activePlatter.top, activeDroplet.top), max(activePlatter.right, activeDroplet.right), max(activePlatter.bottom, activeDroplet.bottom))
     } else {
-        platter
+        activePlatter
     }
     if (scene == null) {
-        val path = roundRectPath(platter, radius)
-        if (droplet != null && droplet.width > 0f) path.op(path, roundRectPath(droplet, droplet.minDimension / 2f), PathOperation.Union)
+        val path = roundRectPath(activePlatter, activeRadius)
+        if (activeDroplet != null) path.op(path, roundRectPath(activeDroplet, activeDroplet.minDimension / 2f), PathOperation.Union)
         val fill = style.tint.compositeOver(opaque.copy(alpha = 1f))
         drawPath(path, fill)
         val borderColor = if (fill.luminance() > 0.5f) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.12f)
@@ -1005,23 +1059,31 @@ private fun DrawScope.drawMorphGlass(
             }
         }
     }
-    if (Build.VERSION.SDK_INT >= 33 && shader != null) {
+    val hwAccelerated = drawContext.canvas.nativeCanvas.isHardwareAccelerated
+    if (Build.VERSION.SDK_INT >= 33 && shader != null && hwAccelerated) {
         layer.renderEffect = shader.effect(
             boundsPx = capture.size,
             density = density,
-            platterPx = platter.translate(-capture.left, -capture.top),
-            radiusPx = radius,
+            platterPx = activePlatter.translate(-capture.left, -capture.top),
+            radiusPx = activeRadius,
             style = style,
-            dropletPx = droplet?.translate(-capture.left, -capture.top),
-            blendPx = blend,
+            dropletPx = activeDroplet?.translate(-capture.left, -capture.top),
+            blendPx = activeBlend,
             rim = rim,
         )
         translate(capture.left, capture.top) { drawLayer(layer) }
     } else {
-        layer.renderEffect = fallbackFilterCache?.get(style.saturation, style.brightness)
-            ?: prismOpticsColorFilter(style.saturation, style.brightness).asComposeRenderEffect()
-        val path = roundRectPath(platter, radius)
-        if (droplet != null && droplet.width > 0f) path.op(path, roundRectPath(droplet, droplet.minDimension / 2f), PathOperation.Union)
+        val targetEffect = if (hwAccelerated) {
+            fallbackFilterCache?.get(style.saturation, style.brightness)
+                ?: prismOpticsColorFilter(style.saturation, style.brightness).asComposeRenderEffect()
+        } else {
+            null
+        }
+        if (layer.renderEffect !== targetEffect) {
+            layer.renderEffect = targetEffect
+        }
+        val path = roundRectPath(activePlatter, activeRadius)
+        if (activeDroplet != null) path.op(path, roundRectPath(activeDroplet, activeDroplet.minDimension / 2f), PathOperation.Union)
         clipPath(path) {
             translate(capture.left, capture.top) { drawLayer(layer) }
             drawPrismFallbackOverlay(path, shape, style, 1f)

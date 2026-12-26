@@ -27,7 +27,13 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.layout.LastBaseline
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.LocalPinnableContainer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -461,7 +467,7 @@ internal const val TYPESET_CACHE_MAX_CHARS = 256 * 1024
 internal const val TYPESET_CACHE_MAX_ENTRY_CHARS = 32 * 1024
 
 internal fun isTypesetCacheable(mode: TypesetMode, textLength: Int): Boolean =
-    mode != TypesetMode.STREAMING && textLength <= TYPESET_CACHE_MAX_ENTRY_CHARS
+    !mode.streaming && textLength <= TYPESET_CACHE_MAX_ENTRY_CHARS
 
 private val typesetLayoutCache = object : LruCache<TypesetCacheKey, TypesetCachedEntry>(TYPESET_CACHE_MAX_CHARS) {
     override fun sizeOf(key: TypesetCacheKey, value: TypesetCachedEntry): Int =
@@ -720,6 +726,60 @@ internal fun TypesetText(
         }
     }
 
+    fun cacheKeyFor(maxWidthPx: Int) = TypesetCacheKey(
+        text = text.text,
+        spanSignature = spanSignature,
+        styleSignature = styleSignature,
+        widthPx = maxWidthPx,
+        mode = mode,
+        densityKey = densityKey,
+        inlineSignature = inlineSignature,
+    )
+
+    fun resolveEntry(cacheKey: TypesetCacheKey, maxWidth: Float, incremental: Boolean): TypesetCachedEntry {
+        val cacheable = isTypesetCacheable(mode, text.text.length)
+        if (cacheable) {
+            synchronized(typesetLayoutCache) { typesetLayoutCache.get(cacheKey) }?.let { return it }
+        }
+        val prepared = prepareTypesetInput(
+            annotated = text,
+            baseStyle = style,
+            defaultColor = color,
+            codeFontFamily = codeFontFamily,
+            inlineFormulas = inlineSpecs,
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            styleCache = reusableMeasurer.cache,
+        )
+        val previous = stateHolder.lastStreamingEntry?.takeIf {
+            incremental && mode.streaming &&
+                stateHolder.lastStreamingMode == mode &&
+                stateHolder.lastStreamingMaxWidthPx == maxWidth &&
+                it.prepared.baseLineMetrics == prepared.baseLineMetrics &&
+                stylesMatchPrefix(it.prepared.styles, prepared.styles)
+        }
+        val computed = TypesetEngine.layout(
+            text = prepared.text,
+            runs = prepared.runs,
+            maxWidthPx = maxWidth,
+            mode = mode,
+            measurer = reusableMeasurer.bind(prepared),
+            previousLayout = previous?.layout,
+            previousRuns = previous?.prepared?.runs,
+        )
+        val entry = TypesetCachedEntry(prepared, computed)
+        if (cacheable) {
+            synchronized(typesetLayoutCache) { typesetLayoutCache.put(cacheKey, entry) }
+        }
+        return entry
+    }
+
+    fun intrinsicEntry(): TypesetCachedEntry {
+        val key = cacheKeyFor(Int.MAX_VALUE)
+        if (stateHolder.lastCacheKey == key) stateHolder.lastEntry?.let { return it }
+        return resolveEntry(key, Float.POSITIVE_INFINITY, incremental = false)
+    }
+
     Layout(
         modifier = composedModifier,
         content = {
@@ -733,128 +793,95 @@ internal fun TypesetText(
                 }
             }
         },
-    ) { measurables, constraints ->
-        val maxWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else Int.MAX_VALUE
-        val maxWidthFloat = if (constraints.hasBoundedWidth) constraints.maxWidth.toFloat() else Float.POSITIVE_INFINITY
-        val cacheKey = TypesetCacheKey(
-            text = text.text,
-            spanSignature = spanSignature,
-            styleSignature = styleSignature,
-            widthPx = maxWidthPx,
-            mode = mode,
-            densityKey = densityKey,
-            inlineSignature = inlineSignature,
-        )
-        val cacheable = isTypesetCacheable(mode, text.text.length)
-        val entry = if (stateHolder.lastCacheKey == cacheKey) {
-            stateHolder.lastEntry
-        } else {
-            null
-        } ?: (if (cacheable) synchronized(typesetLayoutCache) { typesetLayoutCache.get(cacheKey) } else null)
-            ?: run {
-                val prepared = prepareTypesetInput(
+        measurePolicy = object : MeasurePolicy {
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
+                ceil(intrinsicEntry().layout.minIntrinsicWidth).toInt()
+
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int =
+                ceil(intrinsicEntry().layout.width).toInt()
+
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val maxWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else Int.MAX_VALUE
+                val maxWidthFloat = if (constraints.hasBoundedWidth) constraints.maxWidth.toFloat() else Float.POSITIVE_INFINITY
+                val cacheKey = cacheKeyFor(maxWidthPx)
+                val entry = stateHolder.lastEntry?.takeIf { stateHolder.lastCacheKey == cacheKey }
+                    ?: resolveEntry(cacheKey, maxWidthFloat, incremental = true)
+                stateHolder.lastCacheKey = cacheKey
+                stateHolder.lastEntry = entry
+                if (mode.streaming) {
+                    stateHolder.lastStreamingEntry = entry
+                    stateHolder.lastStreamingMode = mode
+                    stateHolder.lastStreamingMaxWidthPx = maxWidthFloat
+                } else {
+                    stateHolder.lastStreamingEntry = null
+                    stateHolder.lastStreamingMode = null
+                    stateHolder.lastStreamingMaxWidthPx = Float.NaN
+                }
+
+                stateHolder.updatePendingLayoutInputs(
                     annotated = text,
-                    baseStyle = style,
-                    defaultColor = color,
-                    codeFontFamily = codeFontFamily,
-                    inlineFormulas = inlineSpecs,
+                    style = style,
+                    placeholders = placeholderRanges,
+                    placeholderStarts = placeholderRangeStarts,
+                    constraints = constraints,
                     density = density,
+                    layoutDirection = layoutDirection,
                     fontFamilyResolver = fontFamilyResolver,
-                    styleCache = reusableMeasurer.cache,
+                    cacheKey = cacheKey,
+                    entry = entry,
                 )
-                val measurer = reusableMeasurer.bind(prepared)
-                val prevStreaming = if (mode == TypesetMode.STREAMING) stateHolder.lastStreamingEntry else null
-                val canReuseStreaming = prevStreaming != null &&
-                    stateHolder.lastStreamingMaxWidthPx == maxWidthFloat &&
-                    prevStreaming.prepared.baseLineMetrics == prepared.baseLineMetrics &&
-                    stylesMatchPrefix(prevStreaming.prepared.styles, prepared.styles)
-                val computed = TypesetEngine.layout(
-                    text = prepared.text,
-                    runs = prepared.runs,
-                    maxWidthPx = maxWidthFloat,
-                    mode = mode,
-                    measurer = measurer,
-                    previousLayout = if (canReuseStreaming) prevStreaming.layout else null,
-                    previousRuns = if (canReuseStreaming) prevStreaming.prepared.runs else null,
-                )
-                TypesetCachedEntry(prepared, computed).also {
-                    if (cacheable) {
-                        synchronized(typesetLayoutCache) { typesetLayoutCache.put(cacheKey, it) }
+
+                if (stateHolder.layout !== entry.layout || stateHolder.styles !== entry.prepared.styles) {
+                    stateHolder.layout = entry.layout
+                    stateHolder.styles = entry.prepared.styles
+                    stateHolder.drawRevision++
+                }
+                if (selectionController != null && !stateHolder.isSelectionLayoutSynced(selectionController, cacheKey, constraints)) {
+                    val now = System.nanoTime()
+                    val hasActiveSelection = selectionRegistrar?.subselections?.isNotEmpty() == true
+                    val needsSync = !mode.streaming ||
+                        !stateHolder.hasSyncedSelectionLayout ||
+                        stateHolder.lastSyncedController !== selectionController ||
+                        hasActiveSelection ||
+                        now - stateHolder.lastSelectionSyncNanos >= STREAMING_SELECTION_SYNC_INTERVAL_NANOS
+                    if (needsSync) {
+                        stateHolder.syncSelectionLayout(selectionController, now)
+                    } else {
+                        stateHolder.selectionLayoutDirty = true
+                        stateHolder.selectionSyncTrigger.trySend(Unit)
+                    }
+                }
+
+                val placeables = measurables.mapIndexed { idx, measurable ->
+                    val formula = orderedInlineEntries.getOrNull(idx)?.third
+                    val w = formula?.widthPx?.coerceAtLeast(1) ?: 1
+                    val h = formula?.heightPx?.coerceAtLeast(1) ?: 1
+                    measurable.measure(Constraints.fixed(w, h))
+                }
+
+                val width = ceil(entry.layout.width).toInt().coerceIn(constraints.minWidth, constraints.maxWidth)
+                val height = ceil(entry.layout.height).toInt().coerceIn(constraints.minHeight, constraints.maxHeight)
+                val firstBaseline = (entry.layout.lines.firstOrNull()?.baseline ?: 0f).roundToInt()
+                val lastBaseline = (entry.layout.lines.lastOrNull()?.baseline ?: 0f).roundToInt()
+
+                return layout(
+                    width = width,
+                    height = height,
+                    alignmentLines = mapOf(
+                        FirstBaseline to firstBaseline,
+                        LastBaseline to lastBaseline,
+                    ),
+                ) {
+                    placeables.forEachIndexed { idx, placeable ->
+                        val charStart = orderedInlineEntries.getOrNull(idx)?.first ?: return@forEachIndexed
+                        val placement = entry.layout.placeholders.firstOrNull { it.charIndex == charStart }
+                            ?: return@forEachIndexed
+                        placeable.placeRelative(placement.left.roundToInt(), placement.top.roundToInt())
                     }
                 }
             }
-        stateHolder.lastCacheKey = cacheKey
-        stateHolder.lastEntry = entry
-        if (mode == TypesetMode.STREAMING) {
-            stateHolder.lastStreamingEntry = entry
-            stateHolder.lastStreamingMaxWidthPx = maxWidthFloat
-        } else {
-            stateHolder.lastStreamingEntry = null
-            stateHolder.lastStreamingMaxWidthPx = Float.NaN
-        }
-
-        stateHolder.updatePendingLayoutInputs(
-            annotated = text,
-            style = style,
-            placeholders = placeholderRanges,
-            placeholderStarts = placeholderRangeStarts,
-            constraints = constraints,
-            density = density,
-            layoutDirection = layoutDirection,
-            fontFamilyResolver = fontFamilyResolver,
-            cacheKey = cacheKey,
-            entry = entry,
-        )
-
-        if (stateHolder.layout !== entry.layout || stateHolder.styles !== entry.prepared.styles) {
-            stateHolder.layout = entry.layout
-            stateHolder.styles = entry.prepared.styles
-            stateHolder.drawRevision++
-        }
-        if (selectionController != null && !stateHolder.isSelectionLayoutSynced(selectionController, cacheKey, constraints)) {
-            val now = System.nanoTime()
-            val hasActiveSelection = selectionRegistrar?.subselections?.isNotEmpty() == true
-            val needsSync = mode != TypesetMode.STREAMING ||
-                !stateHolder.hasSyncedSelectionLayout ||
-                stateHolder.lastSyncedController !== selectionController ||
-                hasActiveSelection ||
-                now - stateHolder.lastSelectionSyncNanos >= STREAMING_SELECTION_SYNC_INTERVAL_NANOS
-            if (needsSync) {
-                stateHolder.syncSelectionLayout(selectionController, now)
-            } else {
-                stateHolder.selectionLayoutDirty = true
-                stateHolder.selectionSyncTrigger.trySend(Unit)
-            }
-        }
-
-        val placeables = measurables.mapIndexed { idx, measurable ->
-            val formula = orderedInlineEntries.getOrNull(idx)?.third
-            val w = formula?.widthPx?.coerceAtLeast(1) ?: 1
-            val h = formula?.heightPx?.coerceAtLeast(1) ?: 1
-            measurable.measure(Constraints.fixed(w, h))
-        }
-
-        val width = ceil(entry.layout.width).toInt().coerceIn(constraints.minWidth, constraints.maxWidth)
-        val height = ceil(entry.layout.height).toInt().coerceIn(constraints.minHeight, constraints.maxHeight)
-        val firstBaseline = (entry.layout.lines.firstOrNull()?.baseline ?: 0f).roundToInt()
-        val lastBaseline = (entry.layout.lines.lastOrNull()?.baseline ?: 0f).roundToInt()
-
-        layout(
-            width = width,
-            height = height,
-            alignmentLines = mapOf(
-                FirstBaseline to firstBaseline,
-                LastBaseline to lastBaseline,
-            ),
-        ) {
-            placeables.forEachIndexed { idx, placeable ->
-                val charStart = orderedInlineEntries.getOrNull(idx)?.first ?: return@forEachIndexed
-                val placement = entry.layout.placeholders.firstOrNull { it.charIndex == charStart }
-                    ?: return@forEachIndexed
-                placeable.placeRelative(placement.left.roundToInt(), placement.top.roundToInt())
-            }
-        }
-    }
+        },
+    )
 }
 
 private fun stylesMatchPrefix(
@@ -872,6 +899,7 @@ private class TypesetRenderState {
     var lastCacheKey: TypesetCacheKey? = null
     var lastEntry: TypesetCachedEntry? = null
     var lastStreamingEntry: TypesetCachedEntry? = null
+    var lastStreamingMode: TypesetMode? = null
     var lastStreamingMaxWidthPx: Float = Float.NaN
     var lastBidiText: String = ""
     var lastBidiRequired: Boolean = false

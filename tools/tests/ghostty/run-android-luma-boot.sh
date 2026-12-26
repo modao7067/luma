@@ -5,6 +5,15 @@ export ANDROID_RUNTIME_ROOT=/apex/com.android.runtime
 export ANDROID_ART_ROOT=/apex/com.android.art
 export ANDROID_I18N_ROOT=/apex/com.android.i18n
 export ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
+if [ -r /data/system/environ/classpath ]; then
+    while read -r cmd key value; do
+        [ "$cmd" = export ] || continue
+        case "$key" in
+            BOOTCLASSPATH) export BOOTCLASSPATH="${BOOTCLASSPATH:-$value}" ;;
+            DEX2OATBOOTCLASSPATH) export DEX2OATBOOTCLASSPATH="${DEX2OATBOOTCLASSPATH:-$value}" ;;
+        esac
+    done < /data/system/environ/classpath
+fi
 if [ -r /proc/1/environ ]; then
     if [ -z "${BOOTCLASSPATH:-}" ]; then
         BOOTCLASSPATH="$(tr '\0' '\n' < /proc/1/environ | sed -n 's/^BOOTCLASSPATH=//p' | head -n 1)"

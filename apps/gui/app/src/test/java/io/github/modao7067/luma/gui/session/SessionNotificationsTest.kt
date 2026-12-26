@@ -339,4 +339,41 @@ class SessionNotificationsTest {
             }
         }
     }
+
+    @Test fun backgroundBusyAndActiveSubAgentsDeferCompletionUntilWorkSettles() {
+        val record = SessionRecord("s-swarm", "蜂群协调", "root", "/workspace", threadId = "t-swarm", cli = "Antigravity")
+        val activity = SessionActivityState(record)
+        val clock = SessionActivityClock(nowMs = { 5000L })
+        val tracker = SessionNotificationTracker()
+
+        fun step(activeTurnId: String?, backgroundBusy: Boolean, subAgentStatus: String?): SessionNotificationDecision {
+            val activeSub = subAgentStatus != null && subAgentStatus !in setOf("succeeded", "completed", "failed", "cancelled", "closed", "aborted")
+            val workActive = activeTurnId != null || backgroundBusy || activeSub
+            val effectiveTurnId = activeTurnId ?: if (workActive) record.threadId else null
+            activity.reconcile(
+                record, connected = true, loading = false, hydrating = false,
+                activeTurnId = effectiveTurnId, messages = emptyList(), requests = emptyList(),
+                viewingInForeground = false, clock = clock,
+            )
+            return tracker.reconcile(
+                connected = true,
+                loading = false,
+                hydrating = false,
+                turnActive = workActive,
+                turnCompleted = activity.lastTurnCompleted,
+                consumeUserStop = { false },
+                requests = emptyList(),
+                viewingInForeground = false,
+            )
+        }
+
+        assertEquals(SessionNotificationDecision.None, step("t-swarm", true, "running"))
+        assertEquals(SessionNotificationDecision.None, step(null, true, "running"))
+        assertEquals(SessionNotificationDecision.None, step("t-swarm", true, "running"))
+        assertEquals(SessionNotificationDecision.None, step(null, true, "succeeded"))
+        assertFalse(record.unread)
+
+        assertEquals(SessionNotificationDecision.Post(SessionNotificationKind.COMPLETED), step(null, false, "succeeded"))
+        assertTrue(record.unread)
+    }
 }

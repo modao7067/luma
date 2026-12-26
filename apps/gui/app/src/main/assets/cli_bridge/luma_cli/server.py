@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 from .i18n import set_lang, tr
 from .transport import Rejected, Conflict
+from . import diagnostics
 
 KIMI_WEB_PROTOCOL = "kimi-web-v1"
 CLAUDE_PTY_PROTOCOL = "claude-tui-pty-v1"
@@ -175,6 +176,10 @@ class Manager:
         self._agy_standby_enabled = False
         self._agy_standby_last_client_ts = 0.0
         self._agy_active_connects = 0
+        self.diag = diagnostics.Diagnostics()
+        self.diag_run = self.diag.run
+        self._diag_stopped = False
+        self.diag.record("bridge.start", site="server.bridge", phase="start", result="ok", revision=carrier_revision())
 
     def add_session_watcher(self, session_id):
         if not session_id:
@@ -256,6 +261,8 @@ class Manager:
             self._fallback_hook_server = None
             compat_servers = list(self._compat_hook_servers.values())
             self._compat_hook_servers.clear()
+            record_stop = not self._diag_stopped
+            self._diag_stopped = True
         self.notify_watch()
         for _, sess in sessions:
             try:
@@ -287,6 +294,8 @@ class Manager:
                 close_agy_standby(self.directory)
             except Exception:
                 pass
+        if record_stop:
+            self.diag.record("bridge.stop", site="server.bridge", phase="stop", result="ok")
 
     def _make_hook_handler(self):
         manager_ref = self
@@ -645,6 +654,7 @@ class Manager:
                 try:
                     save()
                     created = adapter(config, save)
+                    created.diag = self.diag
                     created._watch_notify = lambda sid=key: self.notify_watch(sid)
                     if hasattr(created, "attach_hook_manager"):
                         created.attach_hook_manager(self)
@@ -704,6 +714,7 @@ class Manager:
                         save()
                         from .kimi import KimiSession
                         fallback = KimiSession(config, save)
+                        fallback.diag = self.diag
                         fallback._watch_notify = lambda sid=key: self.notify_watch(sid)
                         fallback.touch()
                         fallback.update(connecting=True, nativeProtocol="kimi-acp", permissionNotice=notice)
@@ -729,6 +740,7 @@ class Manager:
                         save()
                         from .antigravity_agy_acp import AntigravityAgyAcpSession
                         fallback = AntigravityAgyAcpSession(config, save)
+                        fallback.diag = self.diag
                         fallback._watch_notify = lambda sid=key: self.notify_watch(sid)
                         fallback.touch()
                         fallback.update(connecting=True, nativeProtocol=AGY_ACP_PROTOCOL, permissionNotice=notice)
@@ -1243,11 +1255,11 @@ def _ensure_user_cli_path():
     if added:
         os.environ["PATH"] = os.pathsep.join([*entries, *added])
 
-def serve(port, password_file, directory):
+def serve(port, password_file, directory, manager=None):
     _ensure_user_cli_path()
     token = Path(password_file).read_text().strip()
     if len(token) < 32: raise ValueError("private capability token is missing")
-    manager = Manager(directory)
+    manager = manager or Manager(directory)
     idle_exit_sec = int(os.environ.get("LUMA_BRIDGE_IDLE_EXIT_SEC", "300"))
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1275,8 +1287,13 @@ def serve(port, password_file, directory):
             lang_header = self.headers.get("X-Luma-Lang")
             if lang_header:
                 set_lang(lang_header)
+            trace_header = diagnostics.valid_header_token(self.headers.get("X-Luma-Diag-Trace"))
+            attempt_header = diagnostics.valid_header_token(self.headers.get("X-Luma-Diag-Attempt"))
+            diag_ctx = diagnostics.request_context(trace_header, attempt_header)
+            diag_ctx.__enter__()
             is_watch_events = self.command == "GET" and path == "/watch/events"
-            watch_peek = (self.command == "GET" and self.headers.get("X-Luma-Watch") == "1") or is_watch_events
+            is_diag_events = self.command == "GET" and path == "/diagnostics/events"
+            watch_peek = (self.command == "GET" and self.headers.get("X-Luma-Watch") == "1") or is_watch_events or is_diag_events
             if not watch_peek:
                 with manager.lock:
                     manager.active_requests += 1
@@ -1285,7 +1302,21 @@ def serve(port, password_file, directory):
                 if self.command == "GET" and path == "/health":
                     self.reply(200, {"protocol": 1, "deliveryProtocol": 2, "queueTakebackProtocol": 1, "conditionalDestroyProtocol": 1,
                         "deltaSyncProtocol": 1, "subagentDetailProtocol": 1,
+                        "diagProtocol": diagnostics.DIAG_PROTOCOL, "bridgeRun": manager.diag_run,
                         "clis": list(ADAPTERS), "nativeProtocols": NATIVE_PROTOCOLS, "carrierRevision": carrier_revision()}); return
+                if is_diag_events:
+                    query = parse_qs(urlparse(self.path).query)
+                    def _query_int(name, default):
+                        raw = query.get(name, [None])[0]
+                        if raw is None:
+                            return default
+                        try:
+                            return int(raw)
+                        except (TypeError, ValueError):
+                            return default
+                    after = _query_int("after", 0)
+                    limit = _query_int("limit", diagnostics.DEFAULT_LIMIT)
+                    self.reply(200, manager.diag.snapshot(after, limit)); return
                 if is_watch_events:
                     self.close_connection = True
                     query = parse_qs(urlparse(self.path).query)
@@ -1402,6 +1433,7 @@ def serve(port, password_file, directory):
             except Rejected as exc: self.reply(422, {"message": str(exc), "rejected": True})
             except Exception as exc: self.reply(500, {"message": str(exc), "rejected": False})
             finally:
+                diag_ctx.__exit__(None, None, None)
                 if not watch_peek:
                     with manager.lock:
                         manager.active_requests = max(0, manager.active_requests - 1)

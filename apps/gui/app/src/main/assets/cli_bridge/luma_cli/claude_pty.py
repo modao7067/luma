@@ -21,6 +21,7 @@ from .claude import (
     permission_options,
 )
 from .i18n import tr
+from .diagnostics import error_type as diag_error_type
 from .native_owner import non_mcp_background_child_alive
 from .pty_tui import PtyOwnerPeer, PtyTuiSession, tmux_available
 from .transport import Rejected
@@ -333,9 +334,12 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
     interrupt_settle_wait_sec = 1.5
     permission_cycle_step_timeout_sec = 0.7
     prompt_confirm_wait_sec = 1.2
+    diag_site = "claude_pty"
 
     def __init__(self, config, save):
         super().__init__(config, save)
+        self._diag_process_started = False
+        self._diag_process_exited = False
         self.permission_modes, self.allow_bypass = permission_options("", False)
         self.native_models = []
         self.commands = set()
@@ -381,6 +385,24 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             for mid in _PTY_PERMISSION_ORDER
             if mid in by_id and (mid != "bypassPermissions" or self.allow_bypass)
         ]
+
+    def _record_process_exit(self):
+        if not getattr(self, "_diag_process_started", False) or getattr(self, "_diag_process_exited", False):
+            return
+        self._diag_process_exited = True
+        self.diag_record("process.exit", phase="stop", result="unknown", site=self._diag_site_name("owner"))
+
+    def on_owner_exited(self):
+        super().on_owner_exited()
+        self._record_process_exit()
+
+    def finish_observer_close(self):
+        super().finish_observer_close()
+        self._record_process_exit()
+
+    def destroy_resources(self):
+        super().destroy_resources()
+        self._record_process_exit()
 
     def _clear_tui_prompts(self):
         with self.lock:
@@ -500,6 +522,13 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 (self._interrupt_requested_at is not None and self.data.get("running"))
                 or getattr(self, "_history_read_error", None)
             )
+
+    def has_background_work_locked(self):
+        if not self.data.get("connected"):
+            return False
+        if self.background_tasks or self._stop_background_tasks:
+            return True
+        return any(a.get("status") in ("running", "in_progress", "pending") for a in self.subagents.values())
 
     def fast_release_blocker(self):
         with self.lock:
@@ -802,6 +831,8 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
         self._last_tui_prompt_scan = 0.0
         self._tui_prompt_requests = {}
         self._session_started.clear()
+        self._diag_process_started = False
+        self._diag_process_exited = False
 
         found, compatible, reason, binary = probe_claude_pty()
         if not found or not compatible:
@@ -858,6 +889,9 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 if isinstance(parsed_port, int) and parsed_port > 0:
                     owner.handle["hookPort"] = parsed_port
             launched = bool(owner.launch_tui(argv, env, host_kind="pty-tui", binary_name="claude"))
+            if launched:
+                self._diag_process_started = True
+                self.diag_record("process.start", phase="start", result="ok", site=self._diag_site_name("owner"))
         else:
             prev_port = owner.handle.get("hookPort")
             if not isinstance(prev_port, int) and isinstance(owner.handle.get("hookUrl"), str):
@@ -906,6 +940,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                     self.save()
                 except Exception:
                     pass
+                self._record_process_exit()
 
         self.peer = PtyOwnerPeer(owner, self.close_pty_observer)
         self.update(
@@ -1113,6 +1148,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             self.update(effort=effort_obj["level"])
 
         event_name = payload.get("hook_event_name", "")
+        self.diag_record("cli.event", phase="received", result="ok", site=self._diag_site_name("hook"))
         if event_name == "SessionStart":
             self._apply_session_start_payload(payload)
             return {}
@@ -1143,6 +1179,7 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
             tool_use_id = payload.get("tool_use_id") or ""
             sub_agent_id = payload.get("agent_id") if isinstance(payload.get("agent_id"), str) and payload.get("agent_id") else ""
+            self._diag_tool_started(tool_use_id, tool_name, getattr(self, "current_submission", None), site=self._diag_site_name("hook"))
             if sub_agent_id:
                 if tool_use_id and sub_agent_id in self.subagents and tool_name != "SubagentHandback":
                     tkey = "tool-" + tool_use_id
@@ -1181,13 +1218,10 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                         self._pending_agent_tools.append({
                             "toolUseId": tool_use_id,
                             "promptId": payload.get("prompt_id") or "",
-                            "name": tool_input.get("name", "") if isinstance(tool_input.get("name"), str) else "",
-                            "role": tool_input.get("subagent_type", "") if isinstance(tool_input.get("subagent_type"), str) else "",
-                            "task": (
-                                tool_input.get("description")
-                                if isinstance(tool_input.get("description"), str) and tool_input.get("description")
-                                else (tool_input.get("prompt", "") if isinstance(tool_input.get("prompt"), str) else "")
-                            ),
+                            "name": self._subagent_name(tool_input),
+                            "role": self._first_non_blank(tool_input.get("subagent_type")),
+                            "task": self._subagent_task(tool_input),
+                            "model": self._subagent_explicit_model(tool_input),
                         })
             if not sub_agent_id:
                 self.update(running=True)
@@ -1201,6 +1235,9 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 raw = {"hookEvent": "PreToolUse", "toolName": "AskUserQuestion", "input": tool_input, "toolUseId": tool_use_id}
                 if tool_use_id:
                     self._handled_question_tools.add(tool_use_id)
+                self.diag_record("permission.requested", tool="AskUserQuestion", request=req_id,
+                                 submission=getattr(self, "current_submission", None), phase="requested", result="pending",
+                                 site=self._diag_site_name("hook"))
                 return self.wait_hook_decision(
                     req_id,
                     raw,
@@ -1226,6 +1263,9 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
                 tool_name, tool_input, allow_auto_mode=allow_auto,
             )
             raw = {"hookEvent": "PermissionRequest", "toolName": tool_name, "input": tool_input, "toolUseId": tool_use_id}
+            self.diag_record("permission.requested", tool=tool_name, request=req_id,
+                             submission=getattr(self, "current_submission", None), phase="requested", result="pending",
+                             site=self._diag_site_name("hook"))
             return self.wait_hook_decision(
                 req_id,
                 raw,
@@ -1243,6 +1283,8 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             tool_name = payload.get("tool_name") or ""
             sub_agent_id = payload.get("agent_id") if isinstance(payload.get("agent_id"), str) and payload.get("agent_id") else ""
             is_interrupt = bool(payload.get("is_interrupt")) if event_name == "PostToolUseFailure" else False
+            result_label = "cancelled" if is_interrupt else ("failed" if event_name == "PostToolUseFailure" else "ok")
+            self._diag_tool_result(tool_use_id, tool_name, result_label, submission=getattr(self, "current_submission", None), site=self._diag_site_name("hook"))
             if sub_agent_id:
                 if tool_use_id and sub_agent_id in self.subagents:
                     tkey = "tool-" + tool_use_id
@@ -1301,16 +1343,19 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             if isinstance(agent_id, str) and agent_id:
                 meta = self._claim_agent_tool_meta(agent_id, agent_type, prompt_id)
                 if meta is not None:
-                    self.subagent(
-                        agent_id,
-                        itemId="tool-" + meta["toolUseId"],
-                        name=meta.get("name", ""),
-                        role=agent_type or meta.get("role", ""),
-                        task=meta.get("task", ""),
-                        status="running",
-                        nativeStatus="started",
-                        messages=[],
-                    )
+                    fields = {
+                        "itemId": "tool-" + meta["toolUseId"],
+                        "name": meta.get("name", ""),
+                        "role": self._first_non_blank(agent_type, meta.get("role")),
+                        "task": meta.get("task", ""),
+                        "status": "running",
+                        "nativeStatus": "started",
+                        "messages": [],
+                    }
+                    explicit_model = self._normalize_subagent_model(meta.get("model", ""))
+                    if explicit_model:
+                        fields["model"] = explicit_model
+                    self.subagent(agent_id, **fields)
             self.wake_tailer(force=True)
             return {}
 
@@ -1403,7 +1448,16 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
             owner = self.owner
             if owner is None or not owner.alive():
                 raise Rejected(tr("原生执行宿主已退出", "Native execution host has exited"))
-            owner.send_keys("Enter" if choice == "allow" else "Escape")
+            self.diag_record("permission.written", tool=raw.get("toolName") or "", request=req_id,
+                             submission=getattr(self, "current_submission", None), phase="written", result="ok",
+                             decision="allow" if choice == "allow" else "deny", site=self._diag_site_name("hook"))
+            try:
+                owner.send_keys("Enter" if choice == "allow" else "Escape")
+            except Exception as exc:
+                self.diag_record("stdin.write", phase="written", result="failed", errorType=diag_error_type(exc),
+                                 site=self._diag_site_name("stdin"))
+                raise
+            self.diag_record("stdin.write", phase="written", result="ok", site=self._diag_site_name("stdin"))
             with self.lock:
                 self._tui_prompt_requests.pop(req_id, None)
             self.answered(req_id)
@@ -1455,6 +1509,9 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
         if not self.resolve_hook_waiter(req_id, decision_payload):
             raise Rejected(tr("审批不存在或已过期", "Approval request does not exist or has expired"))
         self.answered(req_id)
+        self.diag_record("permission.written", tool=tool_name or "", request=req_id,
+                         submission=getattr(self, "current_submission", None), phase="written", result="ok",
+                         decision="allow" if choice == "allow" else "deny", site=self._diag_site_name("hook"))
         return {}
 
     def prompt(self, p):
@@ -1475,13 +1532,16 @@ class ClaudePtySession(ClaudeProjectionMixin, PtyTuiSession):
         self.sync_owner_runtime_state()
         try:
             self.owner.inject_text(body, submit=True, submit_delay=0.22)
-        except Exception:
+        except Exception as exc:
+            self.diag_record("stdin.write", phase="written", result="failed", errorType=diag_error_type(exc),
+                             site=self._diag_site_name("stdin"))
             with self.lock:
                 self._pending_submission = None
                 self.current_submission = None
             self.update(running=False)
             self.sync_owner_runtime_state()
             raise
+        self.diag_record("stdin.write", phase="written", result="ok", site=self._diag_site_name("stdin"))
         wait_limit = max(0.0, float(self.prompt_confirm_wait_sec))
         if wait_limit > 0 and self.owner is not None:
             started_at = time.monotonic()

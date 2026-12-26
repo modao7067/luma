@@ -12,7 +12,9 @@ import com.termux.terminal.*;
 import com.termux.view.*;
 import io.github.modao7067.luma.keys.*;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Map;
 
 public final class MainActivity extends Activity {
     private TerminalView terminal;
@@ -20,6 +22,120 @@ public final class MainActivity extends Activity {
     private TerminalLinkOpener linkOpener;
     private final LinkedHashMap<TerminalSession, TerminalView> terminalViews = new LinkedHashMap<>();
     private TerminalHeader terminalHeader;
+    private LumaUi.PhoneChrome phoneChrome;
+    private LumaHapticsEngine hapticsEngine;
+    private final Map<TerminalSession, Integer> sessionScaleOverrides = new HashMap<>();
+    private final Map<TerminalSession, Integer> sessionScaleTargetCols = new HashMap<>();
+
+    private int effectiveFontPixels(TerminalSession session) {
+        Integer override = session == null ? null : sessionScaleOverrides.get(session);
+        if (override != null && override > 0) return override;
+        return TerminalFontSize.pixels(fontSize, getResources().getDisplayMetrics().density);
+    }
+
+    private void applySessionScale(TerminalSession session, int targetCols, int stepPixels) {
+        if (session == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        TerminalView view = terminalViews.get(session);
+        if (view == null && session == displayedSession()) view = terminal;
+        if (targetCols == 0 && stepPixels == 0) {
+            sessionScaleOverrides.remove(session);
+            sessionScaleTargetCols.remove(session);
+            if (view != null) view.setTextSize(TerminalFontSize.pixels(fontSize, density));
+            return;
+        }
+        int nextPx;
+        if (targetCols > 0) {
+            sessionScaleTargetCols.put(session, targetCols);
+            int width = view != null && view.getWidth() > 0 ? view.getWidth() : getResources().getDisplayMetrics().widthPixels;
+            nextPx = TerminalFontSize.pixelsForColumns(width, targetCols, density);
+        } else {
+            sessionScaleTargetCols.remove(session);
+            int curPx = view != null ? view.getTextSize() : effectiveFontPixels(session);
+            nextPx = TerminalFontSize.stepPixels(curPx, stepPixels, density);
+        }
+        sessionScaleOverrides.put(session, nextPx);
+        if (view != null) view.setTextSize(nextPx);
+    }
+
+    private void resyncTargetColumnScales() {
+        if (sessionScaleTargetCols.isEmpty()) return;
+        float density = getResources().getDisplayMetrics().density;
+        int fallbackWidth = getResources().getDisplayMetrics().widthPixels;
+        for (Map.Entry<TerminalSession, Integer> entry : sessionScaleTargetCols.entrySet()) {
+            TerminalSession s = entry.getKey();
+            Integer cols = entry.getValue();
+            if (s == null || cols == null || cols <= 0) continue;
+            TerminalView view = terminalViews.get(s);
+            int width = view != null && view.getWidth() > 0 ? view.getWidth() : fallbackWidth;
+            int px = TerminalFontSize.pixelsForColumns(width, cols, density);
+            sessionScaleOverrides.put(s, px);
+            if (view != null) view.setTextSize(px);
+        }
+    }
+
+    private void syncDisplayFrameRate() {
+        Display display = getDisplay();
+        if (display == null) return;
+        Display.Mode current = display.getMode();
+        if (current == null) return;
+        Display.Mode best = current;
+        Display.Mode[] modes = display.getSupportedModes();
+        if (modes != null) {
+            for (Display.Mode mode : modes) {
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                    && mode.getRefreshRate() > best.getRefreshRate()) {
+                    best = mode;
+                }
+            }
+        }
+        float rate = best.getRefreshRate();
+        if (!Float.isFinite(rate) || rate <= 0f) rate = 60f;
+        terminalFrameRate = rate;
+        Window window = getWindow();
+        if (window != null) {
+            WindowManager.LayoutParams attributes = window.getAttributes();
+            if (attributes != null && (attributes.preferredDisplayModeId != best.getModeId()
+                    || attributes.preferredRefreshRate != terminalFrameRate)) {
+                WindowManager.LayoutParams copy = new WindowManager.LayoutParams();
+                copy.copyFrom(attributes);
+                copy.preferredDisplayModeId = best.getModeId();
+                copy.preferredRefreshRate = terminalFrameRate;
+                window.setAttributes(copy);
+            }
+        }
+        if (cursorTrail != null) cursorTrail.setTargetFrameRate(terminalFrameRate);
+        if (Build.VERSION.SDK_INT >= 35) {
+            if (terminal != null) terminal.setRequestedFrameRate(terminalFrameRate);
+            for (TerminalView view : terminalViews.values()) {
+                if (view != null && view != terminal) view.setRequestedFrameRate(terminalFrameRate);
+            }
+        }
+    }
+
+    private void syncSystemChrome() {
+        if (phoneChrome != null) phoneChrome.sync(this, getResources().getConfiguration());
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        syncDisplayFrameRate();
+        if (phoneChrome != null) phoneChrome.sync(this, config);
+        if (terminalArea != null) terminalArea.post(this::resyncTargetColumnScales);
+    }
+
+    @Override public void onMultiWindowModeChanged(boolean multi, android.content.res.Configuration config) {
+        super.onMultiWindowModeChanged(multi, config);
+        syncDisplayFrameRate();
+        if (phoneChrome != null) phoneChrome.sync(this, config != null ? config : getResources().getConfiguration());
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) syncSystemChrome();
+    }
+
     private android.window.OnBackInvokedCallback backCallback;
     private boolean resumed;
     private ShellService service;
@@ -71,11 +187,27 @@ public final class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this,com.termux.terminal.LumaLang.tr("正在关闭，请稍后重新打开","Closing; please reopen shortly"),Toast.LENGTH_SHORT).show();
                 finish(); return;
             }
+            if (!service.hasAudioController()) service.ensureAudioController(new LumaAudioEngine());
             service.registerListener(MainActivity.this, new ShellService.Listener() {
                 public void onEnvironmentReady(){openTerminalIfReady();}
                 public void onTerminalError(String message){
                     if (service != null && !service.environmentReady && title != null) title.setText(com.termux.terminal.LumaLang.tr("环境准备失败", "Environment setup failed"));
                     Toast.makeText(MainActivity.this,message,Toast.LENGTH_LONG).show();
+                }
+                public void onOrientationRequest(TerminalSession session, int mode) {
+                    if (resumed && session == displayedSession()) LumaUi.requestOrientation(MainActivity.this, mode);
+                }
+                public void onRawTouchModeChanged(TerminalSession session, boolean active) {
+                    TerminalView view = terminalViews.get(session);
+                    if (view != null) view.onRawTouchModeChanged(active);
+                }
+                public void onHapticRequest(TerminalSession session, int durationMs, int strength, int preset) {
+                    if (resumed && session == displayedSession() && hapticsEngine != null) {
+                        hapticsEngine.trigger(terminal, durationMs, strength, preset);
+                    }
+                }
+                public void onScaleRequest(TerminalSession session, int targetCols, int stepPixels) {
+                    applySessionScale(session, targetCols, stepPixels);
                 }
                 public void onScreenChanged(TerminalSession session) {
                     TerminalView view = terminalViews.get(session);
@@ -92,7 +224,10 @@ public final class MainActivity extends Activity {
                     if (session == displayedSession()) scheduleBackdropUpdate();
                 }
                 public void onCursorChanged() {
-                    if (terminal != null) terminal.invalidate();
+                    if (terminal != null) {
+                        terminal.syncCursorTrail();
+                        terminal.invalidate();
+                    }
                     if (cursorTrail != null && cursorTrail.isTrailEnabled()) cursorTrail.invalidate();
                     if (keyBar != null) keyBar.onScreenUpdated(displayedSession());
                 }
@@ -177,6 +312,7 @@ public final class MainActivity extends Activity {
         }catch(java.io.IOException error){Toast.makeText(this,error.getMessage(),Toast.LENGTH_LONG).show();finish();return;}
         takeManagedTerminalRequest(getIntent());
         if(isFinishing())return;
+        hapticsEngine = new LumaHapticsEngine(this);
         storageWasGranted = LinuxEnvironment.storageGranted();
         BundledTerminalFonts.initialize(getAssets());
         getWindow().setDecorFitsSystemWindows(false);
@@ -184,21 +320,7 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarContrastEnforced(false);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        if (getDisplay() != null) {
-            Display.Mode current = getDisplay().getMode(), best = current;
-            for (Display.Mode mode : getDisplay().getSupportedModes()) {
-                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
-                    && mode.getRefreshRate() > best.getRefreshRate()) {
-                    best = mode;
-                }
-            }
-            WindowManager.LayoutParams attributes = getWindow().getAttributes();
-            terminalFrameRate = best.getRefreshRate();
-            attributes.preferredDisplayModeId = best.getModeId();
-            attributes.preferredRefreshRate = terminalFrameRate;
-            getWindow().setAttributes(attributes);
-        }
+        syncDisplayFrameRate();
         prefs = getSharedPreferences("appearance", MODE_PRIVATE);
         fontSize = TerminalFontSize.clamp(prefs.getFloat("font", TerminalFontSize.DEFAULT),
                 getResources().getDisplayMetrics().density);
@@ -211,13 +333,6 @@ public final class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         mainLayer.addView(content, new FrameLayout.LayoutParams(-1, -1));
-        content.setOnApplyWindowInsetsListener((v, insets) -> {
-            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            Insets ime = insets.getInsets(WindowInsets.Type.ime());
-            v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
-            return insets;
-        });
-
         TerminalHeader header = new TerminalHeader(this, true);
         terminalHeader = header;
         title = header.title;
@@ -244,6 +359,7 @@ public final class MainActivity extends Activity {
         swipeArea.setListener(new WindowSwipeLayout.Listener() {
             public boolean canSwipe() {
                 return !isSessionTerminal() && terminal != null && !terminal.isSelectingText()
+                    && !terminal.isRawTouchActive()
                     && (linkOpener == null || !linkOpener.isShowing()) && swipeWindows().size() > 1;
             }
             public boolean hasNeighbor(int direction) { return neighborWindow(direction) != null; }
@@ -284,7 +400,9 @@ public final class MainActivity extends Activity {
         });
         root.addView(windowOverlay, new FrameLayout.LayoutParams(-1, -1));
 
+        phoneChrome = new LumaUi.PhoneChrome(getWindow().getAttributes(), content, terminalHeader, keyBar.view(), keyBar::syncPreference);
         setContentView(root);
+        syncSystemChrome();
         if(Build.VERSION.SDK_INT>=33) {
             backCallback=this::handleTerminalBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);
@@ -328,6 +446,7 @@ public final class MainActivity extends Activity {
 
     private void selectWindow(TerminalSession session) {
         if (service == null || !service.allowsSelection(managedTerminalRequest,session)) return;
+        if (hapticsEngine != null) hapticsEngine.cancel();
         if(terminal!=null&&terminal.getCurrentSession()==session){
             service.selectSession(session);terminal.setVisibility(View.VISIBLE);terminal.setCursorTrailView(cursorTrail);updateTitle();syncClipboardForeground();return;
         }
@@ -336,7 +455,10 @@ public final class MainActivity extends Activity {
             if(service.getSessions().contains(entry.getKey()))continue;
             entry.getValue().setCursorTrailView(null);
             entry.getValue().setTerminalCursorBlinkerState(false,true);
-            terminalArea.removeView(entry.getValue());entries.remove();
+            terminalArea.removeView(entry.getValue());
+            sessionScaleOverrides.remove(entry.getKey());
+            sessionScaleTargetCols.remove(entry.getKey());
+            entries.remove();
         }
         pendingPaste.selectionChanged(session);
         if (keyBar != null) keyBar.onSessionChanged();
@@ -361,7 +483,7 @@ public final class MainActivity extends Activity {
         terminal = selected;
         terminal.updateAccessibilityState();
         terminal.setVisibility(View.VISIBLE);
-        terminal.setTextSize(TerminalFontSize.pixels(fontSize, getResources().getDisplayMetrics().density));
+        terminal.setTextSize(effectiveFontPixels(session));
         terminal.attachSession(session);
         terminalBackdropColor = Integer.MIN_VALUE;
         terminal.setCursorTrailView(cursorTrail);
@@ -404,7 +526,8 @@ public final class MainActivity extends Activity {
         if (isSessionTerminal() || service == null || !service.environmentReady || windowOverlay == null) return;
         dismissActiveSheet();
         if (terminal != null && terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
-            getWindow().getInsetsController().hide(WindowInsets.Type.ime());
+            WindowInsetsController controller = getWindow() == null ? null : getWindow().getInsetsController();
+            if (controller != null) controller.hide(WindowInsets.Type.ime());
         }
         warmSessionsForPreview();
         windowOverlay.show(swipeWindows(), displayedSession(), true);
@@ -413,6 +536,8 @@ public final class MainActivity extends Activity {
     private void reconnectWindow(TerminalSession window) {
         if (isSessionTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
         TerminalView oldView = terminalViews.remove(window);
+        sessionScaleOverrides.remove(window);
+        sessionScaleTargetCols.remove(window);
         if (oldView != null) {
             oldView.setCursorTrailView(null);
             oldView.setTerminalCursorBlinkerState(false, true);
@@ -490,6 +615,8 @@ public final class MainActivity extends Activity {
             : com.termux.terminal.LumaLang.tr("确认关闭", "Close"), v -> {
             sheet.dismiss();
             TerminalView view = terminalViews.remove(closing);
+            sessionScaleOverrides.remove(closing);
+            sessionScaleTargetCols.remove(closing);
             if (view != null) {
                 view.stopTextSelectionMode();
                 view.setCursorTrailView(null);
@@ -565,20 +692,37 @@ public final class MainActivity extends Activity {
 
     private void applyFontSize() {
         int pxSize = TerminalFontSize.pixels(fontSize, getResources().getDisplayMetrics().density);
-        if (terminal != null) terminal.setTextSize(pxSize);
-        for (TerminalView v : terminalViews.values()) {
-            v.setTextSize(pxSize);
+        if (terminal != null) terminal.setTextSize(effectiveFontPixels(terminal.getCurrentSession()));
+        for (Map.Entry<TerminalSession, TerminalView> entry : terminalViews.entrySet()) {
+            Integer override = sessionScaleOverrides.get(entry.getKey());
+            entry.getValue().setTextSize(override != null && override > 0 ? override : pxSize);
         }
     }
 
     private void showKeyboard() {
+        if (terminal == null) return;
         terminal.requestFocus();
-        terminal.post(() -> getSystemService(InputMethodManager.class).showSoftInput(terminal, InputMethodManager.SHOW_IMPLICIT));
+        terminal.post(() -> {
+            if (!resumed || !terminal.hasFocus()) return;
+            boolean explicit = phoneChrome != null && phoneChrome.active();
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (explicit && controller != null) controller.show(WindowInsets.Type.ime());
+            getSystemService(InputMethodManager.class).showSoftInput(terminal, explicit ? 0 : InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
+    private void hideKeyboard() {
+        WindowInsetsController controller = getWindow() == null ? null : getWindow().getInsetsController();
+        if (controller != null) controller.hide(WindowInsets.Type.ime());
+        if (terminal != null && terminal.getWindowToken() != null) {
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null) imm.hideSoftInputFromWindow(terminal.getWindowToken(), 0);
+        }
     }
 
     private void toggleKeyboard() {
         if (terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
-            getWindow().getInsetsController().hide(WindowInsets.Type.ime());
+            hideKeyboard();
         } else {
             showKeyboard();
         }
@@ -601,6 +745,8 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        syncDisplayFrameRate();
+        syncSystemChrome();
         openTerminalIfReady();
         syncForegroundTerminal();
         syncClipboardForeground();
@@ -628,6 +774,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (hapticsEngine != null) hapticsEngine.cancel();
         syncClipboardForeground();
         if (cursorTrail != null) cursorTrail.setActive(false);
         if (terminalHeader != null) terminalHeader.setActivityActive(false);
@@ -645,6 +792,8 @@ public final class MainActivity extends Activity {
     }
 
     private void leaveTerminal() {
+        if (getRequestedOrientation() != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         foregroundHandler.removeCallbacks(foregroundHeartbeat);
         ForegroundTerminalTracker.clear(this, foregroundToken);
         if(isSessionTerminal()&&service!=null) {
@@ -674,9 +823,10 @@ public final class MainActivity extends Activity {
         if(activeSheet!=null&&activeSheet.dialog.isShowing()){dismissActiveSheet();return;}
         if(windowOverlay!=null&&windowOverlay.isShowing()){windowOverlay.hide(null);return;}
         if(keyBar!=null&&keyBar.view().dismissOverlays())return;
-        if (terminal != null && terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
-            getWindow().getInsetsController().hide(WindowInsets.Type.ime());
-        } else if(managedTerminalRequest!=null) {
+        if (terminal != null && terminal.isSelectingText()) { terminal.stopTextSelectionMode(); return; }
+        if (phoneChrome != null && terminal != null && phoneChrome.handleKeyboardBack(
+                terminal.getRootWindowInsets(), this::showKeyboard, this::hideKeyboard)) return;
+        if(managedTerminalRequest!=null) {
             leaveTerminal();
         } else {
             moveTaskToBack(true);
@@ -687,6 +837,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (hapticsEngine != null) hapticsEngine.cancel();
         foregroundHandler.removeCallbacks(foregroundHeartbeat);
         ForegroundTerminalTracker.clear(this, foregroundToken);
         if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
@@ -712,6 +863,11 @@ public final class MainActivity extends Activity {
             this.view = view;
         }
         public float onScale(float factor) {
+            TerminalSession s = view.getCurrentSession();
+            if (s != null) {
+                sessionScaleOverrides.remove(s);
+                sessionScaleTargetCols.remove(s);
+            }
             float density = getResources().getDisplayMetrics().density;
             int previousPixels = TerminalFontSize.pixels(fontSize, density);
             fontSize = TerminalFontSize.scale(fontSize, factor, density);

@@ -65,4 +65,43 @@ class QueueDismissalLedgerTest {
         r.queueDismissals.single().state="rejected";assertFalse(EmptySessionPolicy.canDiscard(r,empty,true))
     }
 
+    @Test fun piNativeRemovableQueueSupportsRealTakebackAndPreservesFakeDismissEscapeHatch() {
+        val r = SessionRecord(
+            "pi-s",
+            "Title",
+            "root",
+            "/work",
+            cli = "pi",
+            draft = "steer draft",
+            images = mutableListOf(StoredImage("img1", "file:///img1", "/img1", "img1")),
+            skills = mutableListOf(DraftSkill("sk1", "Skill", "/sk1")),
+        )
+        SubmissionLedger.begin(r, "sub-1", busy = true)
+        SubmissionLedger.accepted(r, id = "sub-1")
+        val nativeEntry = QueueEntry("q-1", "steer draft", "引导", canEdit = true, canSteer = false, canRemove = true, clientUserMessageId = "sub-1")
+        val projected = SubmissionLedger.project(r, view(r).copy(queue = listOf(nativeEntry)))
+        val card = projected.queue.single()
+        assertTrue(card.canEdit)
+        assertTrue(card.canRemove)
+        assertTrue(card.canDismiss)
+        assertFalse(card.localRecovery)
+
+        SubmissionLedger.restoreNativeRemovedToComposer(r, card) {}
+        assertEquals("steer draft", r.draft)
+        assertEquals("img1", r.images.single().id)
+        assertEquals("sk1", r.skills.single().id)
+        assertTrue(r.submissions.single().dismissed)
+        assertEquals("confirmed", r.queueDismissals.single().state)
+        assertTrue(SubmissionLedger.project(r, view(r).copy(queue = listOf(nativeEntry))).queue.isEmpty())
+
+        val rTui = SessionRecord("pi-tui", "Title", "root", "/work", cli = "pi")
+        val tuiEntry = QueueEntry("q-tui", "typed in terminal", "待执行", canEdit = true, canSteer = false, canRemove = true)
+        val tuiCard = SubmissionLedger.project(rTui, view(rTui).copy(queue = listOf(tuiEntry))).queue.single()
+        assertTrue(tuiCard.canDismiss)
+        SubmissionLedger.restoreNativeRemovedToComposer(rTui, tuiCard) {}
+        assertEquals("typed in terminal", rTui.draft)
+        assertEquals("confirmed", rTui.queueDismissals.single().state)
+        assertTrue(SubmissionLedger.project(rTui, view(rTui).copy(queue = listOf(tuiEntry))).queue.isEmpty())
+    }
+
 }

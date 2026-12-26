@@ -238,6 +238,48 @@ def _collect_local_command_uuids(entries):
 class ClaudeProjectionMixin:
     permission_modes, allow_bypass = permission_options("", False)
     permission_revision = 0
+    diag_site = "claude"
+
+    def _diag_mode(self):
+        return "replay" if getattr(self, "_diag_replaying", False) else None
+
+    def _diag_tool_started(self, tool_call_id, tool_name, submission=None, site=None):
+        ident = str(tool_call_id or "")
+        if not ident:
+            return
+        seen = getattr(self, "_diag_tool_started_ids", None)
+        if seen is None:
+            seen = set()
+            self._diag_tool_started_ids = seen
+        if ident in seen:
+            return
+        if len(seen) >= 512:
+            seen.clear()
+        seen.add(ident)
+        fields = {"tool": tool_name, "tool_call": ident, "submission": submission,
+                  "phase": "tool", "result": "running",
+                  "site": site or self._diag_site_name("cli")}
+        mode = self._diag_mode()
+        if mode:
+            fields["mode"] = mode
+        self.diag_record("tool.started", **fields)
+
+    def _diag_tool_result(self, tool_call_id, tool_name, result, error=None, submission=None, duration_ms=None, site=None):
+        ident = str(tool_call_id or "")
+        fields = {"tool": tool_name, "phase": "tool", "result": result,
+                  "site": site or self._diag_site_name("cli")}
+        if ident:
+            fields["tool_call"] = ident
+        if submission:
+            fields["submission"] = submission
+        if error is not None:
+            fields["errorType"] = error
+        if duration_ms is not None:
+            fields["durationMs"] = duration_ms
+        mode = self._diag_mode()
+        if mode:
+            fields["mode"] = mode
+        self.diag_record("tool.result", **fields)
 
     def detect_permissions(self):
         help_output = claude_help_output(getattr(self, "_binary", None) or None, cwd=self.config["cwd"])
@@ -256,6 +298,50 @@ class ClaudeProjectionMixin:
             if wanted and any(m.get("value") == wanted and actual in (wanted, m.get("resolvedModel")) for m in catalog):
                 return wanted
         return next((m["value"] for m in catalog if m.get("resolvedModel") == actual), actual)
+
+    @staticmethod
+    def _first_non_blank(*values):
+        for value in values:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned:
+                    return cleaned
+        return ""
+
+    @classmethod
+    def _subagent_name(cls, args, event=None):
+        a = args if isinstance(args, dict) else {}
+        ev = event if isinstance(event, dict) else {}
+        return cls._first_non_blank(a.get("name"), a.get("description"), ev.get("description"))
+
+    @classmethod
+    def _subagent_task(cls, args, event=None):
+        a = args if isinstance(args, dict) else {}
+        ev = event if isinstance(event, dict) else {}
+        return cls._first_non_blank(a.get("prompt"), ev.get("prompt"), a.get("description"), ev.get("description"))
+
+    @classmethod
+    def _subagent_explicit_model(cls, args, event=None):
+        a = args if isinstance(args, dict) else {}
+        ev = event if isinstance(event, dict) else {}
+        return cls._first_non_blank(a.get("model"), ev.get("model"))
+
+    def _normalize_subagent_model(self, raw_model):
+        cleaned = self._first_non_blank(raw_model)
+        if not cleaned:
+            return ""
+        needle = cleaned.lower()
+        catalog = getattr(self, "native_models", None) or []
+        for entry in catalog:
+            if not isinstance(entry, dict):
+                continue
+            mid = self._first_non_blank(entry.get("value"), entry.get("id"))
+            if not mid or mid.lower() == "default":
+                continue
+            resolved = self._first_non_blank(entry.get("resolvedModel"))
+            if needle == mid.lower() or (resolved and needle == resolved.lower()):
+                return mid
+        return cleaned
 
     def validate_effort(self, value, model):
         entry = next((m for m in self.data["models"] if m["id"] == model), {})
@@ -398,6 +484,7 @@ class ClaudeProjectionMixin:
             prev_rows = dict(prev_rows_obj)
             self.rows = {}
             self._suppress_row_seq = True
+            self._diag_replaying = True
             try:
                 self.usage_message = {}
                 self._reset_claude_task_plan()
@@ -415,9 +502,10 @@ class ClaudeProjectionMixin:
                         last_perm = canonical_permission(e["permissionMode"])
                 if last_perm and getattr(self, "sync_permission_from_history", False):
                     self.update(permission=last_perm)
-                if not self.data["running"]: self.settle_incomplete_rows("unknown")
+                if not self.data["running"]:
+                    self.settle_incomplete_rows(getattr(self, "_incomplete_row_status", "unknown"))
                 for tool_key in getattr(self, "background_tasks", {}).values():
-                    if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "in_progress", "pending", "completed"):
+                    if tool_key and tool_key in self.rows and self.rows[tool_key].get("status") in ("unknown", "cancelled", "in_progress", "pending", "completed"):
                         self.row({**self.rows[tool_key], "status": "running"})
                 if not getattr(self, "result_usage_authoritative", False) or not getattr(self, "usage_rows", None):
                     by_msg = {}
@@ -468,6 +556,7 @@ class ClaudeProjectionMixin:
                 raise
             finally:
                 self._suppress_row_seq = False
+                self._diag_replaying = False
         if notify_watch:
             self._emit_watch()
         self._discover_history_subagents(subagent_links)
@@ -496,17 +585,22 @@ class ClaudeProjectionMixin:
             args = json.loads(rv.get("input", "{}"))
         except (ValueError, TypeError):
             args = {}
+        if not isinstance(args, dict):
+            args = {}
         t_status = rv.get("status", "completed")
         st = "running" if t_status in ("running", "in_progress", "pending") else ("failed" if t_status == "failed" else "succeeded")
-        self.subagent(
-            aid,
-            itemId=tkey,
-            name=args.get("name", "") if isinstance(args, dict) else "",
-            role=args.get("subagent_type", "") if isinstance(args, dict) else "",
-            task=(args.get("description") or args.get("prompt", "")) if isinstance(args, dict) else "",
-            status=st,
-            nativeStatus="running" if st == "running" else "completed",
-        )
+        fields = {
+            "itemId": tkey,
+            "name": self._subagent_name(args),
+            "role": self._first_non_blank(args.get("subagent_type")),
+            "task": self._subagent_task(args),
+            "status": st,
+            "nativeStatus": "running" if st == "running" else "completed",
+        }
+        explicit_model = self._normalize_subagent_model(self._subagent_explicit_model(args))
+        if explicit_model:
+            fields["model"] = explicit_model
+        self.subagent(aid, **fields)
 
     def _discover_history_subagents(self, content_or_links):
         base = self.history_path()
@@ -684,12 +778,17 @@ class ClaudeProjectionMixin:
         cache[agent_id] = (st.st_mtime_ns, st.st_size, msgs, sub_model)
         return msgs, sub_model
 
-    def _sync_subagent_transcripts(self):
+    def _sync_subagent_transcripts(self, agent_ids=None):
         with self.lock:
-            agent_ids = list(self.subagents.keys())
+            if agent_ids is None:
+                target_ids = list(self.subagents.keys())
+            else:
+                target_ids = list(dict.fromkeys(
+                    aid for aid in agent_ids if isinstance(aid, str) and aid in self.subagents
+                ))
         hook_tools_map = getattr(self, "_subagent_hook_tools", {})
         updated_any = False
-        for aid in agent_ids:
+        for aid in target_ids:
             path = self._subagent_transcript_path(aid)
             disk_msgs, sub_model = self._project_subagent_jsonl(path, aid) if (path and path.is_file()) else (None, "")
             with self.lock:
@@ -718,12 +817,19 @@ class ClaudeProjectionMixin:
                 msgs_list = list(merged.values())
                 if agent.get("messages") != msgs_list:
                     fields["messages"] = msgs_list
-            if sub_model and agent.get("model") != sub_model:
-                fields["model"] = sub_model
+                if agent.get("messageCount") != len(msgs_list):
+                    fields["messageCount"] = len(msgs_list)
+            norm_model = self._normalize_subagent_model(sub_model)
+            if norm_model and agent.get("model") != norm_model:
+                fields["model"] = norm_model
             if fields:
                 self.subagent(aid, **fields)
                 updated_any = True
         return updated_any
+
+    def read_subagent(self, agent_id, after=None):
+        self._sync_subagent_transcripts(agent_ids=(agent_id,))
+        return super().read_subagent(agent_id, after=after)
 
     def _reset_claude_task_plan(self):
         self._claude_task_state = new_claude_task_state()
@@ -843,6 +949,7 @@ class ClaudeProjectionMixin:
                               input=json.dumps(tinput, ensure_ascii=False),
                               status=old.get("status", "running"), outcome=old.get("outcome", ""), media=old.get("media", []),
                               timestampMs=old.get("timestampMs") or ts, completedAtMs=old.get("completedAtMs", 0)))
+                self._diag_tool_started(b.get("id"), tname, getattr(self, "current_submission", None))
             elif kind == "tool_result":
                 key = "tool-" + b["tool_use_id"]
                 old = self.rows.get(key, item(key, "tool", tr("工具", "Tool"), kind="tool"))
@@ -865,6 +972,11 @@ class ClaudeProjectionMixin:
                     updates["completedAtMs"] = ts
                 self.row({**old, **updates})
                 self._handle_claude_plan_result(key, b["tool_use_id"], outcome_text, bool(b.get("is_error")))
+                result_label = "failed" if b.get("is_error") else ("pending" if keep_bg else "ok")
+                started_ms = old.get("timestampMs")
+                duration = ts - started_ms if ts and isinstance(started_ms, int) and next_status != "running" else None
+                self._diag_tool_result(b["tool_use_id"], old.get("toolName") or b.get("name") or "", result_label,
+                                       submission=getattr(self, "current_submission", None), duration_ms=duration)
 
             elif kind in ("image", "document"):
                 if role != "user" or _is_human_turn(e):
@@ -932,8 +1044,20 @@ class ClaudeProjectionMixin:
             row = self.rows.get("tool-" + tool, {})
             try: args = json.loads(row.get("input", "{}"))
             except (ValueError, TypeError): args = {}
-            self.subagent(ident, itemId="tool-" + tool if tool else "", task=e.get("prompt", e.get("description", "")),
-                          name=args.get("name", ""), role=e.get("subagent_type", args.get("subagent_type", "")), status="running", nativeStatus="started")
+            if not isinstance(args, dict):
+                args = {}
+            fields = {
+                "itemId": "tool-" + tool if tool else "",
+                "name": self._subagent_name(args, e),
+                "task": self._subagent_task(args, e),
+                "role": self._first_non_blank(e.get("subagent_type"), args.get("subagent_type")),
+                "status": "running",
+                "nativeStatus": "started",
+            }
+            explicit_model = self._normalize_subagent_model(self._subagent_explicit_model(args, e))
+            if explicit_model:
+                fields["model"] = explicit_model
+            self.subagent(ident, **fields)
         elif not old and subtype in ("task_progress", "task_notification", "task_updated"):
             patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
             bg = getattr(self, "background_tasks", None)
@@ -984,10 +1108,36 @@ class ClaudeProjectionMixin:
             if native is not None:
                 fields.update(nativeStatus=native, status={"pending":"pending", "running":"running", "completed":"succeeded",
                               "failed":"failed", "stopped":"cancelled", "killed":"cancelled"}.get(native, "unknown"))
-            if e.get("summary") is not None: fields["detail"] = e["summary"]
-            elif patch.get("error") is not None: fields["detail"] = str(patch["error"])
-            if e.get("description") is not None: fields["task"] = e["description"]
-            self.subagent(ident, **fields)
+            if subtype == "task_progress":
+                if patch.get("error") is not None:
+                    fields["detail"] = str(patch["error"])
+            else:
+                if e.get("summary") is not None:
+                    fields["detail"] = e["summary"]
+                elif patch.get("error") is not None:
+                    fields["detail"] = str(patch["error"])
+                if not old.get("task"):
+                    desc = self._first_non_blank(e.get("description"))
+                    if desc:
+                        fields["task"] = desc
+            if fields:
+                self.subagent(ident, **fields)
+            if not from_history:
+                if subtype == "task_notification":
+                    sync_times = getattr(self, "_subagent_progress_sync_at", None)
+                    if isinstance(sync_times, dict):
+                        sync_times.pop(ident, None)
+                    self._sync_subagent_transcripts(agent_ids=(ident,))
+                elif subtype == "task_progress":
+                    sync_times = getattr(self, "_subagent_progress_sync_at", None)
+                    if sync_times is None:
+                        sync_times = {}
+                        self._subagent_progress_sync_at = sync_times
+                    now = time.monotonic()
+                    last_sync = sync_times.get(ident)
+                    if last_sync is None or now - last_sync >= 0.5:
+                        sync_times[ident] = now
+                        self._sync_subagent_transcripts(agent_ids=(ident,))
 
     def _permission_request_spec(self, tool_name, args, title="", description="", allow_auto_mode=False):
         args = args if isinstance(args, dict) else {}
@@ -1114,6 +1264,7 @@ class ClaudeProjectionMixin:
         self._transcript_parse_cache = None
         self._history_sync_sig = None
         self._pending_subagent_links = {}
+        self._subagent_progress_sync_at = {}
 
     def destroy_resources(self):
         self._clear_transcript_caches()
@@ -1143,9 +1294,39 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         self.autonomous_running = False
         self.last_task_completed_at = None
         self.result_usage_authoritative = False
+        self._user_interrupt_pending = False
+
+    def _consume_user_interrupt(self):
+        with self.lock:
+            pending = bool(getattr(self, "_user_interrupt_pending", False))
+            self._user_interrupt_pending = False
+            return pending
+
+    def _settle_result_turn(self, e):
+        user_interrupted = self._consume_user_interrupt()
+        is_error = bool(e.get("is_error"))
+        error_msg = None if (not is_error or user_interrupted) else (
+            "\n".join(e.get("errors", [])) or e.get("result", tr("Claude 原生回合失败", "Claude native turn failed"))
+        )
+        settle_status = "cancelled" if (is_error and user_interrupted) else "unknown"
+        self.update(running=False, error=error_msg)
+        self._incomplete_row_status = settle_status
+        try:
+            self.load_history()
+        finally:
+            self._incomplete_row_status = "unknown"
+            if is_error:
+                self.settle_incomplete_rows(settle_status)
 
     def release_mode(self):
         return "process" if self.data.get("nativeId") and self.history_path().is_file() else None
+
+    def has_background_work_locked(self):
+        if not self.data.get("connected"):
+            return False
+        if getattr(self, "background_tasks", None) or getattr(self, "autonomous_running", False):
+            return True
+        return any(a.get("status") in ("running", "in_progress", "pending") for a in self.subagents.values())
 
     def fast_release_blocker(self):
         with self.lock:
@@ -1161,6 +1342,8 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
             return None
 
     def exited(self, error):
+        with self.lock:
+            self._user_interrupt_pending = False
         getattr(self, "background_tasks", {}).clear()
         was_auto = getattr(self, "autonomous_running", False) and getattr(self, "current_submission", None) is None
         self.autonomous_running = False
@@ -1169,7 +1352,14 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         if was_auto:
             self.update(running=False)
 
+    def destroy_resources(self):
+        with self.lock:
+            self._user_interrupt_pending = False
+        super().destroy_resources()
+
     def finish_observer_close(self):
+        with self.lock:
+            self._user_interrupt_pending = False
         getattr(self, "background_tasks", {}).clear()
         self.autonomous_running = False
         self.last_task_completed_at = None
@@ -1220,6 +1410,8 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         self.background_tasks = {}
         self.autonomous_running = False
         self.last_task_completed_at = None
+        with self.lock:
+            self._user_interrupt_pending = False
         native, path = self._ensure_claude_session_identity()
         self.detect_permissions()
         selected_permission = self.config.get("selectedPermission")
@@ -1357,11 +1549,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
                 if self.current_submission is None and getattr(self, "autonomous_running", False):
                     self.autonomous_running = False
                     self.last_task_completed_at = None
-                    self.update(running=False, error=("\n".join(e.get("errors", [])) or e.get("result", tr("Claude 原生回合失败", "Claude native turn failed"))) if e.get("is_error") else None)
-                    try:
-                        self.load_history()
-                    finally:
-                        if e.get("is_error"): self.settle_incomplete_rows("unknown")
+                    self._settle_result_turn(e)
                 return
             was_autonomous = self.current_submission is None
             if self.current_submission:
@@ -1371,11 +1559,7 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
                 self.autonomous_running = False
                 self.last_task_completed_at = None
             self.result_usage(e)
-            self.update(running=False, error=("\n".join(e.get("errors", [])) or e.get("result", tr("Claude 原生回合失败", "Claude native turn failed"))) if e.get("is_error") else None)
-            try:
-                self.load_history()
-            finally:
-                if e.get("is_error"): self.settle_incomplete_rows("unknown")
+            self._settle_result_turn(e)
 
     def permission_request(self, e):
         p = e["request"]; args = p.get("input", {})
@@ -1385,6 +1569,9 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         )
         self.request(e["request_id"], e, title, body, choices, questions,
                      submit_choice=submit_choice, skip_choice=skip_choice)
+        self.diag_record("permission.requested", tool=p.get("tool_name", ""), request=e["request_id"],
+                         submission=getattr(self, "current_submission", None), phase="requested", result="pending",
+                         site=self._diag_site_name("cli"))
 
     def answer(self, p):
         raw = self.pending_requests.get(p["id"])
@@ -1408,6 +1595,9 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         else: response = {"behavior": "deny", "message": "User denied this request"}
         self.peer.send({"type": "control_response", "response": {"subtype": "success", "request_id": raw["request_id"], "response": response}})
         self.answered(p["id"])
+        self.diag_record("permission.written", tool=tool_name or "", request=raw.get("request_id", p.get("id")),
+                         submission=getattr(self, "current_submission", None), phase="written", result="ok",
+                         decision="allow" if choice == "allow" else "deny", site=self._diag_site_name("cli"))
         return {}
 
     def prompt(self, p):
@@ -1415,6 +1605,8 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         if p.get("skills"): body = "/" + p["skills"][0] + " " + body
         if not hasattr(self, "submitted_user_text"):
             self.submitted_user_text = {}
+        with self.lock:
+            self._user_interrupt_pending = False
         self.submitted_user_text[p["submissionId"]] = body
         self.current_submission = p["submissionId"]
         self.update(running=True, error=None)
@@ -1480,7 +1672,16 @@ class ClaudeSession(ClaudeProjectionMixin, Session):
         return {}
 
     def stop(self):
-        self.call("interrupt")
+        with self.lock:
+            was_running = bool(self.data.get("running"))
+            if was_running:
+                self._user_interrupt_pending = True
+        try:
+            self.call("interrupt")
+        except Exception:
+            with self.lock:
+                self._user_interrupt_pending = False
+            raise
         return {}
 
     def compact(self):

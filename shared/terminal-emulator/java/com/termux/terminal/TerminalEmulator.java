@@ -96,6 +96,7 @@ public abstract class TerminalEmulator {
     public abstract boolean isCursorKeysApplicationMode();
     public abstract boolean isMouseTrackingActive();
     public abstract boolean isMouseTrackingAnyEventActive();
+    public boolean isRawTouchActive() { return false; }
     public abstract void append(byte[] bytes,int length);
     public abstract boolean isAutoScrollDisabled();
     public abstract void toggleAutoScrollDisabled();

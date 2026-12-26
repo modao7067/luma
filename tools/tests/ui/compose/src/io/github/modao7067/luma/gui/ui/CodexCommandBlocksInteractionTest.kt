@@ -99,11 +99,12 @@ class CodexCommandBlocksInteractionTest {
         rule.onAllNodes(isSelectable()).assertCountEquals(0)
     }
 
-    @Test fun shellEditsKeepTheirCommandAndResultRatherThanAnInventedDiff() {
+    @Test fun shellWritesKeepTheirCommandAndResultWithoutAnInventedDiff() {
         val command = "sed -i 's/old/new/g' src/Message.kt"
-        val item = CodexProjection.item(obj("id" to "shell-edit", "type" to "commandExecution", "status" to "completed",
+        val item = CodexProjection.item(obj("id" to "shell-write", "type" to "commandExecution", "status" to "completed",
             "command" to command, "aggregatedOutput" to "updated", "exitCode" to 0))
-        assertEquals(ProcessCategory.Edit, processCategory(item))
+        assertEquals(ProcessCategory.Terminal, processCategory(item))
+        assertEquals("shell", processEntryLabel(item, "Codex"))
         assertTrue(groupProcessRunSlices(listOf(item), "Codex", null).single() is ProcessRunSlice.Single)
         rule.setContent { MaterialTheme {
             Box(Modifier.width(350.dp)) {

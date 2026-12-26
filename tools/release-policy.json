@@ -15,6 +15,7 @@
       "android.permission.MANAGE_EXTERNAL_STORAGE",
       "android.permission.POST_NOTIFICATIONS",
       "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+      "android.permission.VIBRATE",
       "android.permission.WAKE_LOCK",
       "android.permission.REQUEST_INSTALL_PACKAGES",
       "moe.shizuku.manager.permission.API_V23",

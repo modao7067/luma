@@ -421,7 +421,7 @@ internal fun SubAgentDetailScreen(
             }
         }
     }
-    val anchoring = rememberConversationRowAnchoring(identity, rows, detail.loading, heightKeyPrefix = "$identity:", openProcessRowId = openProcessRowId)
+    val anchoring = rememberConversationRowAnchoring(identity, rows, detail.loading, heightKeyPrefix = "$identity:", openProcessRowId = openProcessRowId, cli = cli)
     val list = anchoring.list
     val tailFollow = anchoring.tailFollow
     val arrivingRowIds = anchoring.arrivingRowIds

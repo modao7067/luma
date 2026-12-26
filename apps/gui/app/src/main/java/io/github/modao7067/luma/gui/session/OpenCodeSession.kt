@@ -26,6 +26,7 @@ internal class OpenCodeSession(
     private val persistCheckpointAsync: (suspend () -> Unit)? = null,
     private val onPersistenceBlocked: (() -> Long)? = null,
     private val submissionMutex: Mutex = Mutex(),
+    private val diagnosticSink: ProtocolDiagnosticSink = {},
 ) {
     private var lifecycle = 0
     private var job = SupervisorJob()
@@ -82,6 +83,9 @@ internal class OpenCodeSession(
     private var deltaFlushImmediate = false
     private var deltaSleepWake: CompletableDeferred<Unit>? = null
     private val path get() = "/api/session/${record.threadId ?: error(tr("会话尚未建立", "Session is not created yet"))}"
+    private fun diagnostic(module: String, event: String, site: String, phase: String = "", trace: String = "", span: String = "", result: String = "", tool: String = "", decision: String = "", attempt: Int = 0) {
+        runCatching { diagnosticSink(ProtocolDiagnosticEvent(record.id, "opencode-http", module, event, site, phase = phase, trace = trace, span = span, result = result, tool = tool, decision = decision, attempt = attempt)) }
+    }
     private fun publish() { changed(view, models) }
     private fun clearLiveDeltas() {
         val job = deltaPublishJob
@@ -382,7 +386,7 @@ internal class OpenCodeSession(
         withContext(scope.coroutineContext) {
             try {
                 val target = runtime.connectOpenCode(record.environment); endpoint = target
-                val api = OpenCodeClient(target.url, target.authToken!!); client = api
+                val api = OpenCodeClient(target.url, target.authToken!!, record.id, diagnosticSink); client = api
                 ensureNativeSessionCreated(api)
                 bindBrowser(record.threadId!!)
                 var initialSubscribe = true
@@ -400,7 +404,7 @@ internal class OpenCodeSession(
                     if (lifecycle != attempt) throw CancellationException(tr("界面连接已取消", "UI connection cancelled"))
                     client?.close()
                     catalogInitialized = false
-                    return OpenCodeClient(target.url, target.authToken!!).also { endpoint = target; client = it }
+                    return OpenCodeClient(target.url, target.authToken!!, record.id, diagnosticSink).also { endpoint = target; client = it }
                 }
                 synchronizer = OpenCodeSync(scope, streamConnected = { client?.connected == true },
                     subscribe = { disconnected ->
@@ -455,12 +459,22 @@ internal class OpenCodeSession(
     private suspend fun loadAgents() {
         nativeAgents = client!!.call("/api/agent?location[directory]=" + encode(effectiveConnectCwd(record))).getJSONArray("data")
     }
+    private fun observeDiagnostic(type: String, data: JSONObject) {
+        val span = data.stringOrNull("callID") ?: data.stringOrNull("toolID") ?: data.stringOrNull("messageID") ?: data.optString("id")
+        when (type) {
+            "permission.asked" -> diagnostic("cli", "permission.requested", "permission.request", phase = "waiting", span = span, tool = diagnosticToolCategory(data.optString("tool")))
+            "session.tool.called" -> diagnostic("cli", "tool.started", "tool.call", phase = "begin", span = span, tool = diagnosticToolCategory(data.optString("name")))
+            "session.tool.success" -> diagnostic("cli", "tool.result", "tool.result", phase = "end", span = span, result = "ok", tool = diagnosticToolCategory(data.optString("name")))
+            "session.tool.error" -> diagnostic("cli", "tool.result", "tool.result", phase = "end", span = span, result = "failed", tool = diagnosticToolCategory(data.optString("name")))
+        }
+    }
     private fun invalidate(event: JSONObject) {
         val type = event.optString("type")
         if (type in listOf("model.updated", "provider.updated")) {
             synchronizer?.invalidate(models = true); return
         }
         val data = event.optJSONObject("data") ?: return
+        observeDiagnostic(type, data)
         val sessionId = data.optString("sessionID")
         val messageId = data.stringOrNull("assistantMessageID") ?: data.stringOrNull("messageID")
         val canOverlayDeltas = view.connected && !recovering
@@ -859,9 +873,11 @@ internal class OpenCodeSession(
                             busy = liveTurnActive,
                             send = {
                                 dispatched = true
+                                diagnostic("traces", "submit.sent", "sessions.action.send", phase = "sent", trace = id, attempt = 1)
                                 val response = liveClient.call(path + "/prompt", "POST", body)
                                 val result = response.getJSONObject("data")
                                 check(result.getString("id") == id) { tr("提交标识不匹配", "Submission ID mismatch") }
+                                diagnostic("traces", "submit.acked", "sessions.action.send", phase = "end", trace = id, result = "ok", attempt = 1)
                                 response
                             },
                         )
@@ -1036,8 +1052,10 @@ internal class OpenCodeSession(
                 else { check(choice in listOf("once", "always", "reject")); obj("decision" to choice) }
             answering.add(id); view = view.copy(requests = view.requests.map { it.copy(answering = it.id in answering) }); publish()
             val currentSync = synchronizer
+            diagnostic("cli", "permission.selected", "permission.select", phase = "selected", span = nativeId, decision = if (isForm) if (skip) "skip" else "answer" else choice)
             try {
                 client!!.call(path + (if (isForm) "/form/" else "/permission/") + encode(nativeId) + (if (skip) "" else "/reply"), if (skip) "DELETE" else "POST", body)
+                diagnostic("cli", "permission.written", "sessions.action.answer", phase = "end", span = nativeId, result = "ok", decision = if (isForm) if (skip) "skip" else "answer" else choice)
             } catch (e: CancellationException) {
                 answering.remove(id)
                 view = view.copy(requests = view.requests.map { it.copy(answering = it.id in answering) })

@@ -292,7 +292,6 @@ internal fun processEntryLabel(item: ConversationItem, cli: String): String = wh
     item.kind == "commandExecution" -> when (processCommandCategory(item)) {
         ProcessCategory.Read -> "read"
         ProcessCategory.Search -> "search"
-        ProcessCategory.Edit -> "edit"
         else -> processToolName(item)
     }
     item.toolName.isNotBlank() -> item.toolName

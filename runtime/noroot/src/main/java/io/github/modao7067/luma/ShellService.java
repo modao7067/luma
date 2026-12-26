@@ -7,6 +7,11 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.os.*;
 import com.termux.terminal.*;
+import io.github.modao7067.luma.diag.DiagConfig;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.DiagSanitizer;
+import io.github.modao7067.luma.diag.LumaDiagCore;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import android.os.PowerManager;
@@ -30,6 +35,9 @@ public final class ShellService extends Service {
     private static final int MAX_CLIPBOARD_CHARS=262_144;
     private PowerManager.WakeLock wakeLock;
     private boolean wakeLockEnabled;
+    private LumaDiagCore diag;
+    private final java.util.IdentityHashMap<TerminalSession,String> diagSessionKeys=new java.util.IdentityHashMap<>();
+    private int nextDiagSessionKey=1;
     private NativeBridge nativeBridge;
     private ConnectivityManager.NetworkCallback networkCallback;
     private boolean checkRequested;
@@ -57,6 +65,7 @@ public final class ShellService extends Service {
     public void selectSession(TerminalSession selected){
         windows.select(selected);
         session=selected;
+        syncAudioForeground();
     }
     public void closeDedicatedWindow(String windowId){
         if(windowId==null)return;
@@ -68,36 +77,74 @@ public final class ShellService extends Service {
     public void closeSession(TerminalSession closing){
         int index=sessions.indexOf(closing);
         if(index<0)return;
+        diagEmit("terminal","pty.detach", "phase","detach","reason","close","session",diagSessionKey(closing),"mode","noroot","site","pty.detach");
+        if(audioController!=null)audioController.closeSession(closing);
         windows.remove(closing);
         foregroundSessions.values().removeIf(active->active==closing);
         managedSessions.entrySet().removeIf(entry->{if(entry.getValue()!=closing)return false;managedRequests.remove(entry.getKey());return true;});
         session=windows.current();
+        syncAudioForeground();
         closing.finishIfRunning();
         closing.disposeEmulator();
     }
     public interface Listener {
         default void onEnvironmentReady(){}
         default void onTerminalError(String message){}
+        default void onOrientationRequest(TerminalSession session, int mode) {}
+        default void onRawTouchModeChanged(TerminalSession session, boolean active) {}
+        default void onHapticRequest(TerminalSession session, int durationMs, int strength, int preset) {}
+        default void onScaleRequest(TerminalSession session, int targetCols, int stepPixels) {}
+        default void onImmersiveRequest(TerminalSession session, boolean portraitImmersive) {}
         void onScreenChanged(TerminalSession session);
         void onColorsChanged(TerminalSession session);
         void onCursorChanged();
         void onSessionStateChanged(TerminalSession session);
     }
+    private TerminalSessionClient.AudioController audioController;
+    public boolean hasAudioController(){return audioController!=null;}
+    public void ensureAudioController(TerminalSessionClient.AudioController controller){
+        if(controller==null)return;
+        if(audioController==null){
+            audioController=controller;
+            syncAudioForeground();
+        }else if(audioController!=controller){
+            controller.shutdown();
+        }
+    }
+    private void syncAudioForeground(){
+        if(audioController==null)return;
+        TerminalSession active=null;
+        if(!listeners.isEmpty()){
+            for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
+                if(listeners.containsKey(entry.getKey()) && entry.getValue()!=null && sessions.contains(entry.getValue())){
+                    active=entry.getValue();
+                    if(active==session)break;
+                }
+            }
+        }
+        audioController.setForegroundSession(active);
+    }
     private final java.util.IdentityHashMap<Object,Listener> listeners=new java.util.IdentityHashMap<>();
     private final java.util.IdentityHashMap<Object,TerminalSession> foregroundSessions=new java.util.IdentityHashMap<>();
     public void registerListener(Object owner,Listener subscriber){
         listeners.put(java.util.Objects.requireNonNull(owner),java.util.Objects.requireNonNull(subscriber));
+        syncAudioForeground();
     }
     public void unregisterListener(Object owner){
         listeners.remove(owner);
         foregroundSessions.remove(owner);
+        syncAudioForeground();
     }
     public void setForegroundSession(Object owner,TerminalSession active){
         java.util.Objects.requireNonNull(owner);
         if(active==null)foregroundSessions.remove(owner);
         else foregroundSessions.put(owner,active);
+        syncAudioForeground();
     }
-    public void clearForegroundSession(Object owner){foregroundSessions.remove(owner);}
+    public void clearForegroundSession(Object owner){
+        foregroundSessions.remove(owner);
+        syncAudioForeground();
+    }
     boolean canCopyToClipboard(TerminalSession source){
         if(source==null || listeners.isEmpty() || !sessions.contains(source) || source!=session)return false;
         for(java.util.Map.Entry<Object,TerminalSession> entry:foregroundSessions.entrySet()){
@@ -107,6 +154,11 @@ public final class ShellService extends Service {
     }
     private java.util.List<Listener> listenerSnapshot(){return new ArrayList<>(listeners.values());}
     private final Listener listener=new Listener(){
+        public void onOrientationRequest(TerminalSession session,int mode){for(Listener subscriber:listenerSnapshot())subscriber.onOrientationRequest(session,mode);}
+        public void onRawTouchModeChanged(TerminalSession session,boolean active){for(Listener subscriber:listenerSnapshot())subscriber.onRawTouchModeChanged(session,active);}
+        public void onHapticRequest(TerminalSession session,int durationMs,int strength,int preset){for(Listener subscriber:listenerSnapshot())subscriber.onHapticRequest(session,durationMs,strength,preset);}
+        public void onScaleRequest(TerminalSession session,int targetCols,int stepPixels){for(Listener subscriber:listenerSnapshot())subscriber.onScaleRequest(session,targetCols,stepPixels);}
+        public void onImmersiveRequest(TerminalSession session,boolean portraitImmersive){for(Listener subscriber:listenerSnapshot())subscriber.onImmersiveRequest(session,portraitImmersive);}
         public void onScreenChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onScreenChanged(session);}
         public void onColorsChanged(TerminalSession session){for(Listener subscriber:listenerSnapshot())subscriber.onColorsChanged(session);}
         public void onCursorChanged(){for(Listener subscriber:listenerSnapshot())subscriber.onCursorChanged();}
@@ -117,8 +169,67 @@ public final class ShellService extends Service {
     public final class LocalBinder extends Binder { public ShellService get(){return ShellService.this;} }
     private final LocalBinder binder=new LocalBinder();
     private final Client client=new Client();
+    private static String diagBuildId(Context context,String versionName,int versionCode){
+        try{
+            Class<?> buildConfig=Class.forName("io.github.modao7067.luma.gui.BuildConfig",false,context.getClassLoader());
+            Object value=buildConfig.getField("DIAG_BUILD_ID").get(null);
+            if(value instanceof String && ((String)value).matches("[A-Za-z0-9._+-]{1,120}"))return (String)value;
+        }catch(Throwable ignored){}
+        String fallback=versionName+"-"+versionCode+"-nogit-unknown";
+        return fallback.matches("[A-Za-z0-9._+-]{1,120}")?fallback:"unknown";
+    }
+    private static LumaDiagCore initDiag(Context context){
+        Context app=context.getApplicationContext()!=null?context.getApplicationContext():context;
+        String versionName="unknown";
+        int versionCode=0;
+        try{
+            android.content.pm.PackageInfo info=app.getPackageManager().getPackageInfo(app.getPackageName(),0);
+            if(info.versionName!=null)versionName=info.versionName;
+            versionCode=info.versionCode;
+        }catch(Exception ignored){}
+        File external=app.getExternalFilesDir(null);
+        File logDir=external==null?null:new File(external,"log");
+        DiagConfig config=new DiagConfig.Builder()
+            .logDir(logDir)
+            .stagingDir(new File(app.getFilesDir(),"diag-staging"))
+            .stateDir(new File(app.getFilesDir(),"diag-state"))
+            .proc("main")
+            .buildId(diagBuildId(app,versionName,versionCode))
+            .versionName(versionName)
+            .versionCode(versionCode)
+            .versionInfo("defaultEnvironment","noroot")
+            .build();
+        return LumaDiagCore.initialize(config);
+    }
+    private static void diagEmit(String module,String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit(module,event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String module,String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent(module,event,DiagFields.of(fields));
+    }
+    private synchronized String diagSessionKey(TerminalSession session){
+        if(session==null)return null;
+        String key=diagSessionKeys.get(session);
+        if(key==null){
+            key="term-"+nextDiagSessionKey++;
+            if(diagSessionKeys.size()>=256){
+                java.util.Iterator<TerminalSession> it=diagSessionKeys.keySet().iterator();
+                if(it.hasNext()){it.next();it.remove();}
+            }
+            diagSessionKeys.put(session,key);
+        }
+        return key;
+    }
+    private synchronized void inheritDiagSessionKey(TerminalSession from,TerminalSession to){
+        if(from==null||to==null)return;
+        String key=diagSessionKeys.get(from);
+        if(key!=null)diagSessionKeys.put(to,key);
+    }
     @Override public void onCreate(){
         super.onCreate();
+        diag=initDiag(this);
         TerminalTheme.initialize();
         if (!io.github.modao7067.luma.ghostty.GhosttyNative.configureFrameDirectory(getCacheDir()))
             android.util.Log.w("LumaFrames","Scoped file handoff unavailable; inline graphics remain enabled");
@@ -137,10 +248,13 @@ public final class ShellService extends Service {
         preparationError=null;
         preparation=LumaLang.tr("准备 Debian 环境…","Preparing Debian environment…");
         installer=new Thread(()->{
+            diagEmit("runtime","environment.prepare", "phase","begin","mode","noroot","site","runtime.install");
             try {
                 EnvironmentInstaller.install(this,message->preparation=message);
                 if(!Thread.currentThread().isInterrupted())initializeRuntime();
+                diagEmit("runtime","environment.prepare", "phase","complete","result","ok","mode","noroot","site","runtime.install");
             } catch(Exception e){
+                diagUrgent("runtime","environment.prepare", "phase","failed","result","error","errorType",DiagSanitizer.errorType(e),"mode","noroot","site","runtime.install");
                 android.util.Log.e("Luma","Environment initialization failed",e);
                 preparationError=e.getMessage()==null?e.toString():e.getMessage();
                 main.post(()->{if(!destroyed){listener.onTerminalError(LumaLang.tr("环境准备失败：","Environment setup failed: ")+preparationError);releaseWakeLock();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}});
@@ -199,6 +313,7 @@ public final class ShellService extends Service {
             nativeBridge=new NativeBridge(this);environmentReady=true;
             registerNetworkCallback();
         }
+        diagEmit("runtime","environment.ready", "phase","ready","result","ok","mode","noroot","site","runtime.install");
         main.post(()->{if(!destroyed){listener.onEnvironmentReady();if(checkRequested)nativeBridge.checkToFile();}});
     }
     public void createSession(){
@@ -237,6 +352,7 @@ public final class ShellService extends Service {
         TerminalSession created=new TerminalSession(args[0],getFilesDir().getAbsolutePath(),args,LinuxEnvironment.environment(this),10000,client,
             pid->{if(pid>0)android.system.Os.kill(pid,android.system.OsConstants.SIGQUIT);},TerminalEngines.factory());
         created.mSessionName=request.title;
+        diagEmit("terminal","pty.create", "phase","created","result","ok","session",diagSessionKey(created),"mode","noroot","protocol","pty","site","pty.create");
         return created;
     }
     public void reconnectSession(){
@@ -246,19 +362,26 @@ public final class ShellService extends Service {
         if(destroyed || target==null || target.isRunning())return target;
         int index=sessions.indexOf(target);
         if(index<0)return target;
+        String reconnectKey=diagSessionKey(target);
+        diagEmit("terminal","pty.reconnect", "phase","reconnect","session",reconnectKey,"mode","noroot","site","pty.attach");
         String managedId=null;
         for(java.util.Map.Entry<String,TerminalSession> entry:managedSessions.entrySet())if(entry.getValue()==target){managedId=entry.getKey();break;}
         ManagedTerminalRequest request=managedId==null?null:managedRequests.get(managedId);
         TerminalSession replacement=request==null?newSession(target.mSessionName):newManagedSession(request);
         if(managedId!=null)managedSessions.put(managedId,replacement);
+        if(audioController!=null)audioController.closeSession(target);
         target.disposeEmulator();
         windows.replace(target,replacement);
+        inheritDiagSessionKey(target,replacement);
+        diagEmit("terminal","pty.reconnected", "phase","reconnected","result","ok","session",reconnectKey,"mode","noroot","protocol","pty","site","pty.attach");
         session=windows.current();
+        syncAudioForeground();
         return replacement;
     }
     private TerminalSession newSession(String name){
         TerminalSession created=LinuxEnvironment.session(this,client,TerminalEngines.factory());
         created.mSessionName=name;
+        diagEmit("terminal","pty.create", "phase","created","result","ok","session",diagSessionKey(created),"mode","noroot","protocol","pty","site","pty.create");
         return created;
     }
     @Override public IBinder onBind(Intent intent){return binder;}
@@ -321,6 +444,7 @@ public final class ShellService extends Service {
             bridge=nativeBridge;
             closing=new ArrayList<>(sessions);
         }
+        if(audioController!=null){audioController.shutdown();audioController=null;}
         for(TerminalSession window:closing)window.disposeEmulator();
         unregisterNetworkCallback();
         if(installer!=null)installer.interrupt();
@@ -376,8 +500,19 @@ public final class ShellService extends Service {
         public void onInputBufferFull(TerminalSession s,int rejectedBytes){if(listener!=null)listener.onTerminalError(LumaLang.tr("终端输入缓冲区已满，本次输入未写入","Terminal input buffer is full; input was not written"));}
         public void onTextChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onScreenChanged(s);}
         public void onTitleChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
+        public void onOrientationRequest(TerminalSession s,int mode){if(listener!=null&&sessions.contains(s))listener.onOrientationRequest(s,mode);}
+        public void onRawTouchModeChanged(TerminalSession s,boolean active){if(listener!=null&&sessions.contains(s))listener.onRawTouchModeChanged(s,active);}
+        public void onHapticRequest(TerminalSession s,int durationMs,int strength,int preset){if(listener!=null&&sessions.contains(s))listener.onHapticRequest(s,durationMs,strength,preset);}
+        public void onScaleRequest(TerminalSession s,int targetCols,int stepPixels){if(listener!=null&&sessions.contains(s))listener.onScaleRequest(s,targetCols,stepPixels);}
+        public void onImmersiveRequest(TerminalSession s,boolean portraitImmersive){if(listener!=null&&sessions.contains(s))listener.onImmersiveRequest(s,portraitImmersive);}
+        public void onAudioPacket(TerminalSession s,byte[] packet){if(audioController!=null&&s!=null&&packet!=null&&sessions.contains(s))audioController.handlePacket(s,packet);}
         public void onCommandStateChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
-        public void onSessionFinished(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);}
+        public void onSessionFinished(TerminalSession s){
+            if(s!=null && !s.isRunning() && audioController!=null)audioController.closeSession(s);
+            int exitCode=s!=null&&!s.isRunning()?s.getExitStatus():-1;
+            diagUrgent("terminal","pty.exit", "phase","exit","result","exited","exitCode",exitCode,"session",diagSessionKey(s),"mode","noroot","protocol","pty","site","pty.exit");
+            if(listener!=null && sessions.contains(s))listener.onSessionStateChanged(s);
+        }
         public void onColorsChanged(TerminalSession s){if(listener!=null && sessions.contains(s))listener.onColorsChanged(s);}
         public void onTerminalCursorStateChange(boolean b){if(listener!=null)listener.onCursorChanged();}
         public void setTerminalShellPid(TerminalSession s,int pid){android.util.Log.i("Luma","PTY shell pid="+pid);}

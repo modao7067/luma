@@ -27,6 +27,7 @@ from .antigravity_native_transport import (
     gateway_for,
 )
 from .base import Session, item, parse_ts_ms
+from .diagnostics import error_type as diag_error_type
 from .i18n import lang_code, tr
 from .metrics import (
     _estimated_cost_rows,
@@ -437,12 +438,16 @@ def _extract_proto_known_id(raw_b64, known_ids):
 class AntigravityNativeSession(AgyChildTailMixin, Session):
     input_evidence_protocol = 1
     correlated_delivery = True
-    busy_default_steer = False
+    busy_default_steer = True
     check_peer_background_children = False
+    diag_site = "antigravity_native"
 
     def __init__(self, config, save):
         super().__init__(config, save)
         self.gateway = None
+        self._diag_process_started = False
+        self._diag_process_exited = False
+        self._diag_step_tool_state = {}
         self._trajectory_id = ""
         self._steps = {}
         self._step_usages = {}
@@ -476,6 +481,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self._redelivered_pending_ids = set()
         self._pending_drain_active = False
         self._subagent_registered_at = {}
+        self._subagent_revived_at = {}
         self._subagent_live_status = {}
         self._step_row_ids = {}
         self._step_subagent_ids = {}
@@ -493,6 +499,66 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self.tail_stop = threading.Event()
         self.tail_wake = threading.Event()
         self.tail_thread = None
+
+    def _record_rpc_write(self, started, result, error=None, submission=None):
+        fields = {
+            "phase": "written",
+            "result": result,
+            "durationMs": max(0, int((time.monotonic() - started) * 1000)),
+            "site": self._diag_site_name("rpc"),
+        }
+        if submission:
+            fields["submission"] = submission
+        if error is not None:
+            fields["errorType"] = diag_error_type(error)
+        self.diag_record("rpc.write", **fields)
+
+    def _record_process_exit(self, result="unknown", error=None, exit_code=None):
+        if not getattr(self, "_diag_process_started", False) or getattr(self, "_diag_process_exited", False):
+            return
+        self._diag_process_exited = True
+        fields = {"phase": "stop", "result": result, "site": self._diag_site_name("gateway")}
+        if error is not None:
+            fields["errorType"] = diag_error_type(error)
+        if exit_code is not None:
+            fields["exitCode"] = exit_code
+        self.diag_record("process.exit", **fields)
+
+    def _diag_tool_event_locked(self, idx, tool_name, status, call_id, completed_row=None, submission=None):
+        if self._hydrating_history:
+            return
+        state = self._diag_step_tool_state.get(idx)
+        if not isinstance(state, dict):
+            state = {"call": call_id or f"step-{idx}", "name": tool_name, "started": False, "finished": False}
+            self._diag_step_tool_state[idx] = state
+            if len(self._diag_step_tool_state) > 2048:
+                self._diag_step_tool_state.pop(next(iter(self._diag_step_tool_state)), None)
+        else:
+            if call_id:
+                state["call"] = call_id
+            if tool_name:
+                state["name"] = tool_name
+        ident = state.get("call") or f"step-{idx}"
+        label = state.get("name") or tool_name or ""
+        site = self._diag_site_name("cli")
+        if not state.get("started") and status in ("running", "pending", "in_progress", "waiting", "completed", "failed", "cancelled", "ok"):
+            state["started"] = True
+            self.diag_record("tool.started", tool=label, tool_call=ident, phase="tool", result="running",
+                             site=site, submission=submission)
+        if status in ("completed", "failed", "cancelled", "ok") and not state.get("finished"):
+            state["finished"] = True
+            result_label = {"completed": "ok", "failed": "failed", "cancelled": "cancelled"}.get(status, "ok")
+            fields = {"tool": label, "phase": "tool", "result": result_label, "site": site}
+            if submission:
+                fields["submission"] = submission
+            if ident:
+                fields["tool_call"] = ident
+            if completed_row:
+                started_ms = completed_row.get("timestampMs")
+                ended_ms = completed_row.get("completedAtMs")
+                if isinstance(started_ms, int) and isinstance(ended_ms, int) and ended_ms >= started_ms:
+                    fields["durationMs"] = ended_ms - started_ms
+            self.diag_record("tool.result", **fields)
 
     def release_mode(self):
         return True
@@ -584,7 +650,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             return False
         if self.data.get("requests"):
             return False
-        if self._in_flight_user_messages or self._has_user_pending_agent_messages_locked():
+        if self._pending_drain_active or self._uncertain_redelivery_ids or self._pending_drain_failed:
             return False
         txt = (payload.get("text") or "").strip()
         if txt.startswith("/"):
@@ -600,11 +666,26 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
 
     def exited(self, error):
         self._stop_subagent_poller()
+        self._record_process_exit(result="failed", error=error)
         super().exited(error)
 
     def finish_observer_close(self):
         self._stop_subagent_poller()
         super().finish_observer_close()
+        self._record_process_exit()
+
+    def destroy_resources(self):
+        super().destroy_resources()
+        self._record_process_exit()
+
+    def has_background_work_locked(self):
+        if not self.data.get("connected"):
+            return False
+        if self._has_non_daemon_bg_locked() or self._has_active_subagent_locked():
+            return True
+        if self._last_stream_running is not None and not self._fully_idle:
+            return True
+        return False
 
     def fast_release_blocker(self):
         with self.lock:
@@ -628,6 +709,25 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
     def _has_active_subagent_locked(self):
         return bool(self._active_subagent_ids_locked())
 
+    def _has_live_swarm_worker_locked(self):
+        _, worker_set, _, _, _ = self._swarm_state()
+        for cid, agent in self.subagents.items():
+            if agent.get("nativeStatus") == "swarm:killed" or agent.get("status") in ("closed", "cancelled"):
+                continue
+            if cid in worker_set or str(agent.get("nativeStatus") or "").startswith("swarm:") or self._is_swarm_subagent(cid, agent):
+                return True
+        return False
+
+    def _needs_subagent_slow_poll_locked(self):
+        if not self.subagents:
+            return False
+        if self._has_live_swarm_worker_locked():
+            return True
+        return not self._fully_idle and any(
+            agent.get("nativeStatus") != "swarm:killed" and agent.get("status") not in ("closed", "cancelled")
+            for agent in self.subagents.values()
+        )
+
     def _ensure_subagent_poller(self, force=False, wake=False):
         with self.lock:
             if self.close_pending or self.released or self.tail_stop.is_set():
@@ -645,7 +745,113 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             )
             self.tail_thread.start()
 
-    def _poll_subagents_once(self, force=False):
+    def _apply_subagent_summary_locked(self, cid, summary, worker_set=None, now=None):
+        agent = self.subagents.get(cid)
+        if agent is None or agent.get("nativeStatus") == "swarm:killed":
+            return None
+        if now is None:
+            now = time.monotonic()
+        is_swarm = (
+            (worker_set is not None and cid in worker_set)
+            or str(agent.get("nativeStatus") or "").startswith("swarm:")
+            or self._is_swarm_subagent(cid, agent)
+        )
+        if not isinstance(summary, dict):
+            if agent.get("status") in ("running", "in_progress", "pending"):
+                reg_at = self._subagent_registered_at.get(cid, 0.0)
+                rev_entry = self._subagent_revived_at.get(cid)
+                rev_active = rev_entry is not None and (now - rev_entry[0]) < 5.0
+                if (reg_at > 0.0 and (now - reg_at) < 5.0) or rev_active:
+                    return "running"
+                self._subagent_revived_at.pop(cid, None)
+                self.subagent(
+                    cid,
+                    status="succeeded",
+                    nativeStatus="swarm:waiting" if is_swarm else "CASCADE_RUN_STATUS_IDLE",
+                )
+                return "succeeded"
+            return agent.get("status")
+        raw_status = str(summary.get("status") or "")
+        step_count = int(summary.get("stepCount") or 0)
+        killed = bool(summary.get("killed"))
+        term_reason = str(summary.get("latestExecutorTerminationReason") or "")
+        waiting = bool(summary.get("waitingSteps"))
+        not_fully_idle = bool(summary.get("notFullyIdle"))
+        has_running_sub = bool(summary.get("hasRunningSubagents"))
+        bg_count = int(summary.get("backgroundTaskCount") or 0)
+        active_summary = (
+            raw_status in _RUNNING_RUN_STATUSES
+            or waiting
+            or not_fully_idle
+            or has_running_sub
+            or bg_count > 0
+        )
+        self._subagent_live_status[cid] = (raw_status, term_reason, killed, active_summary)
+        rev_entry = self._subagent_revived_at.get(cid)
+        if rev_entry is not None and (
+            active_summary
+            or killed
+            or term_reason in _SUBAGENT_CANCELED_REASONS
+            or term_reason in _SUBAGENT_FAILED_REASONS
+            or step_count > rev_entry[1]
+            or (now - rev_entry[0]) >= 5.0
+        ):
+            self._subagent_revived_at.pop(cid, None)
+            rev_entry = None
+        if is_swarm:
+            if killed or term_reason in _SUBAGENT_CANCELED_REASONS:
+                child_status = "closed"
+                native_st = "swarm:killed"
+            elif active_summary:
+                child_status = "running"
+                native_st = "swarm:working"
+            elif term_reason in _SUBAGENT_FAILED_REASONS:
+                child_status = "failed"
+                native_st = term_reason
+            elif raw_status == "CASCADE_RUN_STATUS_IDLE":
+                reg_at = self._subagent_registered_at.get(cid, 0.0)
+                if (step_count == 0 and not term_reason and reg_at > 0.0 and (now - reg_at) < 5.0) or rev_entry is not None:
+                    child_status = "running"
+                    native_st = "swarm:working"
+                else:
+                    child_status = "succeeded"
+                    native_st = "swarm:waiting"
+            else:
+                existing_st = agent.get("status")
+                child_status = existing_st if existing_st not in (None, "", "unknown") else "running"
+                native_st = str(agent.get("nativeStatus") or "swarm:working")
+        else:
+            if killed or term_reason in _SUBAGENT_CANCELED_REASONS:
+                child_status = "cancelled"
+            elif active_summary:
+                child_status = "running"
+            elif term_reason in _SUBAGENT_FAILED_REASONS:
+                child_status = "failed"
+            elif raw_status == "CASCADE_RUN_STATUS_IDLE":
+                reg_at = self._subagent_registered_at.get(cid, 0.0)
+                if (step_count == 0 and not term_reason and reg_at > 0.0 and (now - reg_at) < 5.0) or rev_entry is not None:
+                    child_status = "running"
+                else:
+                    child_status = "succeeded"
+            else:
+                existing_st = agent.get("status")
+                child_status = existing_st if existing_st not in (None, "", "unknown") else "running"
+            native_st = (
+                term_reason
+                if child_status in ("failed", "cancelled") and term_reason
+                else (raw_status or ("killed" if killed else "CASCADE_RUN_STATUS_IDLE"))
+            )
+        prev_count = int(agent.get("messageCount") or 0)
+        updates = {
+            "status": child_status,
+            "nativeStatus": native_st,
+        }
+        if step_count > prev_count:
+            updates["messageCount"] = step_count
+        self.subagent(cid, **updates)
+        return child_status
+
+    def _poll_subagents_once(self, force=False, min_interval=0.35):
         if self.gateway is None or self.gateway.api is None:
             return False
         _, worker_set, _, _, _ = self._swarm_state()
@@ -658,7 +864,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             ]
         if not tracked:
             return False
-        summaries = self.gateway.get_trajectory_summaries(min_interval=0.35, force=force, timeout=5.0)
+        summaries = self.gateway.get_trajectory_summaries(min_interval=min_interval, force=force, timeout=5.0)
         if not isinstance(summaries, dict):
             return True
         now = time.monotonic()
@@ -668,82 +874,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             if self.close_pending or self.released:
                 return False
             for cid in tracked:
-                agent = self.subagents.get(cid)
-                if agent is None or agent.get("nativeStatus") == "swarm:killed":
-                    continue
-                is_swarm = cid in worker_set or str(agent.get("nativeStatus") or "").startswith("swarm:")
-                summary = summaries.get(cid)
-                if not isinstance(summary, dict):
-                    if agent.get("status") in ("running", "in_progress", "pending"):
-                        reg_at = self._subagent_registered_at.get(cid, 0.0)
-                        if reg_at > 0.0 and (now - reg_at) < 5.0:
-                            any_active = True
-                        else:
-                            self.subagent(
-                                cid,
-                                status="succeeded",
-                                nativeStatus="swarm:waiting" if is_swarm else "CASCADE_RUN_STATUS_IDLE",
-                            )
-                    continue
-                raw_status = str(summary.get("status") or "")
-                step_count = int(summary.get("stepCount") or 0)
-                killed = bool(summary.get("killed"))
-                term_reason = str(summary.get("latestExecutorTerminationReason") or "")
-                waiting = bool(summary.get("waitingSteps"))
-                self._subagent_live_status[cid] = (raw_status, term_reason, killed)
-                if is_swarm:
-                    if killed or term_reason in _SUBAGENT_CANCELED_REASONS:
-                        child_status = "closed"
-                        native_st = "swarm:killed"
-                    elif raw_status in _RUNNING_RUN_STATUSES or waiting:
-                        child_status = "running"
-                        native_st = "swarm:working"
-                    elif term_reason in _SUBAGENT_FAILED_REASONS:
-                        child_status = "failed"
-                        native_st = term_reason
-                    elif raw_status == "CASCADE_RUN_STATUS_IDLE":
-                        reg_at = self._subagent_registered_at.get(cid, 0.0)
-                        if step_count == 0 and not term_reason and reg_at > 0.0 and (now - reg_at) < 5.0:
-                            child_status = "running"
-                            native_st = "swarm:working"
-                        else:
-                            child_status = "succeeded"
-                            native_st = "swarm:waiting"
-                    else:
-                        existing_st = agent.get("status")
-                        child_status = existing_st if existing_st not in (None, "", "unknown") else "running"
-                        native_st = str(agent.get("nativeStatus") or "swarm:working")
-                else:
-                    if killed or term_reason in _SUBAGENT_CANCELED_REASONS:
-                        child_status = "cancelled"
-                    elif raw_status in _RUNNING_RUN_STATUSES or waiting:
-                        child_status = "running"
-                    elif term_reason in _SUBAGENT_FAILED_REASONS:
-                        child_status = "failed"
-                    elif raw_status == "CASCADE_RUN_STATUS_IDLE":
-                        reg_at = self._subagent_registered_at.get(cid, 0.0)
-                        if step_count == 0 and not term_reason and reg_at > 0.0 and (now - reg_at) < 5.0:
-                            child_status = "running"
-                        else:
-                            child_status = "succeeded"
-                    else:
-                        existing_st = agent.get("status")
-                        child_status = existing_st if existing_st not in (None, "", "unknown") else "running"
-                    native_st = (
-                        term_reason
-                        if child_status in ("failed", "cancelled") and term_reason
-                        else (raw_status or ("killed" if killed else "CASCADE_RUN_STATUS_IDLE"))
-                    )
+                child_status = self._apply_subagent_summary_locked(cid, summaries.get(cid), worker_set=worker_set, now=now)
                 if child_status in ("running", "in_progress", "pending"):
                     any_active = True
-                prev_count = int(agent.get("messageCount") or 0)
-                updates = {
-                    "status": child_status,
-                    "nativeStatus": native_st,
-                }
-                if step_count > prev_count:
-                    updates["messageCount"] = step_count
-                self.subagent(cid, **updates)
         return any_active
 
     def _apply_bg_log_targets(self, targets):
@@ -788,19 +921,23 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 if self.close_pending or self.released:
                     return
                 peer_closed = self.peer is not None and self.peer.closed
+                fast_mode = self._has_active_subagent_locked() or self._has_tailable_bg_locked()
             if peer_closed:
                 return
             force = self._subagent_force_poll.is_set()
             self._subagent_force_poll.clear()
             elapsed = time.monotonic() - self._last_subagent_poll
-            min_gap = 0.05 if force else 0.35
+            min_gap = 0.05 if force else (0.35 if fast_mode else 1.5)
             if elapsed < min_gap:
                 self.tail_wake.wait(timeout=min_gap - elapsed)
                 self.tail_wake.clear()
                 continue
-            subs_active = self._poll_subagents_once(force=force)
+            subs_active = self._poll_subagents_once(force=force, min_interval=0.35 if fast_mode else 1.2)
             bg_active = self._tail_background_logs_once()
-            self.tail_wake.wait(timeout=0.35 if (subs_active or bg_active) else None)
+            with self.lock:
+                slow_poll = not (subs_active or bg_active) and self._needs_subagent_slow_poll_locked()
+            wait_timeout = 0.35 if (subs_active or bg_active) else (1.5 if slow_poll else None)
+            self.tail_wake.wait(timeout=wait_timeout)
             self.tail_wake.clear()
 
     def register_swarm_child(self, child_id, ident, turn, worker, params=None, siblings=None, step_index=None):
@@ -830,9 +967,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 fields["status"] = "running"
             self._subagent_registered_at.setdefault(child_id, time.monotonic() if self.data.get("historyReady") else 0.0)
             self.subagent(child_id, **fields)
-            start_poll = (
-                not self._hydrating_history
-                and self.subagents.get(child_id, {}).get("status") in ("running", "in_progress", "pending")
+            start_poll = not self._hydrating_history and (
+                self.subagents.get(child_id, {}).get("status") in ("running", "in_progress", "pending")
+                or self._needs_subagent_slow_poll_locked()
             )
         if start_poll:
             self._ensure_subagent_poller(force=True)
@@ -915,14 +1052,14 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             return False
         src_meta = pm.get("sourceMetadata")
         if isinstance(src_meta, dict) and src_meta:
-            if src_meta.get("tool") or src_meta.get("subagent"):
+            if any(src_meta.get(k) for k in ("tool", "subagent", "task", "swarm", "backgroundTask", "system")):
                 return False
             src_cid = str(src_meta.get("conversationId") or "").strip()
             native_id = str(self.config.get("nativeId") or "").strip()
             if src_cid and native_id and src_cid != native_id:
                 return False
         raw_txt = str(pm.get("text") or pm.get("content") or "").lstrip()
-        if raw_txt.startswith(("[Message]", "<SYSTEM_MESSAGE>", 'Task id "')):
+        if raw_txt.startswith(("[Message]", "<SYSTEM_MESSAGE>", 'Task id "', "[swarm]", 'Cron schedule "')):
             return False
         return True
 
@@ -1034,7 +1171,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             if (
                 self.close_pending
                 or self.released
-                or not self._pending_stop_drain_armed
+                or not (self._pending_stop_drain_armed or self._fully_idle)
                 or not self.data.get("connected")
                 or self.data.get("running")
                 or self.pending_requests
@@ -1074,7 +1211,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 else:
                     self.diagnostic("pending-drain-delete", exc)
                     with self.lock:
-                        if self._pending_drain_attempts.get(pm_id, 0) < 2 and not self.data.get("running") and self._pending_stop_drain_armed:
+                        if self._pending_drain_attempts.get(pm_id, 0) < 2 and not self.data.get("running") and (self._pending_stop_drain_armed or self._fully_idle):
                             self._pending_drain_active = False
                             self._schedule_pending_drain_locked(0.5)
                             return
@@ -1088,7 +1225,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             except Exception as exc:
                 self.diagnostic("pending-drain-delete", exc)
                 with self.lock:
-                    if self._pending_drain_attempts.get(pm_id, 0) < 2 and not self.data.get("running") and self._pending_stop_drain_armed:
+                    if self._pending_drain_attempts.get(pm_id, 0) < 2 and not self.data.get("running") and (self._pending_stop_drain_armed or self._fully_idle):
                         self._pending_drain_active = False
                         self._schedule_pending_drain_locked(0.5)
                         return
@@ -1125,9 +1262,11 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     self._pending_agent_messages.pop(idx_m, None)
                     self._rebuild_queue_locked()
 
+            drain_rpc_started = time.monotonic()
             try:
                 self.gateway.api.unary("SendUserCascadeMessage", req_body, timeout=30)
             except Exception as exc:
+                self._record_rpc_write(drain_rpc_started, "failed", exc, submission=client_id)
                 self.diagnostic("pending-drain-resend", exc)
                 with self.lock:
                     self._pending_stop_drain_armed = False
@@ -1151,6 +1290,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                         self.update(error=self._pending_drain_error)
                 return
 
+            self._record_rpc_write(drain_rpc_started, "ok", submission=client_id)
             with self.lock:
                 self._pending_stop_drain_armed = False
                 if self._pending_drain_error and self.data.get("error") == self._pending_drain_error:
@@ -1279,6 +1419,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             raise Rejected(tr("原生协议身份不匹配", "Native protocol identity mismatch"))
         if self.config.get("creationUnknown") and not self.config.get("nativeId"):
             raise Rejected(tr("上次原生创建结果未知；请从 CLI 会话列表取得原 ID 后接入，不能自动再建", "Previous native session creation result is unknown; attach using the original ID instead of recreating"))
+        self._diag_process_started = False
+        self._diag_process_exited = False
 
         self.gateway = gateway_for(self)
         try:
@@ -1374,6 +1516,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     self.peer.first_error
                     or ConnectionError(tr("Antigravity 原生状态流建立失败", "Failed to establish Antigravity native state stream"))
                 )
+            self._diag_process_started = True
+            self.diag_record("process.start", phase="start", result="ok", site=self._diag_site_name("gateway"))
             if expected_steps > 200:
                 with self.lock:
                     loaded_count = len(self._steps)
@@ -1399,7 +1543,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     "diff": False,
                 },
             )
-            if self._has_active_subagent_locked() or self._has_tailable_bg_locked():
+            if self._has_active_subagent_locked() or self._has_tailable_bg_locked() or self._needs_subagent_slow_poll_locked():
                 self._ensure_subagent_poller(force=True)
         except Exception:
             if self.peer is not None:
@@ -1475,6 +1619,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         self.set_task_plan(latest_plan)
 
     def _on_state_update(self, upd):
+        if not self.close_pending and not self.released:
+            self.diag_record("cli.event", phase="received", result="ok", site=self._diag_site_name("cli"))
         bg_to_tail = []
         start_poller = False
         force_poller = False
@@ -1669,6 +1815,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 exec_status = str(upd.get("executableStatus") or "")
                 loop_status = str(upd.get("executorLoopStatus") or "")
                 prev_running = bool(self.data.get("running"))
+                prev_fully_idle = bool(self._fully_idle)
                 has_non_daemon_bg = self._has_non_daemon_bg_locked()
                 if has_status_snapshot:
                     running = (
@@ -1684,6 +1831,13 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                         self._fully_idle = False
                 self._last_stream_running = running
                 active_bg_row_ids = self._active_bg_row_ids_locked()
+                if prev_fully_idle != self._fully_idle:
+                    self.touch()
+                    self.seq += 1
+                    emit_watch = True
+                if prev_fully_idle and not self._fully_idle and self.subagents:
+                    start_poller = True
+                    force_poller = True
                 if not running and self._fully_idle:
                     self._settle_incomplete_except_locked("completed", active_bg_row_ids)
                     if self._has_active_subagent_locked():
@@ -1707,6 +1861,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     self._cancel_pending_drain_locked()
                 elif self._pending_stop_drain_armed and not self.pending_requests and self._has_local_steered_pending_locked():
                     self._schedule_pending_drain_locked(0.2, shorten=True)
+                elif self._fully_idle and not self.pending_requests and self._has_local_steered_pending_locked():
+                    self._schedule_pending_drain_locked(1.0)
                 else:
                     self._cancel_pending_drain_locked()
                     if not self._has_local_steered_pending_locked() and not self._in_flight_user_messages:
@@ -1715,7 +1871,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 if cur_active_subs - prev_active_subs:
                     start_poller = True
                     force_poller = True
-                elif (cur_active_subs or self._has_tailable_bg_locked()) and (self.tail_thread is None or not self.tail_thread.is_alive()):
+                elif (cur_active_subs or self._has_tailable_bg_locked() or self._needs_subagent_slow_poll_locked()) and (self.tail_thread is None or not self.tail_thread.is_alive()):
                     start_poller = True
                 self.update(running=running)
                 if rows_deleted:
@@ -1761,6 +1917,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             self._subagent_msg_rev.pop(cid, None)
             self._subagent_cache.pop(cid, None)
             self._subagent_registered_at.pop(cid, None)
+            self._subagent_revived_at.pop(cid, None)
             self._subagent_live_status.pop(cid, None)
         return removed
 
@@ -1928,7 +2085,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         if stype in ("CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_CHECKPOINT", "CORTEX_STEP_TYPE_DUMMY", "CORTEX_STEP_TYPE_CONVERSATION_HISTORY", "CORTEX_STEP_TYPE_KNOWLEDGE_ARTIFACTS"):
             return
 
-        tool_name, args, _ = _parse_tool_call_args(step)
+        tool_name, args, tool_call_id = _parse_tool_call_args(step)
         if not tool_name:
             tool_name = stype.replace("CORTEX_STEP_TYPE_", "").lower()
         plan_kind = _plan_tool_kind(tool_name)
@@ -2032,7 +2189,17 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         if not is_child and tool_name == "swarm" and status in ("completed", "succeeded"):
             self.note_swarm_tool(rid, turn_id, args, outcome, allow_live=True, step_index=idx)
         elif not is_child and tool_name == "post_message" and status in ("completed", "succeeded"):
-            self.note_post_message(args, outcome, allow_revive=True)
+            if self.note_post_message(args, outcome, allow_revive=not self._hydrating_history) and not self._hydrating_history:
+                now_rev = time.monotonic()
+                for cid, agent in self.subagents.items():
+                    if agent.get("nativeStatus") == "revived":
+                        self._subagent_revived_at[cid] = (now_rev, int(agent.get("messageCount") or 0))
+        elif not is_child and tool_name == "send_message" and status in ("completed", "succeeded") and not self._hydrating_history:
+            recipient = str(args.get("Recipient") or "").strip()
+            target_sa = self.subagents.get(recipient) if recipient else None
+            if target_sa is not None and target_sa.get("status") not in ("closed", "cancelled") and target_sa.get("nativeStatus") != "swarm:killed":
+                self._subagent_revived_at[recipient] = (time.monotonic(), int(target_sa.get("messageCount") or 0))
+                self.subagent(recipient, status="running", nativeStatus="revived")
 
         existing = (out_rows or self.rows).get(rid, {})
         existing_outcome = existing.get("outcome") or ""
@@ -2069,6 +2236,8 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             completedAtMs=end_ms,
         )
         emit(row_obj)
+        if out_rows is None and not is_child:
+            self._diag_tool_event_locked(idx, tool_name, status, tool_call_id or rid, row_obj, submission=turn_id or None)
 
     @staticmethod
     def _extract_step_outcome(stype, step):
@@ -2260,6 +2429,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
         for idx, step in sorted(self._steps.items()):
             if step.get("status") != "CORTEX_STEP_STATUS_WAITING":
                 continue
+            turn_submission = self._turn_id_for_step_locked(idx) or None
             stype = str(step.get("type") or "")
             tool_name, args, _ = _parse_tool_call_args(step)
             req_inter = step.get("requestedInteraction") if isinstance(step.get("requestedInteraction"), dict) else {}
@@ -2337,6 +2507,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     {"id": "cancel", "label": tr("取消", "Cancel")},
                 ]
                 self.request(req_id, raw_meta, "Answer", "", choices, questions=questions, submit_choice="submit", skip_choice="cancel")
+                self.diag_record("permission.requested", tool="AskUserQuestion", request=req_id,
+                                 submission=turn_submission, phase="requested", result="pending",
+                                 site=self._diag_site_name("cli"))
             else:
                 desc = self._build_approval_descriptor(idx, step, stype, tool_name, args, req_inter)
                 req_id = desc["reqId"]
@@ -2357,6 +2530,9 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     "validChoices": desc["validChoices"],
                 }
                 self.request(req_id, raw_meta, desc["title"], desc["body"], desc["choices"])
+                self.diag_record("permission.requested", tool=tool_name, request=req_id,
+                                 submission=turn_submission, phase="requested", result="pending",
+                                 site=self._diag_site_name("cli"))
         for existing_id in list(self.pending_requests):
             if existing_id.startswith("step-") and existing_id not in active_req_ids:
                 self.answered(existing_id)
@@ -2483,15 +2659,21 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 }
                 while len(self._submitted_payloads) > 32:
                     self._submitted_payloads.pop(next(iter(self._submitted_payloads)))
+        prompt_rpc_started = time.monotonic()
         try:
             self.gateway.api.unary("SendUserCascadeMessage", req_body, timeout=30)
         except AgyNativeError as exc:
+            self._record_rpc_write(prompt_rpc_started, "failed", exc, submission=sub_id)
             if exc.status in (400, 404, 422):
                 with self.lock:
                     if sub_id:
                         self._submitted_payloads.pop(sub_id, None)
                 raise Rejected(str(exc)) from exc
             raise
+        except Exception as exc:
+            self._record_rpc_write(prompt_rpc_started, "failed", exc, submission=sub_id)
+            raise
+        self._record_rpc_write(prompt_rpc_started, "ok", submission=sub_id)
         emit_watch = False
         accepted_now = True
         with self.lock:
@@ -2534,6 +2716,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                 if valid_choices and choice not in valid_choices:
                     raise Rejected(tr("审批选项不被当前策略允许", "Selected approval choice is not allowed by current policy"))
             step_index = raw["stepIndex"]
+            answer_submission = self._turn_id_for_step_locked(step_index) or None
             live_step = self._steps.get(step_index)
             if not isinstance(live_step, dict) or live_step.get("status") != "CORTEX_STEP_STATUS_WAITING":
                 self._sync_waiting_requests_locked()
@@ -2633,6 +2816,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     payload["absolutePathUri"] = abs_uri
             interaction[key] = payload
 
+        answer_rpc_started = time.monotonic()
         try:
             self.gateway.api.unary(
                 "HandleCascadeUserInteraction",
@@ -2652,16 +2836,44 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                         "submittedCommandLine": cmd,
                     },
                 }
-                self.gateway.api.unary(
-                    "HandleCascadeUserInteraction",
-                    {"cascadeId": cascade_id, "interaction": fallback_inter},
-                    timeout=20,
-                )
+                try:
+                    self.gateway.api.unary(
+                        "HandleCascadeUserInteraction",
+                        {"cascadeId": cascade_id, "interaction": fallback_inter},
+                        timeout=20,
+                    )
+                except Exception as fallback_exc:
+                    self._record_rpc_write(answer_rpc_started, "failed", fallback_exc, submission=answer_submission)
+                    raise
             else:
+                self._record_rpc_write(answer_rpc_started, "failed", exc, submission=answer_submission)
                 raise Rejected(str(exc)) from exc
+        except Exception as exc:
+            self._record_rpc_write(answer_rpc_started, "failed", exc, submission=answer_submission)
+            raise
+        self._record_rpc_write(answer_rpc_started, "ok", submission=answer_submission)
         with self.lock:
             self._answered_waiting_ids.add(req_id)
         self.answered(req_id)
+        answer_tool = "AskUserQuestion" if raw.get("isAskQuestion") else ""
+        if not answer_tool:
+            raw_step = raw.get("step") if isinstance(raw.get("step"), dict) else {}
+            if raw_step:
+                answer_tool, _, _ = _parse_tool_call_args(raw_step)
+        allow_choice = choice in ("allow_once", "allow_conversation", "allow_workspace", "allow_always", "allow", "accept", "approve", "submit")
+        if choice in ("cancel", "deny", "reject"):
+            answer_decision = "deny"
+        elif choice == "allow_always":
+            answer_decision = "allow_always"
+        elif choice == "allow_workspace":
+            answer_decision = "allow_workspace"
+        elif choice == "allow_conversation":
+            answer_decision = "allow_session"
+        else:
+            answer_decision = "allow" if allow_choice else "deny"
+        self.diag_record("permission.written", tool=answer_tool, request=req_id,
+                         submission=answer_submission, phase="written", result="ok",
+                         decision=answer_decision, site=self._diag_site_name("cli"))
         return {}
 
     def configure(self, p):
@@ -2786,13 +2998,16 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             except Exception:
                 pass
         with self.lock:
-            if self._pending_stop_drain_armed and self._pending_drain_failed and not self.data.get("running") and not self.pending_requests:
+            if (self._pending_stop_drain_armed or self._fully_idle) and self._pending_drain_failed and not self.data.get("running") and not self.pending_requests:
                 target = self._find_local_steered_pending_locked()
                 if target and target[1] in self._pending_drain_failed:
                     self._pending_drain_attempts.pop(target[1], None)
                     self._pending_drain_failed.pop(target[1])
                     self._schedule_pending_drain_locked(0.05, shorten=True)
+            wake_subs = self._has_active_subagent_locked() or self._needs_subagent_slow_poll_locked()
             self.delivery_wake.set()
+        if wake_subs:
+            self._ensure_subagent_poller(force=True)
         self._refresh_metrics()
         return {}
 
@@ -2840,10 +3055,18 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
 
         summary_sig = None
         expected_steps = 0
+        wake_poller = False
         if self.gateway is not None and self.gateway.api is not None:
-            summaries = self.gateway.get_trajectory_summaries(min_interval=0.35, force=False, timeout=5.0)
+            summaries = self.gateway.get_trajectory_summaries(min_interval=0.35, force=(after is None), timeout=5.0)
             s_info = summaries.get(agent_id) if isinstance(summaries, dict) else None
             if isinstance(s_info, dict):
+                _, worker_set, _, _, _ = self._swarm_state()
+                with self.lock:
+                    child_st = self._apply_subagent_summary_locked(agent_id, s_info, worker_set=worker_set, now=time.monotonic())
+                    fresh_agent = self.subagents.get(agent_id)
+                    if fresh_agent is not None:
+                        summary = {k: v for k, v in fresh_agent.items() if k != "messages"}
+                    wake_poller = child_st in ("running", "in_progress", "pending") or self._needs_subagent_slow_poll_locked()
                 expected_steps = int(s_info.get("stepCount") or 0)
                 last_mod = str(s_info.get("lastModifiedTime") or "")
                 if last_mod:
@@ -2851,15 +3074,29 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                         str(s_info.get("status") or ""),
                         expected_steps,
                         last_mod,
+                        bool(s_info.get("killed")),
+                        str(s_info.get("latestExecutorTerminationReason") or ""),
+                        bool(s_info.get("waitingSteps")),
+                        bool(s_info.get("notFullyIdle")),
+                        bool(s_info.get("hasRunningSubagents")),
+                        int(s_info.get("backgroundTaskCount") or 0),
                     )
+        if wake_poller:
+            self._ensure_subagent_poller(wake=True)
 
+        agent_status = (summary.get("status"), summary.get("nativeStatus"))
         if (
             cached is not None
             and cached.get("complete")
             and summary_sig is not None
             and cached.get("summary_sig") == summary_sig
         ):
-            rev = cached["rev"]
+            with self.lock:
+                entry = self._subagent_cache.get(agent_id)
+                if entry is not None and entry.get("agent_status") != agent_status:
+                    entry["rev"] += 1
+                    entry["agent_status"] = agent_status
+                rev = entry["rev"] if entry is not None else cached["rev"]
             if after is not None and after == rev:
                 return {"unchanged": True, "revision": rev}
             return {
@@ -2910,10 +3147,16 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
             ).digest()
             if cached is not None and cached["sig"] == sig:
                 with self.lock:
-                    if agent_id in self._subagent_cache and self._subagent_cache[agent_id]["sig"] == sig:
-                        self._subagent_cache[agent_id]["summary_sig"] = summary_sig
-                        self._subagent_cache[agent_id]["complete"] = complete
-                rev = cached["rev"]
+                    entry = self._subagent_cache.get(agent_id)
+                    if entry is not None and entry["sig"] == sig:
+                        entry["summary_sig"] = summary_sig
+                        entry["complete"] = complete
+                        if entry.get("agent_status") != agent_status:
+                            entry["rev"] += 1
+                            entry["agent_status"] = agent_status
+                        rev = entry["rev"]
+                    else:
+                        rev = cached["rev"]
                 if after is not None and after == rev:
                     return {"unchanged": True, "revision": rev}
                 return {
@@ -2946,6 +3189,7 @@ class AntigravityNativeSession(AgyChildTailMixin, Session):
                     "messages": msgs,
                     "summary_sig": summary_sig,
                     "complete": complete,
+                    "agent_status": (summary.get("status"), summary.get("nativeStatus")),
                 }
             return {
                 "agent": summary,

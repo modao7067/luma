@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.GLES20
 import androidx.compose.ui.unit.IntSize
 import com.caverock.androidsvg.SVG
 import io.github.modao7067.luma.gui.runtime.SessionMediaResolver
@@ -604,8 +607,13 @@ internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimensi
                 pdf.openPage(page.coerceIn(0, pdf.pageCount - 1)).use { sheet ->
                     val size = decodedVectorSize(sheet.width, sheet.height, limit)
                     val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
-                    bitmap.eraseColor(android.graphics.Color.WHITE)
-                    sheet.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    try {
+                        bitmap.eraseColor(android.graphics.Color.WHITE)
+                        sheet.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    } catch (error: Throwable) {
+                        bitmap.recycle()
+                        throw error
+                    }
                     return MediaFrame(bitmap, pdf.pageCount)
                 }
             } }
@@ -628,9 +636,15 @@ internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimensi
             val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
             val size = decodedVectorSize(intrinsicW, intrinsicH, limit, density)
             val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
-            if (box == null) svg.setDocumentViewBox(0f, 0f, width, height)
-            svg.setDocumentWidth(size.width.toFloat()); svg.setDocumentHeight(size.height.toFloat())
-            svg.renderToCanvas(android.graphics.Canvas(bitmap))
+            try {
+                if (box == null) svg.setDocumentViewBox(0f, 0f, width, height)
+                svg.setDocumentWidth(size.width.toFloat())
+                svg.setDocumentHeight(size.height.toFloat())
+                svg.renderToCanvas(android.graphics.Canvas(bitmap))
+            } catch (error: Throwable) {
+                bitmap.recycle()
+                throw error
+            }
             return MediaFrame(bitmap, intrinsicWidth = intrinsicW, intrinsicHeight = intrinsicH)
         }
         var rawW = 0
@@ -657,18 +671,119 @@ internal fun decodeMediaFrame(context: Context, media: ResolvedMedia, maxDimensi
     }
 }
 
+private const val MIN_TEXTURE_DIMENSION_CAP = 4096
+private const val MAX_TEXTURE_DIMENSION_CAP = 16_384
+private val textureLimitLock = Any()
+@Volatile private var cachedMaxTextureDimension = 0
+
+private fun isAndroidRuntime(): Boolean {
+    val runtime = System.getProperty("java.runtime.name").orEmpty()
+    val vm = System.getProperty("java.vm.name").orEmpty()
+    return runtime.contains("Android", ignoreCase = true) || vm.equals("Dalvik", ignoreCase = true)
+}
+
+internal fun deviceMaxTextureDimension(): Int {
+    val existing = cachedMaxTextureDimension
+    if (existing > 0) return existing
+    return synchronized(textureLimitLock) {
+        val again = cachedMaxTextureDimension
+        if (again > 0) return@synchronized again
+        val resolved = if (isAndroidRuntime()) {
+            queryGlMaxTextureSize()
+                ?.coerceIn(MIN_TEXTURE_DIMENSION_CAP, MAX_TEXTURE_DIMENSION_CAP)
+                ?: MIN_TEXTURE_DIMENSION_CAP
+        } else {
+            MAX_TEXTURE_DIMENSION_CAP
+        }
+        cachedMaxTextureDimension = resolved
+        resolved
+    }
+}
+
+private fun queryGlMaxTextureSize(): Int? {
+    return try {
+        val out = IntArray(1)
+        val existingContext = EGL14.eglGetCurrentContext()
+        if (existingContext != null && existingContext != EGL14.EGL_NO_CONTEXT) {
+            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, out, 0)
+            return out[0].takeIf { it > 0 }
+        }
+        var display = EGL14.EGL_NO_DISPLAY
+        var initialized = false
+        var surface = EGL14.EGL_NO_SURFACE
+        var context = EGL14.EGL_NO_CONTEXT
+        try {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (display == null || display == EGL14.EGL_NO_DISPLAY) return null
+            val version = IntArray(2)
+            if (!EGL14.eglInitialize(display, version, 0, version, 1)) return null
+            initialized = true
+            val configAttrs = intArrayOf(
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            if (!EGL14.eglChooseConfig(display, configAttrs, 0, configs, 0, 1, numConfigs, 0) ||
+                numConfigs[0] <= 0 || configs[0] == null
+            ) {
+                return null
+            }
+            val config = configs[0]!!
+            val surfaceAttrs = intArrayOf(
+                EGL14.EGL_WIDTH, 1,
+                EGL14.EGL_HEIGHT, 1,
+                EGL14.EGL_NONE,
+            )
+            surface = EGL14.eglCreatePbufferSurface(display, config, surfaceAttrs, 0) ?: EGL14.EGL_NO_SURFACE
+            val contextAttrs = intArrayOf(
+                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+                EGL14.EGL_NONE,
+            )
+            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttrs, 0) ?: EGL14.EGL_NO_CONTEXT
+            if (context == EGL14.EGL_NO_CONTEXT) return null
+            val targetSurface = if (surface != EGL14.EGL_NO_SURFACE) surface else EGL14.EGL_NO_SURFACE
+            if (!EGL14.eglMakeCurrent(display, targetSurface, targetSurface, context)) return null
+            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, out, 0)
+            out[0].takeIf { it > 0 }
+        } finally {
+            if (display != null && display != EGL14.EGL_NO_DISPLAY) {
+                if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    EGL14.eglDestroyContext(display, context)
+                }
+                if (surface != null && surface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(display, surface)
+                }
+                if (initialized) {
+                    EGL14.eglTerminate(display)
+                }
+            }
+            EGL14.eglReleaseThread()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 internal fun boundedMediaSize(width: Int, height: Int, limit: Int): IntSize {
     require(width > 0 && height > 0)
     val scale = min(1f, limit.toFloat() / max(width, height))
     return IntSize(max(1, (width * scale).roundToInt()), max(1, (height * scale).roundToInt()))
 }
 
-internal fun decodedMediaSize(width: Int, height: Int, requestedEdge: Int): IntSize {
+internal fun decodedMediaSize(width: Int, height: Int, requestedEdge: Int): IntSize =
+    decodedMediaSize(width, height, requestedEdge, deviceMaxTextureDimension())
+
+internal fun decodedMediaSize(width: Int, height: Int, requestedEdge: Int, maxTextureDimension: Int): IntSize {
     if (requestedEdge < 2048) return boundedMediaSize(width, height, requestedEdge)
     require(width > 0 && height > 0)
-    val factor = minOf(1.0, sqrt(8_388_608.0 / (width.toDouble() * height)), 16_384.0 / max(width, height))
+    val maxEdge = maxTextureDimension.coerceIn(MIN_TEXTURE_DIMENSION_CAP, MAX_TEXTURE_DIMENSION_CAP).toDouble()
+    val factor = minOf(1.0, sqrt(8_388_608.0 / (width.toDouble() * height)), maxEdge / max(width, height))
     return IntSize(max(1, (width * factor).toInt()), max(1, (height * factor).toInt()))
 }
+
 internal fun decodedVectorSize(width: Int, height: Int, requestedEdge: Int, density: Float = 1f): IntSize {
     if (requestedEdge < 2048) {
         val factor = density.coerceAtLeast(1f)
@@ -677,6 +792,6 @@ internal fun decodedVectorSize(width: Int, height: Int, requestedEdge: Int, dens
         return boundedMediaSize(scaledW, scaledH, requestedEdge)
     }
     val up = max(1.0, requestedEdge.toDouble() / max(width, height))
-    return decodedMediaSize((width * up).toInt(), (height * up).toInt(), requestedEdge)
+    return decodedMediaSize((width * up).toInt().coerceAtLeast(1), (height * up).toInt().coerceAtLeast(1), requestedEdge)
 }
 

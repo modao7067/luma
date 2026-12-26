@@ -117,17 +117,18 @@ class ProcessCommandTest {
         assertEquals(ProcessCategory.Terminal, processCategory(mixed))
     }
 
-    @Test fun explicitShellWritesAreEditsButNeverPretendToContainADiff() {
+    @Test fun shellWritesStayTerminalWhileNativeFileChangesRemainEdits() {
         listOf("sed -i 's/old/new/g' src/Message.kt", "perl -pi -e 's/old/new/' src/Message.kt",
             "printf '%s' 'new text' > src/Message.kt", "echo new >> src/Message.kt", "tee src/Message.kt").forEach {
             val item = command(it, "")
-            assertEquals(it, ProcessCategory.Edit, processCategory(item))
-            assertEquals(it, "edit", processEntryLabel(item, "Codex"))
+            assertEquals(it, ProcessCategory.Terminal, processCategory(item))
+            assertEquals(it, "shell", processEntryLabel(item, "Codex"))
             assertFalse(it, hasProcessEditPreview(item))
             assertEquals(it, item.input)
         }
         assertEquals(ProcessCategory.Terminal, processCategory(command("perl -MFile -e 'print 1'")))
         val nativeEdit = ConversationItem("edit", "tool", kind = "fileChange", detail = "@@ -1 +1 @@\n-old\n+new")
+        assertEquals(ProcessCategory.Edit, processCategory(nativeEdit))
         assertTrue(hasProcessEditPreview(nativeEdit))
     }
 }

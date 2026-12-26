@@ -60,12 +60,70 @@ export function observeMessages(session,book,emit,after=()=>{},opts={}){
   liveIds.set(message,id);
   return id;
  };
- const queue=()=>Object.fromEntries(Object.entries(queued).map(([name,items])=>[name,items.map(message=>{
+ const hasDirectQueueAccess=()=>Array.isArray(agent?.steeringQueue?.messages)&&Array.isArray(agent?.followUpQueue?.messages);
+ const displayText=message=>{
   const raw=stripPiImageHints(rawUserText(message));const skill=skillMeta(message);
-  const display=skill?(skill.userMessage?`/${skill.name} ${stripPiImageHints(skill.userMessage)}`:`/${skill.name}`):raw;
-  return {id:queueIds.get(message),message:display,...(skill?{_skillBlock:skill}:{}),...(tags.has(message)?{clientUserMessageId:tags.get(message)}:{})};
- })]));
+  return skill?(skill.userMessage?`/${skill.name} ${stripPiImageHints(skill.userMessage)}`:`/${skill.name}`):raw;
+ };
+ const queue=()=>{
+  const direct=hasDirectQueueAccess();
+  const total=queued.steering.length+queued.followUp.length;
+  const removable=direct||(total===1&&typeof session.clearQueue==='function');
+  return Object.fromEntries(Object.entries(queued).map(([name,items])=>[name,items.map(message=>{
+   const skill=skillMeta(message);
+   return {id:queueIds.get(message),message:displayText(message),canRemove:removable,...(skill?{_skillBlock:skill}:{}),...(tags.has(message)?{clientUserMessageId:tags.get(message)}:{})};
+  })]));
+ };
  const queueChanged=()=>emit({type:'luma_queue',queue:queue()});
+ const removeQueued=(id,expectedClientId)=>{
+  if(typeof id!=='string'||!id)return {removed:false,reason:'invalid_id',queuedMessages:queue()};
+  let bucket=null;let trackedIdx=-1;
+  for(const name of ['steering','followUp']){
+   const idx=queued[name].findIndex(m=>queueIds.get(m)===id);
+   if(idx!==-1){bucket=name;trackedIdx=idx;break;}
+  }
+  if(bucket===null)return {removed:false,reason:'not_found',queuedMessages:queue()};
+  const target=queued[bucket][trackedIdx];
+  const clientId=tags.get(target);
+  if(expectedClientId&&clientId!==expectedClientId){
+   return {removed:false,reason:'mismatch',queuedMessages:queue()};
+  }
+  const liveQueue=bucket==='steering'?agent?.steeringQueue:agent?.followUpQueue;
+  if(Array.isArray(liveQueue?.messages)){
+   const prevLen=liveQueue.messages.length;
+   const liveIdx=liveQueue.messages.indexOf(target);
+   if(liveIdx===-1){
+    queued[bucket].splice(trackedIdx,1);
+    queueChanged();
+    return {removed:false,reason:'already_started',queuedMessages:queue()};
+   }
+   liveQueue.messages.splice(liveIdx,1);
+   const displayList=bucket==='steering'?session._steeringMessages:session._followUpMessages;
+   if(Array.isArray(displayList)){
+    const raw=rawUserText(target);
+    let dIdx=-1;
+    if(displayList.length===prevLen&&displayList[liveIdx]===raw){
+     dIdx=liveIdx;
+    }else{
+     dIdx=displayList.indexOf(raw);
+     if(dIdx===-1&&displayList.length===prevLen&&liveIdx<displayList.length)dIdx=liveIdx;
+    }
+    if(dIdx!==-1)displayList.splice(dIdx,1);
+   }
+   session._queuedMessagesWithImages?.delete?.(target);
+   queued[bucket].splice(trackedIdx,1);
+   session._emitQueueUpdate?.();
+   queueChanged();
+   return {removed:true,bucket,text:displayText(target),...(clientId?{clientUserMessageId:clientId}:{}),queuedMessages:queue()};
+  }
+  const total=queued.steering.length+queued.followUp.length;
+  if(total===1&&typeof session.clearQueue==='function'&&(typeof session.pendingMessageCount!=='number'||session.pendingMessageCount===1)){
+   const text=displayText(target);
+   session.clearQueue();
+   return {removed:true,bucket,text,...(clientId?{clientUserMessageId:clientId}:{}),queuedMessages:queue()};
+  }
+  return {removed:false,reason:'unsupported',queuedMessages:queue()};
+ };
  for(const method of ['prompt','steer','followUp']){
   const original=agent[method].bind(agent);
   agent[method]=(input,...rest)=>{const id=submissionScope.getStore();if(id){for(const m of Array.isArray(input)?input:[input])if(m&&typeof m==='object'&&(m.role==='user'||(m.role==='custom'&&m.attribution==='user')))tags.set(m,id);}const result=original(input,...rest);if(method!=='prompt'&&input&&typeof input==='object'){const name=method==='steer'?'steering':'followUp';queueIds.set(input,queueIds.get(input)??crypto.randomUUID());queued[name].push(input);queueChanged();}return result;};
@@ -111,7 +169,7 @@ export function observeMessages(session,book,emit,after=()=>{},opts={}){
    if(entry)book.settle(subId,'accepted',{consumed:true,nativeEntryId:entry.id});
   });
  });
- return {unsubscribe,queue,identity(message){const id=tags.get(message);return id?{clientUserMessageId:id}:{};},messages(){
+ return {unsubscribe,queue,removeQueued,canRemoveQueue:hasDirectQueueAccess,identity(message){const id=tags.get(message);return id?{clientUserMessageId:id}:{};},messages(){
   const entries=session.sessionManager.getEntries();const byEntry=new Map(Object.entries(book.entries).filter(([,r])=>r.nativeEntryId).map(([id,r])=>[r.nativeEntryId,id]));
   const entryByMessage=new Map();
   for(const e of entries){if(e?.type==='message'&&e.message&&!entryByMessage.has(e.message))entryByMessage.set(e.message,e);}

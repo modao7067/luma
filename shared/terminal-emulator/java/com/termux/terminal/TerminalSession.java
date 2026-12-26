@@ -93,6 +93,30 @@ public final class TerminalSession extends TerminalOutput {
         if (changed) mClient.onCommandStateChanged(this);
     }
 
+    @Override public void onOrientationRequest(int mode) {
+        mClient.onOrientationRequest(this, mode);
+    }
+
+    @Override public void onRawTouchModeChanged(boolean active) {
+        if (mClient != null) mClient.onRawTouchModeChanged(this, active);
+    }
+
+    @Override public void onHapticRequest(int durationMs, int strength, int preset) {
+        if (mClient != null) mClient.onHapticRequest(this, durationMs, strength, preset);
+    }
+
+    @Override public void onAudioPacket(byte[] packet) {
+        if (mClient != null) mClient.onAudioPacket(this, packet);
+    }
+
+    @Override public void onScaleRequest(int targetCols, int stepPixels) {
+        if (mClient != null) mClient.onScaleRequest(this, targetCols, stepPixels);
+    }
+
+    @Override public void onImmersiveRequest(boolean portraitImmersive) {
+        if (mClient != null) mClient.onImmersiveRequest(this, portraitImmersive);
+    }
+
     @Override public void onCommandState(int exitStatus) {
         if (exitStatus >= 0 && mOsc133State != COMMAND_RUNNING && mCommandState != COMMAND_RUNNING) return;
         int state = exitStatus < 0 ? COMMAND_RUNNING : (exitStatus == 0 ? COMMAND_SUCCESS : COMMAND_FAILED);
@@ -191,6 +215,11 @@ public final class TerminalSession extends TerminalOutput {
         void close();
     }
     private PtyProvider mPtyProvider;
+    private int mPtyPixelWidth;
+
+    public int getPtyPixelWidth() {
+        return mPtyPixelWidth;
+    }
     private TerminalEmulatorFactory mEmulatorFactory;
     private InputStream mExternalInput;
     private java.io.OutputStream mExternalOutput;
@@ -353,14 +382,20 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Inform the attached pty of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
+        updateSize(columns, rows, (float) cellWidthPixels, cellHeightPixels);
+    }
+
+    public void updateSize(int columns, int rows, float cellWidth, int cellHeightPixels) {
+        int cellWidthPixels = Math.round(cellWidth);
+        mPtyPixelWidth = Math.round(columns * cellWidth);
         if (mEmulator == null) {
-            initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
+            startEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else if (mPtyProvider != null) {
             if (!mPtyProvider.defersLocalResize()) mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
             mPtyProvider.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
             int fd = mTerminalFileDescriptor;
-            if (fd >= 0) JNI.setPtyWindowSize(fd, rows, columns, cellWidthPixels, cellHeightPixels);
+            if (fd >= 0) JNI.setPtyWindowPixels(fd, rows, columns, mPtyPixelWidth, cellHeightPixels);
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }
@@ -378,6 +413,11 @@ public final class TerminalSession extends TerminalOutput {
      * @param rows    The number of rows in the terminal window.
      */
     public void initializeEmulator(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
+        mPtyPixelWidth = columns * cellWidthPixels;
+        startEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
+    }
+
+    private void startEmulator(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
         try {
             mEmulator=java.util.Objects.requireNonNull(mEmulatorFactory.create(this,columns,rows,cellWidthPixels,cellHeightPixels,mTranscriptRows,mClient));
             mInitializationError=null;
@@ -393,7 +433,7 @@ public final class TerminalSession extends TerminalOutput {
         int[] processId = new int[1];
         int fd;
         try {
-            fd = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, cellWidthPixels, cellHeightPixels);
+            fd = JNI.createSubprocessPixels(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, mPtyPixelWidth, cellHeightPixels);
         } catch (RuntimeException e) {
             mTerminalFileDescriptor = -1;
             mShellPid = -1;

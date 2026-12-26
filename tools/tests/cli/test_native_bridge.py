@@ -392,4 +392,60 @@ console.log(JSON.stringify({{
         )
         res = subprocess.run(['node', '--input-type=module', '-e', script], cwd=str(pathlib.Path(__file__).resolve().parents[3]), capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
+    def test_pi_native_queue_atomic_remove_syncs_tui_and_guards_started_race(self):
+        script = (
+            "import {observeMessages,submissionScope} from './apps/gui/app/src/main/assets/cli_bridge/native/message-identity.mjs';"
+            "const emitted=[];const tuiUpdates=[];"
+            "const steeringQueue={messages:[]};const followUpQueue={messages:[]};"
+            "const agent={steeringQueue,followUpQueue,prompt:()=>{},steer:m=>steeringQueue.messages.push(m),followUp:m=>followUpQueue.messages.push(m),clearSteeringQueue:()=>{steeringQueue.messages=[];},clearFollowUpQueue:()=>{followUpQueue.messages=[];},clearAllQueues:()=>{steeringQueue.messages=[];followUpQueue.messages=[];}};"
+            "const session={agent,_steeringMessages:[],_followUpMessages:[],_queuedMessagesWithImages:new WeakSet(),_emitQueueUpdate:()=>tuiUpdates.push({steering:[...session._steeringMessages],followUp:[...session._followUpMessages]}),subscribe:()=>()=>{},sessionManager:{getEntries:()=>[]},messages:[]};"
+            "const obs=observeMessages(session,{entries:{},settle:()=>{}},e=>emitted.push(e));"
+            "const m1={role:'user',content:[{type:'text',text:'same'}],timestamp:1};"
+            "const m2={role:'user',content:[{type:'text',text:'same'}],timestamp:2};"
+            "const f1={role:'user',content:[{type:'text',text:'follow'}],timestamp:3};"
+            "session._steeringMessages.push('same');session._queuedMessagesWithImages.add(m1);submissionScope.run('sub-1',()=>agent.steer(m1));"
+            "session._steeringMessages.push('same');submissionScope.run('sub-2',()=>agent.steer(m2));"
+            "session._followUpMessages.push('follow');agent.followUp(f1);"
+            "const q0=obs.queue();"
+            "if(!q0.steering[0].canRemove||!q0.steering[1].canRemove||!q0.followUp[0].canRemove)throw Error('canRemove missing');"
+            "const bad=obs.removeQueued(q0.steering[0].id,'wrong-client');"
+            "if(bad.removed||bad.reason!=='mismatch')throw Error('expected mismatch');"
+            "const r1=obs.removeQueued(q0.steering[1].id,'sub-2');"
+            "if(!r1.removed||r1.bucket!=='steering'||r1.clientUserMessageId!=='sub-2')throw Error('remove failed');"
+            "if(steeringQueue.messages.length!==1||steeringQueue.messages[0]!==m1)throw Error('live queue wrong');"
+            "if(session._steeringMessages.length!==1||session._steeringMessages[0]!=='same')throw Error('display list wrong');"
+            "if(tuiUpdates.length!==1||tuiUpdates[0].steering.length!==1)throw Error('tui not updated');"
+            "steeringQueue.messages=[];"
+            "const raced=obs.removeQueued(q0.steering[0].id,'sub-1');"
+            "if(raced.removed||raced.reason!=='already_started')throw Error('expected already_started');"
+            "const r2=obs.removeQueued(q0.followUp[0].id);"
+            "if(!r2.removed||r2.bucket!=='followUp'||r2.text!=='follow'||followUpQueue.messages.length!==0||session._followUpMessages.length!==0)throw Error('tui followUp remove failed');"
+        )
+        res = subprocess.run(['node', '--input-type=module', '-e', script], cwd=str(ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        s = session(PiNativeSession)
+        s.config['nativeId'] = 'pi-q1'
+        s.project_queue({
+            'steering': [{'id': 'q-old', 'message': 'legacy host'}],
+            'followUp': [{'id': 'q-live', 'message': 'editable item', 'canRemove': True, 'clientUserMessageId': 'sub-live'}],
+        })
+        self.assertFalse(s.data['queue'][0]['canRemove'])
+        self.assertFalse(s.data['queue'][0]['canEdit'])
+        self.assertTrue(s.data['queue'][1]['canRemove'])
+        self.assertTrue(s.data['queue'][1]['canEdit'])
+
+        calls = []
+        def fake_call(method, params=None, **kwargs):
+            calls.append((method, params))
+            if params.get('id') == 'q-started':
+                return {'removed': False, 'reason': 'already_started', 'queuedMessages': {'steering': [], 'followUp': []}}
+            return {'removed': True, 'bucket': 'followUp', 'text': 'editable item', 'clientUserMessageId': 'sub-live', 'queuedMessages': {'steering': [], 'followUp': []}}
+        s.call = fake_call
+        out = s.queue_change({'id': 'q-live', 'steer': False, 'clientUserMessageId': 'sub-live'})
+        self.assertTrue(out['removed'])
+        self.assertEqual(s.data['queue'], [])
+        self.assertEqual(calls[0], ('remove_queued', {'id': 'q-live', 'clientUserMessageId': 'sub-live'}))
+        self.assertRaises(Rejected, s.queue_change, {'id': 'q-started', 'steer': False})
+        self.assertRaises(Rejected, s.queue_change, {'id': 'q-live', 'steer': True})
 if __name__=='__main__':unittest.main(verbosity=2)

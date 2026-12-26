@@ -198,6 +198,7 @@ internal fun SettingsDialog(
     environment: String = io.github.modao7067.luma.gui.GuiProduct.environment,
     initialPage: String = "main",
     environmentAccess: io.github.modao7067.luma.gui.runtime.EnvironmentSettingsAccess? = null,
+    diagnosticsAccess: DiagnosticsSettingsAccess? = null,
 ) {
     val hasEnvironmentSettings = environment == "noroot"
     var requestedPage by rememberSaveable { mutableStateOf(initialPage) }
@@ -214,6 +215,7 @@ internal fun SettingsDialog(
             environmentAccess = environmentAccess,
             controlledPage = requestedPage,
             onControlledPageChange = { requestedPage = it },
+            diagnosticsAccess = diagnosticsAccess,
         )
     }
 }
@@ -228,6 +230,7 @@ internal fun SettingsScreen(
     environmentAccess: io.github.modao7067.luma.gui.runtime.EnvironmentSettingsAccess? = null,
     controlledPage: String? = null,
     onControlledPageChange: ((String) -> Unit)? = null,
+    diagnosticsAccess: DiagnosticsSettingsAccess? = null,
 ) {
     val hasEnvironmentSettings = environment == "noroot"
     var internalPage by rememberSaveable { mutableStateOf(initialPage) }
@@ -280,6 +283,7 @@ internal fun SettingsScreen(
                 title = when (subPage) {
                     "profile" -> tr("CLI 工具", "CLI tools")
                     "environment" -> tr("环境设置", "Environment")
+                    "diagnostics" -> tr("诊断与日志", "Diagnostics & logs")
                     else -> tr("设置", "Settings")
                 },
                 backContentDescription = if (subPage == "main") tr("关闭设置", "Close settings") else tr("返回设置", "Back to settings"),
@@ -332,6 +336,7 @@ internal fun SettingsScreen(
                         }
                         SettingsNavigationRow(tr("CLI 工具", "CLI tools"), MenuSymbol.TERMINAL) { go("profile") }
                         if (hasEnvironmentSettings) SettingsNavigationRow(tr("环境设置", "Environment"), MenuSymbol.SETTINGS) { go("environment") }
+                        SettingsNavigationRow(tr("诊断与日志", "Diagnostics & logs"), MenuSymbol.ARTICLE) { go("diagnostics") }
                         SettingsToggleRow(
                             title = tr("终端光标拖尾", "Terminal cursor trail"),
                             symbol = MenuSymbol.CURSOR_TRAIL,
@@ -367,6 +372,8 @@ internal fun SettingsScreen(
                         }
                     } else if (page == "environment" && hasEnvironmentSettings) {
                         EnvironmentSettingsContent(environmentAccess)
+                    } else if (page == "diagnostics") {
+                        DiagnosticsSettingsContent(diagnosticsAccess)
                     } else {
                         CliCatalog.visibleSortedIds.forEach { cli ->
                             ProviderSettingsRow(cli, checked = cli in enabledClis) { onToggleCli(cli, it) }

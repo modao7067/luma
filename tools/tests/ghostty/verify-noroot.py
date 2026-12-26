@@ -12,6 +12,7 @@ source=REPO/'runtime/noroot/src/main/java/io/github/modao7067/luma'
 (out/'LinuxEnvironment.java').write_text((source/'LinuxEnvironment.java').read_text().replace('static boolean storageGranted(){return Environment.isExternalStorageManager();}','static boolean storageGranted(){return false;}'))
 for name in ['TerminalTheme','LogCallbacks','TerminalEngines', 'ManagedTerminalRequest']:(out/(name+'.java')).write_text((REPO/'shared/ui/java/io/github/modao7067/luma/shared'/(name+'.java')).read_text().replace('io.github.modao7067.luma.shared','io.github.modao7067.luma'))
 sources=list(out.glob('*.java'))+[HERE/'NoRootEngineCheck.java',HERE/'JniCwdCheck.java']
+sources += [source/'ShizukuBridge.java',source.parents[3]/'moe/shizuku/api/BinderContainer.java',source.parents[3]/'rikka/shizuku/ShizukuProvider.java']
 for name in ['ShellService','EnvironmentInstaller','RuntimeAssets','NativeBridge','TaskRegistry','ServiceCleanup','TerminalWorkspace']:sources.append(source/(name+'.java'))
 for name in ['shared/terminal-emulator/java','shared/terminal-ghostty/java']:sources+=list((REPO/name).rglob('*.java'))
 lib=out/'libluma_vt_jni.so'

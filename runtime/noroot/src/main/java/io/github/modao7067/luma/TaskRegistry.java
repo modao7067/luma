@@ -5,6 +5,9 @@ import android.os.FileObserver;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Base64;
+import io.github.modao7067.luma.diag.DiagFields;
+import io.github.modao7067.luma.diag.DiagSanitizer;
+import io.github.modao7067.luma.diag.LumaDiagCore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
@@ -256,6 +259,7 @@ final class TaskRegistry implements AutoCloseable {
         if (closed) throw new IOException(com.termux.terminal.LumaLang.tr("Luma 已停止", "Luma has stopped"));
         String requestedId = req.optString("id", "").trim();
         String id = requestedId.isEmpty() ? "svc-" + seq.getAndIncrement() + "-" + randomHex(3) : sanitizeId(requestedId);
+        diagEmit("task.start", "phase","begin","session",id,"site","task.start");
         ManagedTask existing = tasks.get(id);
         if (existing != null && !"exited".equals(existing.phase)) {
             throw new IOException(com.termux.terminal.LumaLang.tr("服务 ID 已在运行：", "Service ID is already running: ") + id);
@@ -351,8 +355,10 @@ final class TaskRegistry implements AutoCloseable {
             if (!logFile.createNewFile()) throw new IOException(com.termux.terminal.LumaLang.tr("无法创建服务日志", "Failed to create service log"));
             Os.chmod(logFile.getAbsolutePath(), 0600);
             spawnTaskInstance(task);
+            diagEmit("task.start", "phase","started","result","ok","session",task.id,"site","task.start");
             return toJson(task);
         } catch (Exception e) {
+            diagUrgent("task.start", "phase","failed","result","error","errorType",DiagSanitizer.errorType(e),"session",task.id,"site","task.start");
             synchronized (task.stateLock) {
                 if (task.launch == null) markStartFailureLocked(task, "spawn_error");
             }
@@ -585,6 +591,7 @@ final class TaskRegistry implements AutoCloseable {
                     task.reason = code == 0 ? "unexpected_exit0" : "crash";
                 }
                 saveRecordLocked(task);
+                diagUrgent("task.exit", "phase","exit","result",code==0?"ok":"error","exitCode",code,"session",task.id,"reason",task.reason,"site","task.exit");
                 task.stateLock.notifyAll();
             }
             scheduleLogMaintenance(task);
@@ -642,6 +649,7 @@ final class TaskRegistry implements AutoCloseable {
                         task.ready = "none".equals(task.probeType) ? "unknown" : "yes";
                         task.updatedAt = System.currentTimeMillis();
                         saveRecordLocked(task);
+                        diagEmit("task.probe", "phase","ready","result","ok","session",task.id,"site","task.probe");
                         task.stateLock.notifyAll();
                         return;
                     }
@@ -651,6 +659,7 @@ final class TaskRegistry implements AutoCloseable {
                         task.phase = "stopping";
                         task.ready = "no";
                         saveRecordLocked(task);
+                        diagEmit("task.probe", "phase","failed","result","timeout","reason","start_timeout","session",task.id,"site","task.probe");
                         task.stateLock.notifyAll();
                         timedOut = true;
                     } else if ("log".equals(task.probeType)) {
@@ -838,6 +847,7 @@ final class TaskRegistry implements AutoCloseable {
     JSONObject stopTask(String id, long graceOverrideMs, boolean taskRemoved) throws IOException {
         ManagedTask task = tasks.get(id);
         if (task == null) throw new IOException(com.termux.terminal.LumaLang.tr("未找到服务：", "Service not found: ") + id);
+        diagEmit("task.stop", "phase","begin","session",task.id,"site","task.stop");
         Process proc;
         int pid;
         String token;
@@ -1292,5 +1302,13 @@ final class TaskRegistry implements AutoCloseable {
         try {
             if (!spawner.awaitTermination(5, TimeUnit.SECONDS)) spawner.shutdownNow();
         } catch (InterruptedException e) { spawner.shutdownNow(); Thread.currentThread().interrupt(); }
+    }
+    private static void diagEmit(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emit("runtime",event,DiagFields.of(fields));
+    }
+    private static void diagUrgent(String event,Object... fields){
+        LumaDiagCore core=LumaDiagCore.get();
+        if(core!=null)core.emitUrgent("runtime",event,DiagFields.of(fields));
     }
 }

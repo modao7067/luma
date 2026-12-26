@@ -46,11 +46,15 @@ import androidx.annotation.RequiresApi;
 import com.termux.terminal.KeyHandler;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalBuffer;
+import com.termux.terminal.TerminalImage;
 import com.termux.terminal.TerminalRenderFrame;
 import com.termux.terminal.TerminalSession;
 import com.termux.view.textselection.TextSelectionCursorController;
 
 import io.github.modao7067.luma.ghostty.GhosttyKey;
+
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 
 /** View displaying and interacting with a {@link TerminalSession}. */
 public final class TerminalView extends View {
@@ -86,9 +90,7 @@ public final class TerminalView extends View {
         if (w <= 0 || h <= 0) return;
         int cols = Math.max(4, (int) (w / mRenderer.mFontWidth));
         int rows = Math.max(4, (h - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
-        int cellW = Math.max(1, Math.round(mRenderer.mFontWidth));
-        int cellH = mRenderer.mFontLineSpacing;
-        target.updateSize(cols, rows, cellW, cellH);
+        target.updateSize(cols, rows, mRenderer.mFontWidth, mRenderer.mFontLineSpacing);
     }
     public int[] getTerminalPalette(){return mEmulator.mColors.mCurrentColors.clone();}
     public void setCursorTrailView(CursorTrailView view) {
@@ -104,17 +106,20 @@ public final class TerminalView extends View {
         }
     }
     public void syncCursorTrail() {
+        CursorTrailView trail = mCursorTrailView;
+        if (trail == null) return;
         if (mEmulator == null || mEmulator.isEmulatorDisposed()) {
-            if (mCursorTrailView != null) mCursorTrailView.resetTrail();
+            trail.resetTrail();
             return;
         }
-        syncCursorTrail(mEmulator.getRawRenderFrame());
+        if (!trail.isTrailEnabled()) return;
+        syncCursorTrail(mEmulator.getRawRenderFrame(), false);
     }
-    private void syncCursorTrail(TerminalRenderFrame frame) {
+    private void syncCursorTrail(TerminalRenderFrame frame, boolean inDraw) {
         CursorTrailView trail = mCursorTrailView;
         if (trail == null || !trail.isTrailEnabled()) return;
         if (mEmulator == null || mEmulator.isEmulatorDisposed() || mRenderer == null || getVisibility() != VISIBLE || frame == null) {
-            trail.resetTrail();
+            trail.resetTrail(!inDraw);
             return;
         }
         int visibleRow = frame.nativeViewport ? frame.cursorRow : (frame.cursorRow - mTopRow);
@@ -222,6 +227,12 @@ public final class TerminalView extends View {
     private final SparseIntArray mEncodedPressedMods = new SparseIntArray();
     private final SparseIntArray mEncodedPressedUnshifted = new SparseIntArray();
     private TerminalEmulator mEncodedPressedEmulator;
+    private final SparseIntArray mRawTouchLastX = new SparseIntArray(8);
+    private final SparseIntArray mRawTouchLastY = new SparseIntArray(8);
+    private final StringBuilder mRawTouchBuf = new StringBuilder(256);
+    private int mRawTouchLastW = 1;
+    private int mRawTouchLastH = 1;
+    private TerminalSession mRawTouchSession;
 
     /**
      * The current AutoFill type returned for {@link View#getAutofillType()} by {@link #getAutofillType()}.
@@ -546,6 +557,7 @@ public final class TerminalView extends View {
     public boolean attachSession(TerminalSession session) {
         if (session == mTermSession) return false;
         if (session != null && session.isEmulatorDisposed()) return false;
+        cancelActiveRawTouches(isRawTouchActive());
         resetScrollGesture();
         mTopRow = 0;
         mFollowBottom = true;
@@ -713,6 +725,39 @@ public final class TerminalView extends View {
             }
 
             @Override
+            public boolean performContextMenuAction(int id) {
+                if (mFilePreview != null) return true;
+                if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                    getEditable().clear();
+                    pasteFromClipboard();
+                    syncVirtualSelection();
+                    return true;
+                }
+                return super.performContextMenuAction(id);
+            }
+
+            @TargetApi(34)
+            @Override
+            public boolean replaceText(int start, int end, CharSequence text, int newCursorPosition,
+                                       android.view.inputmethod.TextAttribute textAttribute) {
+                if (mFilePreview != null) return true;
+                int lo = Math.max(0, Math.min(start, end));
+                int hi = Math.max(0, Math.max(start, end));
+                if (getEditable().length() == 0 && hi > lo) {
+                    int anchor = virtualBeforeCursor ? virtualCursor : 0;
+                    int before = Math.max(0, Math.min(anchor - lo, hi - lo));
+                    int after = Math.max(0, hi - Math.max(lo, anchor));
+                    if (before > 0 || after > 0) deleteSurroundingText(before, after);
+                }
+                getEditable().clear();
+                if (text != null && text.length() > 0 && mEmulator != null) {
+                    sendTextToTerminal(text.toString());
+                }
+                syncVirtualSelection();
+                return true;
+            }
+
+            @Override
             public boolean deleteSurroundingText(int leftLength, int rightLength) {
                 if(mFilePreview!=null)return true;
                 if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
@@ -838,8 +883,7 @@ public final class TerminalView extends View {
         onScreenUpdatedInternal(skipScrolling);
         if(getVisibility()!=VISIBLE || getWindowVisibility()!=VISIBLE)return;
 
-        // Android already merges View invalidations into the next traversal.
-        // Posting an extra animation callback delays updates that arrive before traversal.
+        syncCursorTrail();
         invalidate();
         if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) {
             mCursorTrailView.invalidate();
@@ -852,6 +896,9 @@ public final class TerminalView extends View {
 
     /** Process scroll logic without triggering invalidation. */
     private void onScreenUpdatedInternal(boolean skipScrolling) {
+        if (mRawTouchLastX.size() > 0 && !isRawTouchActive()) {
+            cancelActiveRawTouches(false);
+        }
         if (mEmulator.usesNativeViewport()) {
             if (mEmulator.hasPendingViewportRestore()) {
                 mFollowBottom = false;
@@ -937,15 +984,191 @@ public final class TerminalView extends View {
      *
      * @param textSize the new font size, in physical pixels.
      */
+    private static final long HDR_RELEASE_DELAY_MS = 350L;
     private Typeface mTypeface;
+    private LumaHdrWindow mHdrWindow;
+    private float mDisplayHeadroom = 1f;
+    private int mPendingHdrPeak;
+    private boolean mHdrPostScheduled;
+    private boolean mHdrReleaseDelayed;
+    private boolean mHdrSuppressed;
+    private final Runnable mApplyHdrPeak = () -> {
+        mHdrPostScheduled = false;
+        mHdrReleaseDelayed = false;
+        requestHdr(mPendingHdrPeak);
+    };
+    private final ArrayList<DotCommitToken> mDotCommitTokens = new ArrayList<>(8);
+
+    private static final class DotCommitToken implements Runnable {
+        WeakReference<TerminalView> viewRef;
+        TerminalRenderer renderer;
+        long passSeq;
+        boolean pending;
+
+        @Override
+        public void run() {
+            WeakReference<TerminalView> ref = viewRef;
+            TerminalRenderer target = renderer;
+            long pass = passSeq;
+            viewRef = null;
+            renderer = null;
+            passSeq = 0L;
+            pending = false;
+            TerminalView view = ref != null ? ref.get() : null;
+            if (view != null && target != null && target == view.mRenderer) {
+                target.onDotFrameCommitted(pass);
+            }
+        }
+    }
+
+    private void trackDotFrameCommit(long passSeq) {
+        if (passSeq <= 0L || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !isAttachedToWindow()) return;
+        ViewTreeObserver observer = getViewTreeObserver();
+        if (observer == null || !observer.isAlive()) return;
+        DotCommitToken token = null;
+        for (int i = 0, n = mDotCommitTokens.size(); i < n; i++) {
+            DotCommitToken slot = mDotCommitTokens.get(i);
+            if (!slot.pending) {
+                token = slot;
+                break;
+            }
+        }
+        if (token == null) {
+            token = new DotCommitToken();
+            mDotCommitTokens.add(token);
+        }
+        token.viewRef = new WeakReference<>(this);
+        token.renderer = mRenderer;
+        token.passSeq = passSeq;
+        token.pending = true;
+        observer.registerFrameCommitCallback(token);
+    }
+
+    private void clearDotCommitTokens() {
+        ViewTreeObserver observer = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? getViewTreeObserver() : null;
+        boolean alive = observer != null && observer.isAlive();
+        for (int i = 0, n = mDotCommitTokens.size(); i < n; i++) {
+            DotCommitToken slot = mDotCommitTokens.get(i);
+            if (slot.pending && alive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                observer.unregisterFrameCommitCallback(slot);
+            }
+            slot.viewRef = null;
+            slot.renderer = null;
+            slot.passSeq = 0L;
+            slot.pending = false;
+        }
+        if (mDotCommitTokens.size() > 8) {
+            mDotCommitTokens.subList(8, mDotCommitTokens.size()).clear();
+        }
+    }
+
+    private void configureRenderer() {
+        mRenderer.setForceBlockCursor(mForceBlockCursor);
+        mRenderer.setDotFadeEnabled(true);
+        mRenderer.setDisplayHeadroom(mDisplayHeadroom);
+    }
+
+    private void scheduleHdr(int peak) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+        int target = (peak > 0 && !mHdrSuppressed && isAttachedToWindow() && hasWindowFocus()) ? peak : 0;
+        if (target == 0) {
+            if (mHdrWindow == null && !mHdrPostScheduled) return;
+            if (mPendingHdrPeak == 0 && (mHdrPostScheduled || (mHdrWindow != null && mHdrWindow.isSatisfied(0)))) {
+                return;
+            }
+            mPendingHdrPeak = 0;
+            if (mHdrPostScheduled && !mHdrReleaseDelayed) {
+                removeCallbacks(mApplyHdrPeak);
+                mHdrPostScheduled = false;
+            }
+            if (mHdrWindow == null || mHdrWindow.activePeak() == 0) {
+                if (mHdrWindow != null && !mHdrPostScheduled) {
+                    mHdrPostScheduled = true;
+                    mHdrReleaseDelayed = false;
+                    post(mApplyHdrPeak);
+                }
+                return;
+            }
+            if (!mHdrPostScheduled) {
+                mHdrPostScheduled = true;
+                mHdrReleaseDelayed = true;
+                postDelayed(mApplyHdrPeak, HDR_RELEASE_DELAY_MS);
+            }
+            return;
+        }
+        if (target == mPendingHdrPeak
+                && (mHdrPostScheduled || (mHdrWindow != null && mHdrWindow.isSatisfied(target)))) {
+            return;
+        }
+        mPendingHdrPeak = target;
+        if (mHdrPostScheduled && mHdrReleaseDelayed) {
+            removeCallbacks(mApplyHdrPeak);
+            mHdrPostScheduled = false;
+            mHdrReleaseDelayed = false;
+        }
+        if (mHdrWindow != null && mHdrWindow.isSatisfied(target)) {
+            return;
+        }
+        if (!mHdrPostScheduled) {
+            mHdrPostScheduled = true;
+            mHdrReleaseDelayed = false;
+            post(mApplyHdrPeak);
+        }
+    }
+
+    public void setHdrSuppressed(boolean suppressed) {
+        if (mHdrSuppressed == suppressed) return;
+        mHdrSuppressed = suppressed;
+        if (suppressed) {
+            releaseHdrNow();
+        } else if (mEmulator != null && !mEmulator.isEmulatorDisposed() && isShown()) {
+            invalidate();
+        }
+    }
+
+    public void releaseHdrNow() {
+        removeCallbacks(mApplyHdrPeak);
+        mHdrPostScheduled = false;
+        mHdrReleaseDelayed = false;
+        mPendingHdrPeak = 0;
+        requestHdr(0);
+    }
+
+    private void requestHdr(int peak) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+        int target = (peak > 0 && !mHdrSuppressed && isAttachedToWindow() && hasWindowFocus()) ? peak : 0;
+        if (mHdrWindow == null) {
+            if (target <= 0) return;
+            mHdrWindow = new LumaHdrWindow(this, headroom -> {
+                if (mDisplayHeadroom == headroom) return;
+                mDisplayHeadroom = headroom;
+                if (mRenderer != null) mRenderer.setDisplayHeadroom(headroom);
+                invalidate();
+            });
+        }
+        mHdrWindow.request(target);
+    }
+
+    static int hdrPeak(TerminalRenderFrame frame) {
+        if (frame == null || frame.images == null) return 0;
+        int peak = 0;
+        for (int i = 0, n = frame.images.size(); i < n; i++) {
+            TerminalImage image = frame.images.get(i);
+            if (TerminalRenderer.isHdrEligible(image) && image.hdrPeak > peak) {
+                peak = image.hdrPeak;
+            }
+        }
+        return peak;
+    }
 
     public void setTextSize(int textSize) {
         if(mRenderer!=null && mRenderer.mTextSize==textSize)return;
         resetScrollGesture();
         Typeface face = mRenderer != null ? mRenderer.mTypeface : (mTypeface != null ? mTypeface : BundledTerminalFonts.typeface());
+        clearDotCommitTokens();
         if (mRenderer != null) mRenderer.clearRowCache();
         mRenderer = new TerminalRenderer(textSize, face);
-        mRenderer.setForceBlockCursor(mForceBlockCursor);
+        configureRenderer();
         updateSize();
     }
 
@@ -954,9 +1177,10 @@ public final class TerminalView extends View {
         mTypeface = resolved;
         resetScrollGesture();
         int textSize = mRenderer != null ? mRenderer.mTextSize : 20;
+        clearDotCommitTokens();
         if (mRenderer != null) mRenderer.clearRowCache();
         mRenderer = new TerminalRenderer(textSize, resolved);
-        mRenderer.setForceBlockCursor(mForceBlockCursor);
+        configureRenderer();
         updateSize();
         invalidate();
     }
@@ -1073,11 +1297,9 @@ public final class TerminalView extends View {
         boolean pixels = mEmulator.isMouseTrackingPixelMode();
         int x, y;
         if (pixels) {
-            // Images start below the font top inset. Map the renderer's fractional cell
-            // width back to the integer cell-pixel size advertised via the PTY.
-            x = (int)Math.floor(e.getX() / mRenderer.mFontWidth * mEmulator.getCellWidthPixels()) + 1;
-            y = (int)Math.floor((e.getY() - mRenderer.mFontLineSpacingAndAscent)
-                    / mRenderer.mFontLineSpacing * mEmulator.getCellHeightPixels()) + 1;
+            int pixelWidth = Math.round(mEmulator.mColumns * mRenderer.mFontWidth);
+            x = Math.min(pixelWidth, (int) Math.floor(e.getX()) + 1);
+            y = (int) Math.floor(e.getY() - mRenderer.mFontLineSpacingAndAscent) + 1;
         } else {
             int[] columnAndRow = getColumnAndRow(e, false);
             x = columnAndRow[0] + 1; y = columnAndRow[1] + 1;
@@ -1148,6 +1370,7 @@ public final class TerminalView extends View {
                         Math.min(0, mEmulator.getViewportTopRow()));
                     mFollowBottom = mTopRow == 0;
                     if (mTermSession != null) mTermSession.notifyViewportScroll(mTopRow);
+                    syncCursorTrail();
                     if (!awakenScrollBars()) invalidate();
                     if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
                 }
@@ -1157,6 +1380,7 @@ public final class TerminalView extends View {
                     Math.max(-(long) mEmulator.getScreen().getActiveTranscriptRows(), (long) mTopRow + rowsDown));
             if (newTopRow != mTopRow) {
                 mTopRow = newTopRow;
+                syncCursorTrail();
                 if (!awakenScrollBars()) invalidate();
                 if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
             }
@@ -1192,12 +1416,204 @@ public final class TerminalView extends View {
         return false;
     }
 
+    public boolean isRawTouchActive() {
+        return mEmulator != null
+            && !mEmulator.isEmulatorDisposed()
+            && (mTermSession == null || mTermSession.isRunning())
+            && mEmulator.isRawTouchActive();
+    }
+
+    public void onRawTouchModeChanged(boolean active) {
+        if (!active) {
+            cancelActiveRawTouches(false);
+        } else {
+            resetScrollGesture();
+            if (isSelectingText()) stopTextSelectionMode();
+        }
+    }
+
+    private static int clampRawTouchCoord(float value, int limit) {
+        int clampedLimit = Math.max(1, limit);
+        int px = (int) Math.floor(value);
+        if (px < 0) return 0;
+        if (px >= clampedLimit) return clampedLimit - 1;
+        return px;
+    }
+
+    private static void appendRawTouchApc(StringBuilder sb, int id, char state, int x, int y, int w, int h) {
+        sb.append("\033_Lv=1,a=u,p=").append(id)
+            .append(",s=").append(state)
+            .append(",x=").append(x)
+            .append(",y=").append(y)
+            .append(",w=").append(w)
+            .append(",h=").append(h)
+            .append("\033\\");
+    }
+
+    private static void writeRawTouch(TerminalSession target, StringBuilder sb) {
+        if (target == null || sb.length() == 0 || target.isEmulatorDisposed()) return;
+        byte[] bytes = sb.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        target.write(bytes, 0, bytes.length);
+    }
+
+    private void cancelActiveRawTouches(boolean sendApc) {
+        int count = mRawTouchLastX.size();
+        if (count == 0) {
+            mRawTouchSession = null;
+            return;
+        }
+        TerminalSession target = mRawTouchSession != null ? mRawTouchSession : mTermSession;
+        int w = Math.max(1, mRawTouchLastW);
+        int h = Math.max(1, mRawTouchLastH);
+        if (sendApc) {
+            mRawTouchBuf.setLength(0);
+            for (int i = 0; i < count; i++) {
+                int id = mRawTouchLastX.keyAt(i);
+                int x = mRawTouchLastX.valueAt(i);
+                int y = mRawTouchLastY.get(id, 0);
+                appendRawTouchApc(mRawTouchBuf, id, 'c', x, y, w, h);
+            }
+        }
+        mRawTouchLastX.clear();
+        mRawTouchLastY.clear();
+        mRawTouchSession = null;
+        android.view.ViewParent parent = getParent();
+        if (parent != null) parent.requestDisallowInterceptTouchEvent(false);
+        if (sendApc) writeRawTouch(target, mRawTouchBuf);
+    }
+
+    private void handleRawTouchEvent(MotionEvent event) {
+        int gridW = mRenderer != null
+            ? Math.max(1, Math.round(mEmulator.mColumns * mRenderer.mFontWidth))
+            : Math.max(1, mEmulator.mColumns * Math.max(1, mEmulator.getCellWidthPixels()));
+        int gridH = mRenderer != null
+            ? Math.max(1, mEmulator.mRows * mRenderer.mFontLineSpacing)
+            : Math.max(1, mEmulator.mRows * Math.max(1, mEmulator.getCellHeightPixels()));
+        int topInset = mRenderer != null ? mRenderer.mFontLineSpacingAndAscent : 0;
+        int actionMasked = event.getActionMasked();
+        android.view.ViewParent parent = getParent();
+
+        switch (actionMasked) {
+            case MotionEvent.ACTION_DOWN: {
+                if (mRawTouchLastX.size() > 0) cancelActiveRawTouches(true);
+                resetScrollGesture();
+                if (isSelectingText()) stopTextSelectionMode();
+                if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
+                mRawTouchLastW = gridW;
+                mRawTouchLastH = gridH;
+                mRawTouchSession = mTermSession;
+                int idx = event.getActionIndex();
+                int id = event.getPointerId(idx);
+                int px = clampRawTouchCoord(event.getX(idx), gridW);
+                int py = clampRawTouchCoord(event.getY(idx) - topInset, gridH);
+                mRawTouchLastX.put(id, px);
+                mRawTouchLastY.put(id, py);
+                mRawTouchBuf.setLength(0);
+                appendRawTouchApc(mRawTouchBuf, id, 'd', px, py, gridW, gridH);
+                writeRawTouch(mTermSession, mRawTouchBuf);
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
+                mRawTouchLastW = gridW;
+                mRawTouchLastH = gridH;
+                mRawTouchSession = mTermSession;
+                int idx = event.getActionIndex();
+                int id = event.getPointerId(idx);
+                int px = clampRawTouchCoord(event.getX(idx), gridW);
+                int py = clampRawTouchCoord(event.getY(idx) - topInset, gridH);
+                mRawTouchLastX.put(id, px);
+                mRawTouchLastY.put(id, py);
+                mRawTouchBuf.setLength(0);
+                appendRawTouchApc(mRawTouchBuf, id, 'd', px, py, gridW, gridH);
+                writeRawTouch(mTermSession, mRawTouchBuf);
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                mRawTouchLastW = gridW;
+                mRawTouchLastH = gridH;
+                mRawTouchSession = mTermSession;
+                mRawTouchBuf.setLength(0);
+                for (int i = 0, count = event.getPointerCount(); i < count; i++) {
+                    int id = event.getPointerId(i);
+                    int px = clampRawTouchCoord(event.getX(i), gridW);
+                    int py = clampRawTouchCoord(event.getY(i) - topInset, gridH);
+                    int keyIdx = mRawTouchLastX.indexOfKey(id);
+                    if (keyIdx < 0) {
+                        mRawTouchLastX.put(id, px);
+                        mRawTouchLastY.put(id, py);
+                        appendRawTouchApc(mRawTouchBuf, id, 'd', px, py, gridW, gridH);
+                    } else {
+                        int prevX = mRawTouchLastX.valueAt(keyIdx);
+                        int prevY = mRawTouchLastY.get(id, Integer.MIN_VALUE);
+                        if (px != prevX || py != prevY) {
+                            mRawTouchLastX.setValueAt(keyIdx, px);
+                            mRawTouchLastY.put(id, py);
+                            appendRawTouchApc(mRawTouchBuf, id, 'm', px, py, gridW, gridH);
+                        }
+                    }
+                }
+                if (mRawTouchBuf.length() > 0) writeRawTouch(mTermSession, mRawTouchBuf);
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_UP: {
+                mRawTouchLastW = gridW;
+                mRawTouchLastH = gridH;
+                int idx = event.getActionIndex();
+                int id = event.getPointerId(idx);
+                int px = clampRawTouchCoord(event.getX(idx), gridW);
+                int py = clampRawTouchCoord(event.getY(idx) - topInset, gridH);
+                mRawTouchLastX.delete(id);
+                mRawTouchLastY.delete(id);
+                mRawTouchBuf.setLength(0);
+                appendRawTouchApc(mRawTouchBuf, id, 'u', px, py, gridW, gridH);
+                if (actionMasked == MotionEvent.ACTION_UP && mRawTouchLastX.size() > 0) {
+                    for (int i = 0, rem = mRawTouchLastX.size(); i < rem; i++) {
+                        int remId = mRawTouchLastX.keyAt(i);
+                        appendRawTouchApc(mRawTouchBuf, remId, 'c',
+                            mRawTouchLastX.valueAt(i), mRawTouchLastY.get(remId, 0), gridW, gridH);
+                    }
+                    mRawTouchLastX.clear();
+                    mRawTouchLastY.clear();
+                }
+                if (mRawTouchLastX.size() == 0) {
+                    mRawTouchSession = null;
+                    if (parent != null) parent.requestDisallowInterceptTouchEvent(false);
+                }
+                writeRawTouch(mTermSession, mRawTouchBuf);
+                break;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                mRawTouchLastW = gridW;
+                mRawTouchLastH = gridH;
+                for (int i = 0, count = event.getPointerCount(); i < count; i++) {
+                    int id = event.getPointerId(i);
+                    if (mRawTouchLastX.indexOfKey(id) >= 0) {
+                        mRawTouchLastX.put(id, clampRawTouchCoord(event.getX(i), gridW));
+                        mRawTouchLastY.put(id, clampRawTouchCoord(event.getY(i) - topInset, gridH));
+                    }
+                }
+                cancelActiveRawTouches(true);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     @Override
     @TargetApi(23)
     public boolean onTouchEvent(MotionEvent event) {
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN && mEmulator != null) mEmulator.onUserInteraction();
         if (mEmulator == null) return true;
+        if (isRawTouchActive()) {
+            handleRawTouchEvent(event);
+            return true;
+        } else if (mRawTouchLastX.size() > 0) {
+            cancelActiveRawTouches(false);
+        }
         final int action = event.getAction();
 
         if (isSelectingText()) {
@@ -1804,10 +2220,10 @@ public final class TerminalView extends View {
         int newRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
 
         if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)
-                || (int) mRenderer.getFontWidth() != mEmulator.getCellWidthPixels()
+                || Math.round(mRenderer.getFontWidth()) != mEmulator.getCellWidthPixels()
                 || mRenderer.getFontLineSpacing() != mEmulator.getCellHeightPixels()) {
             boolean emulatorWasNull = (mEmulator == null);
-            mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
+            mTermSession.updateSize(newColumns, newRows, mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
             mEmulator = mTermSession.getEmulator();
             if(mEmulator==null)return;
             mObservedScreen = mEmulator.getScreen();
@@ -1835,6 +2251,7 @@ public final class TerminalView extends View {
                 mTopRow = 0;
             }
             scrollTo(0, 0);
+            syncCursorTrail();
             invalidate();
         }
     }
@@ -1845,28 +2262,48 @@ public final class TerminalView extends View {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus) {
+            releaseHdrNow();
+        } else if (!mHdrSuppressed && mEmulator != null && !mEmulator.isEmulatorDisposed() && isShown()) {
+            invalidate();
+        }
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
+        boolean hwCanvas = canvas.isHardwareAccelerated();
         if (mEmulator == null || mEmulator.isEmulatorDisposed() || mRenderer == null) {
             canvas.drawColor(0XFF000000);
-            if (mCursorTrailView != null) mCursorTrailView.resetTrail();
+            if (hwCanvas && mCursorTrailView != null) mCursorTrailView.resetTrail(false);
+            if (hwCanvas || !isHardwareAccelerated()) scheduleHdr(0);
         } else {
-            // render the terminal view and highlight any selected text
             int[] sel = mDefaultSelectors;
             if (mTextSelectionCursorController != null) {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            syncCursorTrail(mEmulator.getRawRenderFrame());
+            if (hwCanvas && mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) {
+                syncCursorTrail(mEmulator.getRawRenderFrame(), true);
+            }
             TerminalRenderFrame renderFrame = mEmulator.getRenderFrame();
-            if (mCursorTrailView != null
+            if (hwCanvas
+                    && mCursorTrailView != null
                     && mCursorTrailView.shouldSuppressStaticCursor()
                     && renderFrame.cursorVisible) {
                 renderFrame = renderFrame.withCursorVisible(false);
             }
             mRenderer.render(renderFrame, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
             drawEdgeGlows(canvas);
+            if (hwCanvas) {
+                trackDotFrameCommit(mRenderer.consumeRenderedDotPass());
+                if (mRenderer.isDotFading()) postInvalidateOnAnimation();
+                scheduleHdr(isAttachedToWindow() ? hdrPeak(renderFrame) : 0);
+            } else if (!isHardwareAccelerated()) {
+                scheduleHdr(0);
+            }
 
-            // render the text selection handles
             renderTextSelection();
         }
     }
@@ -1934,6 +2371,7 @@ public final class TerminalView extends View {
             mFollowBottom = true;
             mScrollRemainder = 0;
             if (mTermSession != null) mTermSession.notifyViewportScroll(mTopRow);
+            syncCursorTrail();
             invalidate();
             if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
             return;
@@ -1943,6 +2381,7 @@ public final class TerminalView extends View {
         mFollowBottom = true;
         mScrollRemainder = 0;
         if (mTermSession != null) mTermSession.notifyViewportScroll(0);
+        syncCursorTrail();
         invalidate();
         if (mCursorTrailView != null && mCursorTrailView.isTrailEnabled()) mCursorTrailView.invalidate();
     }
@@ -2348,19 +2787,25 @@ public final class TerminalView extends View {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (mEmulator != null) mEmulator.setRenderingActive(visibility == VISIBLE);
-        if (mRenderer != null) mRenderer.clearRowCache();
         if (visibility != VISIBLE) {
+            clearDotCommitTokens();
+            cancelActiveRawTouches(isRawTouchActive());
+            releaseHdrNow();
             resetScrollGesture();
             stopTerminalCursorBlinker();
             removeCallbacks(mUpdateAccessibilityText);
             mAccessibilityUpdatePending = false;
         }
+        if (mRenderer != null) mRenderer.clearRowCache();
     }
 
     @Override
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
         if (visibility != VISIBLE) {
+            clearDotCommitTokens();
+            cancelActiveRawTouches(isRawTouchActive());
+            releaseHdrNow();
             resetScrollGesture();
             if (mRenderer != null) mRenderer.clearRowCache();
         }
@@ -2368,17 +2813,18 @@ public final class TerminalView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        clearDotCommitTokens();
+        cancelActiveRawTouches(isRawTouchActive());
         if (mEmulator != null) mEmulator.setRenderingActive(false);
         resetScrollGesture();
         stopTerminalCursorBlinker();
+        releaseHdrNow();
         super.onDetachedFromWindow();
         if (mRenderer != null) mRenderer.clearRowCache();
         removeCallbacks(mUpdateAccessibilityText);
         mAccessibilityUpdatePending = false;
 
         if (mTextSelectionCursorController != null) {
-            // Might solve the following exception
-            // android.view.WindowLeaked: Activity com.termux.app.TermuxActivity has leaked window android.widget.PopupWindow
             stopTextSelectionMode();
 
             getViewTreeObserver().removeOnTouchModeChangeListener(mTextSelectionCursorController);

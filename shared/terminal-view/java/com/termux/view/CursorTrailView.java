@@ -65,7 +65,7 @@ public final class CursorTrailView extends View {
         return mEnabled
                 && mActive
                 && isAttachedToWindow()
-                && getVisibility() == VISIBLE
+                && isShown()
                 && isHardwareAccelerated()
                 && mState.hasDrawableTrail();
     }
@@ -93,7 +93,7 @@ public final class CursorTrailView extends View {
     }
 
     public void setTargetFrameRate(float frameRate) {
-        if (frameRate > 0f) {
+        if (Float.isFinite(frameRate) && frameRate > 0f) {
             mTargetFrameRate = frameRate;
             applyRequestedFrameRate(mState.isAnimating());
         }
@@ -101,6 +101,10 @@ public final class CursorTrailView extends View {
 
     public void resetTrail() {
         stopAndClear(true);
+    }
+
+    void resetTrail(boolean notifySettled) {
+        stopAndClear(notifySettled);
     }
 
     public void onCursorFrame(
@@ -118,7 +122,7 @@ public final class CursorTrailView extends View {
             float cellWidth,
             float cellHeight,
             int sessionToken) {
-        if (!mEnabled || !mActive || getVisibility() != VISIBLE) return;
+        if (!mEnabled || !mActive || !isShown()) return;
         boolean wasAnimating = mState.isAnimating();
         boolean changed = mState.onCursorFrame(
                 visible,
@@ -149,7 +153,7 @@ public final class CursorTrailView extends View {
 
     private void onVsyncFrame(long frameTimeNanos) {
         mFrameScheduled = false;
-        if (!mEnabled || !mActive || !isAttachedToWindow() || getVisibility() != VISIBLE) {
+        if (!mEnabled || !mActive || !isAttachedToWindow() || !isShown()) {
             stopAndClear(true);
             return;
         }
@@ -166,7 +170,7 @@ public final class CursorTrailView extends View {
     }
 
     private void scheduleNextFrame() {
-        if (mFrameScheduled || !mEnabled || !mActive || !isAttachedToWindow()) return;
+        if (mFrameScheduled || !mEnabled || !mActive || !isAttachedToWindow() || !isShown()) return;
         mFrameScheduled = true;
         Choreographer.getInstance().postFrameCallback(mFrameCallback);
     }
@@ -213,6 +217,14 @@ public final class CursorTrailView extends View {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (visibility != VISIBLE) {
+            stopAndClear(true);
+        }
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility != VISIBLE || !isShown()) {
             stopAndClear(true);
         }
     }

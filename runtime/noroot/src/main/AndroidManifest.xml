@@ -22,7 +22,7 @@
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <activity android:name="io.github.modao7067.luma.SetupActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden">
             </activity>
-        <activity android:name="io.github.modao7067.luma.MainActivity" android:enableOnBackInvokedCallback="true" android:exported="false" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:enableOnBackInvokedCallback="true" android:name="io.github.modao7067.luma.MainActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <service android:name="io.github.modao7067.luma.ShellService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User initiated interactive Debian terminal and offline environment preparation" />
         </service>

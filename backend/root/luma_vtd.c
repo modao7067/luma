@@ -68,6 +68,7 @@
 
 #define MAX_STATUS_RECS 64
 #define RESNAP_TIMEOUT_MS 5000ULL
+#define PTY_PAUSE_MAX_MS 2000ULL
 
 #define EVT_BYTES 1
 #define EVT_RESIZE_APPLIED 2
@@ -453,7 +454,7 @@ struct VtdWindow {
     pid_t child_pid;
     bool running;
     int exit_code;
-    uint16_t cols, rows, cell_w, cell_h;
+    uint16_t cols, rows, cell_w, cell_h, pixel_width;
     int osc133_state;
     int cmd_state;
     int status_kind;
@@ -472,7 +473,10 @@ struct VtdWindow {
     GhosttyTerminal vt;
     uint64_t next_seq;
     ByteBuf pty_out;
+    bool pty_in_epoll;
     bool pty_epoll_out;
+    bool pty_paused;
+    uint64_t pty_pause_deadline_ms;
     uint64_t last_activity;
     uint64_t compress_due_ms;
     uint64_t last_touch_ms;
@@ -495,11 +499,13 @@ struct VtdClient {
     bool epoll_out;
     bool live;
     bool sending_snap;
+    bool ui_ack;
     uint32_t attach_gen;
     uint64_t resnap_deadline_ms;
     VtdWindow *window;
     ByteBuf in_buf;
     ByteBuf out_buf;
+    size_t out_off;
     VtdServer *srv;
 };
 
@@ -520,6 +526,7 @@ struct VtdServer {
     VtdClient *clients[MAX_CLIENTS];
     size_t client_count;
     uint64_t idle_since_ms;
+    uint64_t armed_deadline_ms;
     bool stop;
 };
 
@@ -559,20 +566,77 @@ static void epoll_update(VtdServer *s, int fd, uint32_t events, void *ptr) {
     epoll_ctl(s->epoll_fd, EPOLL_CTL_MOD, fd, &ev);
 }
 
+static size_t client_out_pending(const VtdClient *c) {
+    return c->out_buf.len - c->out_off;
+}
+
+static void client_out_compact(VtdClient *c, size_t extra) {
+    if (c->out_off == 0) return;
+    size_t remain = c->out_buf.len - c->out_off;
+    if (remain == 0) {
+        c->out_buf.len = 0;
+        c->out_off = 0;
+        if (c->out_buf.cap > 2u * 1024u * 1024u) {
+            free(c->out_buf.data);
+            c->out_buf.data = NULL;
+            c->out_buf.cap = 0;
+        }
+        return;
+    }
+    if (extra <= c->out_buf.cap - c->out_buf.len) return;
+    memmove(c->out_buf.data, c->out_buf.data + c->out_off, remain);
+    c->out_buf.len = remain;
+    c->out_off = 0;
+}
+
 static void client_update_epoll(VtdClient *c) {
     if (c->fd < 0) return;
-    bool want_out = c->out_buf.len > 0;
+    bool want_out = client_out_pending(c) > 0;
     if (want_out == c->epoll_out) return;
     c->epoll_out = want_out;
     epoll_update(c->srv, c->fd, EPOLLIN | (want_out ? EPOLLOUT : 0), c);
 }
 
+static void rearm_timer(VtdServer *s);
+
 static void window_update_pty_epoll(VtdWindow *w) {
-    if (w->pty_fd < 0) return;
+    if (w->pty_fd < 0) {
+        w->pty_paused = false;
+        w->pty_pause_deadline_ms = 0;
+        return;
+    }
     bool want_out = w->pty_out.len > 0;
-    if (want_out == w->pty_epoll_out) return;
+    size_t high = w->srv->live_out_cap / 2 - 64;
+    if (high > 1536 * 1024) high = 1536 * 1024;
+    VtdClient *c = w->attached;
+    bool paused = c && c->live && c->ui_ack && client_out_pending(c) >= (w->pty_paused ? high / 3 : high);
+    uint32_t events = (paused ? 0 : EPOLLIN) | (want_out ? EPOLLOUT : 0);
+    if (events == 0) {
+        if (w->pty_in_epoll) {
+            epoll_ctl(w->srv->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+            w->pty_in_epoll = false;
+        }
+    } else if (!w->pty_in_epoll) {
+        struct epoll_event ev;
+        ev.events = events;
+        ev.data.ptr = w;
+        if (epoll_ctl(w->srv->epoll_fd, EPOLL_CTL_ADD, w->pty_fd, &ev) == 0) {
+            w->pty_in_epoll = true;
+        }
+    } else if (want_out != w->pty_epoll_out || paused != w->pty_paused) {
+        epoll_update(w->srv, w->pty_fd, events, w);
+    }
+    bool was_paused = w->pty_paused;
+    w->pty_paused = paused;
     w->pty_epoll_out = want_out;
-    epoll_update(w->srv, w->pty_fd, EPOLLIN | (want_out ? EPOLLOUT : 0), w);
+    if (paused) {
+        if (!was_paused || w->pty_pause_deadline_ms == 0) {
+            w->pty_pause_deadline_ms = now_ms() + PTY_PAUSE_MAX_MS;
+            rearm_timer(w->srv);
+        }
+    } else {
+        w->pty_pause_deadline_ms = 0;
+    }
 }
 
 static bool window_queue_pty_write(VtdWindow *w, const uint8_t *data, size_t len) {
@@ -625,7 +689,9 @@ static bool client_enqueue_frame(VtdClient *c, uint8_t type, uint8_t flags,
                                  const void *payload, size_t len) {
     if (c->fd < 0) return false;
     size_t cap = c->sending_snap ? CLIENT_OUT_CAP_SNAP : c->srv->live_out_cap;
-    if (c->out_buf.len + 6u + len > cap) return false;
+    size_t pending = client_out_pending(c);
+    if (len > cap || 6u + len > cap - pending) return false;
+    client_out_compact(c, 6u + len);
     uint8_t hdr[6];
     hdr[0] = type;
     hdr[1] = flags;
@@ -946,28 +1012,35 @@ static void flush_window_state_evt(VtdWindow *w) {
     bb_free(&ev);
 }
 
-static void rearm_timer(VtdServer *s);
+static void client_require_slow_resnap(VtdWindow *w, VtdClient *c) {
+    if (!c || c->fd < 0) return;
+    ByteBuf r = {0};
+    jb_puts(&r, "{\"id\":"); jb_escape(&r, w->id);
+    jb_puts(&r, ",\"attachGen\":"); jb_u64(&r, c->attach_gen);
+    jb_puts(&r, ",\"reason\":\"slow_client\"}");
+    c->live = false;
+    w->pty_pause_deadline_ms = 0;
+    window_update_pty_epoll(w);
+    c->resnap_deadline_ms = now_ms() + RESNAP_TIMEOUT_MS;
+    c->sending_snap = true;
+    bool sent = client_enqueue_frame(c, FRAME_RESNAP_REQUIRED, 0, r.data, r.len);
+    c->sending_snap = false;
+    bb_free(&r);
+    if (!sent) disconnect_client(w->srv, c);
+    else rearm_timer(w->srv);
+}
 
 static void emit_stream_event(VtdWindow *w, uint64_t start_seq, uint8_t kind,
                               const void *body, size_t body_len) {
     VtdClient *c = w->attached;
     if (!c || !c->live || c->fd < 0) return;
     size_t total = 4u + 8u + 1u + body_len;
-    if (c->out_buf.len + 6u + total > w->srv->live_out_cap) {
-        ByteBuf r = {0};
-        jb_puts(&r, "{\"id\":"); jb_escape(&r, w->id);
-        jb_puts(&r, ",\"attachGen\":"); jb_u64(&r, c->attach_gen);
-        jb_puts(&r, ",\"reason\":\"slow_client\"}");
-        c->live = false;
-        c->resnap_deadline_ms = now_ms() + RESNAP_TIMEOUT_MS;
-        c->sending_snap = true;
-        bool sent = client_enqueue_frame(c, FRAME_RESNAP_REQUIRED, 0, r.data, r.len);
-        c->sending_snap = false;
-        bb_free(&r);
-        if (!sent) disconnect_client(w->srv, c);
-        else rearm_timer(w->srv);
+    size_t pending = client_out_pending(c);
+    if (6u + total > w->srv->live_out_cap || pending > w->srv->live_out_cap - (6u + total)) {
+        client_require_slow_resnap(w, c);
         return;
     }
+    client_out_compact(c, 6u + total);
     uint8_t hdr[6 + 13];
     hdr[0] = FRAME_STREAM_EVT;
     hdr[1] = 0;
@@ -983,10 +1056,82 @@ static void emit_stream_event(VtdWindow *w, uint64_t start_seq, uint8_t kind,
     client_update_epoll(c);
 }
 
+static bool vtd_is_legacy_cap_key(const uint8_t *key, size_t key_len) {
+    if (key_len == 1) {
+        return key[0] == 'v' || key[0] == 'a' || key[0] == 'l' ||
+               key[0] == 'f' || key[0] == 'z';
+    }
+    return key_len == 2 && key[0] == 'o' && key[1] == 'k';
+}
+
+static bool vtd_filter_legacy_caps(const uint8_t *data, size_t len,
+                                   uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (len < 5 || out_cap < 5) return false;
+    if (memcmp(data, "\033_L", 3) != 0 || memcmp(data + len - 2, "\033\\", 2) != 0) return false;
+    const uint8_t *p = data + 3;
+    const uint8_t *end = data + len - 2;
+    if (p >= end || memchr(p, ';', (size_t)(end - p)) != NULL) return false;
+
+    memcpy(out, "\033_L", 3);
+    size_t pos = 3;
+    bool has_v1 = false, has_aq = false, has_ok1 = false, first = true;
+
+    while (p < end) {
+        const uint8_t *comma = memchr(p, ',', (size_t)(end - p));
+        if (comma && comma + 1 == end) return false;
+        const uint8_t *tok_end = comma ? comma : end;
+        const uint8_t *eq = memchr(p, '=', (size_t)(tok_end - p));
+        if (!eq || eq == p || eq + 1 >= tok_end) return false;
+        size_t key_len = (size_t)(eq - p);
+        const uint8_t *val = eq + 1;
+        size_t val_len = (size_t)(tok_end - val);
+
+        if (key_len == 1 && p[0] == 'v' && val_len == 1 && val[0] == '1') has_v1 = true;
+        else if (key_len == 1 && p[0] == 'a' && val_len == 1 && val[0] == 'q') has_aq = true;
+        else if (key_len == 2 && p[0] == 'o' && p[1] == 'k' && val_len == 1 && val[0] == '1') has_ok1 = true;
+
+        if (vtd_is_legacy_cap_key(p, key_len)) {
+            size_t tok_len = (size_t)(tok_end - p);
+            size_t need = (first ? 0u : 1u) + tok_len;
+            if (pos + need + 2u > out_cap) return false;
+            if (!first) out[pos++] = ',';
+            memcpy(out + pos, p, tok_len);
+            pos += tok_len;
+            first = false;
+        }
+        p = comma ? comma + 1 : end;
+    }
+    if (!has_v1 || !has_aq || !has_ok1) return false;
+    if (pos + 2u > out_cap) return false;
+    out[pos++] = '\033';
+    out[pos++] = '\\';
+    *out_len = pos;
+    return true;
+}
+
 static void vtd_on_write_pty(GhosttyTerminal terminal, void *userdata,
                              const uint8_t *data, size_t len) {
     (void)terminal;
     VtdWindow *w = (VtdWindow *)userdata;
+    if (len >= 8 && (memcmp(data, "v=1,a=o,", 8) == 0 || memcmp(data, "v=1,a=k,", 8) == 0 ||
+                     memcmp(data, "v=1,a=m,", 8) == 0 || memcmp(data, "v=1,a=v,", 8) == 0 ||
+                     memcmp(data, "v=1,a=a,", 8) == 0 || memcmp(data, "v=1,a=s,", 8) == 0)) return;
+    if ((!w->attached || !w->attached->live || !w->attached->ui_ack) &&
+        len >= 5 && memcmp(data, "\033_L", 3) == 0) {
+        uint8_t stack_buf[256];
+        size_t cap = len <= sizeof(stack_buf) ? sizeof(stack_buf) : len;
+        uint8_t *buf = len <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(cap);
+        if (buf) {
+            size_t filtered_len = 0;
+            bool matched = vtd_filter_legacy_caps(data, len, buf, cap, &filtered_len);
+            if (matched) {
+                window_queue_pty_write(w, buf, filtered_len);
+                if (buf != stack_buf) free(buf);
+                return;
+            }
+            if (buf != stack_buf) free(buf);
+        }
+    }
     window_queue_pty_write(w, data, len);
 }
 
@@ -1254,14 +1399,21 @@ static void enforce_global_memory_budget(VtdServer *s) {
     }
 }
 
+static uint16_t pty_width(uint16_t cols, uint16_t cw, int64_t pixels) {
+    int32_t full = cols * cw;
+    return pixels > 0 && pixels == full - cols / 2
+        ? (uint16_t)pixels : (uint16_t)full;
+}
+
 static void apply_resize_window(VtdWindow *w, uint16_t cols, uint16_t rows,
-                                uint16_t cw, uint16_t ch, bool emit_evt) {
-    if (cols == w->cols && rows == w->rows && cw == w->cell_w && ch == w->cell_h) return;
+                                uint16_t cw, uint16_t ch, int64_t pixels, bool emit_evt) {
+    uint16_t pixel_width = pty_width(cols, cw, pixels);
+    if (pixel_width == w->pixel_width && cols == w->cols && rows == w->rows && cw == w->cell_w && ch == w->cell_h) return;
     if (w->pty_fd >= 0) {
         struct winsize ws;
         ws.ws_row = rows;
         ws.ws_col = cols;
-        ws.ws_xpixel = (unsigned short)(cols * cw);
+        ws.ws_xpixel = pixel_width;
         ws.ws_ypixel = (unsigned short)(rows * ch);
         ioctl(w->pty_fd, TIOCSWINSZ, &ws);
     }
@@ -1272,6 +1424,7 @@ static void apply_resize_window(VtdWindow *w, uint16_t cols, uint16_t rows,
     w->rows = rows;
     w->cell_w = cw;
     w->cell_h = ch;
+    w->pixel_width = pixel_width;
     w->last_touch_ms = now_ms();
     if (emit_evt) {
         uint64_t start_seq = w->next_seq++;
@@ -1298,7 +1451,10 @@ static void destroy_window(VtdServer *s, VtdWindow *w) {
         w->attached = NULL;
     }
     if (w->pty_fd >= 0) {
-        epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+        if (w->pty_in_epoll) {
+            epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+            w->pty_in_epoll = false;
+        }
         close(w->pty_fd);
         w->pty_fd = -1;
     }
@@ -1422,6 +1578,10 @@ static void rearm_timer(VtdServer *s) {
         if (w->compress_due_ms > 0 && (earliest == 0 || w->compress_due_ms < earliest)) {
             earliest = w->compress_due_ms;
         }
+        if (w->pty_paused && w->pty_pause_deadline_ms > 0 &&
+            (earliest == 0 || w->pty_pause_deadline_ms < earliest)) {
+            earliest = w->pty_pause_deadline_ms;
+        }
     }
     for (size_t i = 0; i < s->client_count; i++) {
         VtdClient *c = s->clients[i];
@@ -1429,6 +1589,10 @@ static void rearm_timer(VtdServer *s) {
             earliest = c->resnap_deadline_ms;
         }
     }
+    if (earliest == s->armed_deadline_ms && (earliest == 0 || earliest > now)) {
+        return;
+    }
+    s->armed_deadline_ms = earliest;
     struct itimerspec its;
     memset(&its, 0, sizeof(its));
     if (earliest > 0) {
@@ -1443,6 +1607,7 @@ static void handle_timers(VtdServer *s) {
     uint64_t expirations = 0;
     ssize_t ignored = read(s->timer_fd, &expirations, sizeof(expirations));
     (void)ignored;
+    s->armed_deadline_ms = 0;
     uint64_t now = now_ms();
     if (s->window_count == 0 && s->client_count == 0 && now >= s->idle_since_ms + IDLE_EXIT_MS) {
         s->stop = true;
@@ -1457,6 +1622,14 @@ static void handle_timers(VtdServer *s) {
                 ghostty_terminal_compress(w->vt, GHOSTTY_TERMINAL_COMPRESSION_MODE_FULL, &res);
             }
             enforce_global_memory_budget(s);
+        }
+        if (w->pty_paused && w->pty_pause_deadline_ms > 0 && now >= w->pty_pause_deadline_ms) {
+            w->pty_pause_deadline_ms = 0;
+            if (w->attached && w->attached->live) {
+                client_require_slow_resnap(w, w->attached);
+            } else {
+                window_update_pty_epoll(w);
+            }
         }
         if (w->closing && now >= w->close_due_ms) {
             collect_owned_procs(w);
@@ -1549,7 +1722,7 @@ static void reap_children(VtdServer *s) {
 static void handle_pty_readable(VtdServer *s, VtdWindow *w) {
     uint8_t buf[32768];
     size_t total_read = 0;
-    while (total_read < MAX_PTY_READ_PER_TICK && w->pty_fd >= 0) {
+    while (!w->pty_paused && total_read < MAX_PTY_READ_PER_TICK && w->pty_fd >= 0) {
         ssize_t n = read(w->pty_fd, buf, sizeof(buf));
         if (n > 0) {
             total_read += (size_t)n;
@@ -1566,18 +1739,33 @@ static void handle_pty_readable(VtdServer *s, VtdWindow *w) {
                 }
             }
             emit_stream_event(w, start_seq, EVT_BYTES, buf, (size_t)n);
+            window_update_pty_epoll(w);
             if ((size_t)n < sizeof(buf)) break;
         } else if (n == 0) {
-            epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+            if (w->pty_in_epoll) {
+                epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+                w->pty_in_epoll = false;
+            }
             close(w->pty_fd);
             w->pty_fd = -1;
+            w->pty_out.len = 0;
+            w->pty_epoll_out = false;
+            w->pty_paused = false;
+            w->pty_pause_deadline_ms = 0;
             break;
         } else {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+            if (w->pty_in_epoll) {
+                epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, w->pty_fd, NULL);
+                w->pty_in_epoll = false;
+            }
             close(w->pty_fd);
             w->pty_fd = -1;
+            w->pty_out.len = 0;
+            w->pty_epoll_out = false;
+            w->pty_paused = false;
+            w->pty_pause_deadline_ms = 0;
             break;
         }
     }
@@ -1647,6 +1835,7 @@ static bool send_attach_snapshot(VtdClient *c, VtdWindow *w, uint32_t attach_gen
     jb_puts(&meta, ",\"statusMsg\":"); jb_escape(&meta, w->status_msg);
     jb_puts(&meta, ",\"statusApp\":"); jb_escape(&meta, w->status_app);
     jb_puts(&meta, ",\"scrollBack\":"); jb_u64(&meta, window_scroll_back(w));
+    if (c->ui_ack) jb_puts(&meta, ",\"uiAck\":1");
     jb_puts(&meta, ",\"snapshotNext\":"); jb_u64(&meta, snapshot_next);
     jb_puts(&meta, ",\"snapMode\":"); jb_escape(&meta, mode_name);
     jb_puts(&meta, ",\"title\":"); jb_escape_bytes(&meta, title.ptr, title.len);
@@ -1680,6 +1869,7 @@ static bool send_attach_snapshot(VtdClient *c, VtdWindow *w, uint32_t attach_gen
     c->window = w;
     c->attach_gen = attach_gen;
     c->live = true;
+    window_update_pty_epoll(w);
 
     if (use_vt_compat && w->pty_fd >= 0) {
         GhosttyTerminalScreen scr = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
@@ -1699,12 +1889,13 @@ static bool env_has_value(const char *name) {
 
 static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
                                 const char *script, uint16_t cols, uint16_t rows,
-                                uint16_t cw, uint16_t ch, const char *app_json, size_t app_len) {
+                                uint16_t cw, uint16_t ch, int64_t pixels, const char *app_json, size_t app_len) {
+    uint16_t pixel_width = pty_width(cols, cw, pixels);
     int master_fd = -1;
     struct winsize ws;
     ws.ws_row = rows;
     ws.ws_col = cols;
-    ws.ws_xpixel = (unsigned short)(cols * cw);
+    ws.ws_xpixel = pixel_width;
     ws.ws_ypixel = (unsigned short)(rows * ch);
     pid_t pid = forkpty(&master_fd, NULL, NULL, &ws);
     if (pid < 0) return NULL;
@@ -1749,6 +1940,7 @@ static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
     w->rows = rows;
     w->cell_w = cw;
     w->cell_h = ch;
+    w->pixel_width = pixel_width;
     w->last_touch_ms = now_ms();
     w->srv = s;
     if (!init_window_vt(w)) {
@@ -1769,6 +1961,7 @@ static VtdWindow *create_window(VtdServer *s, const char *id, const char *name,
         free(w);
         return NULL;
     }
+    w->pty_in_epoll = true;
     s->windows[s->window_count++] = w;
     return w;
 }
@@ -1831,6 +2024,9 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
                 bb_free(&id);
                 return true;
             }
+            int64_t ui_ack = 0;
+            json_get_i64(js, len, "uiAck", &ui_ack);
+            c->ui_ack = ui_ack == 1;
             json_get_i64(js, len, "attachGen", &gen);
             json_get_i64(js, len, "cols", &cols);
             json_get_i64(js, len, "rows", &rows);
@@ -1839,9 +2035,11 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             size_t app_len = 0;
             const char *app_obj = json_find_field(js, len, "appearance", &app_len);
             if (app_obj && app_len > 0) apply_appearance_json(w, app_obj, app_len, false);
+            int64_t pixels = 0;
+            json_get_i64(js, len, "pixelWidth", &pixels);
             if (valid_dims(cols, rows, cw, ch)) {
                 apply_resize_window(w, (uint16_t)cols, (uint16_t)rows,
-                                    (uint16_t)cw, (uint16_t)ch, false);
+                                    (uint16_t)cw, (uint16_t)ch, pixels, false);
             }
             const char *cm = json_get_str(js, len, "compatMode", &compat) ? (const char *)compat.data : NULL;
             bool ok = send_attach_snapshot(c, w, (uint32_t)gen, cm);
@@ -1873,7 +2071,7 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
             uint16_t cw = get_u16le(payload + 8);
             uint16_t ch = get_u16le(payload + 10);
             if (valid_dims(cols, rows, cw, ch)) {
-                apply_resize_window(c->window, cols, rows, cw, ch, true);
+                apply_resize_window(c->window, cols, rows, cw, ch, len >= 14 ? get_u16le(payload + 12) : 0, true);
             }
             return client_is_alive(s, c);
         }
@@ -1921,11 +2119,13 @@ static bool handle_frame(VtdServer *s, VtdClient *c, uint8_t type, const uint8_t
         json_get_str(js, len, "name", &name);
         size_t app_len = 0;
         const char *app_obj = json_find_field(js, len, "appearance", &app_len);
+        int64_t pixels = 0;
+        json_get_i64(js, len, "pixelWidth", &pixels);
         VtdWindow *w = create_window(s, (const char *)id.data,
                                      name.data ? (const char *)name.data : "Window",
                                      (const char *)script.data,
                                      (uint16_t)sz[0], (uint16_t)sz[1],
-                                     (uint16_t)sz[2], (uint16_t)sz[3],
+                                     (uint16_t)sz[2], (uint16_t)sz[3], pixels,
                                      app_obj, app_len);
         bool queued = true;
         if (!w) {
@@ -2013,6 +2213,7 @@ static void disconnect_client(VtdServer *s, VtdClient *c) {
     c->fd = -1;
     if (c->window && c->window->attached == c) {
         c->window->attached = NULL;
+        window_update_pty_epoll(c->window);
     }
     for (size_t i = 0; i < s->window_count; i++) {
         if (s->windows[i]->close_requester == c) s->windows[i]->close_requester = NULL;
@@ -2034,16 +2235,18 @@ static void disconnect_client(VtdServer *s, VtdClient *c) {
 
 static void handle_client_io(VtdServer *s, VtdClient *c, uint32_t events) {
     if (events & EPOLLOUT) {
-        size_t off = 0;
-        while (off < c->out_buf.len) {
-            ssize_t n = send(c->fd, c->out_buf.data + off, c->out_buf.len - off, MSG_NOSIGNAL);
-            if (n > 0) off += (size_t)n;
+        while (c->out_off < c->out_buf.len) {
+            ssize_t n = send(c->fd, c->out_buf.data + c->out_off, c->out_buf.len - c->out_off, MSG_NOSIGNAL);
+            if (n > 0) c->out_off += (size_t)n;
             else if (n < 0 && errno == EINTR) continue;
             else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
             else { disconnect_client(s, c); return; }
         }
-        if (off > 0) bb_consume(&c->out_buf, off);
+        if (c->out_off >= c->out_buf.len) {
+            client_out_compact(c, 0);
+        }
         client_update_epoll(c);
+        if (c->window) window_update_pty_epoll(c->window);
     }
     if (events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
         uint8_t buf[32768];
@@ -2063,16 +2266,17 @@ static void handle_client_io(VtdServer *s, VtdClient *c, uint32_t events) {
                     uint32_t plen = get_u32le(c->in_buf.data + 2);
                     if (plen > MAX_FRAME_IN) { disconnect_client(s, c); return; }
                     if (c->in_buf.len < 6u + (size_t)plen) break;
+                    uint8_t stack_copy[4096];
                     uint8_t *copy = NULL;
                     if (plen > 0) {
-                        copy = (uint8_t *)malloc((size_t)plen + 1u);
+                        copy = plen < sizeof(stack_copy) ? stack_copy : (uint8_t *)malloc((size_t)plen + 1u);
                         if (!copy) { disconnect_client(s, c); return; }
                         memcpy(copy, c->in_buf.data + 6u, (size_t)plen);
                         copy[plen] = 0;
                     }
                     bb_consume(&c->in_buf, 6u + (size_t)plen);
                     bool alive = handle_frame(s, c, type, copy, (size_t)plen);
-                    free(copy);
+                    if (copy != stack_copy) free(copy);
                     if (!alive || !client_is_alive(s, c)) return;
                 }
             } else if (n == 0) {
@@ -2299,7 +2503,13 @@ int main(int argc, char **argv) {
                     if (srv.windows[wi] == p) {
                         is_win = true;
                         VtdWindow *w = (VtdWindow *)p;
-                        if (events[i].events & EPOLLOUT) window_flush_pty_write(w);
+                        if (events[i].events & (EPOLLOUT | EPOLLHUP | EPOLLERR)) {
+                            window_flush_pty_write(w);
+                            if ((events[i].events & (EPOLLHUP | EPOLLERR)) && w->pty_out.len > 0) {
+                                w->pty_out.len = 0;
+                                window_update_pty_epoll(w);
+                            }
+                        }
                         if (events[i].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) handle_pty_readable(&srv, w);
                         break;
                     }

@@ -36,14 +36,15 @@ static int gpu(int execute) {
     for(uint32_t i=0;i<count;i++) {
         VkPhysicalDeviceProperties p;vkGetPhysicalDeviceProperties(devices[i],&p);
         printf("VULKAN_DEVICE name=%s type=%u api=%u.%u.%u\n",p.deviceName,p.deviceType,VK_VERSION_MAJOR(p.apiVersion),VK_VERSION_MINOR(p.apiVersion),VK_VERSION_PATCH(p.apiVersion));
-        if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU)continue;
+        if(physical)continue;
+        if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU || p.apiVersion<VK_API_VERSION_1_1)continue;
         uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(devices[i],&n,NULL);
         if(n==0)continue;
         VkQueueFamilyProperties *q=calloc(n,sizeof(*q));
         if(!q){fprintf(stderr,"Out of memory\n");free(devices);vkDestroyInstance(instance,NULL);return 1;}
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i],&n,q);
         for(uint32_t j=0;j<n;j++)if(q[j].queueCount && (q[j].queueFlags&VK_QUEUE_COMPUTE_BIT)){physical=devices[i];family=j;break;}
-        free(q);if(physical)break;
+        free(q);if(physical && execute)break;
     }
     free(devices);
     if(!physical){fprintf(stderr,"No hardware compute queue\n");vkDestroyInstance(instance,NULL);return 1;}

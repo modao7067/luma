@@ -35,7 +35,7 @@ static int create_subprocess(JNIEnv* env,
         int* pProcessId,
         jint rows,
         jint columns,
-        jint cell_width,
+        jint pixel_width,
         jint cell_height)
 {
     int ptm = open("/dev/ptmx", O_RDWR | O_CLOEXEC);
@@ -65,7 +65,7 @@ static int create_subprocess(JNIEnv* env,
     tcsetattr(ptm, TCSANOW, &tios);
 
     /** Set initial winsize. */
-    struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) columns, .ws_xpixel = (unsigned short) (columns * cell_width), .ws_ypixel = (unsigned short) (rows * cell_height)};
+    struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) columns, .ws_xpixel = (unsigned short) pixel_width, .ws_ypixel = (unsigned short) (rows * cell_height)};
     ioctl(ptm, TIOCSWINSZ, &sz);
 
     pid_t pid = fork();
@@ -122,7 +122,7 @@ static int create_subprocess(JNIEnv* env,
     }
 }
 
-JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
+JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocessPixels(
         JNIEnv* env,
         jclass TERMUX_UNUSED(clazz),
         jstring cmd,
@@ -132,7 +132,7 @@ JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
         jintArray processIdArray,
         jint rows,
         jint columns,
-        jint cell_width,
+        jint pixel_width,
         jint cell_height)
 {
     if (!cmd || !cwd || !processIdArray || (*env)->GetArrayLength(env, processIdArray) < 1) {
@@ -211,7 +211,7 @@ JNIEXPORT jint JNICALL Java_com_termux_terminal_JNI_createSubprocess(
     cmd_utf8 = (*env)->GetStringUTFChars(env, cmd, NULL);
     if (!cmd_utf8) goto cleanup;
 
-    ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, cell_width, cell_height);
+    ptm = create_subprocess(env, cmd_utf8, cmd_cwd, argv, envp, &procId, rows, columns, pixel_width, cell_height);
 
 cleanup:
     if (cmd_utf8) (*env)->ReleaseStringUTFChars(env, cmd, cmd_utf8);
@@ -242,10 +242,10 @@ cleanup:
     return ptm;
 }
 
-JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyWindowSize(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd, jint rows, jint cols, jint cell_width, jint cell_height)
+JNIEXPORT void JNICALL Java_com_termux_terminal_JNI_setPtyWindowPixels(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd, jint rows, jint cols, jint pixel_width, jint cell_height)
 {
     if (fd < 0) return;
-    struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) cols, .ws_xpixel = (unsigned short) (cols * cell_width), .ws_ypixel = (unsigned short) (rows * cell_height) };
+    struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) cols, .ws_xpixel = (unsigned short) pixel_width, .ws_ypixel = (unsigned short) (rows * cell_height) };
     ioctl(fd, TIOCSWINSZ, &sz);
 }
 

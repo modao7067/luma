@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
@@ -80,6 +81,50 @@ class TypesetMarkdownInteractionTest {
             assertEquals("Line $i right edge must sit flush at $targetWidth", targetWidth, layout.getLineRight(i), 3.5f)
         }
         assertTrue(layout.getLineRight(layout.lineCount - 1) <= targetWidth + 1f)
+    }
+
+    private fun showMarkdown(source: String, widthDp: Int) {
+        val doc = MarkdownDocumentParser().parse(source, complete = true)
+        rule.setContent {
+            MaterialTheme {
+                ConversationTypography {
+                    Box(Modifier.width(widthDp.dp)) {
+                        NativeMarkdown(source, presentation = MarkdownPresentation(doc, Int.MAX_VALUE))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun wideTableWrapsIntoTheViewportInsteadOfScrolling() {
+        val long = "说明内容".repeat(120)
+        showMarkdown("| 名称 | 说明 | 备注 |\n|---|---|---|\n| 甲 | $long | $long |", 340)
+        rule.onNode(hasScrollAction()).assert(
+            SemanticsMatcher("fits") { it.config[SemanticsProperties.HorizontalScrollAxisRange].maxValue() == 0f },
+        )
+        rule.onAllNodesWithText(long).fetchSemanticsNodes().forEach { node ->
+            assertTrue(node.boundsInRoot.right <= 340f)
+            assertTrue(node.size.height > 40)
+        }
+    }
+
+    @Test fun tableWithTooManyColumnsStillScrolls() {
+        val long = "说明内容".repeat(60)
+        val columns = 8
+        val row = List(columns) { long }.joinToString(" | ", "| ", " |")
+        showMarkdown("| " + List(columns) { "列$it" }.joinToString(" | ") + " |\n" + "|---".repeat(columns) + "|\n$row", 340)
+        rule.onNode(hasScrollAction()).assert(
+            SemanticsMatcher("scrolls") { it.config[SemanticsProperties.HorizontalScrollAxisRange].maxValue() > 0f },
+        )
+    }
+
+    @Test fun headingSitsCloserToItsOwnSectionThanToThePreviousOne() {
+        showMarkdown("前一段\n\n## 小节标题\n\n后一段", 340)
+        val before = rule.onNodeWithText("前一段").fetchSemanticsNode().boundsInRoot
+        val heading = rule.onNodeWithText("小节标题").fetchSemanticsNode().boundsInRoot
+        val after = rule.onNodeWithText("后一段").fetchSemanticsNode().boundsInRoot
+        assertEquals(25f, heading.top - before.bottom, 1f)
+        assertEquals(8f, after.top - heading.bottom, 1f)
     }
 
     @Test fun fileLinkTapInvokesCallbackInsideTypesetParagraph() {

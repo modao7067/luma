@@ -20,6 +20,8 @@ public final class GhosttyNative {
     public static native void bindHost(long handle, GhosttyTerminalEmulator host);
     public static native long[] imagePlacements(long handle);
     public static native int[] imagePixels(long handle, int imageId);
+    public static native int imageLayout(long handle, int imageId);
+    public static native byte[] imageRawBytes(long handle, int imageId);
     public static native boolean copyImage(long handle, int imageId, android.graphics.Bitmap target);
     public static native long animationTick(long handle, long nowMillis);
     public static native int setSelection(long handle, int x1, int y1, int x2, int y2, boolean clear);
@@ -78,4 +80,6 @@ public final class GhosttyNative {
     public static native void cancelSnapshot(long handle);
     public static native int applyVtCompatSnapshot(long handle, byte[] vtBytes, boolean suppressReplies);
     public static native void applyAppearance(long handle, int fg, int bg);
+    public static native boolean rawTouchActive(long handle);
+    public static native byte[][] takeAudioPackets(long handle);
 }

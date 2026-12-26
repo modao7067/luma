@@ -52,17 +52,33 @@ object NativeCliProjection {
                 "inherit" -> tr("继承父代理", "Inherit parent")
                 else -> models.firstOrNull { it.id == agent.model }?.label ?: agent.model
             })
-    fun projectSubAgentDetail(detail: JSONObject, agent: SubAgentState, previous: SubAgentDetailView, models: List<ModelOption>): SubAgentDetailView =
-        previous.copy(
-            agent = agent,
+    fun projectSubAgentDetail(detail: JSONObject, agent: SubAgentState, previous: SubAgentDetailView, models: List<ModelOption>): SubAgentDetailView {
+        val rawAgent = detail.optJSONObject("agent")
+        val effectiveAgent = if (rawAgent != null) {
+            agent.copy(
+                name = rawAgent.optString("name").ifBlank { agent.name },
+                role = rawAgent.optString("role").ifBlank { agent.role },
+                task = rawAgent.optString("task").ifBlank { agent.task },
+                status = rawAgent.optString("status").ifBlank { agent.status },
+                detail = rawAgent.optString("detail", agent.detail),
+                nativeStatus = rawAgent.optString("nativeStatus").ifBlank { agent.nativeStatus },
+                model = rawAgent.stringOrNull("model")?.takeIf { it.isNotBlank() } ?: agent.model,
+                messageCount = rawAgent.optInt("messageCount", agent.messageCount),
+            )
+        } else {
+            agent
+        }
+        return previous.copy(
+            agent = effectiveAgent,
             messages = projectMessages(detail.rows("messages"), detail, previous.messages),
             loading = false,
             effort = "",
-            modelLabel = when (agent.model) {
+            modelLabel = when (effectiveAgent.model) {
                 "inherit" -> tr("继承父代理", "Inherit parent")
-                else -> models.firstOrNull { it.id == agent.model }?.label ?: agent.model
+                else -> models.firstOrNull { it.id == effectiveAgent.model }?.label ?: effectiveAgent.model
             },
         )
+    }
     private fun reconcileUserReceipts(previous: List<ConversationItem>, snapshot: JSONObject): List<ConversationItem> {
         val receipts = snapshot.optJSONObject("receipts")
         val inputProto = snapshot.optInt("inputEvidenceProtocol")
@@ -218,6 +234,7 @@ object NativeCliProjection {
         return previous.copy(connected = NativeCliStatePolicy.ready(s), loading = NativeCliStatePolicy.loading(s),
             connection = NativeCliStatePolicy.connection(s),
             activeTurnId = if (s.optBoolean("running")) s.getString("nativeId") else null,
+            backgroundBusy = s.optBoolean("backgroundBusy"),
             canOpenTui = s.optBoolean("canOpenTui"), error = NativeCliStatePolicy.error(s), capabilityNotice = s.stringOrNull("permissionNotice"),
             permission = s.optString("permission"), permissions = s.rows("permissions").map {
                 RequestChoice(it.getString("id"), it.getString("label"), it.optString("description"), it.optString("sandbox"), it.optString("approval"),

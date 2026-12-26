@@ -46,7 +46,8 @@ object CodexProjection {
             "commandExecution" -> ConversationItem(id, "tool", command.ifBlank { tr("命令", "Command") },
                 item.stringOrNull("aggregatedOutput") ?: previousCommand?.detail.orEmpty(), item.optString("status"))
             "fileChange" -> ConversationItem(id, "tool", tr("文件变更", "File changes"), fileChanges.joinToString("\n\n") {
-                it.optString("path") + "\n" + it.optString("diff")
+                val edited = fileEdit(it)
+                it.optString("path").ifEmpty { edited?.path.orEmpty() } + "\n" + (edited?.diff ?: it.optString("diff"))
             }, item.optString("status"))
             "mcpToolCall" -> ConversationItem(id, "tool", item.optString("server") + " · " + item.optString("tool"), mcpToolDetail(item), item.optString("status"))
             "webSearch" -> ConversationItem(id, "tool", tr("搜索 · ", "Search · ") + item.optString("query"), item.optJSONObject("action")?.toString(2).orEmpty(), item.optString("status"))
@@ -90,19 +91,35 @@ object CodexProjection {
             commandExitCode = commandExitCode)
     }
 
+    fun fileChangePatchUpdate(itemId: String, changes: JSONArray?, previous: ConversationItem?, turnId: String): ConversationItem? {
+        if (itemId.isBlank() || changes == null) return null
+        val status = previous?.status?.takeIf { it.isNotBlank() } ?: "inProgress"
+        val outcome = previous?.outcome?.takeIf { it.isNotBlank() } ?: "running"
+        val raw = JSONObject().put("id", itemId).put("type", "fileChange").put("changes", changes).put("status", status)
+        return item(raw, previous).copy(turnId = turnId, status = status, outcome = outcome)
+    }
+
     private fun fileEdit(change: JSONObject): ConversationFileEdit? {
         val kind = change.optJSONObject("kind")
-        val path = kind?.stringOrNull("move_path") ?: change.stringOrNull("path") ?: return null
+        val path = kind?.stringOrNull("move_path") ?: kind?.stringOrNull("movePath") ?: change.stringOrNull("move_path") ?: change.stringOrNull("movePath") ?: change.stringOrNull("path") ?: return null
         val diff = change.optString("diff")
         val added = kind?.optString("type") == "add"
         val deleted = kind?.optString("type") == "delete"
-        if ((!added && !deleted) || diff.isEmpty()) return ConversationFileEdit(path, diff)
+        if ((!added && !deleted) || diff.isEmpty() || hasUnifiedDiffHeader(diff)) return ConversationFileEdit(path, diff)
         val lines = diff.removeSuffix("\n").lines()
         val patch = buildString {
             appendLine(if (added) "@@ -0,0 +1,${lines.size} @@" else "@@ -1,${lines.size} +0,0 @@")
             for (line in lines) append(if (added) '+' else '-').appendLine(line)
         }
         return ConversationFileEdit(path, patch)
+    }
+
+    private fun hasUnifiedDiffHeader(diff: String): Boolean {
+        val trimmed = diff.trimStart()
+        if (trimmed.startsWith("diff --git ") || trimmed.startsWith("--- ") || trimmed.startsWith("+++ ") || trimmed.startsWith("@@ ")) return true
+        return diff.lineSequence().any { line ->
+            line.startsWith("diff --git ") || line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("@@ ")
+        }
     }
 
     private fun mcpToolDetail(item: JSONObject): String {

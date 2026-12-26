@@ -137,6 +137,43 @@ class CodexSubAgentHistoryTest {
         assertEquals(listOf("u-client", "output"), history.messages.map { it.id })
     }
 
+    @Test fun patchUpdatesReplaceFileChangeContentAndIgnoreLateEmptyFrames() = runBlocking {
+        val initialChanges = JSONArray().put(obj("path" to "src/A.kt", "kind" to obj("type" to "update"), "diff" to "@@ -1 +1 @@\n-old\n+new"))
+        val updatedChanges = JSONArray().put(obj("path" to "src/B.kt", "kind" to obj("type" to "update", "move_path" to "src/C.kt"), "diff" to "@@ -1 +1 @@\n-a\n+b"))
+            .put(obj("path" to "src/D.kt", "kind" to obj("type" to "add"), "diff" to "added\n"))
+        val history = CodexSubAgentHistory("parent", "child", { method, _ -> when (method) {
+            "thread/read" -> obj("thread" to metadata())
+            "thread/items/list" -> obj("data" to JSONArray().put(obj("turnId" to "turn", "item" to obj("type" to "fileChange", "id" to "edit", "status" to "inProgress", "changes" to initialChanges))))
+            "thread/turns/list" -> obj("data" to JSONArray())
+            else -> error(method)
+        } })
+        history.refresh()
+        assertEquals(listOf("src/A.kt"), history.messages.single().fileEdits.map { it.path })
+        assertTrue(history.event(event("item/fileChange/patchUpdated", "child", "itemId" to "edit", "turnId" to "turn", "changes" to updatedChanges)))
+        val updated = history.messages.single()
+        assertEquals("edit", updated.id)
+        assertEquals("running", updated.outcome)
+        assertEquals(listOf("src/C.kt", "src/D.kt"), updated.fileEdits.map { it.path })
+        assertEquals("src/B.kt\nsrc/D.kt", updated.input)
+        assertTrue(updated.detail.contains("src/D.kt"))
+        assertTrue(updated.detail.contains("@@ -0,0 +1,1 @@"))
+        assertFalse(history.event(event("item/fileChange/patchUpdated", "foreign", "itemId" to "edit", "turnId" to "turn", "changes" to JSONArray())))
+        history.event(event("item/completed", "child", "turnId" to "turn", "item" to obj("type" to "fileChange", "id" to "edit", "status" to "completed", "changes" to updatedChanges)))
+        assertEquals("succeeded", history.messages.single().outcome)
+        history.event(event("item/fileChange/patchUpdated", "child", "itemId" to "edit", "turnId" to "turn", "changes" to JSONArray()))
+        val terminal = history.messages.single()
+        assertEquals("succeeded", terminal.outcome)
+        assertEquals("completed", terminal.status)
+        assertEquals(listOf("src/C.kt", "src/D.kt"), terminal.fileEdits.map { it.path })
+        val lateChanges = JSONArray().put(obj("path" to "src/Late.kt", "kind" to obj("type" to "update"), "diff" to "@@ -1 +1 @@\n-x\n+y"))
+        history.event(event("item/fileChange/patchUpdated", "child", "itemId" to "fresh", "turnId" to "turn-2", "changes" to lateChanges))
+        val fresh = history.messages.first { it.id == "fresh" }
+        assertEquals("inProgress", fresh.status)
+        assertEquals("running", fresh.outcome)
+        assertEquals("turn-2", fresh.turnId)
+        assertEquals(listOf("src/Late.kt"), fresh.fileEdits.map { it.path })
+    }
+
     @Test fun repeatedPaginationCursorStopsLooping() = runBlocking {
         var itemPages = 0
         var turnPages = 0

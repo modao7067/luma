@@ -84,8 +84,7 @@ public final class BundledTerminalFonts {
         final int[] ids;
         final float[] positions;
         final Font[] sources;
-        android.graphics.Rect hanBounds;
-        android.graphics.Rect connectorBounds;
+        android.graphics.Rect inkBounds;
         PreparedGlyphs(PositionedGlyphs glyphs){
             this.glyphs=glyphs;int count=glyphs.glyphCount();
             ids=new int[count];positions=new float[count*2];sources=new Font[count];

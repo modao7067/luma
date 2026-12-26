@@ -73,7 +73,7 @@ public final class SetupActivity extends Activity {
 
         wallpaper = new ImageView(this);
         wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        wallpaper.setRenderEffect(RenderEffect.createBlurEffect(dp(26), dp(26), Shader.TileMode.CLAMP));
+        wallpaper.setVisibility(View.GONE);
         root.addView(wallpaper, new FrameLayout.LayoutParams(-1, -1));
 
         View tint = new View(this);
@@ -156,19 +156,27 @@ public final class SetupActivity extends Activity {
                 controller.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
             }
         });
-        loadWallpaper();
-
         if (LinuxEnvironment.ready(this)) {
             permissions();
             return;
         }
+        loadWallpaper();
         if (state != null && state.getBoolean("started")) begin();
+    }
+
+    private void clearBackdropWallpaper() {
+        wallpaper.setImageDrawable(null);
+        wallpaper.setRenderEffect(null);
+        if (wallpaper.getLayerType() != View.LAYER_TYPE_NONE) {
+            wallpaper.setLayerType(View.LAYER_TYPE_NONE, null);
+        }
+        wallpaper.setVisibility(View.GONE);
     }
 
     private void loadWallpaper() {
         File custom = new File(getFilesDir(), "wallpaper");
         if (!custom.isFile()) {
-            wallpaper.setImageDrawable(null);
+            clearBackdropWallpaper();
             return;
         }
         new Thread(() -> {
@@ -181,7 +189,21 @@ public final class SetupActivity extends Activity {
             }
             Bitmap result = bitmap;
             runOnUiThread(() -> {
-                if (!isDestroyed()) wallpaper.setImageBitmap(result);
+                if (isDestroyed() || leaving) {
+                    if (result != null) result.recycle();
+                    return;
+                }
+                if (result == null) {
+                    clearBackdropWallpaper();
+                    return;
+                }
+                float radius = Math.max(0.01f, (float) dp(26));
+                wallpaper.setImageBitmap(result);
+                wallpaper.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP));
+                if (wallpaper.getLayerType() != View.LAYER_TYPE_HARDWARE) {
+                    wallpaper.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                }
+                wallpaper.setVisibility(View.VISIBLE);
             });
         }, "SetupWallpaper").start();
     }

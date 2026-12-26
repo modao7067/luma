@@ -25,6 +25,7 @@ interface CodexTransport {
     fun connect(opened: () -> Unit, message: (String) -> Unit, failed: (Throwable) -> Unit)
     fun send(message: String): Boolean
     fun close()
+    fun attachDiagnostics(sessionId: String, sink: ProtocolDiagnosticSink) = Unit
 }
 
 internal class CodexWebSocketTransport(
@@ -33,6 +34,16 @@ internal class CodexWebSocketTransport(
     private val client: OkHttpClient = defaultClient,
 ) : CodexTransport {
     private var socket: WebSocket? = null
+    private var diagnosticSessionId = ""
+    private var diagnosticSink: ProtocolDiagnosticSink = {}
+    override fun attachDiagnostics(sessionId: String, sink: ProtocolDiagnosticSink) {
+        diagnosticSessionId = sessionId
+        diagnosticSink = sink
+    }
+    private fun diagnostic(event: String, result: String, errorType: String = "", httpStatus: Int = -1) {
+        if (diagnosticSessionId.isBlank()) return
+        runCatching { diagnosticSink(ProtocolDiagnosticEvent(diagnosticSessionId, "codex-app-server", "network", event, "websocket", phase = "end", result = result, errorType = errorType, httpStatus = httpStatus)) }
+    }
     override fun connect(opened: () -> Unit, message: (String) -> Unit, failed: (Throwable) -> Unit) {
         val request = Request.Builder().url(url).apply {
             if (!token.isNullOrEmpty()) {
@@ -41,10 +52,17 @@ internal class CodexWebSocketTransport(
             }
         }.build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) = opened()
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                diagnostic("network.transport.connected", "ok", httpStatus = response.code)
+                opened()
+            }
             override fun onMessage(webSocket: WebSocket, text: String) = message(text)
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = failed(RpcDisconnected())
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                diagnostic("network.transport.closed", "closed")
+                failed(RpcDisconnected())
+            }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                diagnostic("network.transport.failed", "failed", diagnosticErrorType(t), response?.code ?: -1)
                 val reason = if (response?.code == 401 || response?.code == 403) tr("Codex 服务认证失败，请重新连接运行环境", "Codex authentication failed; reconnect the runtime") else tr("无法连接 Codex 服务，请检查终端中的服务与登录状态", "Unable to connect to Codex service; check service and sign-in status in terminal")
                 failed(RpcDisconnected(reason).also { it.initCause(t) })
             }
@@ -79,6 +97,7 @@ class CodexProcessTransport(diagnostic: (String) -> Unit = {}, start: () -> Proc
     override fun connect(opened: () -> Unit, message: (String) -> Unit, failed: (Throwable) -> Unit) =
         delegate.connect(opened, message) { cause -> failed(diagnostics.failure(cause, sockets.exitCode())) }
     override fun send(message: String) = delegate.send(message)
+    override fun attachDiagnostics(sessionId: String, sink: ProtocolDiagnosticSink) = delegate.attachDiagnostics(sessionId, sink)
     override fun close() {
         delegate.close()
         sockets.close()

@@ -23,10 +23,18 @@ final class JNI {
      * @return the file descriptor resulting from opening /dev/ptmx master device. The sub process will have opened the
      * slave device counterpart (/dev/pts/$N) and have it as stdint, stdout and stderr.
      */
-    public static native int createSubprocess(String cmd, String cwd, String[] args, String[] envVars, int[] processId, int rows, int columns, int cellWidth, int cellHeight);
+    public static int createSubprocess(String cmd, String cwd, String[] args, String[] envVars, int[] processId, int rows, int columns, int cellWidth, int cellHeight) {
+        return createSubprocessPixels(cmd, cwd, args, envVars, processId, rows, columns, columns * cellWidth, cellHeight);
+    }
+
+    public static native int createSubprocessPixels(String cmd, String cwd, String[] args, String[] envVars, int[] processId, int rows, int columns, int pixelWidth, int cellHeight);
 
     /** Set the window size for a given pty, which allows connected programs to learn how large their screen is. */
-    public static native void setPtyWindowSize(int fd, int rows, int cols, int cellWidth, int cellHeight);
+    public static void setPtyWindowSize(int fd, int rows, int cols, int cellWidth, int cellHeight) {
+        setPtyWindowPixels(fd, rows, cols, cols * cellWidth, cellHeight);
+    }
+
+    public static native void setPtyWindowPixels(int fd, int rows, int cols, int pixelWidth, int cellHeight);
 
     /**
      * Causes the calling thread to wait for the process associated with the receiver to finish executing.

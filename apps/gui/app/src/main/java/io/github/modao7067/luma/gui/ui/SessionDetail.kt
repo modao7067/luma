@@ -495,7 +495,7 @@ private fun SessionDetailContent(
     val lastUserRowPendingDelivery = lastUserRowIndex >= 0 &&
         rows[lastUserRowIndex].entries.firstOrNull()?.delivery?.isNotEmpty() == true
     val historyLoading = view.loading && !lastUserRowPendingDelivery
-    val anchoring = rememberConversationRowAnchoring(view.summary.id, rows, historyLoading, openProcessRowId = openProcessRowId)
+    val anchoring = rememberConversationRowAnchoring(view.summary.id, rows, historyLoading, openProcessRowId = openProcessRowId, cli = view.summary.cli)
     val list = anchoring.list
     val tailFollow = anchoring.tailFollow
     val arrivingRowIds = anchoring.arrivingRowIds
@@ -1188,7 +1188,7 @@ private fun SessionDetailContent(
                                                 },
                                         ) {
                                             if (row.process) {
-                                                val entries = remember(row.entries, row.agents) { processGroupEntries(row) }
+                                                val entries = remember(row.entries, row.agents, view.summary.cli) { processGroupDisplayEntries(row, view.summary.cli) }
                                                 ConversationProcessRowItem(
                                                     identity = view.summary.id,
                                                     rowKey = rowKey,

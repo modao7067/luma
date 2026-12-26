@@ -343,6 +343,7 @@ public final class NativeKeyInputCheck {
 
             a.close(); b.close(); sc.close(); comp.close(); compKitty.close(); shifted.close();
             System.out.println("NATIVE KEY INPUT OK checks=" + checks);
+            System.exit(0);
         } catch (Throwable t) {
             t.printStackTrace(); System.exit(1);
         }

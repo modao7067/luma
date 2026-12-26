@@ -122,5 +122,5 @@ public final class TerminalBuffer {
     public boolean getLineWrap(int row){return mLines[externalToInternalRow(row)].mLineWrap;}
     public void clearLineWrap(int row){mLines[externalToInternalRow(row)].mLineWrap=false;}
     public long getStyleAt(int row,int column){return mLines[externalToInternalRow(row)].getStyle(column);}
-    public boolean importFrameRow(int row,char[]text,int used,long[]styles,int[]starts,int[]widths){return mLines[externalToInternalRow(row)].importFrameCells(text,used,styles,starts,widths);}
+    public boolean importFrameRow(int row,char[]text,int used,long[]styles,int[]starts,int[]widths,int[]dotColors){return mLines[externalToInternalRow(row)].importFrameCells(text,used,styles,starts,widths,dotColors);}
 }

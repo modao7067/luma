@@ -113,8 +113,10 @@ public final class ViewViewportCheck {
         ViewConfiguration defaults = new ViewConfiguration();
         Field withContext = ViewConfiguration.class.getDeclaredField("mConstructedWithContext");
         withContext.setAccessible(true); withContext.setBoolean(defaults, true);
-        ((LongSparseArray<ViewConfiguration>) configurations.get(null)).put(
-            ((Number) keyMethod.invoke(null, context)).longValue(), defaults);
+        Object cache = configurations.get(null);
+        Object key = keyMethod.invoke(null, context);
+        if (cache instanceof java.util.Map) ((java.util.Map<Object, ViewConfiguration>) cache).put(key, defaults);
+        else ((LongSparseArray<ViewConfiguration>) cache).put(((Number) key).longValue(), defaults);
         return context;
     }
 
@@ -483,7 +485,7 @@ public final class ViewViewportCheck {
             feed(clk, "\033[?1000;1006;1016h"); clickReplies(clk);
             float px = 3.25f * fw, py = asc + 2.5f * ls;
             int cellCol = (int) (px / fw) + 1, cellRow = (int) ((py - asc) / ls) + 1;
-            int pixX = (int) Math.floor(px / fw * cellW) + 1, pixY = (int) Math.floor((py - asc) / ls * cellH) + 1;
+            int pixX = (int) Math.floor(px) + 1, pixY = (int) Math.floor(py - asc) + 1;
             check(pixX != cellCol || pixY != cellRow, "SGR-Pixels coordinates differ from character cells");
             MotionEvent ce = MotionEvent.obtain(0, 20, MotionEvent.ACTION_DOWN, px, py, 0);
             clkv.sendMouseEventCode(ce, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
@@ -519,7 +521,7 @@ public final class ViewViewportCheck {
             clkv.onTouchEvent(cDown);
             MotionEvent cUp = MotionEvent.obtain(5000, 5020, MotionEvent.ACTION_UP, gx, gy, 0);
             clkv.onTouchEvent(cUp);
-            int gPixX = (int) Math.floor(gx / fw * cellW) + 1, gPixY = (int) Math.floor((gy - asc) / ls * cellH) + 1;
+            int gPixX = (int) Math.floor(gx) + 1, gPixY = (int) Math.floor(gy - asc) + 1;
             String afterCancel = clickReplies(clk);
             check(afterCancel.equals("\033[<0;" + gPixX + ";" + gPixY + "M\033[<0;" + gPixX + ";" + gPixY + "m"),
                 "click after a CANCEL-scrolled gesture is not swallowed: " + show(afterCancel));

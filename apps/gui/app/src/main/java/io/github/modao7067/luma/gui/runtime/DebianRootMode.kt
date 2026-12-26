@@ -9,6 +9,8 @@ import android.os.Looper
 import android.system.Os
 import android.widget.Toast
 import io.github.modao7067.luma.gui.GuiProduct
+import io.github.modao7067.luma.gui.diag.DiagSanitizer
+import io.github.modao7067.luma.gui.diag.LumaDiag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -158,12 +160,35 @@ internal object DebianRootMode {
             switchStateFlow.value = RootSwitchState(running = true, progress = tr("正在请求 Root 授权…", "Requesting Root access…"))
         }
         switchScope.launch {
+            val startedNs = System.nanoTime()
+            val beginFields = LinkedHashMap<String, Any?>()
+            beginFields["site"] = "DebianRootMode.startSwitch"
+            beginFields["phase"] = "requested"
+            beginFields["result"] = "begin"
+            beginFields["source"] = "live"
+            LumaDiag.emit("runtime", "runtime.switch.begin", beginFields, urgent = true)
+            var failureType: String? = null
             val error = try {
                 switchToRoot(app) { message -> switchStateFlow.update { it.copy(progress = message) } }
                 null
             } catch (error: Throwable) {
+                failureType = DiagSanitizer.errorTypeOf(error)
                 error.message?.takeIf { it.isNotBlank() } ?: tr("出了点问题，再试一次", "Something went wrong; please try again")
             }
+            val endFields = LinkedHashMap<String, Any?>()
+            endFields["site"] = "DebianRootMode.startSwitch"
+            endFields["phase"] = "complete"
+            endFields["result"] = if (error == null) "ok" else "error"
+            endFields["durationMs"] = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            endFields["mode"] = if (error == null) "debian-chroot" else "debian-proot"
+            endFields["source"] = "live"
+            if (failureType != null) endFields["errorType"] = failureType
+            LumaDiag.emit("runtime", "runtime.switch.end", endFields, urgent = true)
+            LumaDiag.updateEnvironmentSnapshot(
+                mode = if (error == null) "debian-chroot" else "debian-proot",
+                installed = null,
+                rootReachable = error == null,
+            )
             switchStateFlow.value = RootSwitchState(error = error)
             mainHandler.post {
                 runCatching {
@@ -183,11 +208,19 @@ internal object DebianRootMode {
     fun refreshInstalled(context: Context) {
         val app = context.applicationContext ?: context
         if (!isEnabled(app)) return
-        runCatching {
+        val fields = LinkedHashMap<String, Any?>()
+        fields["site"] = "DebianRootMode.refreshInstalled"
+        fields["mode"] = "debian-chroot"
+        fields["source"] = "startup"
+        val result = runCatching {
             val layout = writeScripts(app)
             writeAtomic(File(layout.runtime, ".root-mode"), "chroot\n", 0x1A4)
         }
+        result.onFailure { fields["result"] = "error"; fields["errorType"] = DiagSanitizer.errorTypeOf(it) }
+        result.onSuccess { fields["result"] = "ok" }
+        LumaDiag.emit("runtime", "runtime.install.refresh", fields)
         runCatching { NoRootRuntime.stageForRoot(app) }
+        LumaDiag.updateEnvironmentSnapshot(mode = "debian-chroot", installed = true, rootReachable = null)
     }
 
     private class Layout(val files: File, val cache: File, val rootfs: File, val state: File, val runtime: File, val uid: Int, val enter: File)
@@ -210,52 +243,162 @@ internal object DebianRootMode {
         return Layout(filesDir, cacheDir, rootfsDir, stateDir, runtimeDir, uid, enter)
     }
 
+    private fun emitPhase(
+        phase: String,
+        result: String,
+        durationMs: Long = -1L,
+        exitCode: Int? = null,
+        errorType: String? = null,
+        template: String? = null,
+        timeoutMs: Long? = null,
+    ) {
+        val fields = LinkedHashMap<String, Any?>()
+        fields["site"] = "DebianRootMode.enableLocked"
+        fields["phase"] = phase
+        fields["result"] = result
+        fields["source"] = "live"
+        fields["mode"] = "debian-chroot"
+        if (durationMs >= 0L) fields["durationMs"] = durationMs
+        if (exitCode != null) fields["exitCode"] = exitCode
+        if (errorType != null) fields["errorType"] = errorType
+        if (template != null) fields["template"] = template
+        if (timeoutMs != null) fields["timeoutMs"] = timeoutMs
+        LumaDiag.emit("runtime", "runtime.install.phase", fields, urgent = true)
+    }
+
     private fun enableLocked(app: Context, onProgress: (String) -> Unit) {
+        val phaseStartedNs = System.nanoTime()
+        emitPhase("authorize", "begin")
         onProgress(tr("正在请求 Root 授权…", "Requesting Root access…"))
         val probe = runSu("id -u", 25_000L)
         if (!probe.isRootUid) {
+            emitPhase(
+                "authorize",
+                "error",
+                durationMs = (System.nanoTime() - phaseStartedNs) / 1_000_000L,
+                exitCode = probe.exitCode,
+                errorType = when {
+                    probe.timedOut -> "ETIMEDOUT"
+                    probe.missingBinary -> "ENOENT"
+                    else -> "EACCES"
+                },
+            )
             throw IOException(when {
                 probe.missingBinary -> tr("没找到 Root。用临时 Root 的话，先激活再试", "Root binary not found. If using temporary root, activate it first")
                 probe.timedOut -> tr("等 Root 授权超时了，确认弹窗后再试一次", "Timed out waiting for Root grant; approve the prompt and try again")
                 else -> tr("没拿到 Root 授权，在 Root 管理器里允许 Luma 后再试", "Root access denied; grant Luma in your Root manager and try again")
             })
         }
+        emitPhase("authorize", "end", durationMs = (System.nanoTime() - phaseStartedNs) / 1_000_000L, exitCode = probe.exitCode)
 
+        val prepareStartedNs = System.nanoTime()
+        emitPhase("prepare", "begin")
         onProgress(tr("正在停止当前环境…", "Stopping current environment…"))
-        val prepareOverride = prepareHookForTesting
-        if (prepareOverride != null) prepareOverride(app, onProgress) else NoRootRuntime.prepareForRootChroot(app, onProgress)
+        try {
+            val prepareOverride = prepareHookForTesting
+            if (prepareOverride != null) prepareOverride(app, onProgress) else NoRootRuntime.prepareForRootChroot(app, onProgress)
+        } catch (e: Throwable) {
+            emitPhase("prepare", "error", durationMs = (System.nanoTime() - prepareStartedNs) / 1_000_000L, errorType = DiagSanitizer.errorTypeOf(e))
+            throw e
+        }
         val layout = writeScripts(app)
+        emitPhase("prepare", "end", durationMs = (System.nanoTime() - prepareStartedNs) / 1_000_000L)
 
         onProgress(tr("正在调整文件权限，可能要一两分钟…", "Updating file ownership (may take 1–2 minutes)…"))
+        val chownStartedNs = System.nanoTime()
+        emitPhase(
+            "chown_before",
+            "begin",
+            template = "chown -hR 0:0 <ROOTFS> <WORKSPACE>",
+            timeoutMs = OWNERSHIP_TIMEOUT_MS,
+        )
         val owned = runSu(buildOwnershipScript(layout), OWNERSHIP_TIMEOUT_MS)
         if (owned.missingBinary || owned.timedOut || owned.exitCode != 0) {
+            emitPhase(
+                "chown_after",
+                "error",
+                durationMs = (System.nanoTime() - chownStartedNs) / 1_000_000L,
+                exitCode = owned.exitCode,
+                errorType = when {
+                    owned.timedOut -> "ETIMEDOUT"
+                    owned.missingBinary -> "ENOENT"
+                    else -> DiagSanitizer.errnoOf(owned.exitCode)
+                },
+                template = "chown -hR 0:0 <ROOTFS> <WORKSPACE>",
+                timeoutMs = OWNERSHIP_TIMEOUT_MS,
+            )
             val rollbackWarning = rollback(app, layout)
             val baseMessage = if (owned.timedOut) tr("调整文件权限超时了", "Timed out updating file ownership") else lastLine(owned) ?: tr("调整文件权限失败", "Failed to update file ownership")
             throw IOException(if (rollbackWarning != null) baseMessage + rollbackWarning else baseMessage)
         }
+        emitPhase(
+            "chown_after",
+            "end",
+            durationMs = (System.nanoTime() - chownStartedNs) / 1_000_000L,
+            exitCode = owned.exitCode,
+            template = "chown -hR 0:0 <ROOTFS> <WORKSPACE>",
+            timeoutMs = OWNERSHIP_TIMEOUT_MS,
+        )
 
         onProgress(tr("正在准备环境文件…", "Preparing environment files…"))
+        val stageStartedNs = System.nanoTime()
+        emitPhase("stage", "begin")
         NoRootRuntime.stageForRoot(app)
+        emitPhase("stage", "end", durationMs = (System.nanoTime() - stageStartedNs) / 1_000_000L)
 
         onProgress(tr("正在检查环境…", "Verifying environment…"))
         val preflight = "export LUMA_LANG=${shellQuote(LumaI18n.langCode())}\n" +
             buildPreflightScript(layout.rootfs) + "\nexec " + shellQuote(layout.enter.absolutePath) +
             " /usr/bin/python3 -I -c 'import os; print(os.getuid())'"
+        val verifyStartedNs = System.nanoTime()
+        emitPhase("preflight", "begin", timeoutMs = 60_000L)
         val verify = runSu(preflight, 60_000L)
         if (!verify.isRootUid) {
+            emitPhase(
+                "preflight",
+                "error",
+                durationMs = (System.nanoTime() - verifyStartedNs) / 1_000_000L,
+                exitCode = verify.exitCode,
+                errorType = when {
+                    verify.timedOut -> "ETIMEDOUT"
+                    verify.missingBinary -> "ENOENT"
+                    else -> DiagSanitizer.errnoOf(verify.exitCode)
+                },
+                timeoutMs = 60_000L,
+            )
             val rollbackWarning = rollback(app, layout)
             val baseMessage = lastLine(verify) ?: tr("环境检查没通过", "Environment verification failed")
             throw IOException(if (rollbackWarning != null) baseMessage + rollbackWarning else baseMessage)
         }
+        emitPhase("preflight", "end", durationMs = (System.nanoTime() - verifyStartedNs) / 1_000_000L, exitCode = verify.exitCode, timeoutMs = 60_000L)
 
+        val switchStartedNs = System.nanoTime()
+        emitPhase("switch", "begin")
         writeAtomic(File(layout.runtime, ".root-mode"), "chroot\n", 0x1A4)
         writeAtomic(File(layout.state, ENABLED_FILE), "1\n", 0x180)
         cachedEnabled = true
         notifyChanged()
+        emitPhase("switch", "end", durationMs = (System.nanoTime() - switchStartedNs) / 1_000_000L)
+        LumaDiag.updateEnvironmentSnapshot(mode = "debian-chroot", installed = true, rootReachable = true)
     }
 
     private fun rollback(app: Context, layout: Layout): String? {
+        val rollbackStartedNs = System.nanoTime()
+        emitPhase("rollback", "begin", timeoutMs = OWNERSHIP_TIMEOUT_MS)
         val reverted = runSu(buildRollbackScript(layout.files, layout.cache, layout.rootfs, layout.state, layout.uid), OWNERSHIP_TIMEOUT_MS)
+        emitPhase(
+            "rollback",
+            if (reverted.missingBinary || reverted.timedOut || reverted.exitCode != 0) "error" else "end",
+            durationMs = (System.nanoTime() - rollbackStartedNs) / 1_000_000L,
+            exitCode = reverted.exitCode,
+            errorType = when {
+                reverted.timedOut -> "ETIMEDOUT"
+                reverted.missingBinary -> "ENOENT"
+                reverted.exitCode != 0 -> DiagSanitizer.errnoOf(reverted.exitCode)
+                else -> null
+            },
+            timeoutMs = OWNERSHIP_TIMEOUT_MS,
+        )
         File(layout.runtime, ".root-mode").delete()
         File(layout.runtime, "guest").deleteRecursively()
         File(layout.state, "ns.pid").delete()

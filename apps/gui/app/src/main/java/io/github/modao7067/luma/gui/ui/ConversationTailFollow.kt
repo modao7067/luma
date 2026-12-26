@@ -128,6 +128,7 @@ internal fun resolveCanonicalRowKeys(
 private class ObservedProcessRowState(
     val row: ConversationRow,
     val turnOpen: Boolean,
+    val cli: String,
     val active: Boolean,
 )
 
@@ -165,6 +166,7 @@ internal fun rememberConversationRowAnchoring(
     loading: Boolean,
     heightKeyPrefix: String = "",
     openProcessRowId: String? = null,
+    cli: String = "Codex",
 ): ConversationRowAnchoring {
     val memo = remember(identity) { ConversationRowAnchoringMemo() }
     if (!memo.initialized) {
@@ -278,11 +280,11 @@ internal fun rememberConversationRowAnchoring(
                 val rowKey = resolvedKeys[row.id] ?: row.id
                 val turnOpen = row.id == openProcessRowId
                 val prevObserved = memo.observedProcessRows[rowKey]
-                if (prevObserved == null || prevObserved.row !== row || prevObserved.turnOpen != turnOpen || prevObserved.active) {
-                    val entries = processGroupEntries(row)
+                if (prevObserved == null || prevObserved.row !== row || prevObserved.turnOpen != turnOpen || prevObserved.cli != cli || prevObserved.active) {
+                    val entries = processGroupDisplayEntries(row, cli)
                     val active = processGroupHasActive(entries, turnOpen = turnOpen)
                     ProcessDurationStore.observe("$identity:$rowKey", active)
-                    memo.observedProcessRows[rowKey] = ObservedProcessRowState(row, turnOpen, active)
+                    memo.observedProcessRows[rowKey] = ObservedProcessRowState(row, turnOpen, cli, active)
                 }
             }
         }

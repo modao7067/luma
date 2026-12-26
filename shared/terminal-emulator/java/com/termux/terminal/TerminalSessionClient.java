@@ -20,6 +20,25 @@ public interface TerminalSessionClient {
 
     void onTitleChanged(@NonNull TerminalSession changedSession);
 
+    interface AudioController {
+        void handlePacket(@NonNull TerminalSession session, @NonNull byte[] packet);
+        void setForegroundSession(@Nullable TerminalSession session);
+        void closeSession(@NonNull TerminalSession session);
+        void shutdown();
+    }
+
+    default void onOrientationRequest(@NonNull TerminalSession session, int mode) {}
+
+    default void onRawTouchModeChanged(@NonNull TerminalSession session, boolean active) {}
+
+    default void onHapticRequest(@NonNull TerminalSession session, int durationMs, int strength, int preset) {}
+
+    default void onAudioPacket(@NonNull TerminalSession session, byte[] packet) {}
+
+    default void onScaleRequest(@NonNull TerminalSession session, int targetCols, int stepPixels) {}
+
+    default void onImmersiveRequest(@NonNull TerminalSession session, boolean portraitImmersive) {}
+
     default void onCommandStateChanged(@NonNull TerminalSession session) {}
 
     void onSessionFinished(@NonNull TerminalSession finishedSession);

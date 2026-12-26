@@ -7,6 +7,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import io.github.modao7067.luma.gui.agent.*
+import io.github.modao7067.luma.gui.diag.LumaDiag
 import io.github.modao7067.luma.gui.runtime.AgentRuntime
 import io.github.modao7067.luma.gui.runtime.NativeCliRuntimePolicy
 import io.github.modao7067.luma.gui.runtime.RuntimeEndpoint
@@ -108,6 +109,7 @@ internal class NativeCliSession(
         s.stringOrNull("nativeProtocol")?.takeIf { it.isNotBlank() }?.let {
             check(record.nativeProtocol == null || record.nativeProtocol == it) { tr("原生协议身份改变，已拒绝同步", "Native protocol identity changed; sync refused") }
             record.nativeProtocol = it
+            api?.protocolTag = it
         }
         s.stringOrNull("nativeId")?.takeIf { it.isNotBlank() }?.let {
             check(record.threadId == null || record.threadId == it) { tr("原生会话身份改变，已拒绝同步", "Native session identity changed; sync refused") }
@@ -264,6 +266,16 @@ internal class NativeCliSession(
                 val ep = runtime.connectNativeCli(record.cli, record.environment)
                 endpoint = ep
                 val client = NativeCliClient(ep.url, ep.authToken!!); api = client
+                client.sessionRawId = record.id
+                client.protocolTag = record.nativeProtocol
+                val connectFields = LinkedHashMap<String, Any?>()
+                LumaDiag.session(record.id)?.let { connectFields["session"] = it }
+                connectFields["site"] = "NativeCliSession.connect"
+                connectFields["mode"] = if (record.environment == "root") "root" else "noroot"
+                connectFields["revision"] = NativeCliRuntimePolicy.revision
+                connectFields["result"] = "ok"
+                connectFields["source"] = "live"
+                LumaDiag.emit("bridge", "bridge.connect", connectFields, urgent = true)
                 connectClient(client)
                 scope.launch {
                     try {
@@ -348,6 +360,21 @@ internal class NativeCliSession(
         val prefetched = endpoint?.initialHealth
         if (prefetched != null) endpoint = endpoint?.copy(initialHealth = null)
         val health = prefetched ?: client.call("/health")
+        client.sessionRawId = record.id
+        val handshakeProtocol = record.nativeProtocol ?: health.optString("nativeProtocol").takeIf { it.isNotBlank() }
+        if (handshakeProtocol != null) client.protocolTag = handshakeProtocol
+        LumaDiag.recordBridgeHealth(health, record.id, endpoint?.url, endpoint?.authToken, handshakeProtocol)
+        val handshakeFields = LinkedHashMap<String, Any?>()
+        LumaDiag.session(record.id)?.let { handshakeFields["session"] = it }
+        handshakeFields["site"] = "NativeCliSession.connectClient"
+        handshakeFields["result"] = "ok"
+        if (handshakeProtocol != null) handshakeFields["protocol"] = handshakeProtocol
+        val handshakeRevision = health.optString("revision").takeIf { it.isNotBlank() }
+            ?: health.optString("carrierRevision").takeIf { it.isNotBlank() }
+        if (handshakeRevision != null) handshakeFields["revision"] = handshakeRevision
+        val diagProtocol = health.optInt("diagProtocol", -1)
+        if (diagProtocol >= 0) handshakeFields["diagProtocol"] = diagProtocol
+        LumaDiag.emit("bridge", "bridge.handshake", handshakeFields, urgent = true)
         reliableDelivery = health.optInt("deliveryProtocol") >= 2
         deltaSyncSupported = health.optInt("deltaSyncProtocol") >= 1
         subagentDetailSupported = health.optInt("subagentDetailProtocol") >= 1
@@ -609,7 +636,7 @@ internal class NativeCliSession(
         val entry = view.queue.firstOrNull { it.id == id && it.canRemove } ?: error(tr("原生消息已离开可撤回队列", "Message is no longer in the removable native queue"))
         check(view.connected && !view.loading)
         if (entry.hostOwned) action("cancel-pending", obj("id" to id))
-        else action("queue", obj("id" to id, "steer" to false))
+        else action("queue", obj("id" to id, "steer" to false).apply { entry.clientUserMessageId?.let { put("clientUserMessageId", it) } })
     }
     internal suspend fun reconcileQueue() { if (view.connected) action("refresh") }
     internal suspend fun takeBack(id: String, operationId: String, expected: JSONObject) {
@@ -701,7 +728,16 @@ internal class NativeCliSession(
         }
     }
     fun close() {
+        val closingEndpoint = endpoint
         epoch++; job.cancel(); watchSignals?.close(); watchSignals = null; watchSseSupported = null; fastPollDeadlineNs = 0L; lastPendingIds = emptySet(); dismissedBridgeError = null; rowsRevision = -1L; snapshotInstanceId = null; deltaSyncSupported = false; subagentDetailSupported = false; api?.close(); api = null; endpoint = null; answering.clear()
+        if (closingEndpoint != null) {
+            val fields = LinkedHashMap<String, Any?>()
+            LumaDiag.session(record.id)?.let { fields["session"] = it }
+            fields["site"] = "NativeCliSession.close"
+            fields["result"] = "closed"
+            LumaDiag.emit("bridge", "bridge.disconnect", fields)
+            LumaDiag.detachBridgeEndpoint(closingEndpoint.url, record.id)
+        }
         view = view.copy(connected = false, canOpenTui = false, loading = false, sending = false, configuring = false, queueBusy = false, requests = emptyList(), connection = tr("界面已断开 · 后端任务不受影响", "UI detached · Backend tasks unaffected"))
     }
 }

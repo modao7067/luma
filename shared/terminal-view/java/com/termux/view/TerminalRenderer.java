@@ -9,8 +9,9 @@ import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.Typeface;
-import android.util.SparseArray;
+import android.os.Build;
 import android.util.LruCache;
+import android.view.animation.AnimationUtils;
 import android.graphics.text.PositionedGlyphs;
 
 import com.termux.terminal.TerminalBuffer;
@@ -23,21 +24,11 @@ import com.termux.terminal.WcWidth;
 import java.util.Collections;
 import java.util.List;
 
-/**
- * Renderer of a {@link TerminalEmulator} into a {@link Canvas}.
- * <p/>
- * Saves font metrics, so needs to be recreated each time the typeface or font size changes.
- */
 public final class TerminalRenderer {
 
     final int mTextSize;
     final Typeface mTypeface;
     private final Paint mTextPaint = new Paint();
-    private final Paint mMeasurePaint = new Paint();
-    private static final int MAX_GLYPH_WIDTH_ENTRIES = 4096;
-    private static final int MAX_CLUSTER_WIDTH_ENTRIES = 2048;
-    private final SparseArray<Float> mGlyphWidths = new SparseArray<>();
-    private final LruCache<String, Float> mClusterWidths = new LruCache<>(MAX_CLUSTER_WIDTH_ENTRIES);
     private static final int MULTI_RUN_CACHE_BUDGET = 256 * 1024;
     private static final int SINGLE_CP_CACHE_BUDGET = 256 * 1024;
     private final LruCache<String,BundledTerminalFonts.PreparedGlyphs> mShapedRuns =
@@ -46,11 +37,6 @@ public final class TerminalRenderer {
         };
     private final SingleCodePointCache mSingleShapedRuns = new SingleCodePointCache();
 
-    /**
-     * Bounded 4-way set-associative cache for single-codepoint runs keyed by primitive int
-     * {@code ((bold | italic<<1) << 21) | codePoint}. Avoids String key allocation on CJK/symbol
-     * runs while keeping combined shaping cache memory within the 512 KiB budget.
-     */
     private static final class SingleCodePointCache {
         private static final int WAYS = 4;
         private static final int SETS = 512;
@@ -92,7 +78,6 @@ public final class TerminalRenderer {
             return null;
         }
 
-        /** Removes one slot and subtracts exactly the bytes it accounted for. */
         private void dropSlot(int slot) {
             final BundledTerminalFonts.PreparedGlyphs old = values[slot];
             if (old == null) {
@@ -107,14 +92,10 @@ public final class TerminalRenderer {
         void put(int key, BundledTerminalFonts.PreparedGlyphs value) {
             final int base = setBase(key);
             final int entryBytes = ENTRY_KEY_OVERHEAD + value.bytes();
-            // A single entry that cannot fit the whole budget is never cached and must not
-            // evict anything on its behalf: usedBytes would otherwise exceed the budget.
             if (entryBytes > SINGLE_CP_CACHE_BUDGET - TABLE_OVERHEAD_BYTES) return;
-            // Same-key replacement removes the old entry first so its bytes are not counted twice.
             for (int w = 0; w < WAYS; w++) {
                 if (keys[base + w] == key) { dropSlot(base + w); break; }
             }
-            // Make room in this set before shifting in the new most-recent way.
             dropSlot(base + WAYS - 1);
             while (usedBytes + entryBytes > SINGLE_CP_CACHE_BUDGET) {
                 int victim = -1;
@@ -125,12 +106,11 @@ public final class TerminalRenderer {
                     if (values[slot] != null) { victim = slot; break; }
                 }
                 if (victim < 0) {
-                    // Only this set still holds entries; drop its oldest remaining way.
                     for (int w = WAYS - 1; w >= 1; w--) {
                         if (values[base + w] != null) { victim = base + w; break; }
                     }
                 }
-                if (victim < 0) return; // Cannot free enough room: refuse instead of over-accounting.
+                if (victim < 0) return;
                 dropSlot(victim);
             }
             for (int k = base + WAYS - 1; k > base; k--) {
@@ -142,7 +122,6 @@ public final class TerminalRenderer {
             usedBytes += entryBytes;
         }
 
-        /** Recomputed byte total; used by tests to prove the running counter never drifts. */
         int recomputeUsedBytes() {
             int total = TABLE_OVERHEAD_BYTES;
             for (int i = 0; i < SLOTS; i++) {
@@ -161,7 +140,6 @@ public final class TerminalRenderer {
     private static final float HAN_GLYPH_SCALE = 1.12f;
     private static final int[] QUADRANT_MASKS = {4, 8, 1, 13, 9, 7, 11, 2, 6, 14};
 
-    // Display lists retain drawing commands. Image references share the bounded buffer cache; no background work.
     private RowFrame[] mRowFrames = new RowFrame[0];
     private final RenderNode mImageLayer0Node = new RenderNode("terminal images below");
     private final RenderNode mImageLayer2Node = new RenderNode("terminal images above");
@@ -171,12 +149,59 @@ public final class TerminalRenderer {
     private boolean mCachedKittyUnderText;
     private long mCachedImageRevision = -1;
     private long mCachedImageLayerRevision = -1;
+    private List<TerminalImage> mCachedImageLayerImages;
     private int mCachedImageLayerWidth, mCachedImageLayerHeight, mCachedImageLayerColumns;
     private float mCachedImageLayerBottom;
     private TerminalBuffer mCachedScreen;
     private final RectF mImageDestination = new RectF();
+    static final int MAX_DOT_TEXTURE_SIZE = 4096;
+    private static final long MAX_DOT_SHADER_CELLS = 262144L;
+
     private final Paint mKittyPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final LumaRgbDotsRenderer mRgbDotsRenderer = new LumaRgbDotsRenderer();
+    private LumaDotShader mDotShader;
+    private BrailleDotLayer mBrailleLayer;
+    private boolean mDotShaderFailed;
+    private boolean mBrailleLayerFailed;
+    private int mBrailleRow = -1;
+    private int[] mRowDotColors;
+    private boolean mDotFadeEnabled;
+    private float mDisplayHeadroom = 1f;
+    private boolean mDotHeadroomChanged;
+    private long mDotPassSeq;
+    private long mLastRenderedDotPass;
+    private TerminalBuffer mLastDotsScreen;
+    private List<TerminalImage> mLastDotsImages;
+    private long mLastDotsRevision = -1;
     private boolean mForceBlockCursor;
+
+    static boolean isDotShaderEligible(TerminalImage image) {
+        return image != null
+            && image.layout == TerminalImage.LAYOUT_DOTS_2X4
+            && image.hasDotPixels()
+            && image.gridCols > 0
+            && image.gridRows > 0
+            && image.gridCols <= MAX_DOT_TEXTURE_SIZE / 2
+            && image.gridRows <= MAX_DOT_TEXTURE_SIZE / 4
+            && (long) image.gridCols * image.gridRows <= MAX_DOT_SHADER_CELLS;
+    }
+
+    static boolean isHdrEligible(TerminalImage image) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && isDotShaderEligible(image)
+            && image.hdrPeak > 0
+            && (image.z < Integer.MIN_VALUE / 2 || image.z >= 0);
+    }
+
+    private static boolean hasDotShaderImage(List<TerminalImage> images) {
+        for (int i = 0, n = images.size(); i < n; i++) {
+            TerminalImage image = images.get(i);
+            if (isDotShaderEligible(image) && (image.z < Integer.MIN_VALUE / 2 || image.z >= 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public void setForceBlockCursor(boolean forceBlockCursor) {
         mForceBlockCursor = forceBlockCursor;
@@ -184,6 +209,82 @@ public final class TerminalRenderer {
 
     public boolean isForceBlockCursor() {
         return mForceBlockCursor;
+    }
+
+    void setDotFadeEnabled(boolean enabled) {
+        mDotFadeEnabled = enabled;
+        if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mDotShader.setFadeEnabled(enabled);
+    }
+
+    void setDisplayHeadroom(float headroom) {
+        float sanitized = Float.isFinite(headroom) ? Math.max(1f, headroom) : 1f;
+        if (mDisplayHeadroom == sanitized) return;
+        mDisplayHeadroom = sanitized;
+        mDotHeadroomChanged = true;
+        if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mDotShader.setDisplayHeadroom(sanitized);
+    }
+
+    boolean isDotFading() {
+        return mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mDotShader.isFading();
+    }
+
+    long consumeRenderedDotPass() {
+        long pass = mLastRenderedDotPass;
+        mLastRenderedDotPass = 0L;
+        return pass;
+    }
+
+    void onDotFrameCommitted(long passSeq) {
+        if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            mDotShader.onFrameCommitted(passSeq);
+        }
+        mRgbDotsRenderer.onFrameCommitted(passSeq);
+    }
+
+    private LumaDotShader dotShader() {
+        if (mDotShader == null && !mDotShaderFailed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                mDotShader = new LumaDotShader();
+                mDotShader.setFadeEnabled(mDotFadeEnabled);
+                mDotShader.setDisplayHeadroom(mDisplayHeadroom);
+            } catch (RuntimeException ignored) {
+                mDotShader = null;
+                mDotShaderFailed = true;
+            }
+        }
+        return mDotShader;
+    }
+
+    private void prepareBrailleRow(int row, int rows, int columns, char[] text, int length) {
+        mBrailleRow = -1;
+        if (mBrailleLayerFailed || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (columns <= 0 || rows <= 0 || columns > MAX_DOT_TEXTURE_SIZE
+                || (long) rows * BrailleDotLayer.PLAIN_PLANES > MAX_DOT_TEXTURE_SIZE) {
+            if (mBrailleLayer != null) mBrailleLayer.clear();
+            return;
+        }
+        boolean dense = BrailleDotLayer.hasDenseRow(text, length);
+        if (mBrailleLayer == null) {
+            if (!dense) return;
+            if (mRowDotColors != null && (long) rows * BrailleDotLayer.MAX_PLANES > MAX_DOT_TEXTURE_SIZE) return;
+            try {
+                mBrailleLayer = new BrailleDotLayer();
+            } catch (RuntimeException ignored) {
+                mBrailleLayer = null;
+                mBrailleLayerFailed = true;
+                return;
+            }
+        }
+        if (!mBrailleLayer.resize(columns, rows)) return;
+        mBrailleLayer.clearRow(row);
+        if (dense && (mRowDotColors == null || (long) rows * BrailleDotLayer.MAX_PLANES <= MAX_DOT_TEXTURE_SIZE)) {
+            mBrailleRow = row;
+        }
+    }
+
+    private void clearDotBands() {
+        mRgbDotsRenderer.clearBandsIfNonEmpty();
+        if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mDotShader.clear();
     }
 
     private static final class RowFrame {
@@ -205,28 +306,29 @@ public final class TerminalRenderer {
         void discard() { row = null; revision = -1; columns = -1; node.discardDisplayList(); }
     }
 
-    /** Called when a View loses its window or replaces its renderer. */
     void clearRowCache() {
         for (RowFrame frame : mRowFrames) frame.discard();
         mRowFrames = new RowFrame[0];
         mImageLayer0Node.discardDisplayList();
         mImageLayer2Node.discardDisplayList();
+        mRgbDotsRenderer.clear();
+        if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mDotShader.clear();
+        if (mBrailleLayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mBrailleLayer.clear();
+        mLastRenderedDotPass = 0L;
+        mLastDotsScreen = null;
+        mLastDotsImages = null;
+        mLastDotsRevision = -1;
         mCachedImageLayerRevision = -1;
+        mCachedImageLayerImages = null;
         mCachedKittyUnderText = false;
         mCachedPalette = null;
         mCachedScreen = null;
     }
 
-    /** The width of a single mono spaced character obtained by {@link Paint#measureText(String)} on a single 'X'. */
     final float mFontWidth;
-    /** The {@link Paint#getFontSpacing()}. See http://www.fampennings.nl/maarten/android/08numgrid/font.png */
     final int mFontLineSpacing;
-    /** The {@link Paint#ascent()}. See http://www.fampennings.nl/maarten/android/08numgrid/font.png */
     private final int mFontAscent;
-    /** The {@link #mFontLineSpacing} + {@link #mFontAscent}. */
     final int mFontLineSpacingAndAscent;
-
-    private final float[] asciiMeasures = new float[127];
 
     public TerminalRenderer(int textSize, Typeface typeface) {
         mTextSize = textSize;
@@ -235,36 +337,23 @@ public final class TerminalRenderer {
         mTextPaint.setTypeface(typeface);
         mTextPaint.setAntiAlias(true);
         mTextPaint.setTextSize(textSize);
-        // Apply before copying the measurement paint; cell fitting below still
-        // preserves terminal columns when a selected punctuation glyph is wider.
         mTextPaint.setFontFeatureSettings(BundledTerminalFonts.FEATURE_SETTINGS);
-        mMeasurePaint.set(mTextPaint);
-
-        mFontLineSpacing = (int) Math.ceil(mTextPaint.getFontSpacing());
-        mFontAscent = (int) Math.ceil(mTextPaint.ascent());
+        mTextPaint.setSubpixelText(true);
+        mFontLineSpacing = Math.max(2, Math.round(textSize * 1.25f));
+        mFontAscent = -Math.round(mFontLineSpacing * 0.8f);
         mFontLineSpacingAndAscent = mFontLineSpacing + mFontAscent;
-        mFontWidth = mTextPaint.measureText("X");
-
-        StringBuilder sb = new StringBuilder(" ");
-        for (int i = 0; i < asciiMeasures.length; i++) {
-            sb.setCharAt(0, (char) i);
-            asciiMeasures[i] = mTextPaint.measureText(sb, 0, 1);
-        }
+        mFontWidth = mFontLineSpacing * 0.5f;
     }
 
-    /** Render the terminal to a canvas with at a specified row scroll, and an optional rectangular selection. */
     public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow,
                              int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
         render(mEmulator.getRenderFrame(), canvas, topRow,
             selectionY1, selectionY2, selectionX1, selectionX2);
     }
 
-    /** Render a read-only frame (native projection or the legacy emulator view). */
     public final void render(TerminalRenderFrame renderFrame, Canvas canvas, int topRow,
                              int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
         if (renderFrame.nativeViewport) {
-            // Buffer row 0 is the captured native viewport, not active row 0. Selection coordinates
-            // from the View are active-screen coordinates; convert them exactly once.
             int origin = renderFrame.sourceTopRow;
             if (selectionX1 >= 0 && selectionX2 >= 0) { selectionY1 -= origin; selectionY2 -= origin; }
             topRow = 0;
@@ -282,15 +371,42 @@ public final class TerminalRenderer {
                 ? TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK
                 : renderFrame.cursorStyle;
         final float graphicsBottom=Math.min(canvas.getHeight(),mFontLineSpacingAndAscent+rows*mFontLineSpacing);
-        boolean kittyUnderText=false;
-        for(TerminalImage image:renderFrame.images)if(image.z<0&&image.z>=Integer.MIN_VALUE/2)kittyUnderText=true;
+        final List<TerminalImage> images = renderFrame.images;
+        final int imageCount = images.size();
+        boolean kittyUnderText = false;
+        for (int i = 0; i < imageCount; i++) {
+            TerminalImage image = images.get(i);
+            if (image.z < 0 && image.z >= Integer.MIN_VALUE / 2) {
+                kittyUnderText = true;
+                break;
+            }
+        }
         final long imageRevision = renderFrame.imageRevision;
+        if (mLastDotsScreen != screen) {
+            clearDotBands();
+            mLastDotsScreen = screen;
+            mLastDotsImages = null;
+            mLastDotsRevision = -1;
+        }
+        if (imageCount == 0) {
+            clearDotBands();
+            mLastDotsImages = images;
+            mLastDotsRevision = imageRevision;
+        } else if (mLastDotsImages != images || mLastDotsRevision != imageRevision) {
+            mRgbDotsRenderer.retainActiveImages(images);
+            if (mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mDotShader.retain(images);
+            mLastDotsImages = images;
+            mLastDotsRevision = imageRevision;
+        }
 
         if (reverseVideo)
             canvas.drawColor(palette[TextStyle.COLOR_INDEX_FOREGROUND], PorterDuff.Mode.SRC);
 
         final Canvas target = canvas;
         final boolean cacheRows = canvas.isHardwareAccelerated();
+        mLastRenderedDotPass = 0L;
+        boolean rgbPassActive = false;
+        long activeDotPass = 0L;
         if (cacheRows) {
             if (mRowFrames.length != rows) {
                 for (RowFrame frame : mRowFrames) frame.discard();
@@ -310,33 +426,69 @@ public final class TerminalRenderer {
             mCachedKittyUnderText = kittyUnderText;
             mCachedImageRevision = imageRevision;
             if (mCachedImageLayerRevision != imageRevision
+                    || isDotFading()
+                    || mDotHeadroomChanged
+                    || mCachedImageLayerImages != images
                     || mCachedImageLayerWidth != target.getWidth()
                     || mCachedImageLayerHeight != target.getHeight()
                     || mCachedImageLayerColumns != columns
                     || mCachedImageLayerBottom != graphicsBottom
-                    || (!renderFrame.images.isEmpty() && (!mImageLayer0Node.hasDisplayList() || !mImageLayer2Node.hasDisplayList()))) {
+                    || (imageCount > 0 && (!mImageLayer0Node.hasDisplayList() || !mImageLayer2Node.hasDisplayList()))) {
                 mImageLayer0Node.discardDisplayList();
                 mImageLayer2Node.discardDisplayList();
-                if (!renderFrame.images.isEmpty()) {
+                mDotHeadroomChanged = false;
+                LumaDotShader shader = (imageCount > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && hasDotShaderImage(images)) ? dotShader() : mDotShader;
+                if (shader != null || imageCount > 0) {
+                    activeDotPass = ++mDotPassSeq;
+                }
+                if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    shader.beginPass(activeDotPass);
+                }
+                if (imageCount > 0) {
+                    mRgbDotsRenderer.beginPass(activeDotPass);
+                    rgbPassActive = true;
                     final int w = target.getWidth(), h = target.getHeight();
                     mImageLayer0Node.setPosition(0, 0, w, h);
                     Canvas c0 = mImageLayer0Node.beginRecording(w, h);
-                    drawNativeImages(c0, renderFrame.images, 0, 0, graphicsBottom, columns);
+                    drawNativeImages(c0, images, 0, 0, graphicsBottom, columns);
                     mImageLayer0Node.endRecording();
                     mImageLayer2Node.setPosition(0, 0, w, h);
                     Canvas c2 = mImageLayer2Node.beginRecording(w, h);
-                    drawNativeImages(c2, renderFrame.images, 2, 0, graphicsBottom, columns);
+                    drawNativeImages(c2, images, 2, 0, graphicsBottom, columns);
                     mImageLayer2Node.endRecording();
                 }
+                if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    shader.endPass();
+                    if (mDotShader != null && shader.drewInLastPass()) mLastRenderedDotPass = shader.lastPassSeq();
+                }
                 mCachedImageLayerRevision = imageRevision;
+                mCachedImageLayerImages = images;
                 mCachedImageLayerWidth = target.getWidth();
                 mCachedImageLayerHeight = target.getHeight();
                 mCachedImageLayerColumns = columns;
                 mCachedImageLayerBottom = graphicsBottom;
+            } else if (imageCount > 0) {
+                boolean hasShader = mDotShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && mDotShader.playbackCount() > 0;
+                boolean hasRgbDynamic = mRgbDotsRenderer.hasDynamicBands() || kittyUnderText;
+                if (hasShader || hasRgbDynamic) {
+                    activeDotPass = ++mDotPassSeq;
+                    if (hasShader && mDotShader.touchActivePass(activeDotPass)) {
+                        mLastRenderedDotPass = activeDotPass;
+                    }
+                    if (hasRgbDynamic) {
+                        mRgbDotsRenderer.beginPass(activeDotPass);
+                        rgbPassActive = true;
+                        if (mRgbDotsRenderer.touchActivePass(activeDotPass)) {
+                            mLastRenderedDotPass = activeDotPass;
+                        }
+                    }
+                }
             }
-            if (!renderFrame.images.isEmpty()) target.drawRenderNode(mImageLayer0Node);
+            if (imageCount > 0) target.drawRenderNode(mImageLayer0Node);
         } else {
-            drawNativeImages(canvas, renderFrame.images, 0, 0, graphicsBottom, columns);
+            drawNativeImages(canvas, images, 0, 0, graphicsBottom, columns);
         }
         float heightOffset = mFontLineSpacingAndAscent;
         for (int row = topRow; row < endRow; row++) {
@@ -351,6 +503,7 @@ public final class TerminalRenderer {
 
             TerminalRow lineObject = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(row));
             final char[] line = lineObject.mText;
+            mRowDotColors = lineObject.getDotColors();
             final int charsUsedInLine = lineObject.getSpaceUsed();
             RowFrame frame = cacheRows ? mRowFrames[row - topRow] : null;
             if (frame != null) {
@@ -360,6 +513,7 @@ public final class TerminalRenderer {
                 }
                 frame.node.setPosition(0, 0, mCachedWidth, mCachedHeight);
                 canvas = frame.node.beginRecording(mCachedWidth, mCachedHeight);
+                prepareBrailleRow(row - topRow, rows, columns, line, charsUsedInLine);
             }
 
             final boolean separateBackground = kittyUnderText
@@ -372,18 +526,15 @@ public final class TerminalRenderer {
                 boolean lastRunInsideSelection = false;
                 int lastRunStartColumn = -1;
                 int lastRunStartIndex = 0;
-                boolean lastRunFontWidthMismatch = false;
+                boolean lastRunIsolated = false;
                 int currentCharIndex = 0;
-                float measuredWidthForRun = 0.f;
 
                 final boolean nativeGeometry = lineObject.hasFrameGeometry();
                 if (nativeGeometry) currentCharIndex = lineObject.frameColumnStart(0);
                 for (int column = 0; column < columns; ) {
                     final int frameWidth = nativeGeometry ? lineObject.frameColumnWidth(column) : 1;
-                    if (nativeGeometry && frameWidth == 0) { column++; continue; } // wide tail: drawn with the base cell
+                    if (nativeGeometry && frameWidth == 0) { column++; continue; }
                     if (nativeGeometry) currentCharIndex = lineObject.frameColumnStart(column);
-                    // Past the projected cluster text the cell is blank (the projection does not pad with
-                    // spaces); draw it as a space without indexing beyond the imported row text.
                     final boolean frameBlank = nativeGeometry && currentCharIndex >= charsUsedInLine;
                     final char charAtIndex = frameBlank ? ' ' : line[currentCharIndex];
                     final boolean charIsHighsurrogate = Character.isHighSurrogate(charAtIndex);
@@ -403,41 +554,10 @@ public final class TerminalRenderer {
                     final boolean insideSelection = nativeGeometry
                         ? (column + frameWidth - 1 >= selx1 && column <= selx2)
                         : (column >= selx1 && column <= selx2);
-                    // Check if the measured text width for this code point is not the same as that expected by wcwidth().
-                    // This could happen for some fonts which are not truly monospace, or for more exotic characters such as
-                    // smileys which android font renders as wide.
-                    // Isolate mismatches so each fallback glyph can fit its own cells
-                    // without distorting the other glyphs in a run.
-                    final float measuredCodePointWidth;
-                    final int baseCharCount = Character.charCount(codePoint);
-                    if (charsForCodePoint == 1 && codePoint < asciiMeasures.length) {
-                        measuredCodePointWidth = asciiMeasures[codePoint];
-                    } else if (charsForCodePoint != baseCharCount) {
-                        String clusterKey = new String(line, currentCharIndex, charsForCodePoint);
-                        Float cached = mClusterWidths.get(clusterKey);
-                        if (cached == null) {
-                            cached = BundledTerminalFonts.shape(line, currentCharIndex, charsForCodePoint, mMeasurePaint).getAdvance();
-                            mClusterWidths.put(clusterKey, cached);
-                        }
-                        measuredCodePointWidth = cached;
-                    } else {
-                        Float cached=mGlyphWidths.get(codePoint);
-                        if(cached==null){
-                            cached=BundledTerminalFonts.shape(line,currentCharIndex,charsForCodePoint,mMeasurePaint).getAdvance();
-                            if(mGlyphWidths.size()>=MAX_GLYPH_WIDTH_ENTRIES)mGlyphWidths.clear();
-                            mGlyphWidths.put(codePoint,cached);
-                        }
-                        measuredCodePointWidth=cached;
-                    }
-                    // Keep fallback fonts and missing glyphs confined to their own cells.
-                    final boolean fontWidthMismatch = codePoint>=127
-                        || isCellGraphic(codePoint)
-                        || Math.abs(measuredCodePointWidth / mFontWidth - codePointWcWidth) > 0.01;
+                    final boolean isolated = codePoint >= 127 || charsForCodePoint != 1 || codePointWcWidth != 1;
 
-                    if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || fontWidthMismatch || lastRunFontWidthMismatch) {
-                        if (lastRunStartColumn < 0 || column == lastRunStartColumn) {
-                            // Skip first column as there is nothing to draw, just record the current style.
-                        } else {
+                    if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || isolated || lastRunIsolated) {
+                        if (lastRunStartColumn >= 0 && column != lastRunStartColumn) {
                             final int columnWidthSinceLastRun = column - lastRunStartColumn;
                             final int charsSinceLastRun = currentCharIndex - lastRunStartIndex;
                             int cursorColor = lastRunInsideCursor ? palette[TextStyle.COLOR_INDEX_CURSOR] : 0;
@@ -446,18 +566,16 @@ public final class TerminalRenderer {
                                 invertCursorTextColor = true;
                             }
                             drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun,
-                                lastRunStartIndex, charsSinceLastRun, measuredWidthForRun,
+                                lastRunStartIndex, charsSinceLastRun,
                                 cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection, paintBackground, paintText);
                         }
-                        measuredWidthForRun = 0.f;
                         lastRunStyle = style;
                         lastRunInsideCursor = insideCursor;
                         lastRunInsideSelection = insideSelection;
                         lastRunStartColumn = column;
                         lastRunStartIndex = currentCharIndex;
-                        lastRunFontWidthMismatch = fontWidthMismatch;
+                        lastRunIsolated = isolated;
                     }
-                    measuredWidthForRun += measuredCodePointWidth;
                     column += codePointWcWidth;
                     if (nativeGeometry) {
                         currentCharIndex = column < columns ? lineObject.frameColumnStart(column) : charsUsedInLine;
@@ -465,8 +583,6 @@ public final class TerminalRenderer {
                     }
                     currentCharIndex += charsForCodePoint;
                     while (currentCharIndex < charsUsedInLine && WcWidth.width(line, currentCharIndex) <= 0) {
-                        // Eat combining chars so that they are treated as part of the last non-combining code point,
-                        // instead of e.g. being considered inside the cursor in the next run.
                         currentCharIndex += Character.isHighSurrogate(line[currentCharIndex]) ? 2 : 1;
                     }
                 }
@@ -479,7 +595,7 @@ public final class TerminalRenderer {
                     invertCursorTextColor = true;
                 }
                 if (lastRunStartColumn >= 0 && columnWidthSinceLastRun > 0) drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun, lastRunStartIndex, charsSinceLastRun,
-                    measuredWidthForRun, cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection, paintBackground, paintText);
+                    cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection, paintBackground, paintText);
                 if (kittyUnderText && pass == 0) {
 
                     drawNativeImages(canvas, renderFrame.images, 1, heightOffset - mFontLineSpacing, heightOffset, columns);
@@ -487,6 +603,7 @@ public final class TerminalRenderer {
             }
             if (frame != null) {
                 frame.node.endRecording();
+                mBrailleRow = -1;
                 frame.remember(lineObject, columns, cursorX, selx1, selx2, cursorShape);
                 canvas = target;
                 target.drawRenderNode(frame.node);
@@ -494,6 +611,22 @@ public final class TerminalRenderer {
         }
 
         if (cacheRows) {
+            if (rgbPassActive) {
+                mRgbDotsRenderer.endPass();
+                if (mRgbDotsRenderer.drewDynamicInLastPass()) {
+                    mLastRenderedDotPass = mRgbDotsRenderer.lastPassSeq();
+                } else if (kittyUnderText && mRgbDotsRenderer.touchActivePass(activeDotPass)) {
+                    mLastRenderedDotPass = activeDotPass;
+                }
+            }
+            if (mBrailleLayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    mBrailleLayer.draw(target, mFontWidth, mFontLineSpacing, mFontLineSpacingAndAscent);
+                } catch (RuntimeException ignored) {
+                    mBrailleLayer = null;
+                    mBrailleLayerFailed = true;
+                }
+            }
             if (!renderFrame.images.isEmpty()) target.drawRenderNode(mImageLayer2Node);
         } else {
             drawNativeImages(target, renderFrame.images, 2, 0, graphicsBottom, columns);
@@ -501,12 +634,39 @@ public final class TerminalRenderer {
     }
 
     private void drawNativeImages(Canvas canvas, List<TerminalImage> images, int layer, float top, float bottom, int columns) {
-        if (images.isEmpty()) return;
+        final int count = images.size();
+        if (count == 0) return;
+        final float clipTop = Math.max(top, mFontLineSpacingAndAscent);
+        if (bottom <= clipTop) return;
         int save = canvas.save();
-        canvas.clipRect(0, Math.max(top, mFontLineSpacingAndAscent), columns * mFontWidth, bottom);
-        for (TerminalImage image : images) {
+        canvas.clipRect(0, clipTop, columns * mFontWidth, bottom);
+        for (int i = 0; i < count; i++) {
+            TerminalImage image = images.get(i);
             int imageLayer = image.z < Integer.MIN_VALUE / 2 ? 0 : image.z < 0 ? 1 : 2;
             if (imageLayer != layer) continue;
+            if (image.isNativeGrid()) {
+                if (layer != 1 && canvas.isHardwareAccelerated()
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        && isDotShaderEligible(image)) {
+                    LumaDotShader shader = dotShader();
+                    if (shader != null) {
+                        try {
+                            if (shader.draw(canvas, image, mFontWidth, mFontLineSpacing,
+                                    mFontLineSpacingAndAscent, AnimationUtils.currentAnimationTimeMillis())) continue;
+                        } catch (RuntimeException ignored) {
+                            mDotShader = null;
+                            mDotShaderFailed = true;
+                        }
+                    }
+                }
+                TerminalImage cpuImage = image.withMaterializedDotData();
+                if (cpuImage != null) {
+                    mRgbDotsRenderer.draw(canvas, cpuImage, mFontWidth, mFontLineSpacing,
+                        mFontLineSpacingAndAscent, clipTop, bottom, columns);
+                }
+                continue;
+            }
+            if (image.bitmap == null) continue;
             mImageDestination.set(image.cells.left*mFontWidth,
                 mFontLineSpacingAndAscent+image.cells.top*mFontLineSpacing,
                 image.cells.right*mFontWidth,mFontLineSpacingAndAscent+image.cells.bottom*mFontLineSpacing);
@@ -544,7 +704,7 @@ public final class TerminalRenderer {
     }
 
     private void drawTextRun(Canvas canvas, char[] text, int[] palette, float y, int startColumn, int runWidthColumns,
-                             int startCharIndex, int runWidthChars, float mes, int cursor, int cursorStyle,
+                             int startCharIndex, int runWidthChars, int cursor, int cursorStyle,
                              long textStyle, boolean reverseVideo, boolean paintBackground, boolean paintText) {
         int foreColor = TextStyle.decodeForeColor(textStyle);
         final int effect = TextStyle.decodeEffect(textStyle);
@@ -556,7 +716,6 @@ public final class TerminalRenderer {
         final boolean dim = (effect & TextStyle.CHARACTER_ATTRIBUTE_DIM) != 0;
 
         if ((foreColor & 0xff000000) != 0xff000000) {
-            // Let bold have bright colors if applicable (one of the first 8):
             if (bold && foreColor >= 0 && foreColor < 8) foreColor += 8;
             foreColor = palette[foreColor];
         }
@@ -565,7 +724,6 @@ public final class TerminalRenderer {
             backColor = palette[backColor];
         }
 
-        // Reverse video here if _one and only one_ of the reverse flags are set:
         final boolean reverseVideoHere = reverseVideo ^ (effect & (TextStyle.CHARACTER_ATTRIBUTE_INVERSE)) != 0;
         if (reverseVideoHere) {
             int tmp = foreColor;
@@ -577,13 +735,12 @@ public final class TerminalRenderer {
         float right = (startColumn + runWidthColumns) * mFontWidth;
         final float cellRight = right;
 
-        // Standard cell background bounds (same as upstream Termux).
         float cellTop = y - mFontLineSpacingAndAscent + mFontAscent;
         float cellBottom = y;
 
         if (paintBackground && backColor != palette[TextStyle.COLOR_INDEX_BACKGROUND]) {
             mTextPaint.setColor(backColor);
-            canvas.drawRect(left, cellTop, right, cellBottom, mTextPaint);
+            canvas.drawRect(Math.round(left), cellTop, Math.round(right), cellBottom, mTextPaint);
         }
 
         if (paintBackground && cursor != 0) {
@@ -591,7 +748,7 @@ public final class TerminalRenderer {
             float cursorHeight = mFontLineSpacingAndAscent - mFontAscent;
             if (cursorStyle == TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE) cursorHeight /= 4.;
             else if (cursorStyle == TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR) right -= ((right - left) * 3) / 4.;
-            canvas.drawRect(left, y - cursorHeight, right, y, mTextPaint);
+            canvas.drawRect(Math.round(left), y - cursorHeight, Math.max(Math.round(left) + 1, Math.round(right)), y, mTextPaint);
         }
 
         if (paintText && runWidthChars > 0 && startCharIndex < text.length
@@ -600,8 +757,6 @@ public final class TerminalRenderer {
                 int red = (0xFF & (foreColor >> 16));
                 int green = (0xFF & (foreColor >> 8));
                 int blue = (0xFF & foreColor);
-                // Dim color handling used by libvte which in turn took it from xterm
-                // (https://bug735245.bugzilla-attachments.gnome.org/attachment.cgi?id=284267):
                 red = red * 2 / 3;
                 green = green * 2 / 3;
                 blue = blue * 2 / 3;
@@ -611,22 +766,30 @@ public final class TerminalRenderer {
             int codePoint = Character.codePointAt(text, startCharIndex, Math.min(text.length, startCharIndex + runWidthChars));
             Paint textPaint = mTextPaint;
             textPaint.setFakeBoldText(bold);
-            textPaint.setUnderlineText(underline);
             textPaint.setTextSkewX(italic ? -0.35f : 0.f);
-            textPaint.setStrikeThruText(strikeThrough);
             textPaint.setColor(foreColor);
             if(!underline && !strikeThrough){
                 boolean spaces=true;for(int i=startCharIndex;i<startCharIndex+runWidthChars;i++)if(text[i]!=' '){spaces=false;break;}
                 if(spaces)return;
             }
             if (runWidthChars == Character.charCount(codePoint) && isCellGraphic(codePoint)) {
-                drawCellGraphic(canvas, codePoint, left, cellTop, cellRight, cellBottom, foreColor);
+                final boolean inked = isBraille(codePoint) && BrailleInk.present(mRowDotColors, startColumn);
+                if (mBrailleRow >= 0 && runWidthColumns == 1 && isBraille(codePoint)
+                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (!inked) {
+                        mBrailleLayer.put(mBrailleRow, startColumn, codePoint, foreColor);
+                    } else if (!mBrailleLayer.putInk(mBrailleRow, startColumn, codePoint, mRowDotColors, dim)) {
+                        BrailleInk.draw(canvas, mCellGraphicPaint, codePoint, mRowDotColors, startColumn, dim,
+                            left, cellTop, cellRight - left, cellBottom - cellTop);
+                    }
+                } else if (inked) {
+                    BrailleInk.draw(canvas, mCellGraphicPaint, codePoint, mRowDotColors, startColumn, dim,
+                        left, cellTop, cellRight - left, cellBottom - cellTop);
+                } else {
+                    drawCellGraphic(canvas, codePoint, left, cellTop, cellRight, cellBottom, foreColor);
+                }
             } else {
-                // Font fallback advances do not necessarily match terminal cells. Keep
-                // the cell grid fixed without widening CJK glyphs or squeezing symbols
-                // into ellipses. Oversized glyphs shrink uniformly; smaller glyphs are
-                // centered at their natural size. Box drawing retains its cell fitting
-                // behavior so existing rule and border glyphs keep their vertical size.
+                boolean ascii = codePoint < 127 && runWidthChars == runWidthColumns;
                 BundledTerminalFonts.PreparedGlyphs prepared;
                 if (runWidthChars == Character.charCount(codePoint)) {
                     final int singleKey = (((bold ? 1 : 0) | (italic ? 2 : 0)) << 21) | codePoint;
@@ -640,70 +803,80 @@ public final class TerminalRenderer {
                     prepared=mShapedRuns.get(shapeKey);
                     if(prepared==null){
                         prepared=new BundledTerminalFonts.PreparedGlyphs(BundledTerminalFonts.shape(text,startCharIndex,runWidthChars,textPaint));
+                        if (ascii && prepared.ids.length == runWidthChars) {
+                            for (int i = 0; i < runWidthChars; i++) prepared.positions[2 * i] = i * mFontWidth;
+                        }
                         mShapedRuns.put(shapeKey,prepared);
                     }
                 }
                 PositionedGlyphs glyphs=prepared.glyphs;
-                mes=glyphs.getAdvance();
+                float advance = glyphs.getAdvance();
                 float width = cellRight - left;
+                boolean gridRun = ascii && glyphs.glyphCount() == runWidthChars;
                 boolean boxDrawing = codePoint >= 0x2500 && codePoint <= 0x257f;
-                float scaleX = mes > 0 ? (boxDrawing ? width / mes : Math.min(1.f, width / mes)) : 1.f;
-                float scaleY = boxDrawing ? 1.f : scaleX;
+                boolean powerline = codePoint >= 0xe0b0 && codePoint <= 0xe0b7;
+                float scaleX = advance > 0 && !gridRun ? Math.min(1.f, width / advance) : 1.f;
+                float scaleY = scaleX;
                 float baseline = y - mFontLineSpacingAndAscent;
-                if ((codePoint == 0x23be || codePoint == 0x23bf)
-                        && runWidthColumns == 1 && runWidthChars == 1 && mes > 0) {
-                    // Native connector outlines span one cell. Fit their ink to the
-                    // grid so adjacent rows can join, independently of main-font metrics.
-                    if (prepared.connectorBounds == null) {
-                        prepared.connectorBounds = new Rect();
-                        textPaint.getTextBounds(text, startCharIndex, runWidthChars, prepared.connectorBounds);
-                    }
-                    Rect bounds = prepared.connectorBounds;
-                    scaleX = width / mes;
-                    if (bounds.height() > 0) {
-                        scaleY = (cellBottom - cellTop) / bounds.height();
-                        baseline = cellTop - bounds.top * scaleY;
-                    }
-                } else if (isHanCharacter(codePoint) && runWidthColumns == 2 && mes > 0) {
-                    // Fill more of a Han character's two cells while preserving its
-                    // aspect ratio. Only the glyph changes: terminal columns, cursor
-                    // coordinates, punctuation, symbols, and emoji keep their layout.
-                    if(prepared.hanBounds==null){prepared.hanBounds=new Rect();textPaint.getTextBounds(text,startCharIndex,runWidthChars,prepared.hanBounds);}
-                    Rect mHanBounds=prepared.hanBounds;
-                    // Wide advances may include generous side bearings (Maple CN).
-                    // Fit the actual ink about the advance centre so that padding
-                    // does not cancel the Han enlargement or allow italic overhang.
-                    float halfAdvance = mes / 2.f;
-                    float inkHalfWidth = Math.max(halfAdvance - mHanBounds.left,
-                            mHanBounds.right - halfAdvance);
-                    float widthLimit = inkHalfWidth > 0 ? width / (2.f * inkHalfWidth) : width / mes;
-                    scaleX = Math.min(HAN_GLYPH_SCALE, widthLimit);
-                    if (mHanBounds.height() > 0)
-                        scaleX = Math.min(scaleX, (cellBottom - cellTop) / mHanBounds.height());
-                    scaleY = scaleX;
-                    float minimumBaseline = cellTop - mHanBounds.top * scaleY;
-                    float maximumBaseline = cellBottom - mHanBounds.bottom * scaleY;
-                    baseline = Math.max(minimumBaseline, Math.min(baseline, maximumBaseline));
+                if (boxDrawing || powerline) {
+                    left = Math.round(left);
+                    width = Math.round(cellRight) - left;
                 }
-                float drawLeft = left + (width - mes * scaleX) / 2.f;
+                if (boxDrawing && advance > 0) {
+                    scaleX = width / advance;
+                    scaleY = mFontLineSpacing / (1.32f * mTextSize);
+                    baseline = cellTop + mFontLineSpacing * (1.02f / 1.32f);
+                } else if (!gridRun && advance > 0) {
+                    if (prepared.inkBounds == null) {
+                        prepared.inkBounds = new Rect();
+                        textPaint.getTextBounds(text, startCharIndex, runWidthChars, prepared.inkBounds);
+                    }
+                    Rect bounds = prepared.inkBounds;
+                    if (powerline || codePoint == 0x23be || codePoint == 0x23bf) {
+                        scaleX = width / advance;
+                        if (bounds.height() > 0) {
+                            scaleY = mFontLineSpacing / (float) bounds.height();
+                            baseline = cellTop - bounds.top * scaleY;
+                        }
+                    } else {
+                        if (isHanCharacter(codePoint) && runWidthColumns == 2) {
+                            float halfAdvance = advance / 2.f;
+                            float radius = Math.max(halfAdvance - bounds.left, bounds.right - halfAdvance);
+                            scaleX = Math.min(HAN_GLYPH_SCALE, radius > 0 ? width / (2.f * radius) : width / advance);
+                        }
+                        if (bounds.height() > 0) scaleX = Math.min(scaleX, mFontLineSpacing / (float) bounds.height());
+                        scaleY = scaleX;
+                        baseline = Math.max(cellTop - bounds.top * scaleY, Math.min(baseline, cellBottom - bounds.bottom * scaleY));
+                    }
+                }
+                float drawLeft = left + (gridRun ? mFontWidth - advance / runWidthChars : width - advance * scaleX) * 0.5f;
                 canvas.save();
+                if (boxDrawing || powerline) canvas.clipRect(left, cellTop, Math.round(cellRight), cellBottom);
                 canvas.translate(drawLeft, baseline);
                 canvas.scale(scaleX, scaleY);
                 prepared.draw(canvas,textPaint);
-                // drawGlyphs draws glyph outlines; decorations remain terminal styles.
-                float stroke=Math.max(1.f,mTextSize/16.f);
-                if(underline)canvas.drawRect(0,stroke,mes,stroke*2,textPaint);
-                if(strikeThrough)canvas.drawRect(0,-mTextSize*0.3f,mes,-mTextSize*0.3f+stroke,textPaint);
                 canvas.restore();
+            }
+            if (underline || strikeThrough) {
+                float stroke = Math.max(1.f, mTextSize / 16.f);
+                float baseline = y - mFontLineSpacingAndAscent;
+                float line = cellBottom - stroke;
+                if (underline) canvas.drawRect(Math.round(left), line, Math.round(cellRight), cellBottom, textPaint);
+                float strike = baseline - mTextSize * 0.3f;
+                if (strikeThrough) canvas.drawRect(Math.round(left), strike, Math.round(cellRight), strike + stroke, textPaint);
             }
         }
     }
 
     private static boolean isCellGraphic(int codePoint) {
         return (codePoint >= 0x2580 && codePoint <= 0x259f)
-            || (codePoint >= 0x2800 && codePoint <= 0x28ff)
+            || isBraille(codePoint)
             || codePoint == 0x25a0
             || codePoint == 0x25cf || codePoint == 0x25cb || codePoint == 0x2022;
+    }
+
+    private static boolean isBraille(int codePoint) {
+        return codePoint >= 0x2800 && codePoint <= 0x28ff;
     }
 
     private static boolean isHanCharacter(int codePoint) {
@@ -714,7 +887,6 @@ public final class TerminalRenderer {
             || (codePoint >= 0x30000 && codePoint <= 0x3347f);
     }
 
-    /** Unicode block elements occupy exact fractions of the cell, not font ink bounds. */
     private void drawCellGraphic(Canvas canvas, int codePoint, float left, float top,
                                  float right, float bottom, int color) {
         Paint paint = mCellGraphicPaint;
@@ -725,7 +897,7 @@ public final class TerminalRenderer {
         float snappedLeft = Math.round(left);
         float snappedRight = Math.round(right);
         float snappedWidth = Math.max(1.f, snappedRight - snappedLeft);
-        if (codePoint >= 0x2800 && codePoint <= 0x28ff) {
+        if (isBraille(codePoint)) {
             int mask = codePoint - 0x2800;
             if (mask == 0) return;
             paint.setAntiAlias(true);
