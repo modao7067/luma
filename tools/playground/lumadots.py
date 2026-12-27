@@ -1,27 +1,51 @@
 from __future__ import annotations
 
+import array
 import base64
+import json
 import math
+import os
+import random
 import re
 import signal
+import struct
 import sys
+import tempfile
 import threading
 import time
 import zlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 import luma_dotplay as core
 
-VTD_PROTO_REV = 10
+HAS_NUMPY = np is not None
+VTD_PROTO_REV = 13
 DOTS_X = 2
 DOTS_Y = 4
 AUDIO_CHUNK_BYTES = 49152
 RESIZE_SETTLE_SECONDS = 0.12
 ESCAPE_KEY_SECONDS = 0.1
 MAX_STEP_SECONDS = 0.1
+PREVIEW_PRESETS = {
+    "phone": (64, 48),
+    "landscape": (96, 32),
+}
+PREVIEW_MAX_DIM = 240
+PREVIEW_MAX_CELLS = 32768
+PREVIEW_MAX_FRAMES = 600
+_PY_BAYER4 = (
+    (0.03125, 0.53125, 0.15625, 0.65625),
+    (0.78125, 0.28125, 0.90625, 0.40625),
+    (0.21875, 0.71875, 0.09375, 0.59375),
+    (0.96875, 0.46875, 0.84375, 0.34375),
+)
 
 HAPTIC_CUSTOM = 0
 HAPTIC_CLICK = 1
@@ -32,9 +56,11 @@ HAPTIC_PURR = 4
 BRAILLE_ON = 12 * 256
 BRAILLE_OFF = 8 * 256
 BRAILLE_BITS = (1, 8, 2, 16, 4, 32, 64, 128)
-_BRAILLE_BIT_GRID = np.array(
-    [[1, 8], [2, 16], [4, 32], [64, 128]], dtype=np.uint8
-)[None, :, None, :]
+_BRAILLE_BIT_GRID = (
+    np.array([[1, 8], [2, 16], [4, 32], [64, 128]], dtype=np.uint8)[None, :, None, :]
+    if np is not None
+    else None
+)
 _BRAILLE_STR = tuple(chr(0x2800 + mask) for mask in range(256))
 
 _TOKEN = re.compile(
@@ -621,8 +647,25 @@ class Screen:
     def _resize(self, width: int, height: int) -> None:
         self.width = width
         self.height = height
-        self.px = np.zeros((height, width, 3), dtype=np.float32)
+        if np is not None:
+            self._px = np.zeros((height, width, 3), dtype=np.float32)
+            self._buf = None
+        else:
+            self._px = None
+            self._buf = array.array("f", [0.0]) * (height * width * 3)
         self.resized = True
+
+    @property
+    def px(self):
+        if self._px is None:
+            raise RuntimeError(
+                "numpy is not installed; use s.clear/s.dot/s.circle/s.line/s.light or install python3-numpy"
+            )
+        return self._px
+
+    @px.setter
+    def px(self, value) -> None:
+        self._px = value
 
     @property
     def taps(self) -> list[Finger]:
@@ -649,15 +692,31 @@ class Screen:
         self.running = False
 
     def clear(self, color: Sequence[float] = (0, 0, 0)) -> None:
-        self.px[:] = color
+        if self._px is not None:
+            self._px[:] = color
+            return
+        cr, cg, cb = float(color[0]), float(color[1]), float(color[2])
+        self._buf = array.array("f", (cr, cg, cb)) * (self.width * self.height)
 
     def fade(self, keep: float) -> None:
-        self.px *= keep
+        if self._px is not None:
+            self._px *= keep
+            return
+        k = float(keep)
+        buf = self._buf
+        for idx in range(len(buf)):
+            buf[idx] *= k
 
     def dot(self, x: float, y: float, color: Sequence[float]) -> None:
         column, row = math.floor(x), math.floor(y)
         if 0 <= column < self.width and 0 <= row < self.height:
-            self.px[row, column] = color
+            if self._px is not None:
+                self._px[row, column] = color
+            else:
+                off = (row * self.width + column) * 3
+                self._buf[off] = float(color[0])
+                self._buf[off + 1] = float(color[1])
+                self._buf[off + 2] = float(color[2])
 
     def _region(self, x0: float, y0: float, x1: float, y1: float):
         left = max(0, math.floor(x0))
@@ -668,21 +727,53 @@ class Screen:
             return None
         ys = np.arange(top, bottom, dtype=np.float32)[:, None] + 0.5
         xs = np.arange(left, right, dtype=np.float32)[None, :] + 0.5
-        return self.px[top:bottom, left:right], xs, ys
+        return self._px[top:bottom, left:right], xs, ys
 
     @staticmethod
     def _blend(target: np.ndarray, cover: np.ndarray, color: Sequence[float]) -> None:
         cover = np.clip(cover, 0.0, 1.0)[..., None]
         target += (np.asarray(color, dtype=np.float32) - target) * cover
 
+    def _py_bounds(self, x0: float, y0: float, x1: float, y1: float):
+        left = max(0, math.floor(x0))
+        right = min(self.width, math.ceil(x1))
+        top = max(0, math.floor(y0))
+        bottom = min(self.height, math.ceil(y1))
+        if left >= right or top >= bottom:
+            return None
+        return left, right, top, bottom
+
     def circle(
         self, x: float, y: float, radius: float, color: Sequence[float]
     ) -> None:
         reach = radius + 1
-        region = self._region(x - reach, y - reach, x + reach, y + reach)
-        if region is not None:
-            target, xs, ys = region
-            self._blend(target, radius + 0.5 - np.hypot(xs - x, ys - y), color)
+        if self._px is not None:
+            region = self._region(x - reach, y - reach, x + reach, y + reach)
+            if region is not None:
+                target, xs, ys = region
+                self._blend(target, radius + 0.5 - np.hypot(xs - x, ys - y), color)
+            return
+        bounds = self._py_bounds(x - reach, y - reach, x + reach, y + reach)
+        if bounds is None:
+            return
+        left, right, top, bottom = bounds
+        cr, cg, cb = float(color[0]), float(color[1]), float(color[2])
+        buf = self._buf
+        w = self.width
+        r_edge = radius + 0.5
+        for row in range(top, bottom):
+            dy = (row + 0.5) - y
+            row_off = row * w
+            for col in range(left, right):
+                cov = r_edge - math.hypot((col + 0.5) - x, dy)
+                if cov <= 0.0:
+                    continue
+                if cov > 1.0:
+                    cov = 1.0
+                off = (row_off + col) * 3
+                buf[off] += (cr - buf[off]) * cov
+                buf[off + 1] += (cg - buf[off + 1]) * cov
+                buf[off + 2] += (cb - buf[off + 2]) * cov
 
     def line(
         self,
@@ -694,44 +785,139 @@ class Screen:
         width: float = 1.0,
     ) -> None:
         reach = width / 2 + 1
-        region = self._region(
+        if self._px is not None:
+            region = self._region(
+                min(x0, x1) - reach,
+                min(y0, y1) - reach,
+                max(x0, x1) + reach,
+                max(y0, y1) + reach,
+            )
+            if region is None:
+                return
+            target, xs, ys = region
+            dx, dy = x1 - x0, y1 - y0
+            length = dx * dx + dy * dy
+            along = (
+                np.clip(((xs - x0) * dx + (ys - y0) * dy) / length, 0.0, 1.0)
+                if length
+                else 0.0
+            )
+            distance = np.hypot(xs - x0 - along * dx, ys - y0 - along * dy)
+            self._blend(target, width / 2 + 0.5 - distance, color)
+            return
+        bounds = self._py_bounds(
             min(x0, x1) - reach,
             min(y0, y1) - reach,
             max(x0, x1) + reach,
             max(y0, y1) + reach,
         )
-        if region is None:
+        if bounds is None:
             return
-        target, xs, ys = region
+        left, right, top, bottom = bounds
+        cr, cg, cb = float(color[0]), float(color[1]), float(color[2])
         dx, dy = x1 - x0, y1 - y0
         length = dx * dx + dy * dy
-        along = (
-            np.clip(((xs - x0) * dx + (ys - y0) * dy) / length, 0.0, 1.0)
-            if length
-            else 0.0
-        )
-        distance = np.hypot(xs - x0 - along * dx, ys - y0 - along * dy)
-        self._blend(target, width / 2 + 0.5 - distance, color)
+        half = width / 2 + 0.5
+        buf = self._buf
+        w = self.width
+        for row in range(top, bottom):
+            py = (row + 0.5) - y0
+            row_off = row * w
+            for col in range(left, right):
+                px = (col + 0.5) - x0
+                if length:
+                    along = (px * dx + py * dy) / length
+                    if along < 0.0:
+                        along = 0.0
+                    elif along > 1.0:
+                        along = 1.0
+                else:
+                    along = 0.0
+                cov = half - math.hypot(px - along * dx, py - along * dy)
+                if cov <= 0.0:
+                    continue
+                if cov > 1.0:
+                    cov = 1.0
+                off = (row_off + col) * 3
+                buf[off] += (cr - buf[off]) * cov
+                buf[off + 1] += (cg - buf[off + 1]) * cov
+                buf[off + 2] += (cb - buf[off + 2]) * cov
 
     def light(
         self, x: float, y: float, radius: float, color: Sequence[float]
     ) -> None:
-        region = self._region(x - radius, y - radius, x + radius, y + radius)
-        if region is None or radius <= 0:
+        if radius <= 0:
             return
-        target, xs, ys = region
-        fall = np.clip(1.0 - np.hypot(xs - x, ys - y) / radius, 0.0, 1.0) ** 2
-        target += fall[..., None] * np.asarray(color, dtype=np.float32)
+        if self._px is not None:
+            region = self._region(x - radius, y - radius, x + radius, y + radius)
+            if region is None:
+                return
+            target, xs, ys = region
+            fall = np.clip(1.0 - np.hypot(xs - x, ys - y) / radius, 0.0, 1.0) ** 2
+            target += fall[..., None] * np.asarray(color, dtype=np.float32)
+            return
+        bounds = self._py_bounds(x - radius, y - radius, x + radius, y + radius)
+        if bounds is None:
+            return
+        left, right, top, bottom = bounds
+        cr, cg, cb = float(color[0]), float(color[1]), float(color[2])
+        inv_r = 1.0 / radius
+        buf = self._buf
+        w = self.width
+        for row in range(top, bottom):
+            dy = (row + 0.5) - y
+            row_off = row * w
+            for col in range(left, right):
+                t = 1.0 - math.hypot((col + 0.5) - x, dy) * inv_r
+                if t <= 0.0:
+                    continue
+                fall = t * t
+                off = (row_off + col) * 3
+                buf[off] += fall * cr
+                buf[off + 1] += fall * cg
+                buf[off + 2] += fall * cb
 
     def to_bytes(self, gamma: float = 1.0) -> bytes:
-        expected = (self.height, self.width, 3)
-        if self.px.shape != expected:
-            raise ValueError(f"s.px has shape {self.px.shape}, expected {expected}")
-        values = np.clip(self.px, 0, 255)
-        if gamma != 1.0:
-            peak = np.maximum(values.max(axis=-1, keepdims=True), 1e-3)
-            values = values * (peak / 255.0) ** (gamma - 1.0)
-        return core.dither(values).tobytes()
+        if self._px is not None:
+            expected = (self.height, self.width, 3)
+            if self._px.shape != expected:
+                raise ValueError(f"s.px has shape {self._px.shape}, expected {expected}")
+            values = np.clip(self._px, 0, 255)
+            if gamma != 1.0:
+                peak = np.maximum(values.max(axis=-1, keepdims=True), 1e-3)
+                values = values * (peak / 255.0) ** (gamma - 1.0)
+            return core.dither(values).tobytes()
+        buf = self._buf
+        w = self.width
+        h = self.height
+        out = bytearray(w * h * 3)
+        do_gamma = abs(gamma - 1.0) > 1e-4
+        idx = 0
+        for row in range(h):
+            b_row = _PY_BAYER4[row & 3]
+            for col in range(w):
+                r = buf[idx]
+                g = buf[idx + 1]
+                b = buf[idx + 2]
+                r = 0.0 if r < 0.0 else (255.0 if r > 255.0 else r)
+                g = 0.0 if g < 0.0 else (255.0 if g > 255.0 else g)
+                b = 0.0 if b < 0.0 else (255.0 if b > 255.0 else b)
+                if do_gamma:
+                    peak = r if r >= g and r >= b else (g if g >= b else b)
+                    if peak > 1e-3:
+                        scale = (peak / 255.0) ** (gamma - 1.0)
+                        r *= scale
+                        g *= scale
+                        b *= scale
+                d = b_row[col & 3]
+                ri = int(math.floor(r + d))
+                gi = int(math.floor(g + d))
+                bi = int(math.floor(b + d))
+                out[idx] = 255 if ri > 255 else (0 if ri < 0 else ri)
+                out[idx + 1] = 255 if gi > 255 else (0 if gi < 0 else gi)
+                out[idx + 2] = 255 if bi > 255 else (0 if bi < 0 else bi)
+                idx += 3
+        return bytes(out)
 
 
 class Movie:
@@ -1119,6 +1305,30 @@ class _App:
         self.in_flight += 1
         self.terminal.write(packet + self._fence())
 
+    def step_frame(self, t: float, dt: float, now: float, *, send: bool = True) -> float:
+        screen = self.screen
+        screen.dt = dt
+        t += dt
+        for finger in screen.fingers:
+            finger.dx = finger.x - finger._prev_x
+            finger.dy = finger.y - finger._prev_y
+            finger.age = max(0.0, now - finger.down_time)
+        self.draw(screen, t)
+        if send:
+            self._send(self._packet())
+        screen.frame += 1
+        screen.resized = False
+        screen.keys.clear()
+        screen.scroll = 0
+        screen.fingers[:] = [f for f in screen.fingers if not f.up]
+        for finger in screen.fingers:
+            finger.down = False
+            finger._prev_x = finger.x
+            finger._prev_y = finger.y
+            finger.dx = 0.0
+            finger.dy = 0.0
+        return t
+
     def play(self) -> None:
         screen = self.screen
         previous = self.clock() - self.period
@@ -1142,26 +1352,359 @@ class _App:
                 continue
             due = due + self.period if now - due < self.period else now + self.period
             self._follow_size()
-            screen.dt = min(max(now - previous, 1e-3), MAX_STEP_SECONDS)
+            dt = min(max(now - previous, 1e-3), MAX_STEP_SECONDS)
             previous = now
-            t += screen.dt
-            for finger in screen.fingers:
-                finger.dx = finger.x - finger._prev_x
-                finger.dy = finger.y - finger._prev_y
-                finger.age = max(0.0, now - finger.down_time)
-            self.draw(screen, t)
-            self._send(self._packet())
-            screen.frame += 1
-            screen.resized = False
-            screen.keys.clear()
-            screen.scroll = 0
-            screen.fingers[:] = [f for f in screen.fingers if not f.up]
-            for finger in screen.fingers:
-                finger.down = False
-                finger._prev_x = finger.x
-                finger._prev_y = finger.y
-                finger.dx = 0.0
-                finger.dy = 0.0
+            t = self.step_frame(t, dt, now, send=True)
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag)
+    crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+
+def encode_rgb_png(width: int, height: int, rgb: bytes, scale: int = 1) -> bytes:
+    w = int(width)
+    h = int(height)
+    s = int(scale)
+    if w <= 0 or h <= 0 or s < 1 or s > 4:
+        raise ValueError("invalid PNG dimensions or scale")
+    if len(rgb) != w * h * 3:
+        raise ValueError("RGB buffer length does not match width * height * 3")
+    out_w = w * s
+    out_h = h * s
+    stride = w * 3
+    rows = []
+    if s == 1:
+        for y in range(h):
+            off = y * stride
+            rows.append(b"\x00" + rgb[off : off + stride])
+    else:
+        for y in range(h):
+            off = y * stride
+            row = rgb[off : off + stride]
+            scaled = bytearray(out_w * 3)
+            dst = 0
+            for x in range(0, stride, 3):
+                px = row[x : x + 3]
+                for _ in range(s):
+                    scaled[dst : dst + 3] = px
+                    dst += 3
+            line = b"\x00" + bytes(scaled)
+            for _ in range(s):
+                rows.append(line)
+    raw = b"".join(rows)
+    ihdr = struct.pack(">IIBBBBB", out_w, out_h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"sRGB", b"\x00")
+        + _png_chunk(b"IDAT", zlib.compress(raw, level=6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def write_rgb_png(path: str | os.PathLike, width: int, height: int, rgb: bytes, scale: int = 1) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    png_bytes = encode_rgb_png(width, height, rgb, scale=scale)
+    fd, tmp_name = tempfile.mkstemp(prefix=".dots-preview-", suffix=".png", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(png_bytes)
+            handle.flush()
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def build_gesture_events(gesture: str, frames: int) -> list[dict]:
+    kind = (gesture or "none").strip().lower()
+    if kind == "none":
+        return []
+    total = max(1, int(frames))
+    if kind == "tap":
+        f0 = min(total - 1, max(1, total // 3))
+        f1 = min(total - 1, f0 + 2)
+        return [
+            {"frame": f0, "type": "touch_down", "id": 1, "x": 0.5, "y": 0.5},
+            {"frame": f1, "type": "touch_up", "id": 1, "x": 0.5, "y": 0.5},
+        ]
+    if kind == "drag":
+        f0 = min(total - 1, max(1, total // 5))
+        span = max(2, min(total - 1 - f0, max(4, total // 2)))
+        out = [{"frame": f0, "type": "touch_down", "id": 1, "x": 0.25, "y": 0.55}]
+        for step in range(1, span):
+            u = step / span
+            out.append(
+                {
+                    "frame": f0 + step,
+                    "type": "touch_move",
+                    "id": 1,
+                    "x": 0.25 + 0.50 * u,
+                    "y": 0.55 - 0.10 * u,
+                }
+            )
+        out.append({"frame": f0 + span, "type": "touch_up", "id": 1, "x": 0.75, "y": 0.45})
+        return out
+    if kind == "pinch":
+        f0 = min(total - 1, max(1, total // 5))
+        span = max(2, min(total - 1 - f0, max(4, total // 2)))
+        out = [
+            {"frame": f0, "type": "touch_down", "id": 1, "x": 0.42, "y": 0.50},
+            {"frame": f0, "type": "touch_down", "id": 2, "x": 0.58, "y": 0.50},
+        ]
+        for step in range(1, span):
+            u = step / span
+            spread = 0.08 + 0.24 * u
+            out.append({"frame": f0 + step, "type": "touch_move", "id": 1, "x": 0.50 - spread, "y": 0.50})
+            out.append({"frame": f0 + step, "type": "touch_move", "id": 2, "x": 0.50 + spread, "y": 0.50})
+        out.append({"frame": f0 + span, "type": "touch_up", "id": 1, "x": 0.18, "y": 0.50})
+        out.append({"frame": f0 + span, "type": "touch_up", "id": 2, "x": 0.82, "y": 0.50})
+        return out
+    raise ValueError(f"unsupported preview gesture: {gesture!r}")
+
+
+class _HeadlessTerminal:
+    def __init__(self, cols: int, rows: int):
+        self.cols = cols
+        self.rows = rows
+        self.interactive = False
+        self.input_eof = False
+        self.haptic_count = 0
+
+    def winsize(self) -> tuple[int, int, int, int]:
+        return self.cols, self.rows, self.cols * 16, self.rows * 32
+
+    def write(self, data: bytes) -> None:
+        if b",a=v," in data:
+            self.haptic_count += 1
+
+    def read(self, timeout: float = 0.0, size: int = 4096) -> bytes:
+        return b""
+
+
+class _VirtualClock:
+    def __init__(self, start: float = 0.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _full_preview_caps() -> Caps:
+    return Caps(
+        ok=True,
+        layouts=frozenset({"2x4"}),
+        frame_update=True,
+        zlib=True,
+        orient=True,
+        ui_ack=True,
+        no_cursor_move=True,
+        ambient_bg=True,
+        hdr=True,
+        effects=True,
+        round_dots=True,
+        halftone=True,
+        text_ink=True,
+        raw_touch=True,
+        haptics=True,
+        audio=True,
+        term_scale=True,
+    )
+
+
+def _apply_preview_event(app: _App, terminal: _HeadlessTerminal, event: dict) -> None:
+    kind = str(event.get("type", "")).strip().lower()
+    if kind in ("touch_down", "touch_move", "touch_up", "touch_cancel"):
+        state = {"touch_down": "d", "touch_move": "m", "touch_up": "u", "touch_cancel": "c"}[kind]
+        pid = int(event.get("id", 1))
+        nx = min(max(float(event.get("x", 0.5)), 0.0), 1.0)
+        ny = min(max(float(event.get("y", 0.5)), 0.0), 1.0)
+        _, _, pw, ph = terminal.winsize()
+        app._touch(TouchEvent(pid, state, nx * pw, ny * ph, float(pw), float(ph)))
+        return
+    if kind == "key":
+        key = str(event.get("key", ""))
+        if key == "space":
+            key = " "
+        if key:
+            app._key(key)
+        return
+    if kind == "scroll":
+        app.screen.scroll += int(event.get("delta", 0))
+        return
+    if kind == "resize":
+        cols = int(event.get("cols", terminal.cols))
+        rows = int(event.get("rows", terminal.rows))
+        if not (1 <= cols <= PREVIEW_MAX_DIM and 1 <= rows <= PREVIEW_MAX_DIM and cols * rows <= PREVIEW_MAX_CELLS):
+            raise ValueError(f"invalid resize grid {cols}x{rows}")
+        terminal.cols = cols
+        terminal.rows = rows
+        app.winsize = terminal.winsize()
+        grid_cols, grid_rows = app._grid()
+        app.screen._resize(grid_cols * DOTS_X, grid_rows * DOTS_Y)
+        for finger in app.screen.fingers:
+            finger.up = True
+        app.active = None
+        app._touch_fingers.clear()
+        app._make_encoder(grid_cols, grid_rows)
+        return
+    raise ValueError(f"unsupported preview event type: {kind!r}")
+
+
+def preview_draw(
+    draw: Callable[[Screen, float], None],
+    *,
+    cols: int = 64,
+    rows: int = 48,
+    frames: int = 30,
+    fps: float = 30.0,
+    seed: int = 1,
+    gesture: str = "none",
+    events: Sequence[dict] | None = None,
+    out: str | os.PathLike | None = None,
+    scale: int = 1,
+    glow: float = core.DEFAULT_BG_TINT,
+    dot_radius: float = core.DEFAULT_DOT_RADIUS,
+    gamma: float | None = 1.0,
+    hdr: float | None = None,
+    round_dots: bool = True,
+    halftone: bool = False,
+    no_fade: bool = False,
+    quit_keys: Sequence[str] = ("q", "esc"),
+) -> dict:
+    cols = int(cols)
+    rows = int(rows)
+    frames = int(frames)
+    fps = float(fps)
+    scale = int(scale)
+    if not (1 <= cols <= PREVIEW_MAX_DIM and 1 <= rows <= PREVIEW_MAX_DIM and cols * rows <= PREVIEW_MAX_CELLS):
+        raise ValueError(f"preview grid {cols}x{rows} exceeds limits")
+    if not (1 <= frames <= PREVIEW_MAX_FRAMES):
+        raise ValueError(f"preview frames {frames} must be in 1..{PREVIEW_MAX_FRAMES}")
+    if not (1.0 <= fps <= 120.0):
+        raise ValueError(f"preview fps {fps} must be in 1..120")
+    if not (1 <= scale <= 4):
+        raise ValueError(f"preview scale {scale} must be in 1..4")
+    random.seed(int(seed))
+    if np is not None:
+        np.random.seed(int(seed) & 0xFFFFFFFF)
+    schedule: dict[int, list[dict]] = {}
+    event_list = list(events) if events is not None else build_gesture_events(gesture, frames)
+    for item in event_list:
+        frame_idx = int(item.get("frame", 0))
+        if 0 <= frame_idx < frames:
+            schedule.setdefault(frame_idx, []).append(item)
+    terminal = _HeadlessTerminal(cols, rows)
+    clock = _VirtualClock(0.0)
+    app = _App(
+        draw,
+        terminal,
+        _full_preview_caps(),
+        fps,
+        glow,
+        dot_radius,
+        gamma,
+        quit_keys,
+        clock=clock,
+        hdr=hdr,
+        round_dots=round_dots,
+        halftone=halftone,
+        no_fade=no_fade,
+    )
+    dt = min(max(1.0 / fps, 1e-3), MAX_STEP_SECONDS)
+    t = 0.0
+    rendered = 0
+    for idx in range(frames):
+        if not app.screen.running:
+            break
+        clock.now = (idx + 1) * dt
+        for ev in schedule.get(idx, ()):
+            _apply_preview_event(app, terminal, ev)
+        if not app.screen.running:
+            break
+        t = app.step_frame(t, dt, clock.now, send=False)
+        rendered += 1
+    raw_rgb = app.screen.to_bytes(app.gamma)
+    non_black = any(byte != 0 for byte in raw_rgb)
+    out_path = None
+    if out is not None:
+        out_path = str(write_rgb_png(out, app.screen.width, app.screen.height, raw_rgb, scale=scale))
+    return {
+        "ok": True,
+        "previewKind": "dot-buffer",
+        "out": out_path,
+        "cols": terminal.cols,
+        "rows": terminal.rows,
+        "dotWidth": app.screen.width,
+        "dotHeight": app.screen.height,
+        "width": app.screen.width * scale,
+        "height": app.screen.height * scale,
+        "scale": scale,
+        "framesRequested": frames,
+        "framesRendered": rendered,
+        "fps": fps,
+        "quitEarly": not app.screen.running,
+        "nonBlack": non_black,
+        "hapticsTriggered": terminal.haptic_count,
+        "numpy": HAS_NUMPY,
+    }
+
+
+def _run_preview_from_env(
+    cfg_path: str,
+    draw: Callable[[Screen, float], None],
+    *,
+    fps: float,
+    landscape: bool,
+    glow: float,
+    dot_radius: float,
+    gamma: float | None,
+    hdr: float | None,
+    round_dots: bool,
+    halftone: bool,
+    no_fade: bool,
+    quit_keys: Sequence[str],
+) -> None:
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    cols = cfg.get("cols")
+    rows = cfg.get("rows")
+    if cols is None or rows is None:
+        preset = cfg.get("preset")
+        if preset:
+            cols, rows = PREVIEW_PRESETS[preset]
+        else:
+            cols, rows = PREVIEW_PRESETS["landscape" if landscape else "phone"]
+    effective_fps = float(cfg["fps"]) if cfg.get("fps") is not None else float(fps)
+    result = preview_draw(
+        draw,
+        cols=int(cols),
+        rows=int(rows),
+        frames=int(cfg.get("frames", 30)),
+        fps=effective_fps,
+        seed=int(cfg.get("seed", 1)),
+        gesture=str(cfg.get("gesture", "none")),
+        events=cfg.get("events"),
+        out=cfg.get("out"),
+        scale=int(cfg.get("scale", 1)),
+        glow=glow,
+        dot_radius=dot_radius,
+        gamma=gamma,
+        hdr=hdr,
+        round_dots=round_dots,
+        halftone=halftone,
+        no_fade=no_fade,
+        quit_keys=quit_keys,
+    )
+    result_path = cfg.get("result_path")
+    if result_path:
+        Path(result_path).write_text(json.dumps(result), encoding="utf-8")
 
 
 def run(
@@ -1169,6 +1712,8 @@ def run(
     fps: float = 30.0,
     *,
     landscape: bool = False,
+    scale: int | str | None = None,
+    align_pitch: bool = False,
     glow: float = core.DEFAULT_BG_TINT,
     dot_radius: float = core.DEFAULT_DOT_RADIUS,
     gamma: float | None = 1.0,
@@ -1178,6 +1723,24 @@ def run(
     no_fade: bool = False,
     quit_keys: Sequence[str] = ("q", "esc"),
 ) -> None:
+    preview_cfg = os.environ.pop("LUMA_DOTS_PREVIEW_CONFIG", None)
+    if preview_cfg:
+        _run_preview_from_env(
+            preview_cfg,
+            draw,
+            fps=fps,
+            landscape=landscape,
+            glow=glow,
+            dot_radius=dot_radius,
+            gamma=gamma,
+            hdr=hdr,
+            round_dots=round_dots,
+            halftone=halftone,
+            no_fade=no_fade,
+            quit_keys=quit_keys,
+        )
+        return
+
     terminal = core.FdTerminal(sys.stdin.fileno(), sys.stdout.fileno())
     if not terminal.interactive:
         raise RuntimeError("lumadots needs an interactive terminal")
@@ -1197,26 +1760,40 @@ def run(
             if landscape and (capabilities.orient or not capabilities.ok):
                 session.auto_restore = True
                 core.landscape_size(terminal)
-            app = _App(
-                draw,
-                terminal,
-                capabilities,
-                fps,
-                glow,
-                dot_radius,
-                gamma,
-                quit_keys,
-                hdr=hdr,
-                round_dots=round_dots,
-                halftone=halftone,
-                no_fade=no_fade,
-            )
-            session.player = app
+            scaled = False
+            if scale is not None and capabilities.term_scale:
+                if scale == "max":
+                    terminal.write(term_scale_max_seq())
+                    scaled = True
+                elif isinstance(scale, int) and scale > 0:
+                    terminal.write(term_scale_cols_seq(scale, align_pitch=align_pitch))
+                    scaled = True
+                else:
+                    raise ValueError(f"unsupported scale value: {scale!r}")
             try:
-                terminal.write(app.mouse_on())
-                app.play()
+                app = _App(
+                    draw,
+                    terminal,
+                    capabilities,
+                    fps,
+                    glow,
+                    dot_radius,
+                    gamma,
+                    quit_keys,
+                    hdr=hdr,
+                    round_dots=round_dots,
+                    halftone=halftone,
+                    no_fade=no_fade,
+                )
+                session.player = app
+                try:
+                    terminal.write(app.mouse_on())
+                    app.play()
+                finally:
+                    terminal.write(app.mouse_off())
             finally:
-                terminal.write(app.mouse_off())
+                if scaled:
+                    terminal.write(term_scale_cols_seq(0))
     except KeyboardInterrupt:
         pass
     finally:

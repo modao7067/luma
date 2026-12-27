@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+AGENT_ROOT = "/opt/luma/agent"
+EXAMPLES_META = (
+    ("dots-knead", "Multi-touch soft-body physics with haptics"),
+    ("dots-pet-next", "Interactive & pipeable dot-matrix desktop pet"),
+    ("dots-ripple", "Interactive touch water ripples"),
+    ("dots-life", "Touch-interactive Game of Life"),
+    ("dots-sand", "Multi-touch falling sand sandbox"),
+    ("luma-dotplay", "Dot-matrix image & video player (PNG/JPG/BMP/PPM; video needs ffmpeg)"),
+)
+TERMINAL_RESET_SEQ = (
+    b"\x1b[?1049l\x1b[0m\x1b[?25h"
+    b"\x1b[?1002l\x1b[?1006l\x1b[?1016l"
+    b"\x1b_Lv=1,a=m,e=0\x1b\\"
+    b"\x1b_Lv=1,a=s,c=0\x1b\\"
+)
+HELP_TEXT = """usage: luma-dots <command> [options]
+
+commands:
+  skill                     Print the installed Luma Dots SKILL.md
+  capabilities [--json]     Probe Python/deps/SDK and terminal capabilities
+  examples [--json]         List bundled static-PIE native examples
+  preview FILE --out PATH   Run draw() offscreen and render a dot-buffer PNG
+  run FILE [-- ARG...]      Run a *.dots.py script in the foreground TTY
+  run --example ID          Run a bundled native example in the foreground TTY
+"""
+
+
+def _paths() -> tuple[Path, Path, Path]:
+    override = os.environ.get("LUMA_DOTS_ROOT", "").strip()
+    if override:
+        base = Path(override)
+        skill = base / "SKILL.md"
+        if not skill.is_file():
+            skill = Path(AGENT_ROOT) / "skills" / "luma-dots" / "SKILL.md"
+        return base / "sdk", base / "examples", skill
+    base = Path(AGENT_ROOT)
+    return base / "dots" / "sdk", base / "dots" / "examples", base / "skills" / "luma-dots" / "SKILL.md"
+
+
+def _read_os_release() -> dict[str, str]:
+    info: dict[str, str] = {}
+    path = Path("/etc/os-release")
+    if not path.is_file():
+        return info
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            val = val.strip().strip('"').strip("'")
+            if key in ("ID", "VERSION_ID", "PRETTY_NAME"):
+                info[key] = val
+    except OSError:
+        pass
+    return info
+
+
+def _probe_terminal(sdk_dir: Path, *, allow_probe: bool) -> dict:
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive or not allow_probe:
+        return {"interactive": interactive, "state": "unprobed"}
+    if sdk_dir.is_dir() and str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+    try:
+        import luma_dotplay as core
+        import lumadots
+    except Exception as exc:
+        return {"interactive": True, "state": "error", "error": str(exc)}
+    term = core.FdTerminal(sys.stdin.fileno(), sys.stdout.fileno())
+    cols, rows, px_w, px_h = term.winsize()
+    raw_mode = core.RawTermios(term.input_fd)
+    try:
+        raw_mode.enter()
+        caps = lumadots.probe_luma(term, timeout=0.15)
+    finally:
+        raw_mode.restore()
+    return {
+        "interactive": True,
+        "state": "native" if caps.ok else "fallback",
+        "cols": cols,
+        "rows": rows,
+        "pixelWidth": px_w,
+        "pixelHeight": px_h,
+        "layouts": sorted(caps.layouts),
+        "frameUpdate": caps.frame_update,
+        "zlib": caps.zlib,
+        "orient": caps.orient,
+        "uiAck": caps.ui_ack,
+        "noCursorMove": caps.no_cursor_move,
+        "ambientBg": caps.ambient_bg,
+        "hdr": caps.hdr,
+        "effects": caps.effects,
+        "roundDots": caps.round_dots,
+        "halftone": caps.halftone,
+        "textInk": caps.text_ink,
+        "rawTouch": caps.raw_touch,
+        "haptics": caps.haptics,
+        "audio": caps.audio,
+        "termScale": caps.term_scale,
+    }
+
+
+def _cmd_skill(_args: argparse.Namespace) -> int:
+    _, _, skill_path = _paths()
+    if not skill_path.is_file():
+        print(f"SKILL.md not found: {skill_path}", file=sys.stderr)
+        return 1
+    sys.stdout.write(skill_path.read_text(encoding="utf-8"))
+    return 0
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    sdk_dir, examples_dir, skill_path = _paths()
+    os_info = _read_os_release()
+    deps = {
+        "numpy": importlib.util.find_spec("numpy") is not None,
+        "pillow": importlib.util.find_spec("PIL") is not None,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "ffprobe": shutil.which("ffprobe") is not None,
+        "clang": shutil.which("clang") is not None,
+        "zig": shutil.which("zig") is not None,
+    }
+    term = _probe_terminal(sdk_dir, allow_probe=(not args.json or args.probe_tty))
+    payload = {
+        "ok": True,
+        "python": ".".join(str(v) for v in sys.version_info[:3]),
+        "os": {
+            "id": os_info.get("ID", ""),
+            "versionId": os_info.get("VERSION_ID", ""),
+            "prettyName": os_info.get("PRETTY_NAME", ""),
+        },
+        "sdkDir": str(sdk_dir),
+        "sdkReady": (sdk_dir / "lumadots.py").is_file() and (sdk_dir / "luma_dotplay.py").is_file(),
+        "examplesDir": str(examples_dir),
+        "skillPath": str(skill_path),
+        "deps": deps,
+        "terminal": term,
+        "purePythonFallback": True,
+        "guiRunSuffix": ".dots.py",
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    print(f"Python: {payload['python']} | OS: {payload['os']['prettyName'] or 'linux'}")
+    print(f"SDK: {payload['sdkDir']} ({'ready' if payload['sdkReady'] else 'missing'})")
+    dep_summary = ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in deps.items())
+    print(f"Deps: {dep_summary}")
+    print(f"Terminal: {term['state']} (interactive={term['interactive']})")
+    return 0
+
+
+def _list_examples(examples_dir: Path) -> list[dict]:
+    items = []
+    known = dict(EXAMPLES_META)
+    seen = set()
+    for name, desc in EXAMPLES_META:
+        path = examples_dir / name
+        runnable = path.is_file() and os.access(path, os.X_OK)
+        items.append(
+            {
+                "id": name,
+                "path": str(path),
+                "runnable": runnable,
+                "description": desc,
+            }
+        )
+        seen.add(name)
+    if examples_dir.is_dir():
+        for entry in sorted(examples_dir.iterdir()):
+            if entry.name in seen or not entry.is_file():
+                continue
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", entry.name):
+                continue
+            items.append(
+                {
+                    "id": entry.name,
+                    "path": str(entry),
+                    "runnable": os.access(entry, os.X_OK),
+                    "description": known.get(entry.name, "Bundled native example"),
+                }
+            )
+    return items
+
+
+def _cmd_examples(args: argparse.Namespace) -> int:
+    _, examples_dir, _ = _paths()
+    items = _list_examples(examples_dir)
+    if args.json:
+        print(json.dumps({"ok": True, "examplesDir": str(examples_dir), "examples": items}, ensure_ascii=False))
+        return 0
+    for item in items:
+        mark = "ok" if item["runnable"] else "missing"
+        print(f"{item['id']:<15} [{mark}] {item['description']}")
+    return 0
+
+
+def _parse_grid(raw: str) -> tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", raw)
+    if not match:
+        raise ValueError(f"invalid --grid value {raw!r}; expected CxR like 64x48")
+    cols, rows = int(match.group(1)), int(match.group(2))
+    if not (1 <= cols <= 240 and 1 <= rows <= 240 and cols * rows <= 32768):
+        raise ValueError(f"grid {cols}x{rows} exceeds bounds (max 240x240, 32768 cells)")
+    return cols, rows
+
+
+def _emit_preview_error(as_json: bool, message: str, stderr_text: str = "") -> int:
+    if as_json:
+        payload = {"ok": False, "error": message}
+        if stderr_text:
+            payload["stderr"] = stderr_text
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"luma-dots preview: {message}", file=sys.stderr)
+        if stderr_text:
+            print(stderr_text, file=sys.stderr)
+    return 1
+
+
+def _cmd_preview(args: argparse.Namespace) -> int:
+    sdk_dir, _, _ = _paths()
+    if not (sdk_dir / "lumadots.py").is_file():
+        return _emit_preview_error(args.json, f"SDK not found in {sdk_dir}")
+    script = Path(args.file)
+    if not script.is_file():
+        return _emit_preview_error(args.json, f"file not found: {script}")
+    if not (1 <= args.frames <= 600):
+        return _emit_preview_error(args.json, "--frames must be in 1..600")
+    if args.fps is not None and not (1.0 <= args.fps <= 120.0):
+        return _emit_preview_error(args.json, "--fps must be in 1..120")
+    if not (1 <= args.scale <= 4):
+        return _emit_preview_error(args.json, "--scale must be in 1..4")
+    if not (1.0 <= args.timeout <= 60.0):
+        return _emit_preview_error(args.json, "--timeout must be in 1..60")
+    cols = rows = None
+    if args.grid:
+        try:
+            cols, rows = _parse_grid(args.grid)
+        except ValueError as exc:
+            return _emit_preview_error(args.json, str(exc))
+    events = None
+    if args.events:
+        ev_path = Path(args.events)
+        if not ev_path.is_file():
+            return _emit_preview_error(args.json, f"events file not found: {ev_path}")
+        try:
+            loaded = json.loads(ev_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, list):
+                raise ValueError("events JSON must be a list of event objects")
+            events = loaded
+        except Exception as exc:
+            return _emit_preview_error(args.json, f"invalid events file: {exc}")
+    out_path = Path(args.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="luma-dots-preview-") as tmpdir:
+        cfg_path = Path(tmpdir) / "config.json"
+        res_path = Path(tmpdir) / "result.json"
+        cfg = {
+            "preset": args.preset,
+            "cols": cols,
+            "rows": rows,
+            "frames": args.frames,
+            "fps": args.fps,
+            "seed": args.seed,
+            "gesture": args.gesture,
+            "events": events,
+            "out": str(out_path),
+            "scale": args.scale,
+            "result_path": str(res_path),
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        env = os.environ.copy()
+        prev_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{sdk_dir}{os.pathsep}{prev_py}" if prev_py else str(sdk_dir)
+        env["LUMA_DOTS_PREVIEW_CONFIG"] = str(cfg_path)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(script.resolve())],
+            cwd=str(script.resolve().parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            _, err_bytes = proc.communicate(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return _emit_preview_error(args.json, f"preview timed out after {args.timeout:g}s")
+        stderr_text = err_bytes.decode("utf-8", errors="replace")[-4096:].strip()
+        if proc.returncode != 0:
+            return _emit_preview_error(
+                args.json,
+                f"script exited with code {proc.returncode}",
+                stderr_text,
+            )
+        if not res_path.is_file():
+            return _emit_preview_error(
+                args.json,
+                "script exited without calling lumadots.run()",
+                stderr_text,
+            )
+        result = json.loads(res_path.read_text(encoding="utf-8"))
+    duration_ms = int(round((time.monotonic() - started) * 1000.0))
+    warnings = []
+    if not result.get("nonBlack", False):
+        warnings.append("all-black output")
+    result["durationMs"] = duration_ms
+    result["warnings"] = warnings
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        warn_s = f" warnings={','.join(warnings)}" if warnings else ""
+        print(
+            f"OK {result['out']} ({result['width']}x{result['height']} px, "
+            f"{result['cols']}x{result['rows']} cells, {result['framesRendered']} frames, "
+            f"{duration_ms}ms){warn_s}"
+        )
+    return 0
+
+
+def _wait_any_key() -> None:
+    if not sys.stdin.isatty():
+        return
+    fd = sys.stdin.fileno()
+    old = None
+    try:
+        old = termios.tcgetattr(fd)
+        raw = list(old)
+        raw[3] &= ~(termios.ECHO | termios.ICANON)
+        raw[6] = list(raw[6])
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, raw)
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.25)
+            if ready:
+                os.read(fd, 32)
+                break
+    except (OSError, termios.error, KeyboardInterrupt):
+        pass
+    finally:
+        if old is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, old)
+            except termios.error:
+                pass
+
+
+def _run_with_hold_on_error(argv: list[str], env: dict[str, str], cwd: str | None) -> int:
+    proc = subprocess.Popen(argv, env=env, cwd=cwd, stderr=subprocess.PIPE)
+    captured = bytearray()
+    cap_limit = 16384
+
+    def pump_stderr() -> None:
+        assert proc.stderr is not None
+        stderr_fd = sys.stderr.fileno()
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            try:
+                os.write(stderr_fd, chunk)
+            except OSError:
+                pass
+            captured.extend(chunk)
+            if len(captured) > cap_limit:
+                del captured[: len(captured) - cap_limit]
+
+    reader = threading.Thread(target=pump_stderr, daemon=True)
+    reader.start()
+
+    def forward_sig(signum: int, _frame) -> None:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_int = signal.signal(signal.SIGINT, forward_sig)
+    prev_term = signal.signal(signal.SIGTERM, forward_sig)
+    try:
+        rc = proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+    reader.join(timeout=1.0)
+    if rc == 0 or rc in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
+        return 0
+    try:
+        os.write(sys.stdout.fileno(), TERMINAL_RESET_SEQ)
+    except OSError:
+        pass
+    err_text = captured.decode("utf-8", errors="replace").strip()
+    if err_text:
+        sys.stderr.write("\n" + err_text + "\n")
+    sys.stderr.write(f"\n[luma-dots] exit code {rc} — press any key to close...\n")
+    sys.stderr.flush()
+    _wait_any_key()
+    return rc if rc > 0 else 1
+
+
+def _parse_run_args(tokens: list[str]) -> tuple[str | None, str | None, bool, list[str]]:
+    file_arg: str | None = None
+    example: str | None = None
+    hold_on_error = False
+    extra: list[str] = []
+    after_dash: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            after_dash = tokens[i + 1 :]
+            break
+        if file_arg is None and example is None:
+            if tok in ("-h", "--help"):
+                sys.stdout.write("usage: luma-dots run [--hold-on-error] (FILE | --example ID) [-- ARG...]\n")
+                raise SystemExit(0)
+            if tok == "--hold-on-error":
+                hold_on_error = True
+                i += 1
+                continue
+            if tok == "--example":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--example requires an example ID")
+                example = tokens[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--example="):
+                example = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok.startswith("-"):
+                raise ValueError(f"unknown option: {tok}")
+            file_arg = tok
+            i += 1
+            continue
+        if example is not None and file_arg is None and tok == "--hold-on-error" and not extra:
+            hold_on_error = True
+            i += 1
+            continue
+        extra.append(tok)
+        i += 1
+    if example is not None:
+        extra.extend(after_dash)
+    elif file_arg is None and after_dash:
+        file_arg = after_dash[0]
+        extra.extend(after_dash[1:])
+    else:
+        extra.extend(after_dash)
+    return file_arg, example, hold_on_error, extra
+
+
+def _cmd_run(tokens: list[str]) -> int:
+    sdk_dir, examples_dir, _ = _paths()
+    try:
+        file_arg, example, hold_on_error, extra = _parse_run_args(tokens)
+    except ValueError as exc:
+        print(f"luma-dots run: {exc}", file=sys.stderr)
+        return 2
+    if example and file_arg:
+        print("luma-dots run: pass either FILE or --example ID, not both", file=sys.stderr)
+        return 2
+    if not example and not file_arg:
+        print("luma-dots run: pass a FILE or --example ID", file=sys.stderr)
+        return 2
+    env = os.environ.copy()
+    if example:
+        ex_id = example.strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", ex_id):
+            print(f"luma-dots run: invalid example id: {ex_id}", file=sys.stderr)
+            return 2
+        binary = examples_dir / ex_id
+        if not (binary.is_file() and os.access(binary, os.X_OK)):
+            print(f"luma-dots run: example not found: {ex_id}", file=sys.stderr)
+            return 1
+        argv = [str(binary), *extra]
+        cwd = None
+    else:
+        script = Path(file_arg)
+        if not script.is_file():
+            print(f"luma-dots run: file not found: {script}", file=sys.stderr)
+            return 1
+        resolved = script.resolve()
+        prev_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{sdk_dir}{os.pathsep}{prev_py}" if prev_py else str(sdk_dir)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        argv = [sys.executable, "-B", str(resolved), *extra]
+        cwd = None
+    if hold_on_error:
+        return _run_with_hold_on_error(argv, env, cwd)
+    os.execvpe(argv[0], argv, env)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw or raw[0] in ("-h", "--help", "help"):
+        sys.stdout.write(HELP_TEXT)
+        return 0
+    if raw[0] == "run":
+        return _cmd_run(raw[1:])
+    parser = argparse.ArgumentParser(prog="luma-dots", add_help=True)
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("skill", help="Print the installed Luma Dots SKILL.md")
+
+    p_caps = sub.add_parser("capabilities", help="Probe Python/deps/SDK and terminal capabilities")
+    p_caps.add_argument("--json", action="store_true", help="Output JSON")
+    p_caps.add_argument("--probe-tty", action="store_true", help="Send APC capability probe to an interactive TTY")
+
+    p_ex = sub.add_parser("examples", help="List bundled static-PIE native examples")
+    p_ex.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_prev = sub.add_parser("preview", help="Run draw() offscreen and render a dot-buffer PNG")
+    p_prev.add_argument("file", help="Path to *.dots.py script")
+    p_prev.add_argument("--out", required=True, help="Output PNG path")
+    p_prev.add_argument("--preset", choices=("phone", "landscape"), default=None, help="Grid preset")
+    p_prev.add_argument("--grid", default=None, help="Explicit grid CxR (overrides preset)")
+    p_prev.add_argument("--frames", type=int, default=30, help="Frames to simulate (1..600)")
+    p_prev.add_argument("--fps", type=float, default=None, help="Override virtual FPS (1..120)")
+    p_prev.add_argument("--seed", type=int, default=1, help="Deterministic RNG seed")
+    p_prev.add_argument("--gesture", choices=("none", "tap", "drag", "pinch"), default="none", help="Built-in touch gesture")
+    p_prev.add_argument("--events", default=None, help="JSON file of scripted events")
+    p_prev.add_argument("--scale", type=int, default=1, help="Integer PNG pixel scale (1..4)")
+    p_prev.add_argument("--timeout", type=float, default=15.0, help="Max wall-clock seconds (1..60)")
+    p_prev.add_argument("--json", action="store_true", help="Output JSON")
+
+    args = parser.parse_args(raw)
+    if args.cmd == "skill":
+        return _cmd_skill(args)
+    if args.cmd == "capabilities":
+        return _cmd_capabilities(args)
+    if args.cmd == "examples":
+        return _cmd_examples(args)
+    if args.cmd == "preview":
+        return _cmd_preview(args)
+    sys.stdout.write(HELP_TEXT)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

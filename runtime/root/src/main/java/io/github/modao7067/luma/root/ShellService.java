@@ -42,7 +42,7 @@ public final class ShellService extends Service {
     }
     private boolean dedicated(RemoteWindow window){
         ManagedTerminalRequest request=savedRequest(window.id);
-        return request!=null&&request.isSessionTerminal();
+        return request!=null&&request.isDedicatedTerminal();
     }
     public List<TerminalSession> getOrdinarySessions(){
         ArrayList<TerminalSession> result=new ArrayList<>();
@@ -52,7 +52,7 @@ public final class ShellService extends Service {
     boolean allowsSelection(ManagedTerminalRequest request,TerminalSession selected){
         if(!managedWorkspace())return true;
         RemoteWindow window=find(selected);if(window==null)return false;
-        return request!=null&&request.isSessionTerminal()?request.windowId.equals(window.id):!dedicated(window);
+        return request!=null&&request.isDedicatedTerminal()?request.windowId.equals(window.id):!dedicated(window);
     }
     private TerminalSession ordinarySelection(){
         String selected=getSharedPreferences("root-windows",MODE_PRIVATE).getString("ordinarySelected","");
@@ -449,10 +449,11 @@ public final class ShellService extends Service {
         if(existing!=null){
             if(managedWorkspace()){
                 ManagedTerminalRequest old=savedRequest(existing.id);
-                if(old!=null&&old.isSessionTerminal()!=request.isSessionTerminal())throw new IllegalStateException(com.termux.terminal.LumaLang.tr("窗口归属不匹配","Window ownership mismatch"));
+                if(old!=null&&!old.terminalMode.equals(request.terminalMode))throw new IllegalStateException(com.termux.terminal.LumaLang.tr("窗口归属不匹配","Window ownership mismatch"));
                 rememberRequest(request);existing.startupScript=managedScript(request);
             }
             if(pendingCloses.containsKey(existing.id)){
+                if(request.isProgramTerminal())return null;
                 pendingCloses.put(existing.id,()->{
                     if(managedWorkspace())createManagedSession(request);
                     if(listener!=null)listener.onWindowsChanged();
@@ -460,6 +461,7 @@ public final class ShellService extends Service {
                 return null;
             }
             if(existing.alive){selectSession(existing.terminal);return existing.terminal;}
+            if(request.isProgramTerminal()){selectSession(existing.terminal);return existing.terminal;}
             closeSession(existing.terminal,()->{
                 if(managedWorkspace())createManagedSession(request);
                 if(listener!=null)listener.onWindowsChanged();

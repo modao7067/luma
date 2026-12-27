@@ -14,6 +14,8 @@
 !**/src/main/assets/licenses/
 !/apps/gui/app/src/main/assets/cli_bridge/
 !/apps/gui/app/src/main/assets/browser/
+!/apps/gui/app/src/main/assets/dots/
+/apps/gui/app/src/main/assets/dots/examples/
 !**/src/main/assets/*LICENSE.txt
 !**/src/main/assets/*OFL.txt
 !**/src/main/assets/*-manifest.json

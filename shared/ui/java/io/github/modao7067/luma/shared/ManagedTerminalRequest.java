@@ -22,10 +22,12 @@ public final class ManagedTerminalRequest {
         instanceId=value.optString("instanceId","");
         if(!windowId.matches("[a-f0-9]{32}")||title.length()>128||!cwd.startsWith("/")||cwd.indexOf('\0')>=0||script.length()>24*1024||sessionId.length()>128||sessionId.indexOf('\0')>=0||instanceId.length()>128||instanceId.indexOf('\0')>=0)
             throw new IOException(com.termux.terminal.LumaLang.tr("终端接入请求无效","Invalid terminal attach request"));
-        if(!"legacy".equals(terminalMode)&&!"ordinary".equals(terminalMode)&&!"session".equals(terminalMode))
+        if(!"legacy".equals(terminalMode)&&!"ordinary".equals(terminalMode)&&!"session".equals(terminalMode)&&!"program".equals(terminalMode))
             throw new IOException(com.termux.terminal.LumaLang.tr("终端接入模式无效","Invalid terminal attach mode"));
     }
     public boolean isSessionTerminal(){return "session".equals(terminalMode);}
+    public boolean isProgramTerminal(){return "program".equals(terminalMode);}
+    public boolean isDedicatedTerminal(){return isSessionTerminal()||isProgramTerminal();}
     public boolean isOrdinaryTerminal(){return "ordinary".equals(terminalMode);}
     public String save(){
         try{

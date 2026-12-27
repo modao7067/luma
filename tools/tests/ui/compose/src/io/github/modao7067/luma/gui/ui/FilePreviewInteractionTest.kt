@@ -1596,4 +1596,51 @@ class FilePreviewInteractionTest {
             assertFalse(isSelectAllKeyEvent(androidx.compose.ui.input.key.KeyEvent(KeyEvent(0L, 0L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))))
         }
     }
+
+    @Test
+    fun dotsPyPreviewShowsRunButtonAndHidesForPlainPython() {
+        var ranPreview: FilePreview? = null
+        val actions = object : CockpitActions by previewActions {
+            override suspend fun runDotsPreview(preview: FilePreview) {
+                ranPreview = preview
+            }
+        }
+        val dotsPreview = FilePreview(
+            path = "toy.dots.py",
+            text = "import lumadots\nlumadots.run(lambda s, t: s.clear())\n",
+            cwd = "/project",
+            sourceResource = MediaResource("/project/toy.dots.py", "toy.dots.py", "text/x-python", "s1", "/project"),
+            displayPath = "toy.dots.py",
+            kind = FilePreviewKind.TEXT,
+        )
+        rule.setContent {
+            MaterialTheme {
+                FilePreviewScreen(dotsPreview, actions)
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("file-preview-run-dots").assertIsDisplayed().performClick()
+        rule.runOnIdle {
+            assertEquals("toy.dots.py", ranPreview?.path)
+        }
+    }
+
+    @Test
+    fun plainPythonPreviewHidesRunButton() {
+        val plainPreview = FilePreview(
+            path = "helper.py",
+            text = "print('hello')\n",
+            cwd = "/project",
+            sourceResource = MediaResource("/project/helper.py", "helper.py", "text/x-python", "s1", "/project"),
+            displayPath = "helper.py",
+            kind = FilePreviewKind.TEXT,
+        )
+        rule.setContent {
+            MaterialTheme {
+                FilePreviewScreen(plainPreview, previewActions)
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("file-preview-run-dots").assertDoesNotExist()
+    }
 }

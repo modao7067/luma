@@ -18,5 +18,6 @@ Running inside a Debian Root Chroot on Android ARM64 (switched to real kernel `u
 - `android-run /workspace/program [args]`: run ARM64/Bionic dynamic ELF binaries on the Android host (Bionic `linker64`) as root, automatically mapping `/workspace`, `/opt/luma`, `/root`, and `/tmp`. Run Debian/glibc programs directly without this tool.
 - `luma-compute-check --cpu`, `--gpu`, `--list`: run native CPU/Vulkan compute checks and enumerate GPUs on the host via `android-sh`.
 - `luma-browser --help`: control the session-bound built-in browser (web interaction, local previews, screenshots). Read `/opt/luma/agent/skills/luma-browser/SKILL.md` before first use.
+- `luma-dots --help`: build, preview offscreen, and run interactive dot-matrix terminal programs (`*.dots.py`). Read `/opt/luma/agent/skills/luma-dots/SKILL.md` before first use.
 
 Note: `lumactl` is only for background service management in PRoot mode; in Root Chroot, background services can be started directly.

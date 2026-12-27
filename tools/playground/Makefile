@@ -31,4 +31,4 @@ $(addprefix build/,$(PROGRAMS)): build/%: native/$$(subst -,_,$$*).c $(LIB) nati
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB) $(LDFLAGS) $(LDLIBS) -o $@
 
 test: all
-	python3 -B -m unittest test_luma_dotplay test_lumadots native.test_native
+	python3 -B -m unittest test_luma_dotplay test_lumadots test_luma_dots_cli native.test_native

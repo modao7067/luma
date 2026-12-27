@@ -23,7 +23,10 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, BinaryIO, Callable
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 APC_QUERY = b"\x1b_Lv=1,a=q\x1b\\\x1b[c"
 DA1_QUERY = b"\x1b[c"
@@ -55,7 +58,11 @@ EFFECT_NO_FADE = 2
 EFFECT_ROUND = 4
 EFFECT_HALFTONE = 8
 SWSCALE_WHITE = 0xFF00
-LUMA_WEIGHTS = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+LUMA_WEIGHTS = (
+    np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    if np is not None
+    else (0.2126, 0.7152, 0.0722)
+)
 DA1_RE = re.compile(rb"(?:\x1b\[|\x9b)\??[0-9;]*c")
 DA1_PARTIAL_RE = re.compile(
     rb"(?:\x1b|\x1b\[\??[0-9;]*|\x9b\??[0-9;]*)\Z"
@@ -83,7 +90,7 @@ AUDIO_BYTES_PER_SEC = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2
 AUDIO_CHUNK_BYTES = 7680
 AUDIO_LEAD_SECONDS = 0.10
 BRAILLE_BITS = (1, 8, 2, 16, 4, 32, 64, 128)
-_BRAILLE_BITS_ARR = np.array(BRAILLE_BITS, dtype=np.uint8)
+_BRAILLE_BITS_ARR = np.array(BRAILLE_BITS, dtype=np.uint8) if np is not None else None
 BRAILLE_ON = 12 * 256
 BRAILLE_OFF = 8 * 256
 _BRAILLE_UTF8 = tuple(
@@ -556,8 +563,12 @@ def _bayer(order: int) -> np.ndarray:
     return (matrix + 0.5) / matrix.size
 
 
-_BAYER = np.stack([_bayer(3), _bayer(3)[::-1], _bayer(3)[:, ::-1]], axis=-1)
-_dither_cache: dict[tuple[int, int], np.ndarray] = {}
+_BAYER = (
+    np.stack([_bayer(3), _bayer(3)[::-1], _bayer(3)[:, ::-1]], axis=-1)
+    if np is not None
+    else None
+)
+_dither_cache: dict[tuple[int, int], Any] = {}
 
 
 def dither(values: np.ndarray) -> np.ndarray:
@@ -688,29 +699,45 @@ class TonedSource:
         self.source.close()
 
 
-def build_gamma_mult_lut(gamma: float) -> np.ndarray | None:
+def build_gamma_mult_lut(gamma: float):
     if abs(gamma - 1.0) <= 1e-4:
         return None
-    lut = np.zeros(256, dtype=np.int32)
+    values = [0] * 256
     for m in range(1, 256):
         m_out = 255.0 * ((m / 255.0) ** gamma)
-        lut[m] = int(round((m_out / m) * 4096.0))
-    return lut
+        values[m] = int(round((m_out / m) * 4096.0))
+    if np is not None:
+        return np.array(values, dtype=np.int32)
+    return tuple(values)
 
 
-def apply_gamma_lut(raw: bytes, mult_lut: np.ndarray | None) -> bytes:
+def apply_gamma_lut(raw: bytes, mult_lut) -> bytes:
     if mult_lut is None or not raw:
         return raw
     if len(raw) % 3:
         raise ValueError("RGB frame is truncated")
-    rgb = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-    max_channel = rgb.max(axis=1)
-    lifted = np.clip(
-        (rgb.astype(np.int32) * mult_lut[max_channel][:, None] + 2048) >> 12,
-        0,
-        255,
-    ).astype(np.uint8)
-    return lifted.tobytes()
+    if np is not None:
+        rgb = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        max_channel = rgb.max(axis=1)
+        lifted = np.clip(
+            (rgb.astype(np.int32) * mult_lut[max_channel][:, None] + 2048) >> 12,
+            0,
+            255,
+        ).astype(np.uint8)
+        return lifted.tobytes()
+    out = bytearray(len(raw))
+    mv = memoryview(raw)
+    for i in range(0, len(raw), 3):
+        r, g, b = mv[i], mv[i + 1], mv[i + 2]
+        m = r if r >= g and r >= b else (g if g >= b else b)
+        k = mult_lut[m]
+        nr = (r * k + 2048) >> 12
+        ng = (g * k + 2048) >> 12
+        nb = (b * k + 2048) >> 12
+        out[i] = 255 if nr > 255 else (0 if nr < 0 else nr)
+        out[i + 1] = 255 if ng > 255 else (0 if ng < 0 else ng)
+        out[i + 2] = 255 if nb > 255 else (0 if nb < 0 else nb)
+    return bytes(out)
 
 
 def pack_symbols(raw: bytes, mode: str) -> bytes:
@@ -966,15 +993,51 @@ class AnsiEncoder:
         self.gamma_lut = build_gamma_mult_lut(gamma)
         self.decoded_size = (24 if mode == "2x4" else 6) * columns * rows
 
-    def colors(self, raw: bytes) -> np.ndarray:
+    def colors(self, raw: bytes):
         if len(raw) != self.decoded_size:
             raise ValueError("decoded RGB frame has an unexpected size")
-        pixels = np.frombuffer(raw, dtype=np.uint8)
+        if np is not None:
+            pixels = np.frombuffer(raw, dtype=np.uint8)
+            if self.mode == "2x4":
+                cells = pixels.reshape(self.rows, 4, self.columns, 2, 3)
+                return np.rint(cells.mean(axis=(1, 3))).astype(np.uint8)
+            cells = pixels.reshape(self.rows, 2, self.columns, 3)
+            return np.rint(cells.mean(axis=1)).astype(np.uint8)
+        mv = memoryview(raw)
+        out_rows = []
         if self.mode == "2x4":
-            cells = pixels.reshape(self.rows, 4, self.columns, 2, 3)
-            return np.rint(cells.mean(axis=(1, 3))).astype(np.uint8)
-        cells = pixels.reshape(self.rows, 2, self.columns, 3)
-        return np.rint(cells.mean(axis=1)).astype(np.uint8)
+            stride = self.columns * 2 * 3
+            for r in range(self.rows):
+                row_colors = []
+                base_y = r * 4
+                for c in range(self.columns):
+                    sr = sg = sb = 0
+                    cx = c * 6
+                    for dy in range(4):
+                        off = (base_y + dy) * stride + cx
+                        sr += mv[off] + mv[off + 3]
+                        sg += mv[off + 1] + mv[off + 4]
+                        sb += mv[off + 2] + mv[off + 5]
+                    row_colors.append(((sr + 4) >> 3, (sg + 4) >> 3, (sb + 4) >> 3))
+                out_rows.append(row_colors)
+            return out_rows
+        stride = self.columns * 3
+        for r in range(self.rows):
+            row_colors = []
+            off0 = (r * 2) * stride
+            off1 = off0 + stride
+            for c in range(self.columns):
+                o0 = off0 + c * 3
+                o1 = off1 + c * 3
+                row_colors.append(
+                    (
+                        (mv[o0] + mv[o1] + 1) >> 1,
+                        (mv[o0 + 1] + mv[o1 + 1] + 1) >> 1,
+                        (mv[o0 + 2] + mv[o1 + 2] + 1) >> 1,
+                    )
+                )
+            out_rows.append(row_colors)
+        return out_rows
 
     def encode_payload(self, payload: bytes, first: bool) -> bytes:
         return self._encode_lifted(payload, first)

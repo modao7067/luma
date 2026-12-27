@@ -245,6 +245,7 @@ interface CockpitActions {
     suspend fun openMediaExternally(resource: MediaResource): Unit = throw java.io.IOException(tr("无法打开", "Unable to open"))
     suspend fun openMediaWithChooser(resource: MediaResource): Unit = openMediaExternally(resource)
     suspend fun saveMedia(resource: MediaResource): String = throw java.io.IOException(tr("无法保存", "Failed to save"))
+    suspend fun runDotsPreview(preview: FilePreview): Unit = throw java.io.IOException(tr("无法运行", "Unable to run"))
     fun closePreview()
     fun refreshDashboard() {}
     fun configurePermission(id: String) {}

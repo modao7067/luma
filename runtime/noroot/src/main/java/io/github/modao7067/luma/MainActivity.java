@@ -155,6 +155,7 @@ public final class MainActivity extends Activity {
     private float terminalFrameRate = 60f;
     private ManagedTerminalRequest managedTerminalRequest;
     private boolean legacyLaunchApplied;
+    private boolean programStarted;
     private final String foregroundToken = java.util.UUID.randomUUID().toString();
     private boolean activityStarted;
     private final Handler foregroundHandler = new Handler(Looper.getMainLooper());
@@ -232,6 +233,10 @@ public final class MainActivity extends Activity {
                     if (keyBar != null) keyBar.onScreenUpdated(displayedSession());
                 }
                 public void onSessionStateChanged(TerminalSession session) {
+                    if (isProgramTerminal() && session == displayedSession() && !session.isRunning() && !isFinishing()) {
+                        leaveTerminal();
+                        return;
+                    }
                     scheduleStatusUpdate();
                 }
             });
@@ -250,9 +255,15 @@ public final class MainActivity extends Activity {
     private boolean isSessionTerminal(){
         return managedTerminalRequest!=null&&managedTerminalRequest.isSessionTerminal();
     }
+    private boolean isProgramTerminal(){
+        return managedTerminalRequest!=null&&managedTerminalRequest.isProgramTerminal();
+    }
+    private boolean isDedicatedTerminal(){
+        return managedTerminalRequest!=null&&managedTerminalRequest.isDedicatedTerminal();
+    }
     private void updateDomainControls(){
-        if(terminalHeader!=null)terminalHeader.setSessionLocked(isSessionTerminal());
-        if(keyBar!=null)keyBar.setWindowsLocked(isSessionTerminal());
+        if(terminalHeader!=null)terminalHeader.setSessionLocked(isDedicatedTerminal());
+        if(keyBar!=null)keyBar.setWindowsLocked(isDedicatedTerminal());
     }
     private void takeManagedTerminalRequest(Intent intent){
         try {ManagedTerminalRequest request=ManagedTerminalRequest.take(this,intent,"noroot");if(request!=null)managedTerminalRequest=request;}
@@ -263,9 +274,23 @@ public final class MainActivity extends Activity {
         TerminalSession displayed=displayedSession();
         if(displayed!=null&&service.allowsSelection(managedTerminalRequest,displayed)&&terminal.getVisibility()==View.VISIBLE)return;
         try {
+            if(isProgramTerminal()&&programStarted){
+                TerminalSession existing=null;
+                for(TerminalSession candidate:service.getSessions()){
+                    if(service.allowsSelection(managedTerminalRequest,candidate)){existing=candidate;break;}
+                }
+                if(existing==null||!existing.isRunning()){leaveTerminal();return;}
+                selectWindow(existing);
+                syncForegroundTerminal();
+                return;
+            }
             boolean legacy=managedTerminalRequest!=null&&"legacy".equals(managedTerminalRequest.terminalMode);
             TerminalSession opened=managedTerminalRequest==null||(legacy&&legacyLaunchApplied)
                 ?service.openOrdinarySession(null):service.openManagedSession(managedTerminalRequest);
+            if(isProgramTerminal()&&opened!=null){
+                programStarted=true;
+                if(!opened.isRunning()){leaveTerminal();return;}
+            }
             selectWindow(opened);
             if(opened!=null)legacyLaunchApplied=true;
             syncForegroundTerminal();
@@ -274,6 +299,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state){
         if(managedTerminalRequest!=null)state.putString("lumaManagedTerminal",managedTerminalRequest.save());
         state.putBoolean("lumaLegacyLaunchApplied",legacyLaunchApplied);
+        state.putBoolean("lumaProgramStarted",programStarted);
         super.onSaveInstanceState(state);
     }
     @Override protected void onNewIntent(Intent intent){
@@ -284,6 +310,7 @@ public final class MainActivity extends Activity {
         pendingPaste.cancel();
         managedTerminalRequest=null;
         legacyLaunchApplied=false;
+        programStarted=false;
         takeManagedTerminalRequest(intent);
         updateDomainControls();
         if(terminal!=null)terminal.setVisibility(View.GONE);
@@ -309,6 +336,7 @@ public final class MainActivity extends Activity {
         if(state!=null)try{
             managedTerminalRequest=ManagedTerminalRequest.restore(state.getString("lumaManagedTerminal"),"noroot");
             legacyLaunchApplied=state.getBoolean("lumaLegacyLaunchApplied",false);
+            programStarted=state.getBoolean("lumaProgramStarted",false);
         }catch(java.io.IOException error){Toast.makeText(this,error.getMessage(),Toast.LENGTH_LONG).show();finish();return;}
         takeManagedTerminalRequest(getIntent());
         if(isFinishing())return;
@@ -339,7 +367,7 @@ public final class MainActivity extends Activity {
         header.back.setOnClickListener(v -> handleTerminalBack());
         title.setOnClickListener(v -> showWindows());
         title.setOnLongClickListener(v -> {
-            if (!isSessionTerminal() && displayedSession() != null) {
+            if (!isDedicatedTerminal() && displayedSession() != null) {
                 LumaHapticsPrefs.performIfEnabled(v, HapticFeedbackConstants.LONG_PRESS);
                 renameWindow(displayedSession());
             }
@@ -351,14 +379,14 @@ public final class MainActivity extends Activity {
             public void reselect(TerminalSession session) { windowActions(session); }
             public void manage(TerminalSession session) { windowActions(session); }
         });
-        header.setSessionLocked(isSessionTerminal());
+        header.setSessionLocked(isDedicatedTerminal());
         content.addView(header, new LinearLayout.LayoutParams(-1, dp(30)));
 
         terminal = createTerminalView();
         WindowSwipeLayout swipeArea = new WindowSwipeLayout(this);
         swipeArea.setListener(new WindowSwipeLayout.Listener() {
             public boolean canSwipe() {
-                return !isSessionTerminal() && terminal != null && !terminal.isSelectingText()
+                return !isDedicatedTerminal() && terminal != null && !terminal.isSelectingText()
                     && !terminal.isRawTouchActive()
                     && (linkOpener == null || !linkOpener.isShowing()) && swipeWindows().size() > 1;
             }
@@ -378,7 +406,7 @@ public final class MainActivity extends Activity {
         terminal.setCursorTrailView(cursorTrail);
         content.addView(terminalArea, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        keyBar = new TerminalKeyBar(this, mainLayer, isSessionTerminal(), new TerminalKeyBar.Host() {
+        keyBar = new TerminalKeyBar(this, mainLayer, isDedicatedTerminal(), new TerminalKeyBar.Host() {
             public TerminalView terminal() { return terminal; }
             public TerminalSession session() { return displayedSession(); }
             public boolean previewShowing() { return linkOpener != null && linkOpener.isShowing(); }
@@ -517,13 +545,13 @@ public final class MainActivity extends Activity {
     }
 
     private void createWindow() {
-        if (isSessionTerminal() || service == null || !service.environmentReady) return;
+        if (isDedicatedTerminal() || service == null || !service.environmentReady) return;
         service.createSession();
         selectWindow(service.session);
     }
 
     private void showWindows() {
-        if (isSessionTerminal() || service == null || !service.environmentReady || windowOverlay == null) return;
+        if (isDedicatedTerminal() || service == null || !service.environmentReady || windowOverlay == null) return;
         dismissActiveSheet();
         if (terminal != null && terminal.getRootWindowInsets() != null && terminal.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
             WindowInsetsController controller = getWindow() == null ? null : getWindow().getInsetsController();
@@ -534,7 +562,7 @@ public final class MainActivity extends Activity {
     }
 
     private void reconnectWindow(TerminalSession window) {
-        if (isSessionTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
+        if (isDedicatedTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
         TerminalView oldView = terminalViews.remove(window);
         sessionScaleOverrides.remove(window);
         sessionScaleTargetCols.remove(window);
@@ -547,7 +575,7 @@ public final class MainActivity extends Activity {
     }
 
     private void windowActions(TerminalSession window) {
-        if (isSessionTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
+        if (isDedicatedTerminal() || service == null || window == null || !service.allowsSelection(null,window)) return;
         dismissActiveSheet();
         LumaUi.Sheet sheet = new LumaUi.Sheet(this, window.mSessionName, null);
         sheet.body.addView(LumaUi.menuRow(this, com.termux.terminal.LumaLang.tr("重命名", "Rename"), null, null, false, v -> {
@@ -575,7 +603,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renameWindow(TerminalSession target) {
-        if (isSessionTerminal() || service == null || !service.allowsSelection(null,target)) return;
+        if (isDedicatedTerminal() || service == null || !service.allowsSelection(null,target)) return;
         dismissActiveSheet();
         LumaUi.Sheet sheet = new LumaUi.Sheet(this, com.termux.terminal.LumaLang.tr("重命名窗口", "Rename window"),
             com.termux.terminal.LumaLang.isZh() ? ("为「" + target.mSessionName + "」设置便于识别的窗口名称") : ("Set a display name for \"" + target.mSessionName + "\""));
@@ -597,7 +625,7 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmCloseWindow(TerminalSession closing) {
-        if (isSessionTerminal() || service == null || !service.allowsSelection(null,closing)) return;
+        if (isDedicatedTerminal() || service == null || !service.allowsSelection(null,closing)) return;
         dismissActiveSheet();
         boolean isLast = service.getOrdinarySessions().size() == 1;
         boolean guiEntry = managedTerminalRequest != null;
@@ -796,7 +824,7 @@ public final class MainActivity extends Activity {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         foregroundHandler.removeCallbacks(foregroundHeartbeat);
         ForegroundTerminalTracker.clear(this, foregroundToken);
-        if(isSessionTerminal()&&service!=null) {
+        if(isDedicatedTerminal()&&service!=null) {
             service.closeDedicatedWindow(managedTerminalRequest.windowId);
         }
         if(managedTerminalRequest!=null && isTaskRoot()) {

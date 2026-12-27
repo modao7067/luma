@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 
-#define LD_VTD_PROTO_REV             10
+#define LD_VTD_PROTO_REV             13
 #define LD_DOTS_X                    2
 #define LD_DOTS_Y                    4
 #define LD_APC_CHUNK_BYTES           3072u

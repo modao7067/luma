@@ -34,7 +34,7 @@ class HostPathRulesTest(unittest.TestCase):
                 self.assertEqual(len(paths.scan_source_path(name)), 1)
 
     def test_builtin_environment_instructions_are_explicit_product_exceptions(self):
-        self.assertEqual(len(paths.PRODUCT_INSTRUCTION_FILES), 8)
+        self.assertEqual(len(paths.PRODUCT_INSTRUCTION_FILES), 9)
         for name in paths.PRODUCT_INSTRUCTION_FILES:
             self.assertEqual(paths.scan_source_path(name), [])
         self.assertTrue(paths.scan_source_path('runtime/noroot/src/main/assets/workspace/.agents/private.md'))

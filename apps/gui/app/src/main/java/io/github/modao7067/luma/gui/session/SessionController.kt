@@ -4584,6 +4584,14 @@ class SessionController internal constructor(
         previewCoordinator.previewTextContent(s?.record?.id, s?.record?.cwd, title, subtitle, text, languageHint)
     }
     override fun retryPreview() = previewCoordinator.retryPreview()
+    override suspend fun runDotsPreview(preview: FilePreview) {
+        val resource = preview.sourceResource ?: throw java.io.IOException(tr("缺少文件路径", "Missing file path"))
+        val (owner, captured) = mediaOwner(resource)
+        val env = owner?.record?.environment ?: environment
+        val cwd = preview.cwd ?: captured.cwd ?: owner?.record?.cwd
+            ?: throw java.io.IOException(tr("缺少所属工作目录", "Missing working directory"))
+        runtime.openDotsProgram(context, env, captured.source, cwd, preview.text)
+    }
     override fun closePreview() = previewCoordinator.closePreview()
     override fun dismissError() {
         val cur = current()

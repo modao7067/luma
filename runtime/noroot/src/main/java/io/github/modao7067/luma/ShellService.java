@@ -58,7 +58,7 @@ public final class ShellService extends Service {
         return sessions.isEmpty()&&(launch==null||!launch.isOrdinaryTerminal());
     }
     boolean allowsSelection(ManagedTerminalRequest request,TerminalSession selected){
-        return windows.allows(request!=null&&request.isSessionTerminal()?request.windowId:null,selected);
+        return windows.allows(request!=null&&request.isDedicatedTerminal()?request.windowId:null,selected);
     }
     public boolean isClosing(){return destroyed;}
     public TaskRegistry tasks(){return nativeBridge==null?null:nativeBridge.taskRegistry;}
@@ -329,11 +329,14 @@ public final class ShellService extends Service {
         TerminalSession existing=managedSessions.get(request.windowId);
         if(existing!=null&&sessions.contains(existing)){
             managedRequests.put(request.windowId,request);
+            if(!existing.isRunning()&&request.isProgramTerminal()){
+                selectSession(existing);return existing;
+            }
             TerminalSession selected=existing.isRunning()?existing:reconnectSession(existing);
             selectSession(selected);return selected;
         }
         TerminalSession created=newManagedSession(request);
-        if(request.isSessionTerminal())windows.addDedicated(request.windowId,created);else windows.addOrdinary(created);
+        if(request.isDedicatedTerminal())windows.addDedicated(request.windowId,created);else windows.addOrdinary(created);
         managedSessions.put(request.windowId,created);managedRequests.put(request.windowId,request);session=created;
         return created;
     }

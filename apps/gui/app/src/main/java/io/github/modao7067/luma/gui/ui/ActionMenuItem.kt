@@ -73,6 +73,7 @@ internal fun MenuIcon(
         MenuSymbol.COMPRESS -> R.drawable.ic_menu_compress
         MenuSymbol.DIFF -> R.drawable.ic_menu_difference
         MenuSymbol.SEND -> R.drawable.ic_menu_send
+        MenuSymbol.PLAY -> R.drawable.ic_menu_play
         MenuSymbol.STOP -> R.drawable.ic_menu_stop
         MenuSymbol.REFRESH -> R.drawable.ic_menu_refresh
         MenuSymbol.EDIT -> R.drawable.ic_menu_edit

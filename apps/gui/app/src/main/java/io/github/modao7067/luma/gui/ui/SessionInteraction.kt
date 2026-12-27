@@ -79,6 +79,9 @@ internal class CurrentSessionActions(
     override suspend fun openMediaWithChooser(resource: MediaResource) {
         check(isCurrent()) { tr("会话已切换", "Session switched") }; target.openMediaWithChooser(resource)
     }
+    override suspend fun runDotsPreview(preview: FilePreview) {
+        check(isCurrent()) { tr("会话已切换", "Session switched") }; target.runDotsPreview(preview)
+    }
     override fun closePreview() = dispatch { closePreview() }
     override fun refreshDashboard() = dispatch { refreshDashboard() }
     override fun configurePermission(id: String) = dispatch { configurePermission(id) }

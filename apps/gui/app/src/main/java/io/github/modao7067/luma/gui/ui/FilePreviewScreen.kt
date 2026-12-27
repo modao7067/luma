@@ -170,6 +170,25 @@ private fun triggerViewerFontHaptic(haptic: HapticFeedback, deltaSp: Int) {
     }
 }
 
+internal fun filePreviewCanRunDots(preview: FilePreview): Boolean {
+    if (preview.loading || preview.error != null || preview.truncated) return false
+    if (preview.kind != FilePreviewKind.TEXT) return false
+    if (filePreviewIsDiff(preview) || !preview.diffOverlay.isNullOrBlank()) return false
+    val source = preview.sourceResource?.source?.trim().orEmpty()
+    if (source.isEmpty()) return false
+    val lower = source.lowercase(Locale.ROOT)
+    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("data:") ||
+        lower.startsWith("content:") || lower.startsWith("codex-file:") || lower.startsWith("codex-mcp:") ||
+        lower.startsWith("luma-error:")
+    ) {
+        return false
+    }
+    val cleanPath = lower.substringBefore('?').substringBefore('#')
+    if (!cleanPath.endsWith(".dots.py")) return false
+    val effectiveCwd = (preview.cwd ?: preview.sourceResource?.cwd).orEmpty().trim()
+    return effectiveCwd.startsWith("/")
+}
+
 internal fun filePreviewIsMarkdown(preview: FilePreview): Boolean {
     if (filePreviewIsDiff(preview)) return false
     return preview.kind == FilePreviewKind.MARKDOWN ||
@@ -789,6 +808,17 @@ internal fun FilePreviewScreen(
     var opening by remember(preview.sourceResource ?: preview.path) { mutableStateOf(false) }
     var saving by remember(preview.sourceResource) { mutableStateOf(false) }
     var saved by remember(preview.sourceResource) { mutableStateOf(false) }
+    var runningDots by remember(previewIdentity) { mutableStateOf(false) }
+    val canRunDots = remember(
+        preview.loading,
+        preview.error,
+        preview.truncated,
+        preview.kind,
+        preview.diffOverlay,
+        preview.sourceResource,
+        preview.cwd,
+        preview.path,
+    ) { filePreviewCanRunDots(preview) }
 
     val isMarkdownRendered = isMarkdown && !showSource
     val isFullFileInlineDiff = !isDiff && hasDiffOverlay && !isMarkdownRendered
@@ -852,6 +882,30 @@ internal fun FilePreviewScreen(
         }
     }
 
+    fun runDotsProgram() {
+        if (!canRunDots || runningDots) return
+        runningDots = true
+        scope.launch {
+            try {
+                actions.runDotsPreview(preview)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val message = failure.message?.take(140)?.ifBlank { null } ?: tr("无法运行", "Unable to run")
+                val needsRefresh = message.contains("刷新") || message.contains("refresh", ignoreCase = true)
+                val result = saveFeedback.showSnackbar(
+                    message = message,
+                    actionLabel = if (needsRefresh) tr("刷新", "Refresh") else null,
+                )
+                if (needsRefresh && result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                    actions.retryPreview()
+                }
+            } finally {
+                runningDots = false
+            }
+        }
+    }
+
     fun copyDocument() {
         val copyingFallbackOverlay = preview.error != null && hasDiffOverlay
         val copySource = if (copyingFallbackOverlay) preview.diffOverlay.orEmpty() else preview.text
@@ -900,6 +954,26 @@ internal fun FilePreviewScreen(
                             subtitle = subtitle,
                             backLabel = tr("返回来源", "Back"),
                         ) {
+                            if (canRunDots) {
+                                val runElastic = rememberElasticPress()
+                                LiquidGlass(
+                                    Modifier
+                                        .size(FloatingChromeSize)
+                                        .liquidClickable(
+                                            enabled = !runningDots,
+                                            press = runElastic,
+                                            onClick = ::runDotsProgram,
+                                        )
+                                        .testTag("file-preview-run-dots")
+                                        .semantics { contentDescription = tr("运行程序", "Run program") },
+                                    cornerRadius = FloatingChromeRadius,
+                                    press = runElastic,
+                                ) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        MenuIcon(MenuSymbol.PLAY, size = 21.dp)
+                                    }
+                                }
+                            }
                             Box {
                                 Box(
                                     Modifier

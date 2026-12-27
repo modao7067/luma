@@ -903,6 +903,74 @@ class AgentRuntime(context: Context) {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
 
+    suspend fun openDotsProgram(
+        context: Context,
+        environment: String,
+        source: String,
+        cwd: String,
+        expectedText: String,
+    ) = withContext(Dispatchers.IO) {
+        validateEnvironment(environment)
+        validatePath(cwd)
+        DotsRuntimeAssets.ensureInstalled(app)
+        val rootTerminal = usesRootExecution(environment)
+        if (!rootTerminal && environment == "noroot" && !NoRootRuntime.isReady(app)) {
+            throw IOException(tr("Debian 尚未准备完成，请先打开 NoRoot 终端", "Debian is not ready yet; open the NoRoot terminal first"))
+        }
+        val resolvedGuest = MediaSourcePolicy.guestPath(source, cwd)
+        if (!resolvedGuest.lowercase(java.util.Locale.ROOT).endsWith(".dots.py")) {
+            throw IOException(tr("仅支持直接运行 *.dots.py 程序", "Only *.dots.py programs can be launched directly"))
+        }
+        val normalized = File(resolvedGuest).toPath().normalize().toString()
+        val sharedTarget = resolveSharedStorageTarget(environment, normalized, rootTerminal)
+        val effectivePath = sharedTarget?.guestPath ?: normalized
+        val allowedPrefix = sharedTarget?.allowedPrefix
+        if (allowedPrefix == null && MediaSourcePolicy.isForbiddenGuestPath(effectivePath)) {
+            throw IOException(tr("不允许运行系统伪文件系统路径", "Running from system pseudo-filesystem paths is not allowed"))
+        }
+        val verifyCmd = buildList {
+            add("/usr/bin/python3")
+            add("-I")
+            add("-c")
+            add(verifyDotsFileScript)
+            add(effectivePath)
+            add(MAX_GUEST_TEXT_PREVIEW_BYTES.toString())
+            allowedPrefix?.let(::add)
+        }
+        val meta = JSONObject(execute(environment, verifyCmd))
+        val expectedSha = sha256Hex(expectedText.toByteArray(Charsets.UTF_8))
+        if (meta.optString("sha256") != expectedSha) {
+            throw IOException(tr("文件内容已更新，请先刷新预览后再运行", "File changed on disk; refresh preview before running"))
+        }
+        val runner = io.github.modao7067.luma.gui.GuiProduct.runtimePath(app.filesDir, "bin/luma-dots")
+        val scriptDir = File(effectivePath).parent?.takeIf { it.startsWith("/") } ?: cwd
+        val fileName = File(effectivePath).name.ifBlank { "program.dots.py" }
+        val command = "cd ${shellQuote(scriptDir)} && exec ${shellQuote(runner)} run --hold-on-error -- ${shellQuote(effectivePath)}"
+        val ticketId = randomToken()
+        val directory = File(app.filesDir, "agent-terminal-requests").apply { mkdirs(); Os.chmod(absolutePath, 0x1C0) }
+        val now = System.currentTimeMillis()
+        directory.listFiles()?.filter { it.isFile && now - it.lastModified() > 3_600_000L }?.forEach { it.delete() }
+        val ticketEnv = if (rootTerminal) "root" else environment
+        val ticket = JSONObject()
+            .put("environment", ticketEnv)
+            .put("windowId", TerminalLaunchPolicy.programWindowId())
+            .put("cwd", scriptDir)
+            .put("title", "Dots · $fileName")
+            .put("script", "/bin/bash --login -c ${shellQuote(command)}")
+        TerminalLaunchPolicy.programMode(ticketEnv, io.github.modao7067.luma.gui.GuiProduct.isRoot || rootTerminal)?.let {
+            ticket.put("terminalMode", it)
+        }
+        writePrivate(File(directory, "$ticketId.json"), ticket.toString())
+        val activity = if (rootTerminal) "io.github.modao7067.luma.root.MainActivity" else "io.github.modao7067.luma.MainActivity"
+        withContext(Dispatchers.Main.immediate) {
+            context.startActivity(
+                Intent().setClassName(app.packageName, activity)
+                    .putExtra("io.github.modao7067.luma.gui.TERMINAL_TICKET", ticketId)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            )
+        }
+    }
+
     private fun usesRootExecution(environment: String) = environment == "root" || DebianRootMode.isEnabled(app)
     fun skillsPath(environment: String) = runtimePath(environment, "skills")
     private fun runtimeBasePath(environment: String) =
@@ -1017,6 +1085,102 @@ class AgentRuntime(context: Context) {
     private fun validateEnvironment(environment: String) { require(environment == "root" || environment == "noroot") { tr("未知运行环境", "Unknown runtime environment") } }
     companion object {
         private const val MAX_GUEST_TEXT_PREVIEW_BYTES = 1024 * 1024
+        internal fun sha256Hex(bytes: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        internal val verifyDotsFileScript = """
+import hashlib,json,os,stat,sys
+en=os.environ.get('LUMA_LANG','zh').lower().startswith('en')
+err_pseudo=('Accessing system pseudo-filesystem paths is not allowed' if en else '不允许访问系统伪文件系统路径')
+err_loops=('Too many levels of symbolic links' if en else '符号链接层级过深')
+err_reg=('Only regular files can be run' if en else '只能运行普通文件')
+err_large=('File is too large to verify' if en else '文件过大，无法校验')
+def forbidden(p):return p in ('/proc','/sys','/dev') or p.startswith(('/proc/','/sys/','/dev/'))
+raw=sys.argv[1]
+max_bytes=max(1,int(sys.argv[2]))
+allowed=sys.argv[3] if len(sys.argv)>3 and sys.argv[3] else None
+norm_raw=os.path.normpath(os.path.abspath(raw))
+if allowed:
+    prefix=os.path.normpath(os.path.abspath(allowed)).rstrip('/')
+    if not prefix.startswith('/proc/1/root/') or len(prefix)<=len('/proc/1/root/') or os.path.islink(prefix):
+        raise SystemExit(err_pseudo)
+    if norm_raw!=prefix and not norm_raw.startswith(prefix+'/'):
+        raise SystemExit(err_pseudo)
+    rel=norm_raw[len(prefix):].lstrip('/')
+    base_path=prefix
+else:
+    if forbidden(norm_raw):raise SystemExit(err_pseudo)
+    rel=norm_raw.lstrip('/')
+    base_path='/'
+o_dir=getattr(os,'O_DIRECTORY',0)
+base_fd=os.open(base_path,os.O_RDONLY|o_dir|os.O_CLOEXEC)
+cur_fd=-1;dir_stack=[];cur_parts=[];fd=-1
+try:
+    cur_fd=os.dup(base_fd)
+    stack=[s for s in rel.split('/') if s and s!='.']
+    hops=0
+    if not stack:raise SystemExit(err_reg)
+    while stack:
+        seg=stack.pop(0)
+        if seg=='..':
+            if allowed and not dir_stack:raise SystemExit(err_pseudo)
+            if dir_stack:
+                os.close(cur_fd);cur_fd=dir_stack.pop();cur_parts.pop()
+            continue
+        cur_path=(base_path.rstrip('/')+'/'+'/'.join(cur_parts)) if cur_parts else base_path
+        nxt_path=(cur_path.rstrip('/')+'/'+seg) if cur_path!='/' else '/'+seg
+        if not allowed and forbidden(nxt_path):raise SystemExit(err_pseudo)
+        st=os.lstat(seg,dir_fd=cur_fd)
+        if stat.S_ISLNK(st.st_mode):
+            hops+=1
+            if hops>40:raise SystemExit(err_loops)
+            target=os.readlink(seg,dir_fd=cur_fd)
+            joined=target if os.path.isabs(target) else os.path.join(cur_path,target)
+            norm_t=os.path.normpath(joined)
+            if allowed:
+                if norm_t!=base_path and not norm_t.startswith(base_path+'/'):raise SystemExit(err_pseudo)
+                rel_t=norm_t[len(base_path):].lstrip('/')
+            else:
+                if forbidden(norm_t):raise SystemExit(err_pseudo)
+                rel_t=norm_t.lstrip('/')
+            os.close(cur_fd)
+            for dfd in dir_stack:os.close(dfd)
+            dir_stack.clear();cur_parts.clear()
+            cur_fd=os.dup(base_fd)
+            stack=[s for s in rel_t.split('/') if s and s!='.']+stack
+            if not stack:raise SystemExit(err_reg)
+        elif not stack:
+            if not stat.S_ISREG(st.st_mode):raise SystemExit(err_reg)
+            fd=os.open(seg,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+            fst=os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):raise SystemExit(err_reg)
+            h=hashlib.sha256();total=0
+            with os.fdopen(fd,'rb') as f:
+                fd=-1
+                while True:
+                    chunk=f.read(65536)
+                    if not chunk:break
+                    total+=len(chunk)
+                    if total>max_bytes:raise SystemExit(err_large)
+                    h.update(chunk)
+            print(json.dumps({'path':nxt_path,'size':total,'sha256':h.hexdigest()}))
+        else:
+            nxt_fd=os.open(seg,os.O_RDONLY|o_dir|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=cur_fd)
+            dir_stack.append(cur_fd);cur_parts.append(seg);cur_fd=nxt_fd
+except FileNotFoundError:raise SystemExit(('File not found: ' if en else '找不到文件：')+raw)
+except PermissionError:raise SystemExit(('Permission denied reading file: ' if en else '没有文件读取权限：')+raw)
+except (OSError,ValueError) as error:raise SystemExit(str(error))
+finally:
+    if fd>=0:
+        try:os.close(fd)
+        except OSError:pass
+    if cur_fd>=0:
+        try:os.close(cur_fd)
+        except OSError:pass
+    for dfd in dir_stack:
+        try:os.close(dfd)
+        except OSError:pass
+    os.close(base_fd)
+""".trimIndent()
         internal val boundedTextPreviewScript = """
 import base64,collections,json,mimetypes,os,stat,sys
 def _open_safe_target(raw,allowed_prefix=None):

@@ -307,6 +307,46 @@
     "bytes": 801339,
     "sha256": "f7832822f56e4e9490a70cc1be4b885e32dd1c27441a23a96cc8ddad11514026"
   },
+  "apps/gui/app/src/main/assets/dots/SKILL.md": {
+    "bytes": 3704,
+    "sha256": "fdbbaece660a5da5245309cd7bac24a28e828b648b3e0f7cffe01dad985fc21f"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/dots-knead": {
+    "bytes": 174928,
+    "sha256": "8763fc6d4b79a6d6681cb8d29cd101f4efc0d45bd7f5d7cddd2f62d702e5d18a"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/dots-life": {
+    "bytes": 166944,
+    "sha256": "04f4631a6cc232b68cc98b30a34093bda3949e964b7279eb132de908d5a92f6d"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/dots-pet-next": {
+    "bytes": 193120,
+    "sha256": "51ef9fe89fd3ded5347d1d80913838424a28cdb560140369a1528a0bccc0f2bd"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/dots-ripple": {
+    "bytes": 168576,
+    "sha256": "b188bbb30f270b1dff0a419ca08d883deff3f37e292896b0d93a9b224d8e4781"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/dots-sand": {
+    "bytes": 171736,
+    "sha256": "2a970c227a7fd1a8d2c2ee44a4d0c636cb751cf210a231ec5746228317a740c1"
+  },
+  "apps/gui/app/src/main/assets/dots/examples/luma-dotplay": {
+    "bytes": 177976,
+    "sha256": "f3f10ead560aa403e5fa730bcb290e34f075608e946d44a844ca0ffdcc3f6974"
+  },
+  "apps/gui/app/src/main/assets/dots/luma-dots": {
+    "bytes": 21259,
+    "sha256": "99b839b32d463375ad577dacca9895cdfd38b976a3673650d22cd45d9bd2dbd9"
+  },
+  "apps/gui/app/src/main/assets/dots/sdk/luma_dotplay.py": {
+    "bytes": 155889,
+    "sha256": "2e1d90806374c0f22a90dcf8f600c990dab71ca99e63f23e6cff1339c0435dec"
+  },
+  "apps/gui/app/src/main/assets/dots/sdk/lumadots.py": {
+    "bytes": 61468,
+    "sha256": "c573de228e89a059ef903e84ffa3efb9f465f17e3954d19244be0222b59f25db"
+  },
   "apps/gui/app/src/main/assets/licenses/AndroidX-Material3-Menu-1.4.0-Apache-2.0.txt": {
     "bytes": 11358,
     "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
@@ -2280,16 +2320,16 @@
     "sha256": "d45fb0e62151fce90712d260a380b0c1eaba4ff89f09486b4870fd92f14d621a"
   },
   "runtime/noroot/src/main/assets/root-mode/SKILL.md": {
-    "bytes": 1839,
-    "sha256": "10a03d3067915fc8a40833abb20ebb035cceec2a63fb1a302ad54445c8b2dadc"
+    "bytes": 2018,
+    "sha256": "1dde44a96314043f3d0ee02a81b31381cf8b6d6f98635070c216f4a15a0c519e"
   },
   "runtime/noroot/src/main/assets/rootfs-manifest.json": {
     "bytes": 1310468,
     "sha256": "a613536ac41bb1c044ec9b1d243302600baa78332984b2246f0305638117ca56"
   },
   "runtime/noroot/src/main/assets/runtime/SKILL.md": {
-    "bytes": 1766,
-    "sha256": "208ac894799e23676a98cc74168f42e72f20ccb6693f3b174ddccea2a2ead352"
+    "bytes": 1945,
+    "sha256": "4a369a10ef44fdbfdf96f20ec88ddeadacfe86bf2d362928abdfce04f0f977e7"
   },
   "runtime/noroot/src/main/assets/runtime/bin/luma-read-file": {
     "bytes": 8622,

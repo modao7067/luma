@@ -2,7 +2,9 @@
 
 #include <arm_neon.h>
 #include <ctype.h>
+#ifndef LUMADOTS_NO_DLOPEN
 #include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -18,7 +20,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef LUMADOTS_NO_ZLIB
 #include <zlib.h>
+#endif
 
 
 double ld_monotonic_sec(void) {
@@ -451,6 +455,9 @@ static ldef_zlib_comp_fn g_ldef_compress = NULL;
 static ldef_zlib_bound_fn g_ldef_bound = NULL;
 
 static void init_libdeflate(void) {
+#ifdef LUMADOTS_NO_DLOPEN
+    return;
+#else
     if (getenv("LUMADOTS_NO_LIBDEFLATE") != NULL) {
         return;
     }
@@ -471,12 +478,15 @@ static void init_libdeflate(void) {
     memcpy(&g_ldef_free, &s_free, sizeof(g_ldef_free));
     memcpy(&g_ldef_compress, &s_comp, sizeof(g_ldef_compress));
     memcpy(&g_ldef_bound, &s_bound, sizeof(g_ldef_bound));
+#endif
 }
 
 struct ld_encoder {
     struct libdeflate_compressor *ldef;
+#ifndef LUMADOTS_NO_ZLIB
     z_stream zstr;
     bool zstr_ready;
+#endif
     bool use_fast_zlib;
 
     uint16_t fh_ht[4096];
@@ -515,11 +525,13 @@ ld_encoder_t *ld_encoder_create(void) {
     if (g_ldef_alloc) {
         enc->ldef = g_ldef_alloc(1);
     }
+#ifndef LUMADOTS_NO_ZLIB
     if (!enc->ldef) {
         if (deflateInit(&enc->zstr, 1) == Z_OK) {
             enc->zstr_ready = true;
         }
     }
+#endif
     return enc;
 }
 
@@ -548,9 +560,11 @@ void ld_encoder_destroy(ld_encoder_t *enc) {
     if (enc->ldef && g_ldef_free) {
         g_ldef_free(enc->ldef);
     }
+#ifndef LUMADOTS_NO_ZLIB
     if (enc->zstr_ready) {
         deflateEnd(&enc->zstr);
     }
+#endif
     free(enc->comp_buf);
     free(enc->out_buf);
     ld_braille_state_destroy(&enc->braille);
@@ -595,6 +609,15 @@ static size_t compress_zlib_fast(ld_encoder_t *enc, const uint8_t *src, size_t s
         }
         return g_ldef_compress(enc->ldef, src, src_len, enc->comp_buf, bound);
     }
+#ifdef LUMADOTS_NO_ZLIB
+    if (enc->use_fast_zlib && src_len >= 64u && max_worth >= 24u) {
+        if (!ensure_buf(&enc->comp_buf, &enc->comp_cap, max_worth + 64u)) {
+            return 0;
+        }
+        return fast_zlib_compress_core(src, src_len, enc->comp_buf, max_worth, enc->fh_ht, true);
+    }
+    return 0;
+#else
     if (!enc->zstr_ready) {
         return 0;
     }
@@ -614,6 +637,7 @@ static size_t compress_zlib_fast(ld_encoder_t *enc, const uint8_t *src, size_t s
         return 0;
     }
     return (size_t)enc->zstr.total_out;
+#endif
 }
 
 static inline char *append_u32(char *p, uint32_t v) {

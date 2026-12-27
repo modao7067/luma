@@ -10,6 +10,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 PRODUCT_INSTRUCTION_FILES = {
     'apps/gui/app/src/main/assets/browser/SKILL.md',
+    'apps/gui/app/src/main/assets/dots/SKILL.md',
     'apps/gui/app/src/main/assets/sessions/SKILL.md',
     'runtime/noroot/src/main/assets/root-mode/AGENTS.md',
     'runtime/noroot/src/main/assets/root-mode/SKILL.md',

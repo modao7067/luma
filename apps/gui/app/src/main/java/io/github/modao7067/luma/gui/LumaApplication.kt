@@ -40,6 +40,7 @@ class LumaApplication : Application() {
         io.github.modao7067.luma.gui.ui.LumaSelectionConfiguration.initialize()
         if (getProcessName() == packageName) {
             management
+            io.github.modao7067.luma.gui.runtime.DotsRuntimeAssets.ensureInstalledAsync(this)
             if (io.github.modao7067.luma.gui.runtime.DebianRootMode.isEnabled(this)) {
                 Thread({ io.github.modao7067.luma.gui.runtime.DebianRootMode.refreshInstalled(this) }, "LumaRootRefresh").start()
             }

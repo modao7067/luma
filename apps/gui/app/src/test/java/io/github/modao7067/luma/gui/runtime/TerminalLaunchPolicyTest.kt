@@ -31,6 +31,16 @@ class TerminalLaunchPolicyTest {
         assertEquals("ordinary", TerminalLaunchPolicy.mode("root", shell = true, managedRoot = true))
         assertNull(TerminalLaunchPolicy.mode("root", shell = false))
     }
+    @Test fun programTerminalGeneratesUniqueDedicatedWindowIdAndMode() {
+        val a = TerminalLaunchPolicy.programWindowId()
+        val b = TerminalLaunchPolicy.programWindowId()
+        assertTrue(a.matches(Regex("[a-f0-9]{32}")))
+        assertTrue(b.matches(Regex("[a-f0-9]{32}")))
+        assertNotEquals(a, b)
+        assertEquals("program", TerminalLaunchPolicy.programMode("noroot"))
+        assertEquals("program", TerminalLaunchPolicy.programMode("root", managedRoot = true))
+        assertNull(TerminalLaunchPolicy.programMode("root", managedRoot = false))
+    }
     @Test fun nativeCliWithoutSharedTuiRemainsDisabledEvenWhenConnected() {
         for (cli in listOf("pi", "DeepSeek Harness", "Kimi Code", "Claude Code", "Antigravity")) {
             val initial = SessionView(SessionSummary("local", "title", "noroot", "/workspace", cli = cli))
