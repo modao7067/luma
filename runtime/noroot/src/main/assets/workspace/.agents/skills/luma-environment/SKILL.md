@@ -18,5 +18,6 @@ These tools execute outside PRoot through Luma, using the app UID or an authoriz
 - `android-run /workspace/program [args]`: run ARM64/Bionic dynamic ELF binaries directly on Android. Run Debian/glibc programs normally instead of using this wrapper.
 - `luma-compute-check --cpu`, `--gpu`, `--list`: verify native CPU/Vulkan compute or enumerate GPUs.
 - `luma-browser --help`: control the session-bound built-in browser (web interaction, local previews, screenshots). Read `/opt/luma/agent/skills/luma-browser/SKILL.md` before first use.
+- `luma-dots --help`: build, preview offscreen, and run interactive dot-matrix terminal programs (`*.dots.py`). Read `/opt/luma/agent/skills/luma-dots/SKILL.md` before first use.
 
 The native bridge and `adb-shell` automatically map or relay file path arguments under `/workspace`, `/root`, `/tmp`, and `/sdcard`; pass paths directly as seen inside the Debian environment.

@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
+from .diagnostics import error_type as diag_error_type
 from .i18n import lang_code, tr
 from .transport import Peer, Rejected
 
@@ -1125,11 +1126,21 @@ class SocketPeer(Peer):
         self.reader = self.socket.makefile("rb")
         self.proc.stdout = self.reader
 
-    def send(self, frame):
+    def send(self, frame, channel="stdin"):
         encoded = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        event = "rpc.write" if channel == "rpc" else "stdin.write"
+        site = self._diag_site_name(channel)
         with self.write_lock:
-            if self.closed: raise ConnectionError(tr("原生观察连接已关闭", "Native observer connection is closed"))
-            self.socket.sendall(encoded)
+            if self.closed:
+                error = ConnectionError(tr("原生观察连接已关闭", "Native observer connection is closed"))
+                self._diag(event, phase="written", result="failed", errorType=diag_error_type(error), site=site)
+                raise error
+            try:
+                self.socket.sendall(encoded)
+            except Exception as exc:
+                self._diag(event, phase="written", result="failed", errorType=diag_error_type(exc), site=site)
+                raise
+            self._diag(event, phase="written", result="ok", bytes=len(encoded), site=site)
 
     def close(self):
         self.closed = True

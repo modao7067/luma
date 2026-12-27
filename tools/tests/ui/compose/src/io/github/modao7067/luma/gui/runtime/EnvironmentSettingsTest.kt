@@ -235,6 +235,37 @@ class EnvironmentSettingsTest {
         assertEquals("survives-past-ten-minutes", longOutput.readText())
         assertFalse(first.relayRoot().exists())
     }
+    @Test fun workspaceDiscoversBundledDotsOnFirstStartAndUpgradeWithoutReplacingCustomSkills() {
+        assumeTrue(io.github.modao7067.luma.gui.GuiProduct.environment == "noroot")
+        val runtime = Class.forName("io.github.modao7067.luma.RuntimeAssets")
+        fun sync() {
+            ReflectionHelpers.callStaticMethod<Void>(runtime, "ensureGuest",
+                ReflectionHelpers.ClassParameter.from(Context::class.java, app))
+        }
+        val skills = java.io.File(app.filesDir, "workspace/.agents/skills")
+        val dots = skills.resolve("luma-dots/SKILL.md")
+        val env = skills.resolve("luma-environment/SKILL.md")
+        val bundled = app.assets.open("dots/SKILL.md").bufferedReader().use { it.readText() }
+        sync()
+        assertEquals(bundled, dots.readText())
+        assertTrue(bundled.startsWith("---\nname: luma-dots\n"))
+        assertTrue(env.readText().contains("luma-dots --help"))
+        assertEquals(app.assets.open("runtime/SKILL.md").bufferedReader().use { it.readText() }, env.readText())
+        assertTrue(dots.delete())
+        env.writeText("older environment")
+        sync()
+        assertEquals(bundled, dots.readText())
+        assertTrue(env.readText().contains("luma-dots --help"))
+        dots.writeText("custom skill")
+        sync()
+        assertEquals("custom skill", dots.readText())
+        val original = skills.resolve("custom")
+        assertTrue(dots.parentFile!!.renameTo(original))
+        java.nio.file.Files.createSymbolicLink(dots.parentFile!!.toPath(), original.toPath())
+        assertTrue(original.resolve("SKILL.md").delete())
+        sync()
+        assertFalse(original.resolve("SKILL.md").exists())
+    }
     @Test fun debianRootModeSwitchIsOneWayAndRollsOwnershipBackWhenTheSelfCheckFails() {
         assumeTrue(io.github.modao7067.luma.gui.GuiProduct.environment == "noroot")
         val rootfs = java.io.File(app.filesDir, "linux/debian").apply { mkdirs() }
@@ -328,6 +359,10 @@ class EnvironmentSettingsTest {
             assertTrue(guestAgents.contains("Root Chroot"))
             val managedJson = org.json.JSONObject(java.io.File(app.filesDir, "runtime/guest/managed-workspace.json").readText())
             assertEquals(2, managedJson.getJSONArray("AGENTS.md").length())
+            val dots = ".agents/skills/luma-dots/SKILL.md"
+            assertTrue(managedJson.has(dots))
+            assertEquals(app.assets.open("dots/SKILL.md").bufferedReader().use { it.readText() },
+                java.io.File(app.filesDir, "runtime/guest/workspace/$dots").readText())
 
             suCommands.clear()
             kotlinx.coroutines.runBlocking { DebianRootMode.switchToRoot(app) }

@@ -2817,7 +2817,7 @@ internal fun groupProcessRunSlices(
         !isReasoning(item) && processCategory(item, cli) == ProcessCategory.Read && item.outcome != "failed" && hasSingleFileReadPreview(item)
     fun hasEditDetails(item: ConversationItem) =
         !isReasoning(item) && processCategory(item, cli) == ProcessCategory.Edit &&
-            item.outcome != "failed" && hasProcessEditPreview(item)
+            item.outcome != "failed" && hasProcessEditPreview(item, cli)
     fun isMergeableEdit(item: ConversationItem) = item.id != initiallyOpenItem && hasEditDetails(item)
     val result = mutableListOf<ProcessRunSlice>()
     var i = 0
@@ -2849,7 +2849,7 @@ internal fun groupProcessRunSlices(
             }
             continue
         }
-        if (current.id == initiallyOpenItem && current.kind == "fileChange" && hasEditDetails(current)) {
+        if (current.id == initiallyOpenItem && (current.kind == "fileChange" || isApplyPatchInput(current)) && hasEditDetails(current)) {
             result += ProcessRunSlice.EditGroup(listOf(current))
             i++
             continue
@@ -3809,15 +3809,22 @@ private fun StreamingDiffViewer(
     }
 
     if (hunks.isEmpty()) {
+        val reason = file?.preview?.emptyReason ?: merged.emptyReason
         Column(Modifier.fillMaxWidth()) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
                 Text(
-                    if (running) tr("正在写入变更…", "Writing changes…") else tr("未包含行级差异。", "No line-level diff included."),
+                    when (reason) {
+                        EmptyEditReason.DELETED -> tr("文件已删除", "File deleted")
+                        EmptyEditReason.CREATED -> tr("已创建空文件", "Empty file created")
+                        EmptyEditReason.MOVED -> tr("文件已移动", "File moved")
+                        EmptyEditReason.TRUNCATED -> tr("已达到预览行数上限", "Preview line limit reached")
+                        null -> if (running) tr("正在写入变更…", "Writing changes…") else tr("未包含行级差异。", "No line-level diff included.")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = cardColors.secondaryText,
                 )
             }
-            OpenEditFileFooter()
+            if (reason != EmptyEditReason.DELETED) OpenEditFileFooter()
         }
         return
     }

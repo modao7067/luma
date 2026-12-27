@@ -857,6 +857,33 @@ class ProcessToolDetailInteractionTest {
     }
 
     @Test
+    fun applyPatchOpensUpdatedFileWithoutFalseLineFocusAndOmitsDeletedFileAction() {
+        val viewer = RecordingViewerActions()
+        val patch = "*** Begin Patch\n*** Update File: src/Main.kt\n@@\n-old\n+new\n*** Delete File: unused.kt\n*** End Patch"
+        val item = ConversationItem(
+            "patch", "tool", kind = "tool", toolName = "apply_patch", toolKind = "edit",
+            input = JSONObject().put("input", patch).toString(), outcome = "succeeded",
+            detail = "Success. Updated the following files:\nM src/Main.kt\nD unused.kt",
+        )
+        rule.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalProcessViewerActions provides viewer) {
+                    Column(Modifier.width(350.dp).verticalScroll(rememberScrollState())) {
+                        ProcessGroup(listOf(item), initiallyExpanded = true, initiallyOpenItem = item.id, cli = "DeepSeek Harness")
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("+1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("-1", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("文件已删除", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        rule.onAllNodesWithText("未包含行级差异。", useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithTag("process-edit-open-file", useUnmergedTree = true).performScrollTo().performClick()
+        assertEquals(listOf(RecordedFilePreview("src/Main.kt", null, null, null)), viewer.openedFiles)
+    }
+
+    @Test
     fun codexFileChangeOpensTheFileForEachSectionWithOnlyItsDiff() {
         val viewer = RecordingViewerActions()
         val first = "@@ -2 +2 @@\n-a old second\n+a new second\n@@ -5 +5 @@\n-a old fifth\n+a new fifth"

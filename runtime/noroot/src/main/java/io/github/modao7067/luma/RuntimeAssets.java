@@ -153,11 +153,29 @@ final class RuntimeAssets {
             }
         }
         JSONObject previous=new JSONObject(new String(read(c,"managed-workspace.json"),StandardCharsets.UTF_8));
+        File workspace=LinuxEnvironment.workspace(c);
         for(java.util.Iterator<String> it=previous.keys();it.hasNext();){
-            String name=it.next();File target=new File(LinuxEnvironment.workspace(c),name);byte[] data=read(c,"workspace/"+name);
-            if(name.equals(".agents/skills/luma-environment/SKILL.md") || !target.exists()
-                    || hash(Files.readAllBytes(target.toPath())).equals(previous.getString(name)))write(target,data);
+            String name=it.next();
+            File target=new File(workspace,name);
+            if(!isWorkspaceFile(workspace,target))continue;
+            byte[] data=workspaceAsset(c,name);
+            if(target.exists()){
+                byte[] current=Files.readAllBytes(target.toPath());
+                if(java.util.Arrays.equals(current,data))continue;
+                if(!name.equals(".agents/skills/luma-environment/SKILL.md")
+                        && !hash(current).equals(previous.getString(name)))continue;
+            }
+            write(target,data);
         }
+    }
+    private static boolean isWorkspaceFile(File workspace,File target){
+        for(File dir=target.getParentFile();!dir.equals(workspace);dir=dir.getParentFile()){
+            if(Files.isSymbolicLink(dir.toPath()) || (dir.exists() && !dir.isDirectory()))return false;
+        }
+        return !Files.isSymbolicLink(target.toPath()) && (!target.exists() || target.isFile());
+    }
+    private static byte[] workspaceAsset(Context c,String name)throws IOException {
+        return read(c,name.equals(".agents/skills/luma-dots/SKILL.md") ? "dots/SKILL.md" : "workspace/"+name);
     }
     static String profileScript(Context c,File root){
         String tz=LinuxEnvironment.timezoneId();
@@ -212,7 +230,7 @@ final class RuntimeAssets {
                 data=read(c,"root-mode/AGENTS.md");
                 rootManaged.put(name,new JSONArray().put(previous.getString(name)).put(hash(data)));
             } else {
-                data=read(c,"workspace/"+name);
+                data=workspaceAsset(c,name);
                 rootManaged.put(name,previous.getString(name));
             }
             write(new File(guest,"workspace/"+name),data);

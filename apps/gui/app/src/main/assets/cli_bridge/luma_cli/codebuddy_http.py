@@ -2,6 +2,7 @@ import http.client
 import json
 import queue
 import threading
+from .diagnostics import error_type as diag_error_type
 from .i18n import tr
 from .native_owner import OwnerProcess
 from .transport import Peer, Rejected
@@ -100,14 +101,21 @@ class CodeBuddyHttpPeer(Peer):
         finally:
             if connection: self.finish(connection)
 
-    def send(self, frame):
-        if self.closed: raise ConnectionError(tr("CodeBuddy 观察连接已关闭", "CodeBuddy observer connection closed"))
+    def send(self, frame, channel="stdin"):
+        event = "rpc.write" if channel == "rpc" else "stdin.write"
+        site = self._diag_site_name(channel)
+        if self.closed:
+            error = ConnectionError(tr("CodeBuddy 观察连接已关闭", "CodeBuddy observer connection closed"))
+            self._diag(event, phase="written", result="failed", errorType=diag_error_type(error), site=site)
+            raise error
         def dispatch():
             connection = None
             try:
                 connection, response = self.request("POST", "/api/v1/acp", frame)
+                self._diag(event, phase="written", result="ok", site=site)
                 self.read_response(connection, response)
             except Exception as error:
+                self._diag(event, phase="written", result="failed", errorType=diag_error_type(error), site=site)
                 with self.lock: waiter = self.pending.get(frame.get("id"))
                 if waiter:
                     try: waiter.put_nowait(error)

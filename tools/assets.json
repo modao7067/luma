@@ -88,8 +88,8 @@
     "sha256": "2f3f9a26f2cd0ec842e4094c75553109c5c015dfcca6248accd2bad0d7b24cc0"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/codebuddy_http.py": {
-    "bytes": 7283,
-    "sha256": "dca99b03dd398e7ece785d9ac023bdd49149a18e01db051b1441716a3cfabd38"
+    "bytes": 7802,
+    "sha256": "cd14bfee616b0fbf3f667a1987bd9c487d8e3b100e7e2d64450e2275df50f493"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/codebuddy_owner.py": {
     "bytes": 4810,
@@ -148,8 +148,8 @@
     "sha256": "8897b72158a25d6faf7fda4cd10464879123c5997b9eb9195072efe52449c6bd"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/native_owner.py": {
-    "bytes": 49540,
-    "sha256": "267b68748da9e053125488fc972fdfcd14dcb241832a9e22db59c48832cd0268"
+    "bytes": 50165,
+    "sha256": "b6257d1082a6cc106d30d9e130ec8f93388d569ef50e897004272790b20cfaba"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/pi.py": {
     "bytes": 40940,
@@ -492,8 +492,8 @@
     "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
   },
   "runtime/noroot/src/main/assets/managed-workspace.json": {
-    "bytes": 275,
-    "sha256": "fd95729fe3f4b015bda5fc4e0b4147b72ce828accbaf10fa907b986b6b413015"
+    "bytes": 380,
+    "sha256": "4b478bc43e1faddb3e010dd51e7b159f42d37847f016f083f43fc8d22d0cae2b"
   },
   "runtime/noroot/src/main/assets/native-sources/proot-sources.tgz": {
     "bytes": 332399,
@@ -2368,8 +2368,8 @@
     "sha256": "7207eac59da6d1af3d140b5fd289653715f7607e20b77ddd69d41bb5e7bbd5f0"
   },
   "runtime/noroot/src/main/assets/workspace/.agents/skills/luma-environment/SKILL.md": {
-    "bytes": 1766,
-    "sha256": "208ac894799e23676a98cc74168f42e72f20ccb6693f3b174ddccea2a2ead352"
+    "bytes": 1945,
+    "sha256": "4a369a10ef44fdbfdf96f20ec88ddeadacfe86bf2d362928abdfce04f0f977e7"
   },
   "runtime/noroot/src/main/assets/workspace/AGENTS.md": {
     "bytes": 709,

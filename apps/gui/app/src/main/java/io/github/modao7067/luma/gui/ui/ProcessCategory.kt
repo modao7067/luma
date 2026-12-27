@@ -60,6 +60,7 @@ private val kimiToolCategories = mapOf(
     "WebFetch" to ProcessCategory.Browse,
 )
 private val deepSeekToolCategories = mapOf(
+    "apply_patch" to ProcessCategory.Edit,
     "bash" to ProcessCategory.Terminal, "pwsh" to ProcessCategory.Terminal, "shell" to ProcessCategory.Terminal, "run_code" to ProcessCategory.Terminal,
     "read" to ProcessCategory.Read, "ls" to ProcessCategory.Read, "list_dir" to ProcessCategory.Read,
     "edit" to ProcessCategory.Edit, "write" to ProcessCategory.Edit, "patch" to ProcessCategory.Edit, "multi_edit" to ProcessCategory.Edit,
@@ -762,6 +763,7 @@ internal data class ProcessEditPreview(
     val hunks: List<List<DiffLine>> = if (diffLines.isEmpty()) emptyList() else listOf(diffLines),
     val hasRealLineNumbers: Boolean = false,
     val sourceDiff: String? = null,
+    val emptyReason: EmptyEditReason? = null,
 )
 
 internal data class ProcessEditHunk(
@@ -786,6 +788,7 @@ internal data class MergedProcessEdit(
     val outcome: String,
     val files: List<ProcessEditFile> = emptyList(),
     val sourceDiffs: List<String> = emptyList(),
+    val emptyReason: EmptyEditReason? = null,
 )
 
 internal const val MAX_PROCESS_PREVIEW_CHARS = 512 * 1024
@@ -820,7 +823,7 @@ private fun isReadWrapperFooterLine(trimmed: String): Boolean =
         trimmed == "</content>" ||
         trimmed == "</entries>"
 
-private fun splitFileDisplay(rawPath: String, fallback: String): Triple<String, String, String> {
+internal fun splitFileDisplay(rawPath: String, fallback: String): Triple<String, String, String> {
     val clean = rawPath.trim().removePrefix("file://").removePrefix("sandbox://").trimEnd('/')
     if (clean.isBlank()) return Triple("", fallback, "")
     val name = clean.substringAfterLast('/').ifBlank { clean }
@@ -1511,9 +1514,14 @@ private fun parseUnifiedDiff(raw: String): ParsedUnifiedDiff {
     return ParsedUnifiedDiff(path, hunks.flatten(), hunks, sawHunkHeader, addedCount, removedCount)
 }
 
-internal fun hasProcessEditPreview(item: ConversationItem): Boolean {
+internal fun isApplyPatchInput(item: ConversationItem): Boolean =
+    item.kind == "tool" && item.toolName == "apply_patch" && item.input.contains("*** Begin Patch") &&
+        !item.detail.lineSequence().any { unifiedHunkRegex.containsMatchIn(it) }
+
+internal fun hasProcessEditPreview(item: ConversationItem, cli: String = "Codex"): Boolean {
     if (item.kind == "commandExecution") return false
     if (item.fileEdits.isNotEmpty()) return true
+    if (isApplyPatchInput(item)) return parseProcessEditPreviews(item, cli).isNotEmpty()
     val input = item.input
     if (input.contains("\"Target\"") || input.contains("\"Replacement\"") ||
         input.contains("\"old_string\"") || input.contains("\"new_string\"") ||
@@ -1580,7 +1588,7 @@ private data class EditPreviewCacheKey(
 private const val MAX_EDIT_PREVIEW_CACHE_ENTRIES = 64
 private const val MAX_EDIT_PREVIEW_CACHE_CHARS = 512 * 1024
 
-private class EditPreviewCacheEntry(val preview: ProcessEditPreview, val chars: Int)
+private class EditPreviewCacheEntry(val previews: List<ProcessEditPreview>, val chars: Int)
 
 private val editPreviewCacheLock = Any()
 private val editPreviewCache = LinkedHashMap<EditPreviewCacheKey, EditPreviewCacheEntry>(32, 0.75f, true)
@@ -1596,8 +1604,15 @@ internal fun clearEditPreviewCache() {
 private fun editPreviewWeightChars(preview: ProcessEditPreview): Int =
     preview.diffLines.sumOf { it.text.length + 16 } + preview.filePath.length + 64
 
-internal fun parseProcessEditPreview(item: ConversationItem, cli: String): ProcessEditPreview {
-    codexFileEdits(item).singleOrNull()?.let { return parseFileEdit(it, processEntryLabel(item, cli)) }
+internal fun parseProcessEditPreview(item: ConversationItem, cli: String): ProcessEditPreview =
+    parseProcessEditPreviews(item, cli).firstOrNull()
+        ?: ProcessEditPreview("", processEntryLabel(item, cli), "", "", 0, 0, emptyList())
+
+private fun parseProcessEditPreviews(item: ConversationItem, cli: String): List<ProcessEditPreview> {
+    val edits = codexFileEdits(item)
+    if (edits.isNotEmpty()) return edits.map { parseFileEdit(it, processEntryLabel(item, cli)) }
+    val patch = isApplyPatchInput(item)
+    if (patch && (item.outcome != "succeeded" || item.detail.trimStart().startsWith("Patch stopped"))) return emptyList()
     val cacheKey = EditPreviewCacheKey(
         id = item.id,
         outcome = item.outcome,
@@ -1609,9 +1624,9 @@ internal fun parseProcessEditPreview(item: ConversationItem, cli: String): Proce
         cli = cli,
         langCode = io.github.modao7067.luma.gui.i18n.LumaI18n.langCode(),
     )
-    synchronized(editPreviewCacheLock) { editPreviewCache[cacheKey]?.preview }?.let { return it }
-    val computed = computeProcessEditPreview(item, cli)
-    val weight = editPreviewWeightChars(computed)
+    synchronized(editPreviewCacheLock) { editPreviewCache[cacheKey]?.previews }?.let { return it }
+    val computed = if (patch) parseApplyPatchPreviews(item.input) else listOf(computeProcessEditPreview(item, cli))
+    val weight = computed.sumOf(::editPreviewWeightChars)
     if (weight <= MAX_EDIT_PREVIEW_CACHE_CHARS) {
         synchronized(editPreviewCacheLock) {
             editPreviewCache.remove(cacheKey)?.let { editPreviewCacheTotalChars -= it.chars }
@@ -1646,10 +1661,11 @@ private fun codexFileEdits(item: ConversationItem): List<ConversationFileEdit> {
     }
 }
 
+internal fun isEditPreviewPath(path: String): Boolean =
+    isAllowedReadPreviewSource(path) && path.none(Char::isISOControl) && !path.endsWith('/') && !path.endsWith('\\')
+
 private fun parseFileEdit(edit: ConversationFileEdit, fallback: String): ProcessEditPreview {
-    val path = edit.path.takeIf {
-        isAllowedReadPreviewSource(it) && it.none(Char::isISOControl) && !it.endsWith('/') && !it.endsWith('\\')
-    }.orEmpty()
+    val path = edit.path.takeIf(::isEditPreviewPath).orEmpty()
     val parsed = parseUnifiedDiff(edit.diff)
     val (cleanPath, name, parent) = splitFileDisplay(path, fallback)
     return ProcessEditPreview(
@@ -1799,12 +1815,12 @@ internal fun formatProcessReadBatchSummary(entries: List<ConversationItem>, cli:
 internal fun mergeConsecutiveProcessEdits(entries: List<ConversationItem>, cli: String): List<MergedProcessEdit> {
     val groups = mutableListOf<MutableList<Pair<ConversationItem, List<ProcessEditPreview>>>>()
     for (item in entries) {
-        val previews = codexFileEdits(item).map { parseFileEdit(it, processEntryLabel(item, cli)) }
-            .ifEmpty { listOf(parseProcessEditPreview(item, cli)) }
+        val previews = parseProcessEditPreviews(item, cli)
+        if (previews.isEmpty()) continue
         val pair = item to previews
         val last = groups.lastOrNull()
-        val prevPath = last?.lastOrNull()?.second?.singleOrNull()?.filePath.orEmpty()
-        val currPath = previews.singleOrNull()?.filePath.orEmpty()
+        val prevPath = last?.lastOrNull()?.second?.singleOrNull()?.takeIf { it.emptyReason == null }?.filePath.orEmpty()
+        val currPath = previews.singleOrNull()?.takeIf { it.emptyReason == null }?.filePath.orEmpty()
         if (last != null && prevPath.isNotBlank() && prevPath == currPath) {
             last += pair
         } else {
@@ -1841,6 +1857,7 @@ internal fun mergeConsecutiveProcessEdits(entries: List<ConversationItem>, cli: 
             editCount = maxOf(items.size, total),
             outcome = outcome,
             files = files,
+            emptyReason = previews.singleOrNull()?.emptyReason,
             sourceDiffs = if (!multiFile && previews.all { it.sourceDiff != null }) {
                 previews.mapNotNull { it.sourceDiff }
             } else emptyList(),
@@ -2351,6 +2368,7 @@ internal fun buildMergedUnifiedDiff(merged: MergedProcessEdit): String {
     if (merged.hunks.isEmpty()) {
         return merged.entries.joinToString("\n") { it.detail }.trim()
     }
+    if (merged.hunks.any { hunk -> hunk.diffLines.any { it.oldLine == null && it.newLine == null } }) return ""
     val target = merged.filePath.ifBlank { merged.fileName }.ifBlank { "file" }
     return buildString {
         append("--- a/").append(target).append('\n')

@@ -1013,7 +1013,9 @@ for name, digests in managed.items():
         continue
     source = G + '/workspace/' + name
     target = '/workspace/' + name
-    if not os.path.isfile(source) or os.path.isdir(target):
+    if not os.path.isfile(source) or os.path.realpath(target) != target:
+        continue
+    if os.path.exists(target) and not os.path.isfile(target):
         continue
     allowed = digests if isinstance(digests, list) else [digests]
     if name == '.agents/skills/luma-environment/SKILL.md' or not os.path.exists(target) \

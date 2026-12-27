@@ -292,6 +292,80 @@ class ProcessToolDetailParsingTest {
         }
     }
 
+    private fun applyPatch(body: String) = toolItem(
+        toolName = "apply_patch", toolKind = "edit",
+        input = JSONObject().put("input", "*** Begin Patch\n$body\n*** End Patch").toString(),
+        detail = "Success. Updated the following files:\nM /project/src/Main.kt",
+    )
+
+    @Test
+    fun applyPatchDecodesArgumentsPreservingContextAndLiteralPrefixesWithoutInventingLocations() {
+        val item = applyPatch("*** Update File: src/Main.kt\n@@ scope\n keep\n-old\n+new  \n@@\n--- literal\n+++ literal\n*** End of File")
+        val cli = "DeepSeek Harness"
+        assertEquals(ProcessCategory.Edit, processCategory(item.copy(toolKind = ""), cli))
+        assertTrue(hasProcessEditPreview(item, cli))
+        val preview = parseProcessEditPreview(item, cli)
+        assertEquals("src/Main.kt", preview.filePath)
+        assertEquals("Main.kt", preview.fileName)
+        assertEquals(2, preview.addedCount)
+        assertEquals(2, preview.removedCount)
+        assertEquals(listOf(3, 2), preview.hunks.map { it.size })
+        assertEquals(listOf("keep", "old", "new  ", "-- literal", "++ literal"), preview.diffLines.map { it.text })
+        assertFalse(preview.hasRealLineNumbers)
+        assertTrue(preview.diffLines.all { it.oldLine == null && it.newLine == null })
+        val merged = mergeConsecutiveProcessEdits(listOf(item, item.copy(id = "second")), cli).single()
+        assertEquals(4, merged.hunks.size)
+        assertTrue(merged.hunks.none { it.headerLabel.startsWith("L") })
+        assertEquals("", buildMergedUnifiedDiff(merged))
+        val unified = item.copy(detail = "--- a/Main.kt\n+++ b/Main.kt\n@@ -17 +17 @@\n-old\n+new")
+        assertEquals(17, parseProcessEditPreview(unified, cli).diffLines.last().newLine)
+    }
+
+    @Test
+    fun applyPatchRetainsOperationOrderAndMoveDestinationAcrossWrappedAndRawInput() {
+        val item = applyPatch("*** Update File: old.kt\n*** Move to: src/Main.kt\n-old\n+new\n" +
+            "*** Delete File: unused.kt\n*** Add File: new file.txt\n+first\n+\n+last\n*** Add File: empty")
+            .copy(detail = "Success. Updated the following files:\nA new file.txt\nA empty\nM src/Main.kt\nD unused.kt")
+        val raw = JSONObject(item.input).getString("input").replace("\n", "\r\n")
+        for (row in listOf(item, item.copy(input = raw))) {
+            val merged = mergeConsecutiveProcessEdits(listOf(row), "DeepSeek Harness").single()
+            val files = merged.files.map { it.preview }
+            assertEquals(listOf("src/Main.kt", "unused.kt", "new file.txt", "empty"), files.map { it.filePath })
+            assertEquals(4, merged.addedCount)
+            assertEquals(1, merged.removedCount)
+            assertEquals(EmptyEditReason.DELETED, files[1].emptyReason)
+            assertTrue(files[1].diffLines.isEmpty())
+            assertEquals(listOf(1, 2, 3), files[2].diffLines.map { it.newLine })
+            assertEquals(EmptyEditReason.CREATED, files[3].emptyReason)
+        }
+    }
+
+    @Test
+    fun applyPatchKeepsUnconfirmedOrInvalidChangesOutOfEditCards() {
+        val item = applyPatch("*** Update File: src/Main.kt\n@@\n-old\n+new\n*** Add File: pending.kt\n+next")
+        val stopped = "Patch stopped after 1 of 2 operations.\nCompleted:\nM src/Main.kt\nFailed:\n- operation 2"
+        val cli = "DeepSeek Harness"
+        assertTrue(hasProcessEditPreview(item, cli))
+        for (row in listOf(item.copy(outcome = "failed"), item.copy(outcome = "cancelled"),
+            item.copy(outcome = "running"), item.copy(outcome = "unknown"), item.copy(detail = stopped),
+            item.copy(input = item.input.substringBefore("*** End Patch")),
+            applyPatch("*** Add File: invalid\n-not an addition"),
+            applyPatch("*** Update File: broken.kt\n@@"),
+            applyPatch("*** Add File: https://example.invalid/file\n+line"))) {
+            assertFalse(hasProcessEditPreview(row, cli))
+            assertTrue(mergeConsecutiveProcessEdits(listOf(row), cli).isEmpty())
+        }
+    }
+
+    @Test
+    fun applyPatchBoundsRetainedLinesAcrossFilesWithoutClippingTotals() {
+        val item = applyPatch("*** Add File: a\n" + "+line\n".repeat(MAX_PROCESS_DIFF_LINES + 1) + "*** Add File: b\n+last")
+        val merged = mergeConsecutiveProcessEdits(listOf(item), "DeepSeek Harness").single()
+        assertEquals(MAX_PROCESS_DIFF_LINES + 2, merged.addedCount)
+        assertEquals(MAX_PROCESS_DIFF_LINES, merged.files.sumOf { it.preview.diffLines.size })
+        assertEquals(EmptyEditReason.TRUNCATED, merged.files.last().preview.emptyReason)
+    }
+
     @Test
     fun codexKeepsEveryHunkWithItsFileInLiveAndOlderProjectedItems() {
         val firstPatch = "@@ -2 +2 @@\n-old second\n+new second\n@@ -5 +5 @@\n-old fifth\n+new fifth"

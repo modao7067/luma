@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-import base64,json,pathlib,subprocess,sys,tempfile,threading,time,unittest
+import base64,http.server,inspect,json,pathlib,socket,socketserver,subprocess,sys,tempfile,threading,time,unittest
 sys.dont_write_bytecode=True
 ROOT=pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'apps/gui/app/src/main/assets/cli_bridge'))
 from luma_cli.transport import Peer,Rejected
+from luma_cli.native_owner import SocketPeer
+from luma_cli.codebuddy_http import CodeBuddyHttpPeer
 from luma_cli.base import Session
 from luma_cli.pi import PiSession
 from luma_cli.pi_native import PiNativeSession
@@ -18,6 +20,93 @@ def session(cls=PiSession,cli='pi'):
     s.active_message=None
     return s
 class BridgeTests(unittest.TestCase):
+    def test_peer_subclasses_accept_channel_and_complete_rpc_calls(self):
+        for cls in Peer.__subclasses__():
+            with self.subTest(peer=cls.__name__):
+                params = inspect.signature(cls.send).parameters
+                self.assertTrue('channel' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+
+        class AliveOwner:
+            def alive(self): return True
+
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            sock_path = str(pathlib.Path(tmp) / 'ctl.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(1)
+            received = []
+            def serve_unix():
+                conn, _ = server.accept()
+                with conn:
+                    reader = conn.makefile('rb')
+                    while True:
+                        line = reader.readline()
+                        if not line: break
+                        frame = json.loads(line.decode('utf-8'))
+                        received.append(frame)
+                        if frame.get('type') == 'get_state':
+                            reply = {'id': frame['id'], 'type': 'response', 'success': True, 'data': {'ok': 'pi'}}
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+                        elif frame.get('method') == 'initialize':
+                            reply = {'jsonrpc': '2.0', 'id': frame['id'], 'result': {'ok': 'rpc'}}
+                            conn.sendall((json.dumps(reply) + '\n').encode())
+            t_unix = threading.Thread(target=serve_unix, daemon=True)
+            t_unix.start()
+            diag = []
+            peer = SocketPeer(sock_path, AliveOwner(), lambda e: None, lambda err: None)
+            peer.diag_sink = lambda ev, **kw: diag.append((ev, kw))
+            peer.start_read()
+            try:
+                self.assertEqual(peer.call('get_state', dialect='pi', timeout=5), {'ok': 'pi'})
+                self.assertEqual(peer.call('initialize', timeout=5), {'ok': 'rpc'})
+                peer.send({'type': 'ping'})
+            finally:
+                peer.close()
+                t_unix.join(timeout=2)
+                server.close()
+            self.assertEqual([e[0] for e in diag], ['rpc.write', 'rpc.write', 'stdin.write'])
+            self.assertEqual(len(received), 3)
+
+        stop_sse = threading.Event()
+        class ThreadingHttp(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path == '/api/v1/auth/status':
+                    body = json.dumps({'authEnabled': True}).encode()
+                    self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                elif self.path == '/api/v1/acp':
+                    self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+                    stop_sse.wait(5)
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                if self.path == '/api/v1/acp/connect':
+                    out = json.dumps({'connectionId': 'cb-1'}).encode()
+                else:
+                    out = json.dumps({'jsonrpc': '2.0', 'id': body['id'], 'result': {'ok': 'codebuddy'}}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(out))); self.end_headers(); self.wfile.write(out)
+            def do_DELETE(self):
+                stop_sse.set()
+                self.send_response(204); self.end_headers()
+        http_server = ThreadingHttp(('127.0.0.1', 0), Handler)
+        t_http = threading.Thread(target=http_server.serve_forever, daemon=True)
+        t_http.start()
+        cb_diag = []
+        cb_peer = CodeBuddyHttpPeer(http_server.server_address[1], 'pw', AliveOwner(), lambda e: None, lambda err: None)
+        cb_peer.diag_sink = lambda ev, **kw: cb_diag.append((ev, kw))
+        cb_peer.start_read()
+        try:
+            self.assertEqual(cb_peer.call('initialize', timeout=5), {'ok': 'codebuddy'})
+        finally:
+            stop_sse.set()
+            cb_peer.close()
+            http_server.shutdown()
+            http_server.server_close()
+            t_http.join(timeout=2)
+        self.assertEqual([e[0] for e in cb_diag], ['rpc.write'])
+
     def test_acp_snapshot_overrides_forward_bridge_sync_options(self):
         for adapter,cli in ((DshSession,'DeepSeek Harness'),(KimiSession,'Kimi Code')):
             with self.subTest(cli=cli):
