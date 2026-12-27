@@ -1,0 +1,18 @@
+{
+  "enabled": false,
+  "provider": "gemini",
+  "apiKey": "",
+  "apiKeyEnv": "GEMINI_API_KEY",
+  "model": "gemini-3.5-flash-lite",
+  "targetLang": "zh-CN",
+  "holdMode": "strict",
+  "holdTimeoutSec": 4.0,
+  "requestTimeoutSec": 8.0,
+  "debounceSec": 0.45,
+  "maxConcurrency": 6,
+  "onlyActiveViewed": true,
+  "activeViewWindowSec": 45.0,
+  "historyMaxAgeSec": 120.0,
+  "disableThinking": true,
+  "clis": []
+}

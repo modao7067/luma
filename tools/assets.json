@@ -288,8 +288,8 @@
     "sha256": "050c6abb95d923f0284e219936f56ea7826671f4cabf0a128e7796e2dcf339b1"
   },
   "apps/gui/app/src/main/assets/cli_bridge/main.py": {
-    "bytes": 279,
-    "sha256": "a4b210fa98fbdd1d1f8e5bea85db4afce50745385b0cd37913181cc5f6b8fdec"
+    "bytes": 2508,
+    "sha256": "7af97cc645e968cc04196b005f2a43009e1fce33533c3cade72a168ebac98f6d"
   },
   "apps/gui/app/src/main/assets/cli_bridge/native/host-server.mjs": {
     "bytes": 4430,
