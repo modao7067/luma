@@ -9,6 +9,8 @@ from luma_cli.pi import PiSession
 from luma_cli.pi_native import PiNativeSession
 from luma_cli.claude import ClaudeSession
 from luma_cli.acp import AcpSession
+from luma_cli.dsh import DshSession
+from luma_cli.kimi import KimiSession
 from luma_cli.server import Manager
 
 def session(cls=PiSession,cli='pi'):
@@ -16,6 +18,28 @@ def session(cls=PiSession,cli='pi'):
     s.active_message=None
     return s
 class BridgeTests(unittest.TestCase):
+    def test_acp_snapshot_overrides_forward_bridge_sync_options(self):
+        for adapter,cli in ((DshSession,'DeepSeek Harness'),(KimiSession,'Kimi Code')):
+            with self.subTest(cli=cli):
+                s=session(adapter,cli)
+                child={'id':'child-row','role':'assistant','text':'detail'}
+                s.subagent('child',messages=[child],status='succeeded')
+                full=s.snapshot(delta=True,subagent_summaries=True)
+                self.assertEqual(full['deltaMode'],'full')
+                self.assertNotIn('messages',full['subAgents'][0])
+                self.assertEqual(full['subAgents'][0]['messageCount'],1)
+                row={'id':'reply','role':'assistant','text':'answer'}
+                s.row(row)
+                activity=s.last_activity
+                delta=s.snapshot(full['revision'],touch=False,delta=True,rows_after=full['rowsRevision'],
+                                 base_instance=full['snapshotInstanceId'],subagent_summaries=True)
+                self.assertEqual(s.last_activity,activity)
+                self.assertEqual(delta['deltaMode'],'delta')
+                self.assertEqual(delta['upsertRows'],[row])
+                self.assertNotIn('messages',delta)
+                self.assertNotIn('messages',s.snapshot(subagent_summaries=True)['subAgents'][0])
+                self.assertEqual(s.snapshot()['subAgents'][0]['messages'],[child])
+
     def test_utf8_and_chunk_sequence(self):
         p=Peer.__new__(Peer);p.chunks=None
         raw=json.dumps({'text':'中文😀'},ensure_ascii=False).encode();split=len(raw)//2

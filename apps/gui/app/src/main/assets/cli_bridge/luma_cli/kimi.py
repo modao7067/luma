@@ -222,7 +222,7 @@ class KimiSession(AcpSession):
             self._on_tool_event(call_id)
             self._handle_todo_tool_event(call_id, u)
 
-    def snapshot(self, since=None, touch=True):
+    def snapshot(self, *args, **kwargs):
         with self.lock:
             should_check = (
                 self.data.get("connected")
@@ -243,7 +243,7 @@ class KimiSession(AcpSession):
             elif self._was_running:
                 self._was_running = False
                 self._sync_subagents(force=True)
-        return super().snapshot(since, touch)
+        return super().snapshot(*args, **kwargs)
 
     def _resolve_session_dir(self):
         native_id = self.data.get("nativeId") or self.config.get("nativeId") or ""

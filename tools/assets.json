@@ -100,8 +100,8 @@
     "sha256": "edb573ca27b9dded19636e71b8f28d8dc7c2c80fc64b2f666fd4f3223a4586c7"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh.py": {
-    "bytes": 59283,
-    "sha256": "15df1b8b4da4bfd65f3d7156762b0a44f73a14aaf15e2b1a4aa366bec352ce4b"
+    "bytes": 59273,
+    "sha256": "ae9dd50225a404790f7a80052aed1d553ca375e5a2d58336ae99553d5b4de55b"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/dsh_acp.mjs": {
     "bytes": 81298,
@@ -124,8 +124,8 @@
     "sha256": "56163faf0154482cdb70fd5de3e31b94bb4964d9ff80299a6e77070f5d420c2f"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi.py": {
-    "bytes": 38559,
-    "sha256": "023872755df8ca814f5d77cc41a9218517427b6701cff89471486b29148bfa5c"
+    "bytes": 38555,
+    "sha256": "2c472affee1ef723c451ab555c50c040610929310f75a31ab368ccda1e928e3c"
   },
   "apps/gui/app/src/main/assets/cli_bridge/luma_cli/kimi_web.py": {
     "bytes": 58644,

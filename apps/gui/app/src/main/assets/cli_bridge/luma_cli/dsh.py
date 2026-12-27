@@ -102,8 +102,8 @@ class DshSession(AcpSession):
             and not payload.get('text', '').lstrip().startswith('/')
         )
 
-    def snapshot(self, since=None, touch=True):
-        value = super().snapshot(since, touch=touch)
+    def snapshot(self, *args, **kwargs):
+        value = super().snapshot(*args, **kwargs)
         if not value.get('unchanged'):
             if self.balance_rows:
                 value['metrics'] = [*value.get('metrics', []), *self.balance_rows]
