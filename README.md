@@ -40,7 +40,7 @@ make -C tools/playground -j2
 git log --oneline -20 | tools/playground/build/dots-pet-next
 ```
 
-Drag the slime or type to feed it. Press **Esc** to exit. See [what changed in 1.3.0](CHANGELOG.md).
+Drag the slime or type to feed it. Press **Esc** to exit.
 
 ### Dual On-Device Linux Runtimes
 

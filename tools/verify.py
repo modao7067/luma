@@ -26,7 +26,7 @@ def verify_git_scope():
     paths = sorted({path for path in paths if (REPO / path).is_file()})
     for path in paths:
         if not (path.startswith(('apps/', 'shared/', 'runtime/', 'gradle/', 'tools/', 'backend/', '.github/')) or path in (
-            'README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md', '.gitignore', 'luma', 'settings.gradle', 'build.gradle',
+            'README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', '.gitignore', 'luma', 'settings.gradle', 'build.gradle',
             'gradle.properties', 'gradlew', 'gradlew.bat',
         )):
             raise ValueError('Source path outside allowed scope: ' + path)
